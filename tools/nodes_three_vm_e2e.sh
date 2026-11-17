@@ -1007,9 +1007,10 @@ post "$vm_c" "$port_c" publish_endpoint_to_peer '{"node_id":"node-a","resource":
 post "$vm_a" "$port_a" publish_endpoint_to_mesh '{"resource":"app:shared","endpoint":"https://192.168.251.1:9443/","latency_millis":8}' >/dev/null
 discovery=$(post "$vm_b" "$port_b" discover_endpoints '{"resource":"app:shared"}')
 # `advertisements_imported` counts new rows, not every valid advertisement returned. A's
-# broadcast has already delivered its own row to B, and C's row is reachable both directly and
-# transitively through A, so exactly one new row is expected here.
-printf '%s' "$discovery" | python3 -c 'import json,sys; result=json.load(sys.stdin); assert result["complete"] and result["peers_queried"]==2 and result["advertisements_imported"]==1, result'
+# Event-driven automatic refresh may import C's row before this explicit discovery call.  A's row
+# is also already local to B; only the final signed rows are stable here, not the count imported
+# by this particular request.
+printf '%s' "$discovery" | python3 -c 'import json,sys; result=json.load(sys.stdin); assert result["complete"] and result["peers_queried"]==2 and result["advertisements_imported"] in (0,1), result'
 advertisements=$(post "$vm_b" "$port_b" list_endpoint_advertisements '{"resource":"app:shared"}')
 printf '%s' "$advertisements" | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert {row["node_id"] for row in rows}=={"node-a","node-c"}, rows'
 measurements=$(post "$vm_b" "$port_b" measure_endpoint_latencies '{"resource":"app:shared"}')

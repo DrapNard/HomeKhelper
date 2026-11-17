@@ -1118,10 +1118,13 @@ assert.ok(browserFlow.includes('admin_acl_acceptance = {'));
 for (const evidence of [
   '"role_and_group_app_grants": interaction["adminFlow"]',
   '"user_and_group_file_acl_ui": file_acl_ui["allowRuleSaved"]',
-  '"group_app_visible_to_user": restricted_app_and_file_allow["visible"]',
+  '"user_and_group_app_visible_to_user": restricted_app_and_file_allow["visible"]',
   '"file_explicit_deny_takes_effect": restricted_file_deny["fileRead"] == 403',
   '"file_allow_restores_access": restricted_file_allow_restored["fileRead"] == 200',
   'if not all(admin_acl_acceptance.values()):',
+  "userSubject.value = 'user:browser-e2e-user'",
+  "rule.resource === 'app:browser-e2e-user-access'",
+  '"visible": ["browser-e2e-access", "browser-e2e-user-access"]',
 ]) {
   assert.ok(browserFlow.includes(evidence), `the same authenticated browser run asserts ${evidence}`);
 }

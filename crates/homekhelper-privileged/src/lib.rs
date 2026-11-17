@@ -1002,6 +1002,10 @@ pub enum PrivilegedRequest {
     ApplyExternalFirewall {
         bindings: Vec<ExternalFirewallBinding>,
     },
+    /// Check the configured firewall frontends and managed-rule shapes without applying rules.
+    CheckExternalFirewall {
+        bindings: Vec<ExternalFirewallBinding>,
+    },
     /// Atomically render, validate and reload an administrator-enabled Traefik dynamic file.
     /// The static Traefik configuration, entrypoints and certificate resolvers remain
     /// administrator-owned.
@@ -1620,6 +1624,9 @@ pub trait SystemActions {
     fn apply_external_firewall(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
         bail!("Linux external firewall provider is unavailable")
     }
+    fn check_external_firewall(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+        bail!("Linux external firewall provider readiness check is unavailable")
+    }
     fn validate_traefik(&self, _: &Path) -> Result<()> {
         bail!("Traefik support is unavailable")
     }
@@ -1878,6 +1885,14 @@ pub fn handle_request(
         }
         PrivilegedRequest::ApplyExternalFirewall { bindings } => {
             match apply_external_firewall(bindings, actions) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::CheckExternalFirewall { bindings } => {
+            match check_external_firewall(bindings, actions) {
                 Ok(()) => PrivilegedResponse::Applied,
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -3790,6 +3805,14 @@ pub fn apply_external_firewall(
     actions.apply_external_firewall(bindings)
 }
 
+pub fn check_external_firewall(
+    bindings: &[ExternalFirewallBinding],
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    validate_external_firewall_bindings(bindings)?;
+    actions.check_external_firewall(bindings)
+}
+
 pub fn apply_caddy(
     publications: &[CaddyPublication],
     paths: &HelperPaths,
@@ -5622,6 +5645,7 @@ mod tests {
         webdav_updates: Cell<u8>,
         caddy_reloads: Cell<u8>,
         external_firewall_applies: Cell<u8>,
+        external_firewall_checks: Cell<u8>,
         fail_first_external_firewall_apply: Cell<bool>,
         dnsmasq_reloads: Cell<u8>,
         unbound_reloads: Cell<u8>,
@@ -5647,6 +5671,7 @@ mod tests {
                 webdav_updates: Cell::new(0),
                 caddy_reloads: Cell::new(0),
                 external_firewall_applies: Cell::new(0),
+                external_firewall_checks: Cell::new(0),
                 fail_first_external_firewall_apply: Cell::new(false),
                 dnsmasq_reloads: Cell::new(0),
                 unbound_reloads: Cell::new(0),
@@ -5693,6 +5718,12 @@ mod tests {
                     .set(self.samba_reload_failures.get() - 1);
                 bail!("intentional Samba reload failure")
             }
+            Ok(())
+        }
+
+        fn check_external_firewall(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+            self.external_firewall_checks
+                .set(self.external_firewall_checks.get() + 1);
             Ok(())
         }
 
@@ -6079,6 +6110,9 @@ mod tests {
         };
         assert!(validate_external_firewall_bindings(std::slice::from_ref(&binding)).is_ok());
         let actions = TestActions::stable();
+        assert!(check_external_firewall(std::slice::from_ref(&binding), &actions).is_ok());
+        assert_eq!(actions.external_firewall_checks.get(), 1);
+        assert_eq!(actions.external_firewall_applies.get(), 0);
         assert!(apply_external_firewall(std::slice::from_ref(&binding), &actions).is_ok());
         assert_eq!(actions.external_firewall_applies.get(), 1);
 
@@ -6118,6 +6152,36 @@ mod tests {
             PrivilegedResponse::Rejected { .. }
         ));
         assert_eq!(actions.external_firewall_applies.get(), 2);
+        assert!(matches!(
+            handle_request(
+                &PrivilegedRequest::CheckExternalFirewall {
+                    bindings: vec![ExternalFirewallBinding {
+                        exposure_id: "photos-public".into(),
+                        address: "192.168.1.10".parse().unwrap(),
+                        port: 443,
+                    }],
+                },
+                &HelperPaths::default(),
+                &actions,
+            ),
+            PrivilegedResponse::Applied
+        ));
+        assert_eq!(actions.external_firewall_checks.get(), 2);
+        assert!(matches!(
+            handle_request(
+                &PrivilegedRequest::CheckExternalFirewall {
+                    bindings: vec![ExternalFirewallBinding {
+                        exposure_id: "photos-public".into(),
+                        address: "8.8.8.8".parse().unwrap(),
+                        port: 443,
+                    }],
+                },
+                &HelperPaths::default(),
+                &actions,
+            ),
+            PrivilegedResponse::Rejected { .. }
+        ));
+        assert_eq!(actions.external_firewall_checks.get(), 2);
 
         let forged = serde_json::json!({
             "apply_external_firewall": {

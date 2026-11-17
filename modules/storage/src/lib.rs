@@ -3,7 +3,8 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationAuthorizationRequest, OperationKind, Plugin, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 #[cfg(target_os = "linux")]
 use homekhelper_privileged::{
@@ -626,6 +627,49 @@ impl Plugin for StoragePlugin {
             Ok(devices) => serde_json::json!({"state":"healthy","devices":devices.len()}),
             Err(_) => serde_json::json!({"state":"unsupported"}),
         }
+    }
+
+    /// A migration touches two separately administered storage roots in addition to the
+    /// per-volume resource checked by the API boundary. Requiring both roots prevents a user
+    /// who can manage one app volume from redirecting its contents into an unrelated root, or
+    /// deleting its source from a root they do not administer.
+    #[cfg(target_os = "linux")]
+    async fn authorization_requirements(
+        &self,
+        operation: &str,
+        input: &serde_json::Value,
+    ) -> Result<Vec<InvocationAuthorizationRequest>> {
+        // Reuse the side-effect-free operation parser so malformed inputs never produce policy
+        // checks based on partially decoded or unvalidated root identifiers.
+        self.operation_resource(operation, input)?;
+
+        let roots = match operation {
+            "copy_managed_volume" | "preflight_managed_volume_copy" => {
+                let copy: ManagedVolumeCopy = serde_json::from_value(input.clone())?;
+                vec![copy.source_root, copy.target_root]
+            }
+            "rollback_managed_volume_copy" => {
+                let rollback: ManagedVolumeCopyRollback = serde_json::from_value(input.clone())?;
+                vec![rollback.source_root, rollback.target_root]
+            }
+            "retire_managed_volume" => {
+                let retirement: ManagedVolumeRetirement = serde_json::from_value(input.clone())?;
+                vec![retirement.source_root, retirement.target_root]
+            }
+            "recover_managed_volume_copies" => {
+                let recovery: ManagedVolumeCopyRecovery = serde_json::from_value(input.clone())?;
+                vec![recovery.source_root, recovery.target_root]
+            }
+            _ => Vec::new(),
+        };
+
+        Ok(roots
+            .into_iter()
+            .map(|root| InvocationAuthorizationRequest {
+                resource: format!("storage:workload-root:{root}"),
+                action: "storage.manage".into(),
+            })
+            .collect())
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
@@ -1473,6 +1517,108 @@ mod tests {
                     }),
                 )
                 .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_volume_moves_require_source_and_destination_root_acl() {
+        use homekhelper_plugin_api::Plugin;
+
+        let plugin = super::StoragePlugin::default();
+        let expected = vec![
+            homekhelper_plugin_api::InvocationAuthorizationRequest {
+                resource: "storage:workload-root:default".into(),
+                action: "storage.manage".into(),
+            },
+            homekhelper_plugin_api::InvocationAuthorizationRequest {
+                resource: "storage:workload-root:fast-storage".into(),
+                action: "storage.manage".into(),
+            },
+        ];
+        let copy = serde_json::json!({
+            "runtime":"docker",
+            "container":"media-server",
+            "volume":"config",
+            "source_root":"default",
+            "target_root":"fast-storage",
+            "compression":"zstd",
+            "confirmation":"COPY MANAGED VOLUME media-server/config FROM default TO fast-storage"
+        });
+
+        for operation in ["preflight_managed_volume_copy", "copy_managed_volume"] {
+            assert_eq!(
+                plugin
+                    .authorization_requirements(operation, &copy)
+                    .await
+                    .unwrap(),
+                expected,
+                "{operation} must authorize both roots in addition to its per-volume resource"
+            );
+        }
+
+        let rollback = serde_json::json!({
+            "runtime":"docker",
+            "container":"media-server",
+            "volume":"config",
+            "source_root":"default",
+            "target_root":"fast-storage",
+            "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
+            "confirmation":"ROLL BACK MANAGED VOLUME COPY media-server/config FROM default TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000"
+        });
+        assert_eq!(
+            plugin
+                .authorization_requirements("rollback_managed_volume_copy", &rollback)
+                .await
+                .unwrap(),
+            expected
+        );
+
+        let retirement = serde_json::json!({
+            "runtime":"docker",
+            "container":"media-server",
+            "volume":"config",
+            "source_root":"default",
+            "target_root":"fast-storage",
+            "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage"
+        });
+        assert_eq!(
+            plugin
+                .authorization_requirements("retire_managed_volume", &retirement)
+                .await
+                .unwrap(),
+            expected
+        );
+
+        let recovery = serde_json::json!({
+            "runtime":"docker",
+            "container":"media-server",
+            "source_root":"default",
+            "target_root":"fast-storage",
+            "confirmation":"RECOVER MANAGED VOLUME COPIES media-server FROM default TO fast-storage"
+        });
+        assert_eq!(
+            plugin
+                .authorization_requirements("recover_managed_volume_copies", &recovery)
+                .await
+                .unwrap(),
+            expected
+        );
+
+        let malformed = serde_json::json!({
+            "runtime":"docker",
+            "container":"media-server",
+            "volume":"config",
+            "source_root":"default",
+            "target_root":"../../etc",
+            "confirmation":"anything"
+        });
+        assert!(
+            plugin
+                .authorization_requirements("copy_managed_volume", &malformed)
+                .await
+                .is_err(),
+            "invalid root IDs must be rejected before becoming ACL resources"
         );
     }
 

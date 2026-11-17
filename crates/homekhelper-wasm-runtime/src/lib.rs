@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationAuthorizationRequest, MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, Plugin,
+    PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use homekhelper_state::StateStore;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, RwLock};
 use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
@@ -56,6 +58,68 @@ pub const WASM_MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
 pub const WASM_MAX_UI_CONTRIBUTIONS: usize = 32;
 /// Maximum serialized package-declared UI metadata retained by one WASM plugin.
 pub const WASM_MAX_UI_METADATA_BYTES: usize = 64 * 1024;
+/// Maximum resource ACL bindings declared by one signed WASM plugin manifest.
+pub const WASM_MAX_AUTHORIZATION_REQUIREMENTS: usize = MAX_INVOCATION_AUTHORIZATION_REQUESTS;
+
+/// A signed mapping from one string in the operation JSON to a central ACL resource.
+/// The API evaluates this requirement before calling the WASM guest.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WasmPluginResourceBinding {
+    pub json_pointer: String,
+    pub resource_prefix: String,
+    pub action: String,
+}
+
+impl WasmPluginResourceBinding {
+    fn validate(&self) -> Result<()> {
+        if self.json_pointer.is_empty()
+            || self.json_pointer.len() > 512
+            || !self.json_pointer.starts_with('/')
+            || self.json_pointer.chars().any(char::is_control)
+            || !valid_json_pointer(&self.json_pointer)
+            || self.resource_prefix.is_empty()
+            || self.resource_prefix.len() > 512
+            || self.resource_prefix.chars().any(char::is_control)
+        {
+            bail!("WASM resource authorization binding is invalid")
+        }
+        InvocationAuthorizationRequest {
+            resource: format!("{}target", self.resource_prefix),
+            action: self.action.clone(),
+        }
+        .validate()
+        .context("WASM resource authorization action or prefix is invalid")
+    }
+}
+
+pub fn validate_wasm_resource_bindings(requirements: &[WasmPluginResourceBinding]) -> Result<()> {
+    if requirements.len() > WASM_MAX_AUTHORIZATION_REQUIREMENTS {
+        bail!("WASM plugin declares too many resource authorization requirements")
+    }
+    let mut unique = BTreeSet::new();
+    for requirement in requirements {
+        requirement.validate()?;
+        if !unique.insert((
+            requirement.json_pointer.clone(),
+            requirement.resource_prefix.clone(),
+            requirement.action.clone(),
+        )) {
+            bail!("WASM plugin has duplicate resource authorization requirements")
+        }
+    }
+    Ok(())
+}
+
+fn valid_json_pointer(pointer: &str) -> bool {
+    let mut chars = pointer.chars();
+    while let Some(character) = chars.next() {
+        if character == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Capability identifiers exposed to a WASM guest. Grants are checked again at every host call;
 /// they never grant ambient filesystem, network, subprocess, or secret access. Unknown numeric
@@ -180,6 +244,7 @@ pub struct WasmPlugin {
     invocation_abi_version: u32,
     component_model: bool,
     input_schema: Option<serde_json::Value>,
+    authorization_requirements: Vec<WasmPluginResourceBinding>,
     ui_contributions: Vec<UiContribution>,
     runtime: WasmRuntime,
     state_store: Arc<RwLock<Option<StateStore>>>,
@@ -292,6 +357,7 @@ impl WasmPlugin {
             invocation_abi_version,
             component_model,
             input_schema: None,
+            authorization_requirements: Vec::new(),
             ui_contributions: Vec::new(),
             runtime: WasmRuntime::new(limits)?,
             state_store: Arc::new(RwLock::new(None)),
@@ -334,6 +400,20 @@ impl WasmPlugin {
         self.ui_contributions = contributions;
         Ok(self)
     }
+
+    /// Attach signed per-invocation ACL requirements. The host API evaluates them centrally
+    /// before dispatching this plugin's `run` operation to the guest.
+    pub fn with_authorization_requirements(
+        mut self,
+        requirements: Vec<WasmPluginResourceBinding>,
+    ) -> Result<Self> {
+        if !requirements.is_empty() && self.invocation_abi_version < 2 {
+            bail!("WASM resource authorization bindings require invocation ABI v2 or v3")
+        }
+        validate_wasm_resource_bindings(&requirements)?;
+        self.authorization_requirements = requirements;
+        Ok(self)
+    }
 }
 
 #[async_trait]
@@ -374,6 +454,34 @@ impl Plugin for WasmPlugin {
         (operation == "run")
             .then(|| self.input_schema.clone())
             .flatten()
+    }
+
+    async fn authorization_requirements(
+        &self,
+        operation: &str,
+        input: &serde_json::Value,
+    ) -> Result<Vec<InvocationAuthorizationRequest>> {
+        if operation != "run" {
+            bail!("unknown WASM plugin operation {operation}")
+        }
+        self.authorization_requirements
+            .iter()
+            .map(|binding| {
+                let target = input
+                    .pointer(&binding.json_pointer)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|target| !target.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("WASM operation is missing a resource authorization target")
+                    })?;
+                let requirement = InvocationAuthorizationRequest {
+                    resource: format!("{}{target}", binding.resource_prefix),
+                    action: binding.action.clone(),
+                };
+                requirement.validate()?;
+                Ok(requirement)
+            })
+            .collect()
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
@@ -1110,6 +1218,107 @@ mod tests {
         runtime
             .invoke(&wasm("(module (func (export \"run\")))"), "run")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wasm_resource_bindings_resolve_targets_for_central_api_authorization() {
+        let plugin = WasmPlugin::new_with_options(
+            "example.resource-scope",
+            "Resource scope",
+            "1.0.0",
+            wasm("(module (func (export \"run\")))"),
+            "run",
+            WasmPluginOptions {
+                invocation_abi_version: 2,
+                ..WasmPluginOptions::default()
+            },
+        )
+        .unwrap()
+        .with_authorization_requirements(vec![WasmPluginResourceBinding {
+            json_pointer: "/target/id".into(),
+            resource_prefix: "app:".into(),
+            action: "app.view".into(),
+        }])
+        .unwrap();
+        let input = serde_json::json!({"target":{"id":"media"}});
+
+        assert_eq!(
+            plugin
+                .authorization_requirements("run", &input)
+                .await
+                .unwrap(),
+            vec![InvocationAuthorizationRequest {
+                resource: "app:media".into(),
+                action: "app.view".into(),
+            }]
+        );
+        assert!(
+            plugin
+                .authorization_requirements("run", &serde_json::json!({"target":{}}))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn wasm_resource_bindings_reject_ambiguous_or_unbounded_contracts() {
+        let plugin = || {
+            WasmPlugin::new_with_options(
+                "example.resource-scope",
+                "Resource scope",
+                "1.0.0",
+                wasm("(module (func (export \"run\")))"),
+                "run",
+                WasmPluginOptions {
+                    invocation_abi_version: 2,
+                    ..WasmPluginOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let valid = WasmPluginResourceBinding {
+            json_pointer: "/target".into(),
+            resource_prefix: "share:".into(),
+            action: "share.connect".into(),
+        };
+        assert!(
+            plugin()
+                .with_authorization_requirements(vec![valid.clone(), valid.clone()])
+                .is_err()
+        );
+        assert!(
+            plugin()
+                .with_authorization_requirements(vec![WasmPluginResourceBinding {
+                    json_pointer: "/target/~2bad".into(),
+                    ..valid.clone()
+                }])
+                .is_err()
+        );
+        assert!(
+            plugin()
+                .with_authorization_requirements(vec![WasmPluginResourceBinding {
+                    action: "share.connect\n".into(),
+                    ..valid.clone()
+                }])
+                .is_err()
+        );
+        let oversized = (0..=WASM_MAX_AUTHORIZATION_REQUIREMENTS)
+            .map(|index| WasmPluginResourceBinding {
+                json_pointer: format!("/target-{index}"),
+                ..valid.clone()
+            })
+            .collect();
+        assert!(plugin().with_authorization_requirements(oversized).is_err());
+        let legacy = WasmPlugin::new_with_options(
+            "example.legacy-resource-scope",
+            "Legacy resource scope",
+            "1.0.0",
+            wasm("(module (func (export \"run\")))"),
+            "run",
+            WasmPluginOptions::default(),
+        )
+        .unwrap();
+        assert!(legacy.with_authorization_requirements(vec![valid]).is_err());
     }
 
     #[test]

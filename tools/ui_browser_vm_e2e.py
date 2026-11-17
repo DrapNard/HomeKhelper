@@ -820,7 +820,7 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
     """Open a second, clean browser profile as the account configured by the admin UI.
 
     This deliberately does not reuse the administrator's cookie.  It proves the UI quick-access
-    path grants the Apps workspace *and* exposes only the specifically allowed launcher.
+    path grants the Apps workspace and exposes only the specifically allowed launchers.
     """
     profile = Path(f"/tmp/homekhelper-ui-browser-restricted-{secrets.token_hex(12)}")
     reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -869,7 +869,7 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
                     for (let attempt = 0; attempt < 40; attempt += 1) {
                       const names = [...document.querySelectorAll('#apps .app-name')]
                         .map(node => node.textContent.trim());
-                      if (names.includes('Browser E2E Access')) break;
+                      if (names.includes('Browser E2E Access') && names.includes('Browser E2E User Access')) break;
                       await delay(50);
                     }
                     const csrf = sessionStorage.getItem('__homekhelperTestCsrf');
@@ -901,8 +901,8 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
                       .map(node => node.textContent.trim());
                     return JSON.stringify({
                       listed: listed.status,
-                      visible: apps.map(app => app.id),
-                      cards: names,
+                      visible: apps.map(app => app.id).sort(),
+                      cards: names.sort(),
                       fileRead: fileRead.status,
                       fileContent: fileReadBody?.content || null,
                       privateRead: privateRead.status,
@@ -918,8 +918,8 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
         )
         expected = {
             "listed": 200,
-            "visible": ["browser-e2e-access"],
-            "cards": ["Browser E2E Access"],
+            "visible": ["browser-e2e-access", "browser-e2e-user-access"],
+            "cards": ["Browser E2E Access", "Browser E2E User Access"],
             "fileRead": expected_file_read,
             "fileContent": "file ACL granted" if expected_file_read == 200 else None,
             "privateRead": 403,
@@ -1321,6 +1321,12 @@ def main() -> None:
                         url: 'https://access.example.invalid', embed_url: null, icon: null, enabled: true
                       })
                     });
+                    const accessUserAppSaved = await request('/api/v1/plugins/apps.core/operations/upsert', {
+                      method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({
+                        id: 'browser-e2e-user-access', name: 'Browser E2E User Access',
+                        url: 'https://user-access.example.invalid', embed_url: null, icon: null, enabled: true
+                      })
+                    });
                     const officeBase64 = '__OFFICE_FIXTURE_BASE64__';
                     let officeBase64RoundTrip = false;
                     try { officeBase64RoundTrip = btoa(atob(officeBase64)) === officeBase64; } catch {}
@@ -1438,6 +1444,45 @@ def main() -> None:
                       await delay(50);
                     }
                     if (!appsWorkspaceRuleSaved) throw new Error('Apps workspace access rule was not saved');
+                    await waitFor(
+                      () => !document.querySelector('#create-acl-rule-dialog').open,
+                      'group app ACL save to finish',
+                    );
+                    const refreshedAccessCard = [...document.querySelectorAll('#server-acl .access-card')]
+                      .find(card => card.querySelector('h3')?.textContent === 'Apps');
+                    const userSubject = refreshedAccessCard?.closest('#server-acl').querySelector('.access-subject');
+                    const userResource = refreshedAccessCard?.querySelector('select');
+                    const userAllow = [...(refreshedAccessCard?.querySelectorAll('button') || [])]
+                      .find(candidate => candidate.textContent.trim() === 'Allow');
+                    if (!refreshedAccessCard || !userSubject || !userResource || !userAllow) {
+                      throw new Error('Apps quick access did not refresh after saving group access');
+                    }
+                    userSubject.value = 'user:browser-e2e-user';
+                    userResource.value = [...userResource.options]
+                      .find(option => JSON.parse(option.value).resource === 'app:browser-e2e-user-access')?.value;
+                    if (!userResource.value) throw new Error('Per-user app visibility option did not render');
+                    userAllow.click();
+                    if (ruleForm.elements.resource.value !== 'app:browser-e2e-user-access'
+                      || ruleForm.elements.subject_kind.value !== 'user'
+                      || ruleForm.elements.subject_value.value !== 'browser-e2e-user') {
+                      throw new Error('Apps quick access did not prepare the per-user visibility rule');
+                    }
+                    ruleForm.requestSubmit();
+                    let userAppRulesSaved = false;
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      const currentRules = await fetch('/api/v1/policy/rules').then(response => response.json());
+                      userAppRulesSaved = currentRules.some(rule => rule.resource === 'app:browser-e2e-user-access'
+                        && rule.action === 'app.view' && rule.subject?.user === 'browser-e2e-user')
+                        && currentRules.some(rule => rule.resource === 'plugin:apps.core'
+                          && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user');
+                      if (userAppRulesSaved) break;
+                      await delay(50);
+                    }
+                    if (!userAppRulesSaved) throw new Error('Per-user app/workspace visibility rules were not saved');
+                    await waitFor(
+                      () => !document.querySelector('#create-acl-rule-dialog').open,
+                      'per-user app ACL save to finish',
+                    );
                     const [users, groups, rules] = await Promise.all([
                       fetch('/api/v1/users').then(response => response.json()),
                       fetch('/api/v1/groups').then(response => response.json()),
@@ -1448,10 +1493,15 @@ def main() -> None:
                       && users.some(user => user.username === 'browser-e2e-user')
                       && groups.some(group => group.name === 'browser-e2e-group')
                       && accessAppSaved.status === 200
+                      && accessUserAppSaved.status === 200
                       && rules.some(rule => rule.resource === 'app:browser-e2e-access'
                         && rule.action === 'app.view' && rule.subject?.group === 'browser-e2e-group')
                       && rules.some(rule => rule.resource === 'plugin:apps.core'
-                        && rule.action === 'plugin.view' && rule.subject?.group === 'browser-e2e-group');
+                        && rule.action === 'plugin.view' && rule.subject?.group === 'browser-e2e-group')
+                      && rules.some(rule => rule.resource === 'app:browser-e2e-user-access'
+                        && rule.action === 'app.view' && rule.subject?.user === 'browser-e2e-user')
+                      && rules.some(rule => rule.resource === 'plugin:apps.core'
+                        && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user');
                     settings.close();
                     document.querySelector('[data-action="add-app"]').click();
                     const form = document.querySelector('#add-app-form');
@@ -2681,8 +2731,8 @@ def main() -> None:
             "role_and_group_app_grants": interaction["adminFlow"],
             "user_and_group_file_acl_ui": file_acl_ui["allowRuleSaved"]
             and file_acl_ui["inheritedGroupRuleSaved"],
-            "group_app_visible_to_user": restricted_app_and_file_allow["visible"]
-            == ["browser-e2e-access"],
+            "user_and_group_app_visible_to_user": restricted_app_and_file_allow["visible"]
+            == ["browser-e2e-access", "browser-e2e-user-access"],
             "file_allow_private_deny_and_write_deny": (
                 restricted_app_and_file_allow["fileRead"] == 200
                 and restricted_app_and_file_allow["privateRead"] == 403
@@ -2709,7 +2759,9 @@ def main() -> None:
                     const removable = rules.filter(rule =>
                       (rule.subject?.user === 'browser-e2e-user'
                         && (rule.resource === 'plugin:files.core' || rule.resource === 'file:/'
-                          || rule.resource === 'file:/browser-e2e-acl-note.txt'))
+                          || rule.resource === 'file:/browser-e2e-acl-note.txt'
+                          || rule.resource === 'plugin:apps.core'
+                          || rule.resource === 'app:browser-e2e-user-access'))
                       || (rule.subject?.group === 'browser-e2e-group'
                         && (rule.resource === 'app:browser-e2e-access' || rule.resource === 'plugin:apps.core')))
                       .concat(rules.filter(rule => rule.id === 'browser-e2e-folder-group-read'));
@@ -2717,6 +2769,10 @@ def main() -> None:
                       request('/api/v1/plugins/apps.core/operations/remove', {
                         method: 'POST', headers: {'content-type': 'application/json'},
                         body: JSON.stringify({id: 'browser-e2e-access'})
+                      }),
+                      request('/api/v1/plugins/apps.core/operations/remove', {
+                        method: 'POST', headers: {'content-type': 'application/json'},
+                        body: JSON.stringify({id: 'browser-e2e-user-access'})
                       }),
                       request('/api/v1/plugins/files.core/operations/remove', {
                         method: 'POST', headers: {'content-type': 'application/json'},

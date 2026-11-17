@@ -80,6 +80,21 @@ done
 cmp --silent -- "$fixture/tools/installed_diagnostics.sh" \
     "$temporary_root/extracted/packaging/homekhelper-diagnostics.sh" \
     || { printf '%s\n' 'signed candidate diagnostics differ from the release source' >&2; exit 1; }
+readonly install_vm_script="$source_root/tools/install_vm_e2e.sh"
+grep -Fq 'signed_candidate_mode=true' "$install_vm_script" \
+    || { printf '%s\n' 'VM installer does not mark its signed-candidate path' >&2; exit 1; }
+candidate_override_block=$(sed -n \
+    '/^if \[\[ \$signed_candidate_mode != true \]\]; then$/,/^fi$/p' "$install_vm_script")
+[[ -n $candidate_override_block ]] \
+    || { printf '%s\n' 'VM installer does not isolate worktree packaging overrides' >&2; exit 1; }
+for override in \
+    'install --mode 0755 tools/installed_diagnostics.sh' \
+    'install --mode 0755 tools/release_attest.sh' \
+    'install --mode 0755 packaging/verify-release.sh' \
+    'install --mode 0755 packaging/install-verified-debian.sh'; do
+    grep -Fq -- "$override" <<<"$candidate_override_block" \
+        || { printf 'worktree package override is not restricted to source-build mode: %s\n' "$override" >&2; exit 1; }
+done
 for payload in \
     packaging/install-debian.sh \
     packaging/install-verified-debian.sh \

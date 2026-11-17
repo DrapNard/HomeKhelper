@@ -17,8 +17,9 @@ sign-in page under **Recover account with a local code**. Browser recovery is re
 unless HTTPS is explicitly configured, and the browser request must match the page's exact
 origin. Attempts are rate limited. It does not sign the user in; the user must sign in again
 with the replacement password. Password reset revokes the account's active browser sessions,
-API tokens, and host-elevation tokens. It does not issue a new recovery code or bypass passkey
-requirements for administrator elevation.
+API tokens, host-elevation tokens, and other outstanding recovery codes. Normal password changes
+and account security changes also invalidate outstanding recovery codes. Recovery does not issue
+a new code or bypass passkey requirements for administrator elevation.
 
 If the web service is unavailable, reset the password directly from the server
 console instead. The password is read from standard input and never appears in the

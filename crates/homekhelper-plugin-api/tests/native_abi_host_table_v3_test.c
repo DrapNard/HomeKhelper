@@ -70,6 +70,23 @@ int main(void) {
                &host, allowed_resource, sizeof(allowed_resource) - 1,
                allowed_action, sizeof(allowed_action) - 1) == 0);
 
+    host.capabilities = HOMEKHELPER_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS;
+    host.log = NULL;
+    host.unix_time_ms = NULL;
+    assert(homekhelper_plugin_host_functions_v3_validate(&host) ==
+           HOMEKHELPER_PLUGIN_CALLBACK_OK_V1);
+    assert(homekhelper_plugin_host_functions_v3_supports(
+               &host, HOMEKHELPER_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS) == 1);
+    assert(homekhelper_plugin_host_functions_v3_supports(
+               &host, HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG) == 0);
+    assert(homekhelper_plugin_host_functions_v3_supports(
+               &host, HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME) == 0);
+
+    host.log = log_noop;
+    assert(homekhelper_plugin_host_functions_v3_validate(&host) !=
+           HOMEKHELPER_PLUGIN_CALLBACK_OK_V1);
+    host.log = NULL;
+
     decisions[0].allowed = 2;
     authorization.decision_count = 1;
     host.authorization = &authorization;

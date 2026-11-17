@@ -75,7 +75,9 @@ trap cleanup EXIT
 
 mkdir -- "$artifacts_directory"
 daemon_source_binary=''
+signed_candidate_mode=false
 if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
+    signed_candidate_mode=true
     readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd)
     tools/candidate_artifact.sh verify "$candidate_directory"
     readonly candidate_unpack_directory="$artifact_root/candidate"
@@ -142,13 +144,18 @@ printf 'E2E daemon SHA-256 source=%s artifact=%s\n' \
     printf '%s\n' 'the HomeKhelper daemon changed while staging VM install artifacts' >&2
     exit 1
 }
-install --mode 0755 tools/installed_diagnostics.sh \
-    "$packaging_directory/homekhelper-diagnostics.sh"
-install --mode 0755 tools/release_attest.sh \
-    "$packaging_directory/homekhelper-release-attest.sh"
-install --mode 0755 packaging/verify-release.sh "$packaging_directory/verify-release.sh"
-install --mode 0755 packaging/install-verified-debian.sh \
-    "$packaging_directory/install-verified-debian.sh"
+# A signed candidate is already a complete, immutable package input. Only the source-build path
+# may fill these files from the live checkout; replacing them in candidate mode would make the
+# guest test a mixed artifact even though the candidate archive itself still verifies.
+if [[ $signed_candidate_mode != true ]]; then
+    install --mode 0755 tools/installed_diagnostics.sh \
+        "$packaging_directory/homekhelper-diagnostics.sh"
+    install --mode 0755 tools/release_attest.sh \
+        "$packaging_directory/homekhelper-release-attest.sh"
+    install --mode 0755 packaging/verify-release.sh "$packaging_directory/verify-release.sh"
+    install --mode 0755 packaging/install-verified-debian.sh \
+        "$packaging_directory/install-verified-debian.sh"
+fi
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \

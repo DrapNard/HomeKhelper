@@ -185,6 +185,10 @@ pub trait FirewallProvider: Send + Sync {
     fn prepare(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
         Ok(())
     }
+    /// Check backend readiness and current owned-rule integrity without applying changes.
+    async fn preflight(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        self.prepare(bindings)
+    }
     async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()>;
     fn id(&self) -> &'static str;
 }
@@ -247,13 +251,9 @@ impl UnixSocketFirewallProvider {
             socket: socket.into(),
         }
     }
-}
 
-#[async_trait]
-impl FirewallProvider for UnixSocketFirewallProvider {
-    async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()> {
-        homekhelper_privileged::validate_external_firewall_bindings(&bindings)?;
-        let request = serde_json::to_vec(&PrivilegedRequest::ApplyExternalFirewall { bindings })?;
+    async fn call_helper(&self, request: PrivilegedRequest) -> Result<()> {
+        let request = serde_json::to_vec(&request)?;
         if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
             bail!("external firewall request exceeds the privileged helper limit")
         }
@@ -276,13 +276,34 @@ impl FirewallProvider for UnixSocketFirewallProvider {
             {
                 PrivilegedResponse::Applied => Ok(()),
                 PrivilegedResponse::Rejected { message } => {
-                    bail!("privileged firewall apply rejected: {message}")
+                    bail!("privileged firewall operation rejected: {message}")
                 }
                 _ => bail!("privileged firewall helper returned an unexpected response"),
             }
         })
         .await
         .context("privileged firewall helper did not respond within five seconds")?
+    }
+}
+
+#[async_trait]
+impl FirewallProvider for UnixSocketFirewallProvider {
+    fn prepare(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        homekhelper_privileged::validate_external_firewall_bindings(bindings)
+    }
+
+    async fn preflight(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        self.prepare(bindings)?;
+        self.call_helper(PrivilegedRequest::CheckExternalFirewall {
+            bindings: bindings.to_vec(),
+        })
+        .await
+    }
+
+    async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()> {
+        self.prepare(&bindings)?;
+        self.call_helper(PrivilegedRequest::ApplyExternalFirewall { bindings })
+            .await
     }
     fn id(&self) -> &'static str {
         "linux.iptables"
@@ -744,10 +765,12 @@ impl Plugin for ExternalExposurePlugin {
             }
             "apply_firewall" if input == serde_json::json!({}) => {
                 let plan = self.plan()?;
+                self.firewall.preflight(&plan.firewall_bindings).await?;
                 self.firewall.apply(plan.firewall_bindings).await?;
                 Ok(serde_json::json!({"applied":true,"provider":self.firewall.id()}))
             }
             "rollback_firewall" if input == serde_json::json!({}) => {
+                self.firewall.preflight(&[]).await?;
                 self.firewall.apply(Vec::new()).await?;
                 Ok(serde_json::json!({"rolled_back":true,"provider":self.firewall.id()}))
             }
@@ -800,7 +823,7 @@ impl Plugin for ExternalExposurePlugin {
             let desired_forwards =
                 self.nat_forwards_with_publication(Some((&exposure, true)), Some(&publication))?;
             let firewall_bindings = self.firewall_bindings_with_override(&exposure, true)?;
-            self.firewall.prepare(&firewall_bindings)?;
+            self.firewall.preflight(&firewall_bindings).await?;
             self.integration
                 .preflight(
                     &exposure,
@@ -938,6 +961,48 @@ mod tests {
                 .unwrap();
         });
         (socket, task)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn firewall_provider_preflight_uses_a_read_only_typed_helper_request() {
+        let binding = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        let socket = std::env::temp_dir().join(format!(
+            "homekhelper-exposure-firewall-preflight-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let expected = binding.clone();
+        let fixture = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<PrivilegedRequest>(&request).unwrap(),
+                PrivilegedRequest::CheckExternalFirewall {
+                    bindings: vec![expected]
+                }
+            );
+            stream
+                .write_all(&serde_json::to_vec(&PrivilegedResponse::Applied).unwrap())
+                .await
+                .unwrap();
+        });
+
+        UnixSocketFirewallProvider::new(&socket)
+            .preflight(&[binding])
+            .await
+            .unwrap();
+        fixture.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
     }
 
     #[derive(Default)]

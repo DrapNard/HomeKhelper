@@ -194,6 +194,13 @@ validates every field and evaluates the checks through the same central authoriz
 boundary before invoking native code. Manifests are bounded to 128 operations and 64 nested checks
 per operation; resource and action values are bounded to 512 and 128 bytes.
 
+Each signed operation may include `host_capabilities`, a bounded list of optional callback services
+(`log` and `unix_time`). An omitted or empty list grants neither service. The V3 host table always
+includes the immutable authorization decisions, while optional function pointers are present only
+when the signed operation contract grants that capability. Plugins must check the capability bit
+before use; Rust's `NativePluginHostApiV3` reports support and returns an error for absent services.
+Unknown bits, mismatched pointers, and duplicate manifest entries fail closed.
+
 V4 callbacks use `homekhelper_plugin_operations_v4` and receive the new callback-scoped
 `homekhelper_plugin_host_functions_v3_t`. Its immutable authorization table contains only the
 decisions the API already evaluated for this invocation. C plugins use

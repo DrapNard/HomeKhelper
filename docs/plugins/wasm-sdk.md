@@ -95,10 +95,31 @@ not save credentials or other secrets there. ABI v1 and component-model plugins 
 `plugin.state`; the loader rejects those manifests until a host-state bridge is available to the
 isolated component worker. `Notifications` remains a discovery hint without a guest service call.
 
+The SDK also provides `state_get_json<T>` and `state_set_json<T>` for generated serde request or
+result records. These helpers serialize one value as JSON and enforce the same 4 KiB per-value
+ceiling as the raw string helpers; reads use a bounded 4 KiB buffer. They report malformed stored
+JSON and serialization failures explicitly. This is convenient persistent plugin state, not a
+secret store or a substitute for the per-plugin/user namespace enforced by the host.
+
 Logging is bounded: messages must be non-empty UTF-8, at most 4096 bytes, and contain no control
 characters; the host rechecks the signed per-invocation grant before reading guest memory. The host
 exposes no filesystem, network, subprocess, clock, randomness, or secret imports, and capability
 discovery does not authorize a later service operation.
+
+Signed WASM plugin manifests may declare `authorization_requirements` to bind string fields in the
+JSON operation input to HomeKhelper resources before guest dispatch:
+
+```json
+"authorization_requirements": [
+  { "json_pointer": "/share_id", "resource_prefix": "share:", "action": "share.connect" }
+]
+```
+
+The API resolves each JSON Pointer from the validated request, bounds the resulting resource and
+action, and checks it through the central authorizer before invoking the guest. Missing or non-string
+targets fail closed. Bindings are part of the signed plugin manifest; they do not create host
+imports or let the guest issue new authorization checks. A WASM plugin still needs the ordinary
+`plugin.run` permission, and all declared resource permissions must also be allowed.
 
 The source-level WIT contract is in
 [`crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit`](../../crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit).

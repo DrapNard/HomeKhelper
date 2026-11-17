@@ -116,7 +116,8 @@ use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResp
 use homekhelper_secrets::{SecretStore, platform_default};
 use homekhelper_state::StateStore;
 use homekhelper_wasm_runtime::{
-    WasmCapabilities, WasmCapability, WasmLimits, WasmPlugin, WasmPluginOptions, WasmRuntime,
+    WasmCapabilities, WasmCapability, WasmLimits, WasmPlugin, WasmPluginOptions,
+    WasmPluginResourceBinding, WasmRuntime, validate_wasm_resource_bindings,
 };
 use homekhelper_webauthn::PasskeyService;
 use openvscode::{
@@ -271,6 +272,9 @@ struct ExternalPluginManifest {
     /// a V4 native callback with the bounded decision table.
     #[serde(default)]
     operations: Vec<NativePluginOperationContract>,
+    /// Signed resource ACL bindings resolved from WASM operation input before guest dispatch.
+    #[serde(default)]
+    authorization_requirements: Vec<WasmPluginResourceBinding>,
     /// Optional data-only workspace/page/widget declarations. These are part of the signed
     /// package manifest and are registered only while the package itself is enabled.
     #[serde(default)]
@@ -742,6 +746,7 @@ fn validate_generation_plugin_manifest(
                 || manifest.fuel.is_some()
                 || manifest.max_memory_bytes.is_some()
                 || !manifest.ui.is_empty()
+                || !manifest.authorization_requirements.is_empty()
             {
                 anyhow::bail!("native plugin manifest contains WASM-only fields")
             }
@@ -760,6 +765,13 @@ fn validate_generation_plugin_manifest(
             {
                 anyhow::bail!("WASM invocation ABI version is unsupported")
             }
+            if !manifest.authorization_requirements.is_empty()
+                && !matches!(manifest.invocation_abi_version.unwrap_or(1), 2 | 3)
+            {
+                anyhow::bail!(
+                    "WASM resource authorization bindings require invocation ABI v2 or v3"
+                )
+            }
             if let Some(schema) = &manifest.input_schema {
                 if !matches!(manifest.invocation_abi_version, Some(2 | 3)) {
                     anyhow::bail!("WASM input schema requires invocation ABI v2 or v3")
@@ -774,6 +786,7 @@ fn validate_generation_plugin_manifest(
                 limits.max_memory_bytes = memory;
             }
             wasm_capabilities(&manifest.capabilities)?;
+            validate_wasm_resource_bindings(&manifest.authorization_requirements)?;
             WasmRuntime::new(limits)?;
         }
     }
@@ -854,7 +867,9 @@ async fn register_generation_plugin(
                     options,
                 )?,
             };
-            let plugin = plugin.with_ui_contributions(manifest.ui)?;
+            let plugin = plugin
+                .with_authorization_requirements(manifest.authorization_requirements)?
+                .with_ui_contributions(manifest.ui)?;
             core.plugins.register(Arc::new(plugin)).await?;
         }
     }
@@ -3572,6 +3587,11 @@ mod tests {
                 "invocation_abi_version": 2,
                 "capabilities": [],
                 "dependencies": {"provider.wasm": "^1.0.0"},
+                "authorization_requirements": [{
+                    "json_pointer": "/target",
+                    "resource_prefix": "app:",
+                    "action": "app.view"
+                }],
                 "ui": [{
                     "type": "workspace_page",
                     "workspace_id": "connectivity",
@@ -3662,7 +3682,17 @@ mod tests {
                 && matches!(item, UiContribution::WorkspacePage { title, .. } if title == "Example panel")
         }));
         let plugin = core.plugins.get("example.wasm").unwrap();
-        let input = serde_json::json!({"payload":"round trip through signed generation"});
+        let input = serde_json::json!({
+            "payload":"round trip through signed generation",
+            "target":"media"
+        });
+        let requirements = plugin
+            .authorization_requirements("run", &input)
+            .await
+            .unwrap();
+        assert_eq!(requirements.len(), 1);
+        assert_eq!(requirements[0].resource, "app:media");
+        assert_eq!(requirements[0].action, "app.view");
         assert_eq!(plugin.invoke("run", input.clone()).await.unwrap(), input);
         let controller =
             GenerationPluginController::new(Arc::clone(&core), Arc::new(generation)).unwrap();

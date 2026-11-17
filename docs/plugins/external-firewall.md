@@ -23,6 +23,12 @@ to administrator firewall configuration. To retire the saved set, use **Remove m
 rules** while the provider is enabled; that persists an empty set as well as removing current
 rules. Unsetting the environment option alone does not erase already applied rules or saved state.
 
+Before publishing an exposure, the daemon asks the helper to run a read-only provider preflight.
+It validates the requested bindings, confirms both address-family frontends are installed, and
+parses the current IPv4/IPv6 filter tables to reject malformed HomeKhelper-owned rules. The check
+does not change firewall state. Apply still repeats validation and live reconciliation under the
+helper, because readiness can change between preflight and mutation.
+
 This provider uses iptables and ip6tables frontends. It does not manage nftables tables directly,
 persist arbitrary firewall policy, configure router NAT, or publish DNS. Those actions remain
 separate explicit providers. The rules are narrowly scoped to the listed proxy address and TCP

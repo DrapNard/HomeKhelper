@@ -142,6 +142,9 @@ output is not compared with the installed runtime binary inventory. The
 generation-upgrade gate separately exercises signed generation health-check
 rollback. The matrix's ephemeral acceptance key proves artifact continuity for
 that run; it is not a production trust root or a clean release-signing ceremony.
+The installed-daemon preflight stages diagnostics, release attestation and verified-installer
+helpers from the signed candidate too; it only copies those helpers from the live checkout when
+running outside candidate mode.
 The full 33-step matrix passed with this signed-artifact path on 2026-10-30; see
 the recorded release evidence below.
 
@@ -225,6 +228,17 @@ QCOW2/loop devices. No physical host disk, host route, host firewall or public l
 changed. This is development acceptance for that candidate, not production release signing or
 validation of features outside this matrix. Later source changes have separate focused evidence
 in `IMPLEMENTATION_STATUS.md` and are not covered by this matrix until rerun on a new candidate.
+
+Focused follow-up evidence (2026-11-17): the isolated three-node topology gate passed against the
+verified signed candidate from commit `82fed15006ddd8cf79b7715e4ae02f4ac919da4e`, including mesh
+and primary-secondary policy, HTTP/WebSocket ACL checks, guest-netem nearest-node selection,
+application-proxy failover/recovery, private DNS/proxy intent and Btrfs-volume isolation. Separately,
+the updated storage migration/orphan-snapshot gate passed on a disposable Debian 13 guest using the
+current worktree-built privileged helper. It covered cross-filesystem Btrfs copy, ACL/xattr/metadata
+preservation, compression, source retention, rollback receipts, occupied-target refusal, scoped
+purge, failed receive cleanup and interrupted-stage recovery. These focused runs do not certify the
+entire current worktree as one signed production artifact; the three-node run used the preceding
+signed candidate, while storage exercised the current helper directly.
 
 The orchestrator prints a temporary record directory at startup. It preserves
 the source commit, working-tree status, numbered command logs and a `results.tsv`

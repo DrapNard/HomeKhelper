@@ -28,3 +28,6 @@ url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+homekhelper-auth = { path = "../../crates/homekhelper-auth" }

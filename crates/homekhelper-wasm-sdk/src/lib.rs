@@ -122,6 +122,8 @@ pub enum HostStateError {
     IncompatibleHost,
     CapabilityDenied,
     InvalidKey,
+    InvalidJson,
+    SerializationFailed,
     ValueTooLong,
     BufferTooSmall,
     QuotaExceeded,
@@ -360,6 +362,47 @@ pub fn state_delete(key: &str) -> Result<(), HostStateError> {
     }
 }
 
+/// Load one persistent plugin-state value as a generated or handwritten serde type.
+///
+/// This convenience allocates a fixed 4 KiB buffer, matching the host's per-value maximum.
+/// The host still scopes the key to the active plugin and authenticated user and checks the
+/// signed `plugin.state` grant on every invocation.
+pub fn state_get_json<T: serde::de::DeserializeOwned>(
+    key: &str,
+) -> Result<Option<T>, HostStateError> {
+    let mut output = alloc::vec![0; MAX_PLUGIN_STATE_VALUE_BYTES];
+    let Some(length) = state_get(key, &mut output)? else {
+        return Ok(None);
+    };
+    decode_plugin_state_json(&output[..length]).map(Some)
+}
+
+/// Store a generated or handwritten serde value as one bounded persistent plugin-state value.
+pub fn state_set_json<T: serde::Serialize>(key: &str, value: &T) -> Result<(), HostStateError> {
+    let encoded = encode_plugin_state_json(value)?;
+    let value = core::str::from_utf8(&encoded).map_err(|_| HostStateError::SerializationFailed)?;
+    state_set(key, value)
+}
+
+fn encode_plugin_state_json<T: serde::Serialize>(
+    value: &T,
+) -> Result<alloc::vec::Vec<u8>, HostStateError> {
+    let encoded = serde_json::to_vec(value).map_err(|_| HostStateError::SerializationFailed)?;
+    if encoded.len() > MAX_PLUGIN_STATE_VALUE_BYTES {
+        return Err(HostStateError::ValueTooLong);
+    }
+    Ok(encoded)
+}
+
+fn decode_plugin_state_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, HostStateError> {
+    if bytes.len() > MAX_PLUGIN_STATE_VALUE_BYTES {
+        return Err(HostStateError::ValueTooLong);
+    }
+    serde_json::from_slice(bytes).map_err(|_| HostStateError::InvalidJson)
+}
+
 fn validate_state_key(key: &str) -> Result<(), HostStateError> {
     if key.is_empty()
         || key.len() > MAX_PLUGIN_STATE_KEY_BYTES
@@ -396,9 +439,11 @@ mod generated_enum_input {
 mod tests {
     extern crate alloc;
 
+    use super::generated_operation_result::OperationResult;
     use super::{
-        Capability, GUEST_API_VERSION, HostLogError, INVOCATION_ABI_VERSION, LogLevel,
-        MAX_HOST_LOG_BYTES, MAX_INVOCATION_BYTES, has_capability, host_api_version,
+        Capability, GUEST_API_VERSION, HostLogError, HostStateError, INVOCATION_ABI_VERSION,
+        LogLevel, MAX_HOST_LOG_BYTES, MAX_INVOCATION_BYTES, MAX_PLUGIN_STATE_VALUE_BYTES,
+        decode_plugin_state_json, encode_plugin_state_json, has_capability, host_api_version,
         invocation_abi_version, is_host_compatible, is_invocation_abi_compatible, log, pack_result,
         unpack_result,
     };
@@ -425,6 +470,37 @@ mod tests {
         assert_eq!(Capability::Notifications as i32, 2);
         assert_eq!(Capability::Logging as i32, 3);
         assert_eq!(MAX_HOST_LOG_BYTES, 4096);
+    }
+
+    #[test]
+    fn plugin_state_json_helpers_round_trip_generated_records_with_strict_bounds() {
+        let record = OperationResult {
+            json: alloc::string::String::from(r#"{"status":"ready"}"#),
+        };
+        let encoded = encode_plugin_state_json(&record).expect("record fits one state value");
+        let decoded: OperationResult =
+            decode_plugin_state_json(&encoded).expect("generated record decodes");
+        assert_eq!(decoded, record);
+        assert_eq!(
+            decode_plugin_state_json::<OperationResult>(b"not-json"),
+            Err(HostStateError::InvalidJson)
+        );
+
+        let oversized = OperationResult {
+            json: alloc::string::String::from_utf8(alloc::vec![b'x'; MAX_PLUGIN_STATE_VALUE_BYTES])
+                .unwrap(),
+        };
+        assert_eq!(
+            encode_plugin_state_json(&oversized),
+            Err(HostStateError::ValueTooLong)
+        );
+        assert_eq!(
+            decode_plugin_state_json::<OperationResult>(&alloc::vec![
+                b' ';
+                MAX_PLUGIN_STATE_VALUE_BYTES + 1
+            ]),
+            Err(HostStateError::ValueTooLong)
+        );
     }
 
     #[test]

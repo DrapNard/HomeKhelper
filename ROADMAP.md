@@ -65,12 +65,13 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
-- **Partial:** native callback resource authorization now uses bounded, callback-scoped central
-  authorizer decisions. Further least-privilege host services remain.
+- **Partial:** native callbacks receive bounded, callback-scoped central-authorizer decisions;
+  signed WASM manifests can bind input resources to central ACL checks before guest dispatch.
+  Further least-privilege native host-service negotiation and end-to-end package coverage remain.
 - **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
-  data-only UI contributions through install/enable/disable/remove. The broader generated guest API
-  and component result lifecycle remain.
+  data-only UI contributions through install/enable/disable/remove. The SDK now includes bounded
+  JSON state helpers for generated serde records; broader generated guest host bindings remain.
 - **Partial:** signed package registry, dependency solver and deterministic generation manifests
   are implemented. A resource-capped optional remote builder client exists; production remote
   builder deployment and cross-host hermetic reproducibility remain.
@@ -96,8 +97,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** container/app subvolume lifecycle and compression are implemented, and their
   mutations now require per-volume `storage.manage` authorization. Disk migration and
   backup-aware storage moves remain.
-- **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The orphan-snapshot
-  cleanup gate now covers nested-subvolume refusal; that updated VM scenario still needs a run.
+- **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The updated orphan-
+  snapshot cleanup gate passed in a disposable Debian 13 guest on 2026-11-17, including nested-
+  subvolume refusal; this does not replace production-host or rescue-media validation.
 - **Planned:** encrypted volume, mount and volume-management providers via the helper.
 - **Deferred:** APFS snapshot rollback only with a safe public implementation and real macOS
   tests. Managed workload-volume deletion is implemented and covered separately; it is not a
@@ -130,8 +132,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   normal-user/mobile usability and accessibility review also remain.
 - **Partial:** no-std guest SDK helpers produce bounded JSON component trees; the shell uses a
   fixed element whitelist and rechecks bounds. The optional Linux Wasmtime component worker now
-  independently rejects malformed or excessive trees. A typed component-model WIT UI result and
-  packaged custom WASM UI module lifecycle remain unimplemented; there is no arbitrary browser code.
+  independently rejects malformed or excessive trees. ABI v3 returns a typed component-model WIT
+  UI result, and signed WASM package UI contributions follow install/enable/disable/remove. A
+  standalone custom WASM UI module remains unsupported; there is no arbitrary browser code.
 - **Planned:** complete editor/opener providers: OpenVSCode lifecycle, archive creation and
   media/document viewers using only controlled file handles.
 

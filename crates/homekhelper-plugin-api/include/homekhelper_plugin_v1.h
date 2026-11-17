@@ -36,6 +36,9 @@ extern "C" {
 #define HOMEKHELPER_PLUGIN_HOST_MAX_AUTHORIZATION_ACTION_BYTES UINT32_C(128)
 #define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_MASK_V2 \
     (HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG | HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME)
+#define HOMEKHELPER_PLUGIN_HOST_CAPABILITY_MASK_V3 \
+    (HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG | HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME | \
+     HOMEKHELPER_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS)
 #define HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 INT32_C(0)
 #define HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1 (-INT32_C(1))
 #define HOMEKHELPER_PLUGIN_CALLBACK_PANIC_V1 (-INT32_C(127))
@@ -323,17 +326,33 @@ static inline int32_t homekhelper_plugin_authorization_table_v1_validate(
 
 static inline int32_t homekhelper_plugin_host_functions_v3_validate(
     const homekhelper_plugin_host_functions_v3_t *host) {
-    const uint64_t required = HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG |
-                              HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME |
-                              HOMEKHELPER_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS;
+    const uint64_t authorization =
+        HOMEKHELPER_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS;
     if (host == NULL || host->abi_version != HOMEKHELPER_PLUGIN_HOST_ABI_V3 ||
-        host->struct_size != (uint32_t)sizeof(*host) || host->capabilities != required ||
-        host->log == NULL || host->unix_time_ms == NULL ||
+        host->struct_size != (uint32_t)sizeof(*host) ||
+        (host->capabilities & ~HOMEKHELPER_PLUGIN_HOST_CAPABILITY_MASK_V3) != 0 ||
+        (host->capabilities & authorization) == 0 ||
+        (((host->capabilities & HOMEKHELPER_PLUGIN_HOST_CAPABILITY_LOG) != 0) !=
+         (host->log != NULL)) ||
+        (((host->capabilities & HOMEKHELPER_PLUGIN_HOST_CAPABILITY_UNIX_TIME) != 0) !=
+         (host->unix_time_ms != NULL)) ||
         homekhelper_plugin_authorization_table_v1_validate(host->authorization) !=
             HOMEKHELPER_PLUGIN_CALLBACK_OK_V1) {
         return HOMEKHELPER_PLUGIN_CALLBACK_ERROR_V1;
     }
     return HOMEKHELPER_PLUGIN_CALLBACK_OK_V1;
+}
+
+/* Return true only for a known service declared by this invocation's host table. */
+static inline int32_t homekhelper_plugin_host_functions_v3_supports(
+    const homekhelper_plugin_host_functions_v3_t *host, uint64_t capability) {
+    if (homekhelper_plugin_host_functions_v3_validate(host) !=
+            HOMEKHELPER_PLUGIN_CALLBACK_OK_V1 ||
+        capability == 0 ||
+        (capability & ~HOMEKHELPER_PLUGIN_HOST_CAPABILITY_MASK_V3) != 0) {
+        return 0;
+    }
+    return (host->capabilities & capability) == capability;
 }
 
 /* Unknown or non-preauthorized resource/action pairs return denied (0). */

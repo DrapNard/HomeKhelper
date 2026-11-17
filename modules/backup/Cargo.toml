@@ -15,7 +15,9 @@ sha2.workspace = true
 libc.workspace = true
 homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 homekhelper-state = { path = "../../crates/homekhelper-state" }
+
 homekhelper-backup-source = { path = "../../crates/homekhelper-backup-source" }
 
 [dev-dependencies]
+homekhelper-auth = { path = "../../crates/homekhelper-auth" }
 homekhelper-events = { path = "../../crates/homekhelper-events" }

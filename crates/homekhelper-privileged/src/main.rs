@@ -1993,6 +1993,25 @@ fn owned_firewall_rules(program: &str, ipv4: bool) -> Result<Vec<ExternalFirewal
     parse_owned_firewall_rules(program, &listing)
 }
 
+fn check_external_firewall_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    for program in [
+        "/usr/sbin/iptables",
+        "/usr/sbin/ip6tables",
+        "/usr/sbin/iptables-save",
+        "/usr/sbin/ip6tables-save",
+    ] {
+        if !Path::new(program).is_file() {
+            bail!("configured Linux firewall frontend is unavailable: {program}")
+        }
+    }
+    // Read both active address families and reject malformed or foreign-shaped marked rules
+    // before the caller proceeds with DNS, proxy, NAT, or firewall mutations.
+    owned_firewall_rules("/usr/sbin/iptables", true)?;
+    owned_firewall_rules("/usr/sbin/ip6tables", false)?;
+    Ok(())
+}
+
 /// Parse only rules carrying HomeKhelper's ownership marker. Kept pure so reconciliation shape
 /// and fail-closed behavior can be tested without reading or changing the host firewall.
 fn parse_owned_firewall_rules(
@@ -2290,6 +2309,10 @@ impl SystemActions for LinuxActions {
 
     fn apply_external_firewall(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
         apply_external_firewall_rules(bindings)
+    }
+
+    fn check_external_firewall(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        check_external_firewall_live(bindings)
     }
 
     fn validate_samba(&self, configuration: &Path) -> Result<()> {
@@ -7830,8 +7853,16 @@ fn list_untracked_managed_backup_snapshots() -> Result<Vec<ManagedBackupSnapshot
         let mut snapshots = Vec::new();
         let mut entries_examined = 0;
         for root_id in root_ids {
-            let root = managed_volume_root(Some(&root_id))?;
-            if !filesystem_is_btrfs(&root)? {
+            let root = managed_volume_root(Some(&root_id)).with_context(|| {
+                format!(
+                    "inspect registered managed root {root_id} while listing untracked backup snapshots"
+                )
+            })?;
+            if !filesystem_is_btrfs(&root).with_context(|| {
+                format!(
+                    "inspect filesystem for registered root {root_id} while listing untracked backup snapshots"
+                )
+            })? {
                 continue;
             }
             let snapshot_root = root
@@ -7841,9 +7872,13 @@ fn list_untracked_managed_backup_snapshots() -> Result<Vec<ManagedBackupSnapshot
             match fs::symlink_metadata(&snapshot_root) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).context("inspect managed backup snapshot root"),
-                Ok(_) => validate_backup_snapshot_root(&snapshot_root)?,
+                Ok(_) => validate_backup_snapshot_root(&snapshot_root).with_context(|| {
+                    format!("validate backup snapshot directory for registered root {root_id}")
+                })?,
             }
-            for entry in fs::read_dir(&snapshot_root)? {
+            for entry in fs::read_dir(&snapshot_root)
+                .with_context(|| format!("list backup snapshots for registered root {root_id}"))?
+            {
                 entries_examined += 1;
                 if entries_examined > MAX_UNTRACKED_BACKUP_SNAPSHOT_ENTRIES {
                     bail!("untracked managed backup snapshot inventory exceeds its scan limit")

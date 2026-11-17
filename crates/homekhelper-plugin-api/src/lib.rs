@@ -231,6 +231,9 @@ pub struct NativePluginHostFunctionsV1 {
 pub const NATIVE_PLUGIN_HOST_CAPABILITY_LOG: u64 = 1 << 0;
 pub const NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME: u64 = 1 << 1;
 pub const NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS: u64 = 1 << 2;
+pub const NATIVE_PLUGIN_HOST_CAPABILITY_MASK_V3: u64 = NATIVE_PLUGIN_HOST_CAPABILITY_LOG
+    | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME
+    | NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS;
 pub const NATIVE_PLUGIN_AUTHORIZATION_TABLE_ABI_V1: u32 = 1;
 
 /// Host Unix-time callback. On success, writes milliseconds since the Unix epoch to `output`.
@@ -279,6 +282,14 @@ impl<'a> NativePluginHostApiV3<'a> {
         self.decisions.iter().any(|decision| {
             decision.resource == resource && decision.action == action && decision.allowed
         })
+    }
+
+    pub const fn supports_log(&self) -> bool {
+        self.table.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_LOG != 0
+    }
+
+    pub const fn supports_unix_time(&self) -> bool {
+        self.table.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME != 0
     }
 
     pub fn log(&self, level: NativePluginLogLevel, message: &str) -> Result<()> {
@@ -505,12 +516,11 @@ pub unsafe fn validate_native_plugin_host_functions_v3(
     let host = unsafe { *host };
     if host.abi_version != NATIVE_PLUGIN_HOST_ABI_V3
         || host.struct_size != std::mem::size_of::<NativePluginHostFunctionsV3>() as u32
-        || host.capabilities
-            != (NATIVE_PLUGIN_HOST_CAPABILITY_LOG
-                | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME
-                | NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS)
-        || host.log.is_none()
-        || host.unix_time_ms.is_none()
+        || host.capabilities & !NATIVE_PLUGIN_HOST_CAPABILITY_MASK_V3 != 0
+        || host.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS == 0
+        || (host.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_LOG != 0) != host.log.is_some()
+        || (host.capabilities & NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME != 0)
+            != host.unix_time_ms.is_some()
     {
         return Err(anyhow!("HomeKhelper V3 host table is incompatible"));
     }
@@ -2657,6 +2667,44 @@ mod tests {
         };
         // SAFETY: local table is readable during validation.
         assert!(unsafe { validate_native_plugin_host_functions_v2(&inconsistent) }.is_err());
+    }
+
+    #[test]
+    fn native_v3_policy_table_allows_only_explicit_optional_host_services() {
+        let authorization = NativePluginAuthorizationTableV1 {
+            abi_version: NATIVE_PLUGIN_AUTHORIZATION_TABLE_ABI_V1,
+            struct_size: std::mem::size_of::<NativePluginAuthorizationTableV1>() as u32,
+            decision_count: 0,
+            decisions: std::ptr::null(),
+        };
+        let auth_only = NativePluginHostFunctionsV3 {
+            abi_version: NATIVE_PLUGIN_HOST_ABI_V3,
+            struct_size: std::mem::size_of::<NativePluginHostFunctionsV3>() as u32,
+            capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS,
+            log: None,
+            unix_time_ms: None,
+            authorization: &authorization,
+        };
+        // SAFETY: both tables remain readable for the synchronous validation and wrapper.
+        let host = unsafe { NativePluginHostApiV3::from_abi(&auth_only) }.unwrap();
+        assert!(!host.supports_log());
+        assert!(!host.supports_unix_time());
+        assert!(host.log(NativePluginLogLevel::Info, "not granted").is_err());
+        assert!(host.unix_time_ms().is_err());
+
+        let undeclared_callback = NativePluginHostFunctionsV3 {
+            log: Some(native_test_host_log),
+            ..auth_only
+        };
+        // SAFETY: local tables remain readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v3(&undeclared_callback) }.is_err());
+
+        let unknown_capability = NativePluginHostFunctionsV3 {
+            capabilities: auth_only.capabilities | (1 << 63),
+            ..auth_only
+        };
+        // SAFETY: local tables remain readable during validation.
+        assert!(unsafe { validate_native_plugin_host_functions_v3(&unknown_capability) }.is_err());
     }
 
     unsafe extern "C" fn native_test_unix_time_ms(output: *mut u64) -> i32 {

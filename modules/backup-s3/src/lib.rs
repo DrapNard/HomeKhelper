@@ -12,8 +12,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
-    UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
@@ -570,6 +570,7 @@ impl BackupS3Plugin {
         id: &str,
         version: &str,
         destination: &str,
+        context: &InvocationContext,
     ) -> Result<serde_json::Value> {
         if !valid_version(version) {
             bail!("S3 backup version id is invalid")
@@ -606,6 +607,12 @@ impl BackupS3Plugin {
         })?;
         if total > plan.max_transfer_bytes {
             bail!("S3 restore exceeds the configured transfer limit")
+        }
+        let acl_resources = restore_authorization_resources(destination, &manifest.files)?;
+        for resource in acl_resources {
+            if !context.can(&resource, "file.write").await? {
+                bail!("S3 restore is not authorized for its destination and every restored file")
+            }
         }
 
         let target = root.join(&destination_name);
@@ -1303,6 +1310,24 @@ fn resolve_restore_destination(
         fs::canonicalize(root).context("resolve managed restore root")?,
         name.to_owned(),
     ))
+}
+
+/// Convert a validated restore destination and manifest into the exact managed-file ACL checks
+/// needed before S3 payload bytes are downloaded or a destination is created.
+fn restore_authorization_resources(
+    destination: &str,
+    files: &[ManifestFile],
+) -> Result<Vec<String>> {
+    let relative_destination = destination.strip_prefix("files/").unwrap_or(destination);
+    validate_restore_name(relative_destination)?;
+    let destination_resource = format!("file:/{relative_destination}");
+    let mut resources = Vec::with_capacity(files.len() + 1);
+    resources.push(destination_resource.clone());
+    for file in files {
+        validate_object_key(&file.path)?;
+        resources.push(format!("{destination_resource}/{}", file.path));
+    }
+    Ok(resources)
 }
 
 fn version_from_manifest_key(endpoint: &S3Endpoint, key: &str) -> Option<String> {
@@ -2117,7 +2142,7 @@ impl Plugin for BackupS3Plugin {
             PluginOperation { id: "run".into(), title: "Run S3 backup".into(), description: source_description.into(), kind: OperationKind::Command, capability: "backup.s3.run".into(), input_example: source_example },
             PluginOperation { id: "versions".into(), title: "List S3 backup versions".into(), description: "List completed HomeKhelper S3 versions; incomplete multipart uploads are not returned.".into(), kind: OperationKind::Query, capability: "backup.s3.view".into(), input_example: serde_json::json!({"id":"offsite"}) },
             PluginOperation { id: "verify".into(), title: "Verify S3 backup version".into(), description: "Download each object and verify its size and SHA-256 against the version manifest.".into(), kind: OperationKind::Query, capability: "backup.s3.verify".into(), input_example: serde_json::json!({"id":"offsite","version":"0123456789abcdef0123456789abcdef"}) },
-            PluginOperation { id: "restore".into(), title: "Restore S3 backup version".into(), description: "Download into a new managed-root staging directory, verify every object, and publish only after complete verification. Prefix the destination with files/ to restore into the file-explorer root. Existing destinations are never overwritten.".into(), kind: OperationKind::Command, capability: "backup.s3.restore".into(), input_example: serde_json::json!({"id":"offsite","version":"0123456789abcdef0123456789abcdef","destination":"files/restore-2026-10-27"}) },
+            PluginOperation { id: "restore".into(), title: "Restore S3 backup version".into(), description: "Check file.write ACLs for the destination and every manifest file, download into a new managed-root staging directory, verify every object, and publish only after complete verification. Prefix the destination with files/ to restore into the file-explorer root. Existing destinations are never overwritten.".into(), kind: OperationKind::Command, capability: "backup.s3.restore".into(), input_example: serde_json::json!({"id":"offsite","version":"0123456789abcdef0123456789abcdef","destination":"files/restore-2026-10-27"}) },
         ]
     }
 
@@ -2182,23 +2207,33 @@ impl Plugin for BackupS3Plugin {
                     .context("S3 backup version is required")?;
                 self.verify(id, version).await
             }
-            "restore" => {
-                let id = input
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .context("S3 backup plan id is required")?;
-                let version = input
-                    .get("version")
-                    .and_then(serde_json::Value::as_str)
-                    .context("S3 backup version is required")?;
-                let destination = input
-                    .get("destination")
-                    .and_then(serde_json::Value::as_str)
-                    .context("S3 restore destination is required")?;
-                self.restore(id, version, destination).await
-            }
+            "restore" => bail!("S3 backup restore requires an invocation authorization context"),
             _ => bail!("unknown S3 backup operation {operation}"),
         }
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "restore" {
+            return self.invoke(operation, input).await;
+        }
+        let id = input
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("S3 backup plan id is required")?;
+        let version = input
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .context("S3 backup version is required")?;
+        let destination = input
+            .get("destination")
+            .and_then(serde_json::Value::as_str)
+            .context("S3 restore destination is required")?;
+        self.restore(id, version, destination, &context).await
     }
 }
 
@@ -2247,6 +2282,42 @@ mod tests {
         assert!(validate_plan(&invalid).is_ok());
         invalid.allow_insecure_loopback = false;
         assert!(validate_plan(&invalid).is_err());
+    }
+
+    #[test]
+    fn restore_acl_resources_cover_the_destination_and_all_manifest_files() {
+        let files = vec![
+            ManifestFile {
+                path: "photos/2026/a.jpg".into(),
+                size: 12,
+                sha256: "a".repeat(64),
+            },
+            ManifestFile {
+                path: "photos/2026/b.jpg".into(),
+                size: 16,
+                sha256: "b".repeat(64),
+            },
+        ];
+
+        assert_eq!(
+            restore_authorization_resources("files/restored", &files).unwrap(),
+            vec![
+                "file:/restored".to_owned(),
+                "file:/restored/photos/2026/a.jpg".to_owned(),
+                "file:/restored/photos/2026/b.jpg".to_owned(),
+            ]
+        );
+        assert_eq!(
+            restore_authorization_resources("managed-copy", &[]).unwrap(),
+            vec!["file:/managed-copy".to_owned()]
+        );
+        assert!(restore_authorization_resources("files/../escape", &files).is_err());
+        let invalid_file = ManifestFile {
+            path: "../escape.txt".into(),
+            size: 1,
+            sha256: "c".repeat(64),
+        };
+        assert!(restore_authorization_resources("restored", &[invalid_file]).is_err());
     }
 
     #[test]

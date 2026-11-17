@@ -9,7 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
@@ -925,14 +926,43 @@ fn resolve_restore_target(
     Ok(target)
 }
 
+fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Result<Vec<String>> {
+    let relative_destination = destination.strip_prefix("files/").unwrap_or(destination);
+    validate_acl_relative_path(relative_destination, "restore destination")?;
+    let destination_resource = format!("file:/{relative_destination}");
+    let mut resources = Vec::with_capacity(files.len() + 1);
+    resources.push(destination_resource.clone());
+    for file in files {
+        validate_acl_relative_path(&file.path, "backup manifest path")?;
+        resources.push(format!("{destination_resource}/{}", file.path));
+    }
+    Ok(resources)
+}
+
+fn validate_acl_relative_path(value: &str, label: &str) -> Result<()> {
+    validate_relative_path(value, label)?;
+    if value.contains('\\')
+        || value
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        bail!("{label} is not a normalized portable path")
+    }
+    Ok(())
+}
+
 fn restore_backup_version(
     version_root: &Path,
     data_root: &Path,
     files_root: Option<&Path>,
     destination: &str,
+    authorized_resources: &[String],
 ) -> Result<serde_json::Value> {
     let manifest = verify_backup_version(version_root)
         .map_err(|error| anyhow!("verify backup before restore: {error:#}"))?;
+    if restore_acl_resources(destination, &manifest.files)? != authorized_resources {
+        bail!("removable-media backup manifest changed after file.write authorization")
+    }
     let bytes = manifest.files.iter().try_fold(0_u64, |total, file| {
         total
             .checked_add(file.size)
@@ -1385,57 +1415,128 @@ impl Plugin for BackupRemovablePlugin {
                 }))
             }
             "restore" => {
-                let id = input
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .context("removable-media backup plan id is required")?;
-                let version = input
-                    .get("version")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|version| is_version(version))
-                    .context("removable-media backup version is invalid")?;
-                if let Some(overwrite) = input.get("overwrite")
-                    && overwrite.as_bool() != Some(false)
-                {
-                    bail!("removable-media restore never overwrites existing data")
-                }
-                let destination = input
-                    .get("destination")
-                    .and_then(serde_json::Value::as_str)
-                    .context("managed restore destination is required")?
-                    .to_owned();
-                let plan = self.plan(id)?;
-                let mount =
-                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
-                let Some(backup_destination) =
-                    existing_destination_directory(&mount, &plan.destination)?
-                else {
-                    bail!("removable-media backup destination is unavailable")
-                };
-                let version_root = backup_destination.join(version);
-                let data_root = self.source_root.clone();
-                let files_root = self.files_root.clone();
-                tokio::task::spawn_blocking(move || {
-                    restore_backup_version(
-                        &version_root,
-                        &data_root,
-                        files_root.as_deref(),
-                        &destination,
-                    )
-                })
-                .await
-                .map_err(|_| anyhow!("removable-media restore worker terminated unexpectedly"))?
+                bail!("removable-media restore requires an invocation authorization context")
             }
             _ => bail!("unknown removable-media backup operation {operation}"),
         }
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "restore" {
+            return self.invoke(operation, input).await;
+        }
+        let id = input
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("removable-media backup plan id is required")?;
+        let version = input
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .filter(|version| is_version(version))
+            .context("removable-media backup version is invalid")?
+            .to_owned();
+        if let Some(overwrite) = input.get("overwrite")
+            && overwrite.as_bool() != Some(false)
+        {
+            bail!("removable-media restore never overwrites existing data")
+        }
+        let destination = input
+            .get("destination")
+            .and_then(serde_json::Value::as_str)
+            .context("managed restore destination is required")?
+            .to_owned();
+        let plan = self.plan(id)?;
+        let mount_root = self.mount_root.clone();
+        let inspector = self.inspector.clone();
+        let preflight_plan = plan.clone();
+        let preflight_version = version.clone();
+        let preflight_destination = destination.clone();
+        let preflight_data_root = self.source_root.clone();
+        let preflight_files_root = self.files_root.clone();
+        let resources = tokio::task::spawn_blocking(move || {
+            let mount = removable_mount(&mount_root, &preflight_plan.mount_id, inspector.as_ref())?;
+            let Some(backup_destination) =
+                existing_destination_directory(&mount, &preflight_plan.destination)?
+            else {
+                bail!("removable-media backup destination is unavailable")
+            };
+            let version_root = backup_destination.join(preflight_version);
+            let manifest = verify_backup_version(&version_root)
+                .context("verify removable-media backup before ACL checks")?;
+            resolve_restore_target(
+                &preflight_data_root,
+                preflight_files_root.as_deref(),
+                &preflight_destination,
+            )?;
+            restore_acl_resources(&preflight_destination, &manifest.files)
+        })
+        .await
+        .map_err(|_| {
+            anyhow!("removable-media restore authorization worker terminated unexpectedly")
+        })??;
+        for resource in &resources {
+            if !context.can(resource, "file.write").await? {
+                bail!(
+                    "removable-media restore is not authorized for its destination and every restored file"
+                )
+            }
+        }
+        let mount_root = self.mount_root.clone();
+        let inspector = self.inspector.clone();
+        let data_root = self.source_root.clone();
+        let files_root = self.files_root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mount = removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
+            let Some(backup_destination) =
+                existing_destination_directory(&mount, &plan.destination)?
+            else {
+                bail!("removable-media backup destination is unavailable")
+            };
+            restore_backup_version(
+                &backup_destination.join(version),
+                &data_root,
+                files_root.as_deref(),
+                &destination,
+                &resources,
+            )
+        })
+        .await
+        .map_err(|_| anyhow!("removable-media restore worker terminated unexpectedly"))?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_auth::Subject;
     use homekhelper_events::EventBus;
+    use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FileWritePolicy {
+        denied_resource: Option<String>,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for FileWritePolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(action == "file.write" && self.denied_resource.as_deref() != Some(resource))
+        }
+    }
+
+    fn file_write_context(denied_resource: Option<&str>) -> InvocationContext {
+        InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(FileWritePolicy {
+                denied_resource: denied_resource.map(str::to_owned),
+            }),
+        )
+    }
 
     struct Mounted;
     impl RemovableMountInspector for Mounted {
@@ -1747,8 +1848,28 @@ mod tests {
             b"verified removable backup".len()
         );
 
+        assert!(
+            plugin
+                .invoke("restore", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        let denied_restore = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":version,
+                    "destination":"files/denied-restore",
+                }),
+                file_write_context(Some("file:/denied-restore/nested/notes.txt")),
+            )
+            .await;
+        assert!(denied_restore.is_err());
+        assert!(!files_root.join("denied-restore").exists());
+
         let restored = plugin
-            .invoke(
+            .invoke_with_context(
                 "restore",
                 serde_json::json!({
                     "id":"usb-documents",
@@ -1756,6 +1877,7 @@ mod tests {
                     "destination":"files/restored-documents",
                     "overwrite":false,
                 }),
+                file_write_context(None),
             )
             .await
             .unwrap();
@@ -1771,7 +1893,7 @@ mod tests {
         );
         assert!(
             plugin
-                .invoke(
+                .invoke_with_context(
                     "restore",
                     serde_json::json!({
                         "id":"usb-documents",
@@ -1779,13 +1901,14 @@ mod tests {
                         "destination":"files/restored-documents",
                         "overwrite":false,
                     }),
+                    file_write_context(None),
                 )
                 .await
                 .is_err()
         );
         assert!(
             plugin
-                .invoke(
+                .invoke_with_context(
                     "restore",
                     serde_json::json!({
                         "id":"usb-documents",
@@ -1793,19 +1916,21 @@ mod tests {
                         "destination":"would-overwrite",
                         "overwrite":true,
                     }),
+                    file_write_context(None),
                 )
                 .await
                 .is_err()
         );
         assert!(
             plugin
-                .invoke(
+                .invoke_with_context(
                     "restore",
                     serde_json::json!({
                         "id":"usb-documents",
                         "version":version,
                         "destination":"files/../outside",
                     }),
+                    file_write_context(None),
                 )
                 .await
                 .is_err()
@@ -1824,21 +1949,22 @@ mod tests {
                 .is_err()
         );
         let tampered_restore_error = plugin
-            .invoke(
+            .invoke_with_context(
                 "restore",
                 serde_json::json!({
                     "id":"usb-documents",
                     "version":version,
                     "destination":"files/restore-tampered",
                 }),
+                file_write_context(None),
             )
             .await
             .unwrap_err();
+        let tampered_restore_chain = format!("{tampered_restore_error:#}");
         assert!(
-            tampered_restore_error
-                .to_string()
+            tampered_restore_chain
                 .contains("removable-media backup file size does not match its manifest"),
-            "{tampered_restore_error:#}"
+            "{tampered_restore_chain}"
         );
         assert!(!files_root.join("restore-tampered").exists());
         assert!(fs::read_dir(&files_root).unwrap().all(|entry| {

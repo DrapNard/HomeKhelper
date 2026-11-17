@@ -12,6 +12,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod recovery_credentials;
+
 const USERS_NAMESPACE: &str = "auth.users";
 const GROUPS_NAMESPACE: &str = "auth.groups";
 const SESSIONS_NAMESPACE: &str = "auth.sessions";
@@ -724,10 +726,7 @@ impl AuthService {
                     )?;
                 }
             }
-            transaction.execute(
-                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
-                (BROWSER_RECOVERY_CODES_NAMESPACE, &code_key),
-            )?;
+            recovery_credentials::revoke_browser_recovery_codes(transaction, recovery.user_id)?;
             Ok(Some(stored.user))
         })?;
         recovered.ok_or_else(|| anyhow::anyhow!("invalid or expired browser recovery code"))
@@ -1085,6 +1084,7 @@ impl AuthService {
                 )?;
             }
         }
+        recovery_credentials::revoke_browser_recovery_codes(transaction, user_id)?;
         Ok(())
     }
 
@@ -1681,6 +1681,42 @@ mod tests {
         assert!(
             auth.recover_password_with_browser_code("admin", &code, "another recovery password")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn password_change_revokes_outstanding_browser_recovery_codes_atomically() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (recovery_code, _) = auth.issue_browser_recovery_code("admin").unwrap();
+
+        auth.update_user(
+            "admin",
+            UserUpdate {
+                password: Some("replacement password for admin".into()),
+                ..UserUpdate::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            auth.state
+                .list(BROWSER_RECOVERY_CODES_NAMESPACE)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            auth.recover_password_with_browser_code(
+                "admin",
+                &recovery_code,
+                "attacker-selected recovery password",
+            )
+            .is_err()
+        );
+        assert!(
+            auth.authenticate_password("admin", "replacement password for admin")
+                .is_ok()
         );
     }
 

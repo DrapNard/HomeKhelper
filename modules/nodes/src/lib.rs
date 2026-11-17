@@ -28,6 +28,7 @@ const ENDPOINT_PROBE_SEQUENCE_NAMESPACE: &str = "nodes.endpoint-probe-sequences"
 const ENDPOINT_PROBE_SEQUENCE_KEY: &str = "global";
 const ENDPOINT_AFFINITY_NAMESPACE: &str = "nodes.endpoint-affinity";
 const ENDPOINT_CONFLICTS_NAMESPACE: &str = "nodes.endpoint-conflicts";
+const ENDPOINT_QUARANTINE_CONTROL_NAMESPACE: &str = "nodes.endpoint-quarantine-control";
 const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
 const POLICY_EXPORT_SEQUENCE_NAMESPACE: &str = "nodes.policy-export-sequences";
 const POLICY_REPLICATION_ACK_NAMESPACE: &str = "nodes.policy-replication-ack";
@@ -431,6 +432,12 @@ struct EndpointConflict {
     expires_at_unix_seconds: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct GlobalEndpointQuarantine {
+    expires_at_unix_seconds: u64,
+    reason: String,
+}
+
 pub struct NodesPlugin {
     state: RwLock<Option<StateStore>>,
     events: RwLock<Option<EventBus>>,
@@ -647,12 +654,39 @@ impl NodesPlugin {
         Ok(marker.resource == resource && sequence <= marker.sequence)
     }
 
+    fn endpoint_routes_globally_quarantined(&self, now: u64) -> Result<bool> {
+        let store = self.store()?;
+        store.transaction(|transaction| {
+            let value = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key='active'), '')",
+                [ENDPOINT_QUARANTINE_CONTROL_NAMESPACE],
+                |row| row.get::<_, String>(0),
+            )?;
+            if value.is_empty() {
+                return Ok(false);
+            }
+            let marker = serde_json::from_str::<GlobalEndpointQuarantine>(&value)
+                .context("stored global endpoint quarantine is invalid")?;
+            if marker.expires_at_unix_seconds <= now {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key='active'",
+                    [ENDPOINT_QUARANTINE_CONTROL_NAMESPACE],
+                )?;
+                return Ok(false);
+            }
+            Ok(true)
+        })
+    }
+
     fn valid_endpoint_advertisements(
         &self,
         resource: &str,
         now: u64,
     ) -> Result<Vec<NodeEndpointAdvertisement>> {
         validate_resource(resource)?;
+        if self.endpoint_routes_globally_quarantined(now)? {
+            return Ok(Vec::new());
+        }
         let mut advertisements = Vec::new();
         for peer in self.peers()? {
             if peer.revoked {
@@ -841,7 +875,7 @@ impl NodesPlugin {
 
         let store = self.store()?;
         let now = now_unix_seconds()?;
-        let (imported, quarantined) = store.transaction(|transaction| {
+        let (imported, quarantined, globally_quarantined) = store.transaction(|transaction| {
             let mut conflicts = batch_conflicts;
             for (node_id, incoming) in &updates {
                 let value = transaction.query_row(
@@ -916,6 +950,7 @@ impl NodesPlugin {
                     }
                 }
                 let mut inventories = BTreeMap::<String, Vec<NodeEndpointAdvertisement>>::new();
+                let mut global_quarantine_required = false;
                 for ((node_id, resource), marker) in &conflicts {
                     if !inventories.contains_key(node_id) {
                         let value = transaction.query_row(
@@ -943,7 +978,13 @@ impl NodesPlugin {
                         |row| row.get::<_, i64>(0),
                     )?;
                     if !exists && count >= MAX_ENDPOINT_CONFLICTS {
-                        bail!("endpoint conflict quarantine is at capacity")
+                        // Do not roll this transaction back: that would restore the contested
+                        // route and leave it selectable merely because the bounded per-resource
+                        // marker table is full. A short global route quarantine is fail-closed
+                        // and naturally outlives every signed endpoint lease that could be in
+                        // conflict, including the allowed issue-time skew.
+                        global_quarantine_required = true;
+                        continue;
                     }
                     transaction.execute(
                         "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
@@ -956,7 +997,22 @@ impl NodesPlugin {
                         (ENDPOINTS_NAMESPACE, node_id, serde_json::to_string(&inventory)?),
                     )?;
                 }
-                return Ok((0, conflicts.len()));
+                if global_quarantine_required {
+                    let global = GlobalEndpointQuarantine {
+                        expires_at_unix_seconds: now
+                            .saturating_add(MAX_ENDPOINT_LIFETIME_SECONDS)
+                            .saturating_add(30),
+                        reason: "per-resource conflict quarantine capacity reached".into(),
+                    };
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,'active',?2) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        (
+                            ENDPOINT_QUARANTINE_CONTROL_NAMESPACE,
+                            serde_json::to_string(&global)?,
+                        ),
+                    )?;
+                }
+                return Ok((0, conflicts.len(), global_quarantine_required));
             }
 
             let mut imported = 0usize;
@@ -999,9 +1055,15 @@ impl NodesPlugin {
                     ),
                 )?;
             }
-            Ok((imported, 0))
+            Ok((imported, 0, false))
         })?;
         if quarantined > 0 {
+            if globally_quarantined {
+                tracing::warn!(
+                    conflicts = quarantined,
+                    "endpoint revision conflict activated global fail-closed quarantine because per-resource markers are full"
+                );
+            }
             bail!("{quarantined} endpoint revision conflict(s) quarantined")
         }
         Ok(imported)
@@ -1031,6 +1093,9 @@ impl NodesPlugin {
 
     fn endpoint_candidates(&self, resource: &str, now: u64) -> Result<Vec<serde_json::Value>> {
         validate_resource(resource)?;
+        if self.endpoint_routes_globally_quarantined(now)? {
+            return Ok(Vec::new());
+        }
         let mut candidates = Vec::new();
         for peer in self.peers()? {
             if peer.revoked {
@@ -1091,7 +1156,9 @@ impl NodesPlugin {
 
     async fn refresh_endpoint_routes_if_needed(&self, resource: &str) -> Result<()> {
         validate_resource(resource)?;
-        if self.transport.is_none() {
+        if self.transport.is_none()
+            || self.endpoint_routes_globally_quarantined(now_unix_seconds()?)?
+        {
             return Ok(());
         }
         let candidates = self.endpoint_candidates(resource, now_unix_seconds()?)?;
@@ -7786,6 +7853,133 @@ mod tests {
             plugin
                 .upsert_endpoint_advertisement(legacy_downgrade)
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_conflict_quarantine_fails_closed_without_restoring_contested_route() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[125; 32]);
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"peer",
+                    "identity_public_key":hex_encode(&signing_key.verifying_key().to_bytes()),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        let active = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://peer.test/photos-v1",
+            1,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            1,
+        );
+        plugin.upsert_endpoint_advertisement(active).unwrap();
+
+        state
+            .transaction(|transaction| {
+                for index in 0..MAX_ENDPOINT_CONFLICTS {
+                    let marker = EndpointConflict {
+                        resource: format!("app:filler-{index}"),
+                        sequence: 1,
+                        expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                    };
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                        (
+                            ENDPOINT_CONFLICTS_NAMESPACE,
+                            format!("capacity-filler-{index}"),
+                            serde_json::to_string(&marker)?,
+                        ),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let first = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://peer.test/photos-v2-a",
+            2,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        let second = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://peer.test/photos-v2-b",
+            2,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        assert!(
+            plugin
+                .upsert_endpoint_advertisements(vec![first, second])
+                .is_err()
+        );
+        assert!(plugin.endpoint_advertisements("peer").unwrap().is_empty());
+        assert!(
+            plugin
+                .endpoint_candidates("app:photos", now)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            plugin
+                .valid_endpoint_advertisements("app:photos", now)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(plugin.endpoint_routes_globally_quarantined(now).unwrap());
+
+        let mut global: GlobalEndpointQuarantine = serde_json::from_str(
+            &state
+                .get(ENDPOINT_QUARANTINE_CONTROL_NAMESPACE, "active")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        global.expires_at_unix_seconds = now.saturating_sub(1);
+        state
+            .put(
+                ENDPOINT_QUARANTINE_CONTROL_NAMESPACE,
+                "active",
+                &serde_json::to_string(&global).unwrap(),
+            )
+            .unwrap();
+        let recovered = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://peer.test/photos-v3",
+            3,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            3,
+        );
+        plugin
+            .upsert_endpoint_advertisement(recovered.clone())
+            .unwrap();
+        assert_eq!(
+            plugin.endpoint_candidates("app:photos", now).unwrap()[0]["endpoint"],
+            recovered.endpoint
         );
     }
 

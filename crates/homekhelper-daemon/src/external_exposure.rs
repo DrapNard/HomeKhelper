@@ -345,7 +345,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
         }
-        self.firewall.prepare(&desired_firewall)?;
+        self.firewall.preflight(&desired_firewall).await?;
         Ok(())
     }
 
@@ -406,7 +406,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
         }
-        self.firewall.prepare(&desired_firewall)?;
+        self.firewall.preflight(&desired_firewall).await?;
         if first_apply {
             self.put_snapshot(&exposure.id, &snapshot)?;
         }
@@ -552,7 +552,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
         }
-        self.firewall.prepare(&desired_firewall)?;
+        self.firewall.preflight(&desired_firewall).await?;
         let mut proxy_touched = false;
         let mut nat_attempted = false;
         let mut firewall_attempted = false;

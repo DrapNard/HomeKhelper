@@ -165,6 +165,17 @@ trap cleanup EXIT
 command -v setfacl >/dev/null
 command -v runuser >/dev/null
 id homekhelper >/dev/null
+# A freshly provisioned Debian guest does not have the installer-created default managed-volume
+# root. The helper's orphan inventory always checks that root before considering named roots, so
+# create the same root-owned private directory tree the package installer provides.
+readonly default_volume_state=/var/lib/homekhelper-privileged
+readonly default_volume_root=$default_volume_state/containers
+for directory in "$default_volume_state" "$default_volume_root"; do
+  if [[ ! -e $directory && ! -L $directory ]]; then
+    install -d -o root -g root -m 0700 -- "$directory"
+  fi
+  [[ -d $directory && ! -L $directory && $(stat -c '%u:%g:%a' -- "$directory") == 0:0:700 ]]
+done
 [[ ! -e $work && ! -L $work ]]
 install -d -o root -g root -m 0700 "$work" "$source_mount" "$target_mount"
 # The fixture's parent directories are intentionally private. Grant only traversal to the

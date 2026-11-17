@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use homekhelper_auth::Subject;
 use homekhelper_events::EventBus;
 use homekhelper_module_backup_s3::{BackupS3Plugin, S3BackupPlan};
-use homekhelper_plugin_api::{Plugin, PluginContext};
+use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, Plugin, PluginContext};
 use homekhelper_secrets::{EncryptedVaultStore, SecretStore};
 use homekhelper_state::StateStore;
 use std::{
@@ -18,6 +20,29 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use uuid::Uuid;
+
+struct FileWritePolicy(bool);
+
+#[async_trait]
+impl InvocationAuthorizer for FileWritePolicy {
+    async fn can(&self, _resource: &str, action: &str) -> Result<bool> {
+        Ok(self.0 && action == "file.write")
+    }
+}
+
+async fn restore_with_file_access(
+    plugin: &BackupS3Plugin,
+    input: serde_json::Value,
+    allow: bool,
+) -> Result<serde_json::Value> {
+    plugin
+        .invoke_with_context(
+            "restore",
+            input,
+            InvocationContext::new(Subject::bootstrap_admin(), Arc::new(FileWritePolicy(allow))),
+        )
+        .await
+}
 
 struct TempRoot(PathBuf);
 
@@ -471,6 +496,15 @@ async fn failed_manifest_upload_cleans_only_objects_from_that_attempt() -> Resul
             state: StateStore::open(":memory:")?,
         })
         .await?;
+    assert!(
+        plugin
+            .invoke("restore", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("requires an invocation authorization context"),
+        "S3 restore was callable through the context-free operation path"
+    );
     plugin
         .invoke(
             "upsert",
@@ -630,12 +664,12 @@ async fn s3_loopback_backup_list_verify_restore_and_no_replace() -> Result<()> {
         "altered S3 manifest passed integrity verification"
     );
     assert!(
-        plugin
-            .invoke(
-                "restore",
-                serde_json::json!({"id":"loopback","version":version,"destination":"altered-manifest-restore"}),
-            )
-            .await
+        restore_with_file_access(
+            &plugin,
+            serde_json::json!({"id":"loopback","version":version,"destination":"altered-manifest-restore"}),
+            true,
+        )
+        .await
             .is_err(),
         "restore accepted an altered S3 manifest"
     );
@@ -675,12 +709,12 @@ async fn s3_loopback_backup_list_verify_restore_and_no_replace() -> Result<()> {
         corrupt_verification.is_err(),
         "corrupt object verified successfully"
     );
-    let corrupt_restore = plugin
-        .invoke(
-            "restore",
-            serde_json::json!({"id":"loopback","version":version,"destination":"corrupt-restore"}),
-        )
-        .await;
+    let corrupt_restore = restore_with_file_access(
+        &plugin,
+        serde_json::json!({"id":"loopback","version":version,"destination":"corrupt-restore"}),
+        true,
+    )
+    .await;
     assert!(
         corrupt_restore.is_err(),
         "corrupt object was restored successfully"
@@ -722,12 +756,12 @@ async fn s3_loopback_backup_list_verify_restore_and_no_replace() -> Result<()> {
         "truncated S3 object passed integrity verification"
     );
     assert!(
-        plugin
-            .invoke(
-                "restore",
-                serde_json::json!({"id":"loopback","version":version,"destination":"truncated-object-restore"}),
-            )
-            .await
+        restore_with_file_access(
+            &plugin,
+            serde_json::json!({"id":"loopback","version":version,"destination":"truncated-object-restore"}),
+            true,
+        )
+        .await
             .is_err(),
         "restore accepted a truncated S3 object"
     );
@@ -742,12 +776,30 @@ async fn s3_loopback_backup_list_verify_restore_and_no_replace() -> Result<()> {
         .unwrap()
         .insert(payload_key.clone(), uploaded_payload);
 
-    let restored = plugin
-        .invoke(
-            "restore",
-            serde_json::json!({"id":"loopback","version":version,"destination":"restored"}),
-        )
-        .await?;
+    let denied_restore = restore_with_file_access(
+        &plugin,
+        serde_json::json!({"id":"loopback","version":version,"destination":"denied-restore"}),
+        false,
+    )
+    .await;
+    assert!(
+        denied_restore
+            .unwrap_err()
+            .to_string()
+            .contains("not authorized"),
+        "S3 restore ignored a denied file.write decision"
+    );
+    assert!(
+        !managed_root.join("denied-restore").exists(),
+        "denied S3 restore created a destination"
+    );
+
+    let restored = restore_with_file_access(
+        &plugin,
+        serde_json::json!({"id":"loopback","version":version,"destination":"restored"}),
+        true,
+    )
+    .await?;
     assert_eq!(restored["files_restored"], 1);
     assert_eq!(
         fs::read(managed_root.join("restored/nested/hello.bin"))?,
@@ -759,12 +811,12 @@ async fn s3_loopback_backup_list_verify_restore_and_no_replace() -> Result<()> {
         managed_root.join("occupied/preserve.txt"),
         b"do not overwrite",
     )?;
-    let overwrite = plugin
-        .invoke(
-            "restore",
-            serde_json::json!({"id":"loopback","version":version,"destination":"occupied"}),
-        )
-        .await;
+    let overwrite = restore_with_file_access(
+        &plugin,
+        serde_json::json!({"id":"loopback","version":version,"destination":"occupied"}),
+        true,
+    )
+    .await;
     assert!(
         overwrite.is_err(),
         "existing restore destination was overwritten"

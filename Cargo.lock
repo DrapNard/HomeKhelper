@@ -1370,6 +1370,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-auth",
  "homekhelper-backup-source",
  "homekhelper-events",
  "homekhelper-plugin-api",
@@ -1387,6 +1388,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-auth",
  "homekhelper-backup-source",
  "homekhelper-events",
  "homekhelper-plugin-api",
@@ -1408,6 +1410,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "hmac",
+ "homekhelper-auth",
  "homekhelper-backup-source",
  "homekhelper-events",
  "homekhelper-plugin-api",

@@ -22,7 +22,7 @@ use homekhelper_plugin_api::{
 use libloading::Library;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -149,12 +149,25 @@ pub struct NativePluginResourceBinding {
     pub action: String,
 }
 
+/// Optional native host services a signed operation may receive for this invocation.
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NativePluginHostCapability {
+    Log,
+    UnixTime,
+}
+
 /// Manifest declaration for a callable native operation. Policy requirements are derived from
 /// typed fields in the submitted JSON, then evaluated by the API before the C callback runs.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativePluginOperationContract {
     pub operation: PluginOperation,
+    /// Optional services; omitted/empty manifests receive no logging or clock callback.
+    #[serde(default)]
+    pub host_capabilities: Vec<NativePluginHostCapability>,
     #[serde(default)]
     pub primary_resource: Option<NativePluginResourceBinding>,
     #[serde(default)]
@@ -205,6 +218,14 @@ impl NativePluginAdapter {
             }
             for binding in &contract.authorization_requirements {
                 validate_resource_binding(binding)?;
+            }
+            let mut host_capabilities = BTreeSet::new();
+            if contract
+                .host_capabilities
+                .iter()
+                .any(|capability| !host_capabilities.insert(*capability))
+            {
+                bail!("native plugin host capability is duplicated")
             }
             if by_id.insert(operation.id.clone(), contract).is_some() {
                 bail!("native plugin operation id is duplicated")
@@ -278,9 +299,27 @@ impl LoadedNativePlugin {
         output: &mut [u8],
         decisions: &[InvocationAuthorizationDecision],
     ) -> Result<NativeOperationResult> {
+        self.invoke_operation_with_host_capabilities(operation, payload, output, decisions, &[])
+    }
+
+    fn invoke_operation_with_host_capabilities(
+        &self,
+        operation: &str,
+        payload: &[u8],
+        output: &mut [u8],
+        decisions: &[InvocationAuthorizationDecision],
+        host_capabilities: &[NativePluginHostCapability],
+    ) -> Result<NativeOperationResult> {
         let operations = self
             .operations
             .context("native plugin does not export an operation table")?;
+        let mut unique_capabilities = BTreeSet::new();
+        if host_capabilities
+            .iter()
+            .any(|capability| !unique_capabilities.insert(*capability))
+        {
+            bail!("native plugin host capability is duplicated")
+        }
         if operation.is_empty() || operation.len() > 1024 || !operation.is_ascii() {
             bail!("native plugin operation id is invalid")
         }
@@ -339,11 +378,24 @@ impl LoadedNativePlugin {
         let host_v3 = NativePluginHostFunctionsV3 {
             abi_version: homekhelper_plugin_api::NATIVE_PLUGIN_HOST_ABI_V3,
             struct_size: std::mem::size_of::<NativePluginHostFunctionsV3>() as u32,
-            capabilities: NATIVE_PLUGIN_HOST_CAPABILITY_LOG
-                | NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME
-                | homekhelper_plugin_api::NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS,
-            log: Some(native_plugin_log_v1),
-            unix_time_ms: Some(native_plugin_unix_time_ms_v2),
+            capabilities:
+                homekhelper_plugin_api::NATIVE_PLUGIN_HOST_CAPABILITY_AUTHORIZATION_DECISIONS
+                    | if host_capabilities.contains(&NativePluginHostCapability::Log) {
+                        NATIVE_PLUGIN_HOST_CAPABILITY_LOG
+                    } else {
+                        0
+                    }
+                    | if host_capabilities.contains(&NativePluginHostCapability::UnixTime) {
+                        NATIVE_PLUGIN_HOST_CAPABILITY_UNIX_TIME
+                    } else {
+                        0
+                    },
+            log: host_capabilities
+                .contains(&NativePluginHostCapability::Log)
+                .then_some(native_plugin_log_v1),
+            unix_time_ms: host_capabilities
+                .contains(&NativePluginHostCapability::UnixTime)
+                .then_some(native_plugin_unix_time_ms_v2),
             authorization: &authorization_table,
         };
         // Safety: callback came from a validated table in a loaded library. Request and response
@@ -537,14 +589,16 @@ impl Plugin for NativePluginAdapter {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
-        if !self.contracts.contains_key(operation) {
-            bail!("unknown native plugin operation")
-        }
+        let contract = self
+            .contracts
+            .get(operation)
+            .context("unknown native plugin operation")?;
         let payload = serde_json::to_vec(&input)?;
         if payload.len() > MAX_NATIVE_PLUGIN_OPERATION_BYTES {
             bail!("native plugin JSON input exceeds the ABI limit")
         }
         let decisions = context.authorized_decisions();
+        let host_capabilities = contract.host_capabilities.clone();
         let plugin = self.plugin.clone();
         let operation = operation.to_owned();
         let invocation_permit = self
@@ -556,11 +610,12 @@ impl Plugin for NativePluginAdapter {
         tokio::task::spawn_blocking(move || {
             let _invocation_permit = invocation_permit;
             let mut output = vec![0; MAX_NATIVE_PLUGIN_OPERATION_BYTES];
-            let result = plugin.invoke_operation_with_authorization(
+            let result = plugin.invoke_operation_with_host_capabilities(
                 &operation,
                 &payload,
                 &mut output,
                 &decisions,
+                &host_capabilities,
             )?;
             if result.status != 0 {
                 bail!("native plugin operation returned status {}", result.status)
@@ -970,26 +1025,50 @@ mod tests {
         let input = serde_json::json!({"resource":"worker", "target":"private"});
         let adapter = NativePluginAdapter::new(
             std::sync::Arc::new(loaded),
-            vec![NativePluginOperationContract {
-                operation: PluginOperation {
-                    id: "check".into(),
-                    title: "Check policy".into(),
-                    description: "Return only prepared central policy decisions.".into(),
-                    kind: homekhelper_plugin_api::OperationKind::Query,
-                    capability: "app.open".into(),
-                    input_example: input.clone(),
+            vec![
+                NativePluginOperationContract {
+                    operation: PluginOperation {
+                        id: "check".into(),
+                        title: "Check policy".into(),
+                        description: "Return only prepared central policy decisions.".into(),
+                        kind: homekhelper_plugin_api::OperationKind::Query,
+                        capability: "app.open".into(),
+                        input_example: input.clone(),
+                    },
+                    host_capabilities: vec![],
+                    primary_resource: Some(NativePluginResourceBinding {
+                        json_pointer: "/resource".into(),
+                        resource_prefix: "app:".into(),
+                        action: "app.open".into(),
+                    }),
+                    authorization_requirements: vec![NativePluginResourceBinding {
+                        json_pointer: "/target".into(),
+                        resource_prefix: "file:/".into(),
+                        action: "file.read".into(),
+                    }],
                 },
-                primary_resource: Some(NativePluginResourceBinding {
-                    json_pointer: "/resource".into(),
-                    resource_prefix: "app:".into(),
-                    action: "app.open".into(),
-                }),
-                authorization_requirements: vec![NativePluginResourceBinding {
-                    json_pointer: "/target".into(),
-                    resource_prefix: "file:/".into(),
-                    action: "file.read".into(),
-                }],
-            }],
+                NativePluginOperationContract {
+                    operation: PluginOperation {
+                        id: "check-log".into(),
+                        title: "Check with logging".into(),
+                        description: "Receive only the signed logging capability.".into(),
+                        kind: homekhelper_plugin_api::OperationKind::Query,
+                        capability: "app.open".into(),
+                        input_example: input.clone(),
+                    },
+                    host_capabilities: vec![NativePluginHostCapability::Log],
+                    primary_resource: Some(NativePluginResourceBinding {
+                        json_pointer: "/resource".into(),
+                        resource_prefix: "app:".into(),
+                        action: "app.open".into(),
+                    }),
+                    authorization_requirements: vec![NativePluginResourceBinding {
+                        json_pointer: "/target".into(),
+                        resource_prefix: "file:/".into(),
+                        action: "file.read".into(),
+                    }],
+                },
+            ],
         )
         .unwrap();
         assert_eq!(
@@ -1031,6 +1110,32 @@ mod tests {
         assert_eq!(
             response,
             serde_json::json!({"allowed":true,"missing":false})
+        );
+
+        let log_context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            std::sync::Arc::new(DenyUnpreparedAuthorizer),
+        )
+        .with_authorized_decisions([
+            InvocationAuthorizationDecision {
+                resource: "app:worker".into(),
+                action: "app.open".into(),
+                allowed: true,
+            },
+            InvocationAuthorizationDecision {
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                allowed: true,
+            },
+        ])
+        .unwrap();
+        let logged_response = adapter
+            .invoke_with_context("check-log", input.clone(), log_context)
+            .await
+            .unwrap();
+        assert_eq!(
+            logged_response,
+            serde_json::json!({"allowed":true,"missing":false,"logged":true})
         );
 
         let missing_decision = InvocationContext::new(

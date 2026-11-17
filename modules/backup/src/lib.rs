@@ -2,8 +2,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
-    UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
@@ -535,6 +535,32 @@ fn restore_target_with_files(
     Ok(target)
 }
 
+fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Result<Vec<String>> {
+    let relative_destination = destination.strip_prefix("files/").unwrap_or(destination);
+    validate_acl_relative_path(relative_destination, "restore destination")?;
+    let destination_resource = format!("file:/{relative_destination}");
+    let mut resources = Vec::with_capacity(files.len() + 1);
+    resources.push(destination_resource.clone());
+    for file in files {
+        validate_acl_relative_path(&file.path, "backup manifest path")?;
+        resources.push(format!("{destination_resource}/{}", file.path));
+    }
+    Ok(resources)
+}
+
+fn validate_acl_relative_path(value: &str, label: &str) -> Result<()> {
+    validate_relative_path(value, label)?;
+    if value.contains('\\')
+        || value.bytes().any(|byte| byte.is_ascii_control())
+        || value
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        bail!("{label} is not a normalized portable path")
+    }
+    Ok(())
+}
+
 fn copy_tree(
     source: &Path,
     destination: &Path,
@@ -958,6 +984,7 @@ fn restore_local_backup(
     restore_local_backup_with_files(source_root, None, backup_root, job, version, destination)
 }
 
+#[cfg(test)]
 fn restore_local_backup_with_files(
     source_root: PathBuf,
     files_root: Option<PathBuf>,
@@ -966,8 +993,33 @@ fn restore_local_backup_with_files(
     version: &str,
     destination: &str,
 ) -> Result<serde_json::Value> {
+    restore_local_backup_with_authorized_resources(
+        source_root,
+        files_root,
+        backup_root,
+        job,
+        version,
+        destination,
+        None,
+    )
+}
+
+fn restore_local_backup_with_authorized_resources(
+    source_root: PathBuf,
+    files_root: Option<PathBuf>,
+    backup_root: PathBuf,
+    job: BackupJob,
+    version: &str,
+    destination: &str,
+    authorized_resources: Option<&[String]>,
+) -> Result<serde_json::Value> {
     let backup = backup_version_directory(&backup_root, &job, version)?;
     let manifest = verify_backup(&backup).context("verify backup before restore")?;
+    if let Some(authorized_resources) = authorized_resources
+        && restore_acl_resources(destination, &manifest.files)? != authorized_resources
+    {
+        bail!("backup manifest changed after file.write authorization")
+    }
     let target = restore_target_with_files(&source_root, files_root.as_deref(), destination)?;
     let parent = target
         .parent()
@@ -1298,52 +1350,108 @@ impl Plugin for BackupPlugin {
                 .await
                 .map_err(|_| anyhow!("backup verification worker terminated unexpectedly"))?
             }
-            "restore" => {
-                let id = input
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .context("backup job id is required")?;
-                let version = input
-                    .get("version")
-                    .and_then(serde_json::Value::as_str)
-                    .context("backup version is required")?
-                    .to_owned();
-                let destination = input
-                    .get("destination")
-                    .and_then(serde_json::Value::as_str)
-                    .context("restore destination is required")?
-                    .to_owned();
-                let job = self.job(id)?;
-                let lease = self.begin_data_operation()?;
-                tokio::task::spawn_blocking({
-                    let source_root = self.source_root.clone();
-                    let files_root = self.files_root.clone();
-                    let backup_root = self.backup_root.clone();
-                    move || {
-                        let _lease = lease;
-                        restore_local_backup_with_files(
-                            source_root,
-                            files_root,
-                            backup_root,
-                            job,
-                            &version,
-                            &destination,
-                        )
-                    }
-                })
-                .await
-                .map_err(|_| anyhow!("backup restore worker terminated unexpectedly"))?
-            }
+            "restore" => bail!("backup restore requires an invocation authorization context"),
             _ => bail!("unknown operation {operation}"),
         }
+    }
+
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "restore" {
+            return self.invoke(operation, input).await;
+        }
+        let id = input
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .context("backup job id is required")?;
+        let version = input
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .context("backup version is required")?
+            .to_owned();
+        let destination = input
+            .get("destination")
+            .and_then(serde_json::Value::as_str)
+            .context("restore destination is required")?
+            .to_owned();
+        let job = self.job(id)?;
+        let _lease = self.begin_data_operation()?;
+        let source_root = self.source_root.clone();
+        let files_root = self.files_root.clone();
+        let backup_root = self.backup_root.clone();
+        let preflight_root = backup_root.clone();
+        let preflight_source = source_root.clone();
+        let preflight_files = files_root.clone();
+        let preflight_job = job.clone();
+        let preflight_version = version.clone();
+        let preflight_destination = destination.clone();
+        let resources = tokio::task::spawn_blocking(move || {
+            let backup =
+                backup_version_directory(&preflight_root, &preflight_job, &preflight_version)?;
+            let manifest = verify_backup(&backup).context("verify backup before ACL checks")?;
+            restore_target_with_files(
+                &preflight_source,
+                preflight_files.as_deref(),
+                &preflight_destination,
+            )?;
+            restore_acl_resources(&preflight_destination, &manifest.files)
+        })
+        .await
+        .map_err(|_| anyhow!("backup restore authorization worker terminated unexpectedly"))??;
+        for resource in &resources {
+            if !context.can(resource, "file.write").await? {
+                bail!(
+                    "backup restore is not authorized for its destination and every restored file"
+                )
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            restore_local_backup_with_authorized_resources(
+                source_root,
+                files_root,
+                backup_root,
+                job,
+                &version,
+                &destination,
+                Some(&resources),
+            )
+        })
+        .await
+        .map_err(|_| anyhow!("backup restore worker terminated unexpectedly"))?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_auth::Subject;
     use homekhelper_events::EventBus;
+    use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext};
     use std::sync::atomic::AtomicUsize;
+
+    struct FileWritePolicy {
+        denied_resource: Option<String>,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for FileWritePolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(action == "file.write" && self.denied_resource.as_deref() != Some(resource))
+        }
+    }
+
+    fn file_write_context(denied_resource: Option<&str>) -> InvocationContext {
+        InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(FileWritePolicy {
+                denied_resource: denied_resource.map(str::to_owned),
+            }),
+        )
+    }
 
     struct SnapshotFixture {
         path: PathBuf,
@@ -1398,6 +1506,108 @@ mod tests {
             enabled: true,
             keep_versions: None,
         }
+    }
+
+    #[test]
+    fn restore_acl_resources_cover_destination_and_each_manifest_file() {
+        let files = vec![BackupManifestFile {
+            path: "nested/note.txt".into(),
+            size: 4,
+            sha256: "a".repeat(64),
+        }];
+        assert_eq!(
+            restore_acl_resources("files/restored", &files).unwrap(),
+            vec![
+                "file:/restored".to_owned(),
+                "file:/restored/nested/note.txt".to_owned(),
+            ]
+        );
+        assert!(restore_acl_resources("files/../escape", &files).is_err());
+        let invalid_file = BackupManifestFile {
+            path: "nested/../outside.txt".into(),
+            size: 1,
+            sha256: "b".repeat(64),
+        };
+        assert!(restore_acl_resources("restored", &[invalid_file]).is_err());
+    }
+
+    #[tokio::test]
+    async fn plugin_restore_checks_destination_and_file_acls_before_publication() -> Result<()> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-restore-acl-{nonce}"));
+        let source_root = root.join("data");
+        let files_root = root.join("files");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(source_root.join("documents/nested"))?;
+        fs::create_dir_all(&files_root)?;
+        fs::write(source_root.join("documents/nested/note.txt"), b"safe")?;
+        let result = run_local_backup(source_root.clone(), backup_root.clone(), job())?;
+        let version = result["version"]
+            .as_str()
+            .context("backup version missing")?;
+        let plugin = BackupPlugin::new(&source_root, &backup_root).with_files_root(&files_root);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        plugin
+            .invoke("upsert", serde_json::to_value(job())?)
+            .await?;
+
+        assert!(
+            plugin
+                .invoke("restore", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        let denied_directory = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"files/denied-directory"
+                }),
+                file_write_context(Some("file:/denied-directory")),
+            )
+            .await;
+        assert!(denied_directory.is_err());
+        assert!(!files_root.join("denied-directory").exists());
+
+        let denied_file = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"files/denied-file"
+                }),
+                file_write_context(Some("file:/denied-file/nested/note.txt")),
+            )
+            .await;
+        assert!(denied_file.is_err());
+        assert!(!files_root.join("denied-file").exists());
+
+        let restored = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"files/restored"
+                }),
+                file_write_context(None),
+            )
+            .await?;
+        assert_eq!(restored["files"], 1);
+        assert_eq!(
+            fs::read(files_root.join("restored/nested/note.txt"))?,
+            b"safe"
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

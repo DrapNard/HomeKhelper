@@ -9077,6 +9077,40 @@ function composeReconciliationEntry(previous, desired, stacks) {
   };
 }
 
+function composeLauncherUpdate(item, requestedUrl) {
+  if (!item.app || requestedUrl == null) return null;
+  const url = validateComposeLauncherUrl(requestedUrl, item.id);
+  return url === item.app.url ? null : { ...item.app, url };
+}
+
+async function applyComposeLauncherUpdate(item) {
+  if (!item.nextApp) return;
+  // Stage before dispatch because a lost response can still mean that the launcher was saved.
+  item.launcherUpdateAttempted = true;
+  await pluginOperation('apps.core', 'upsert', item.nextApp);
+}
+
+async function restoreComposeLauncherUpdate(item) {
+  if (!item.launcherUpdateAttempted || !item.app) return;
+  await pluginOperation('apps.core', 'upsert', item.app);
+  item.launcherUpdateAttempted = false;
+}
+
+async function verifyComposeLauncherUpdates(plan) {
+  const expected = plan.actions.filter((item) => item.nextApp);
+  if (!expected.length) return;
+  const apps = await pluginOperation('apps.core', 'list', {});
+  if (!Array.isArray(apps)) {
+    throw new Error('Compose could not verify the updated launcher inventory.');
+  }
+  for (const item of expected) {
+    const current = apps.find((app) => app?.id === item.id);
+    if (current?.url !== item.nextApp.url) {
+      throw new Error(`Compose could not verify the updated launcher URL for ${item.id}.`);
+    }
+  }
+}
+
 function composeProxyPublicationInputs(item, configuration) {
   if (!configuration?.enabled) return [];
   const publishedPorts = catalogPublishedPorts(item.next.package?.deployment || {}).filter(
@@ -9655,7 +9689,7 @@ async function preflightComposeReconciliation(
   for (const item of plan.actions) {
     if (item.action === 'unchanged') continue;
     await pluginOperation('apps.core', 'preflight_catalog', { id: item.id });
-    if (item.action === 'create') {
+    if (item.action === 'create' || item.nextApp) {
       await pluginOperation('apps.core', 'preflight_workload', { id: item.id });
     }
     if (item.action === 'update' || item.action === 'create') {
@@ -9813,8 +9847,12 @@ async function verifyComposeReconciliationApplied(
     if (JSON.stringify(currentCatalog) !== JSON.stringify(item.next)) {
       throw new Error(`Compose post-check found an unexpected catalog definition for ${item.id}.`);
     }
-    if (!apps.some((app) => app?.id === item.id)) {
+    const currentApp = apps.find((app) => app?.id === item.id);
+    if (!currentApp) {
       throw new Error(`Compose post-check could not find the launcher for ${item.id}.`);
+    }
+    if (item.nextApp && currentApp.url !== item.nextApp.url) {
+      throw new Error(`Compose post-check found an unexpected launcher URL for ${item.id}.`);
     }
     if (!containerNames.has(item.id)) {
       throw new Error(`Compose post-check could not find runtime workload ${item.id}.`);
@@ -9905,6 +9943,8 @@ async function reconcileComposeWorkloads(
   for (const item of plan.actions) {
     if (item.action === 'create' && !item.app) {
       launcherUrls.set(item.id, validateComposeLauncherUrl(launcherUrls.get(item.id), item.id));
+    } else if (item.app && launcherUrls.has(item.id)) {
+      item.nextApp = composeLauncherUpdate(item, launcherUrls.get(item.id));
     }
   }
   const confirmation = `REMOVE COMPOSE WORKLOADS ${plan.prefix}`;
@@ -9947,6 +9987,7 @@ async function reconcileComposeWorkloads(
       if (item.action === 'update') {
         await updateCatalogWorkloadWithRollback(item.previous, item.next, runtimePlugin);
         applied.push(item);
+        await applyComposeLauncherUpdate(item);
         if (proxyConfigurations.get(item.id)?.enabled) {
           await applyComposeProxyPlan(item.proxyCreatePlan, item.proxyExposurePlan);
           item.proxyCreateApplied = true;
@@ -9956,6 +9997,7 @@ async function reconcileComposeWorkloads(
       if (item.action === 'catalog') {
         await pluginOperation('apps.core', 'upsert_catalog', item.next);
         applied.push(item);
+        await applyComposeLauncherUpdate(item);
         if (proxyConfigurations.get(item.id)?.enabled) {
           await applyComposeProxyPlan(item.proxyCreatePlan, item.proxyExposurePlan);
           item.proxyCreateApplied = true;
@@ -9970,6 +10012,7 @@ async function reconcileComposeWorkloads(
         item.proxyExposurePlan || [],
       );
       applied.push(item);
+      await applyComposeLauncherUpdate(item);
       if (item.proxyPlan?.length) {
         await applyCatalogProxyRoutePlan(item.proxyPlan);
         item.proxyPlanApplied = true;
@@ -9981,6 +10024,7 @@ async function reconcileComposeWorkloads(
       await retireComposeWorkload(candidate, runtimePlugin);
       applied.push({ action: 'remove', ...candidate });
     }
+    await verifyComposeLauncherUpdates(plan);
     if (nextStack && JSON.stringify(plan.previousStack) !== JSON.stringify(nextStack)) {
       stackWriteAttempted = true;
       try {
@@ -10016,6 +10060,10 @@ async function reconcileComposeWorkloads(
           );
           item.proxyCreateApplied = false;
         }
+      } catch (rollbackError) {
+        rollbackErrors.push(`${item.id} proxy: ${errorMessage(rollbackError, 'rollback failed')}`);
+      }
+      try {
         if (item.action === 'update') {
           await updateCatalogWorkloadWithRollback(item.next, item.previous, runtimePlugin);
         } else if (item.action === 'catalog') {
@@ -10026,7 +10074,12 @@ async function reconcileComposeWorkloads(
           await restoreComposeWorkload(item, runtimePlugin);
         }
       } catch (rollbackError) {
-        rollbackErrors.push(`${item.id}: ${errorMessage(rollbackError, 'rollback failed')}`);
+        rollbackErrors.push(`${item.id} workload: ${errorMessage(rollbackError, 'rollback failed')}`);
+      }
+      try {
+        await restoreComposeLauncherUpdate(item);
+      } catch (rollbackError) {
+        rollbackErrors.push(`${item.id} launcher: ${errorMessage(rollbackError, 'restore failed')}`);
       }
     }
     if (stackWriteAttempted && plan.previousStack) {
@@ -10647,6 +10700,23 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
             placeholder: 'https://service.example',
           });
           row.append(launcher);
+          pendingLauncherInputs.set(item.id, launcher.querySelector('input'));
+        } else if (item.app && item.action !== 'unchanged') {
+          const launcher = managerTextField(
+            'Launcher URL',
+            `launcher-${item.id}`,
+            item.app.url,
+            {
+              required: true,
+              type: 'url',
+              placeholder: 'https://service.example',
+            },
+          );
+          const launcherHelp = document.createElement('p');
+          launcherHelp.className = 'hint';
+          launcherHelp.textContent =
+            'Change this launcher URL with the stack update. Leave it unchanged to preserve the current app entry.';
+          row.append(launcher, launcherHelp);
           pendingLauncherInputs.set(item.id, launcher.querySelector('input'));
         }
         const currentRoutes = (proxyRoutes || []).filter((route) => route?.app_id === item.id);

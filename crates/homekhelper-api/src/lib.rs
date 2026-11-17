@@ -11069,6 +11069,7 @@ mod tests {
                     capability: "app.open".into(),
                     input_example: serde_json::json!({"resource":"worker", "target":"private"}),
                 },
+                host_capabilities: vec![],
                 primary_resource: Some(NativePluginResourceBinding {
                     json_pointer: "/resource".into(),
                     resource_prefix: "app:".into(),
