@@ -38,8 +38,19 @@ session.
 
 ## Primary-secondary policy authority and outage behavior
 
-Primary-secondary mode has one fixed policy authority; it does not currently elect or promote a
-replacement primary. A secondary applies only a valid, newer, primary-signed ACL snapshot and keeps
+Primary-secondary mode does not elect a replacement after an outage. It supports an explicit,
+voluntary online handover through `nodes.core`: every active enrolled member must durably prepare
+the same membership digest, authority epoch, and canonical ACL digest, then sign an acknowledgement.
+The current primary freezes ACL writes at prepare time, persists its signed all-member commit and
+new role in one SQLite transaction, and only then sends the certificate to every member. A member
+applies the new role, epoch, and commit journal atomically and idempotently. Any member that received
+the certificate can retry propagation with `repair_graceful_handover`; an interrupted prepare can be
+retried with the same pending request while the old primary remains active. Prepared state expires
+after its signed 600-second window. Members with a different membership, epoch, or ACL snapshot
+refuse to acknowledge. If commit delivery is incomplete, the old primary stays demoted and the
+cluster may be temporarily unavailable until repair succeeds.
+
+A secondary applies only a valid, newer, primary-signed ACL snapshot and keeps
 its last accepted snapshot if the primary becomes unreachable. That retained policy continues to
 authorize local requests, including explicit deny rules. Ordinary ACL create, update, delete, and
 provider replacement writes are rejected on a secondary. A secondary also cannot locally change
@@ -48,27 +59,26 @@ configured primary before changing cluster authority or delivering a newer polic
 
 Application endpoint failover is a separate mechanism: an unreachable advertised app endpoint can
 be withdrawn and another authorized route selected, but this does not transfer primary authority.
-If the primary is permanently lost, the cluster remains fail-closed for policy administration;
-automatic leadership transfer and conflict resolution between competing primaries are not yet
-implemented. The `nodes.primary-secondary` status response reports this explicitly with
-`leadership.authority_model = fixed_primary`, `automatic_transfer = false`, and
-`transfer_state = blocked_provider_or_coordinator_missing`; quorum and fencing availability are
-reported separately from transfer support. The status identifies the `PrimaryFencingProvider`
-contract, says manual transfer must be fencing-first, and requires every configured member to
-acknowledge the transition. Recovery is to restore the configured primary. A future transfer must
-include an independently enforced quorum, persistent fencing, and a coordinator; SQLite state on
-individual nodes cannot prevent a partitioned former primary from continuing to act as an authority.
+If the primary is permanently lost, the cluster remains fail-closed for policy administration.
+The voluntary protocol requires the old primary to be online and to persist its demotion before
+the replacement can activate; it is not crash failover and cannot promote a node from a stale
+snapshot. There is a crash window after the old primary persists its local commit but before any peer
+receives the certificate; no peer can repair from its own state in that case. Recovery requires
+restoring the old primary's durable state or a separately fenced procedure. `nodes.primary-secondary`
+reports `graceful_handover_supported = true`,
+`graceful_handover_mode = online_unanimous_prepare_commit`, and
+`crash_failover_supported = false`. `automatic_transfer` remains false. If the primary is lost
+before it commits, recovery is to restore that primary. If it demoted but delivery was interrupted,
+the durable certificate can be re-sent from any member that received it. A lost or rolled-back
+primary disk is outside this voluntary protocol's safety model.
 
-`homekhelper-module-nodes` defines the typed request/receipt, injectable quorum/fencing registry,
-and `PrimaryFencingProvider` adapter contract. Linux startup registers the registry with the core
-`PolicyEngine`; ACL writes and primary-snapshot replacement call its synchronous guard inside the
-same SQLite transaction. Version 2 snapshots bind an optional provider-authenticated authority
-lease and epoch into the primary signature. Once a provider/lease is provisioned, missing, stale,
-expired, or fenced authority rejects both local writes and replicated snapshots. With neither a
-provider nor a lease configured, existing fixed-primary writes and policy replication continue.
-A provider must fence a node persistently across provider/host reboot and validate a quorum-backed
-current epoch. The interface is injectable, but no concrete quorum/fencing provider or transfer
-coordinator is registered; automatic and manual leadership transfer remain unsupported.
+`homekhelper-module-nodes` also retains the separate quorum/fencing provider contracts for crash
+failover. Linux startup registers their registry with the core `PolicyEngine`; when provider leases
+are configured, ACL writes and replicated snapshot replacement call the synchronous authority
+guard inside the same SQLite transaction. Version 2 snapshots bind an optional provider-authenticated
+authority lease and epoch into the primary signature. No concrete quorum/fencing providers are
+registered, so automatic/crash failover remains unsupported. The voluntary handover rejects
+clusters with these provider leases configured rather than mixing authority models.
 
 ## Same-origin HTTP and WebSocket application proxy
 

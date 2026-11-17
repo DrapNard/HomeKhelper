@@ -42,8 +42,14 @@ impl NodesPrimarySecondaryPlugin {
             "authority_model": "fixed_primary",
             "automatic_transfer": false,
             "manual_fencing_first": true,
+            "graceful_handover_supported": true,
+            "graceful_handover_mode": "online_unanimous_prepare_commit",
+            "crash_failover_supported": false,
+            "graceful_handover_supported": true,
+            "graceful_handover_mode": "online_unanimous_prepare_commit",
+            "crash_failover_supported": false,
             "transfer_supported": readiness.transfer_supported,
-            "transfer_state": if readiness.transfer_supported { "ready_for_coordinated_transfer" } else { "blocked_provider_or_coordinator_missing" },
+            "transfer_state": readiness.transfer_state,
             "fencing_provider_contract": "PrimaryFencingProvider",
             "fencing_provider_id": readiness.fencing_provider_id.clone(),
             "quorum_provider_id": readiness.quorum_provider_id.clone(),
@@ -117,7 +123,7 @@ impl Plugin for NodesPrimarySecondaryPlugin {
         vec![PluginOperation {
             id: "status".into(),
             title: "Primary-secondary status".into(),
-            description: "Show the fixed policy authority and failover readiness. Leadership transfer remains blocked until a fencing provider, quorum, and member acknowledgements are available.".into(),
+            description: "Show the fixed policy authority and failover readiness. Transfer stays disabled until durable fencing, quorum, persistent activation, and member rollout are implemented.".into(),
             kind: OperationKind::Query,
             capability: "nodes.view".into(),
             input_example: serde_json::json!({}),
@@ -188,10 +194,16 @@ mod tests {
         assert_eq!(status["leadership"]["authority_model"], "fixed_primary");
         assert_eq!(status["leadership"]["automatic_transfer"], false);
         assert_eq!(status["leadership"]["manual_fencing_first"], true);
+        assert_eq!(status["leadership"]["graceful_handover_supported"], true);
+        assert_eq!(
+            status["leadership"]["graceful_handover_mode"],
+            "online_unanimous_prepare_commit"
+        );
+        assert_eq!(status["leadership"]["crash_failover_supported"], false);
         assert_eq!(status["leadership"]["transfer_supported"], false);
         assert_eq!(
             status["leadership"]["transfer_state"],
-            "blocked_provider_or_coordinator_missing"
+            "blocked_providers_missing"
         );
         assert_eq!(
             status["leadership"]["fencing_provider_contract"],
@@ -206,6 +218,136 @@ mod tests {
         assert_eq!(
             status["leadership"]["recovery"],
             "restore_configured_primary"
+        );
+    }
+
+    struct RegisteredFenceProvider;
+
+    #[async_trait]
+    impl homekhelper_module_nodes::PrimaryFencingProvider for RegisteredFenceProvider {
+        fn provider_id(&self) -> &str {
+            "fence.test"
+        }
+
+        async fn fence_primary(
+            &self,
+            _request: &homekhelper_module_nodes::PrimaryTransferFenceRequest,
+        ) -> Result<homekhelper_module_nodes::PrimaryTransferFenceReceipt> {
+            bail!("status test must not fence a node")
+        }
+
+        async fn verify_receipt(
+            &self,
+            _request: &homekhelper_module_nodes::PrimaryTransferFenceRequest,
+            _receipt: &homekhelper_module_nodes::PrimaryTransferFenceReceipt,
+        ) -> Result<()> {
+            bail!("status test must not verify a fence receipt")
+        }
+
+        fn validate_node_policy_authority(&self, _node_id: &str, _epoch: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn ensure_node_unfenced(&self, _node_id: &str, _epoch: u64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RegisteredQuorumProvider;
+
+    #[async_trait]
+    impl homekhelper_module_nodes::PrimaryQuorumLeaseProvider for RegisteredQuorumProvider {
+        fn provider_id(&self) -> &str {
+            "quorum.test"
+        }
+
+        fn verify_lease(
+            &self,
+            _lease: &homekhelper_module_nodes::PolicyAuthorityState,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn ensure_current_quorum_lease(
+            &self,
+            _lease: &homekhelper_module_nodes::PolicyAuthorityState,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn quorum_available(&self, _cluster_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_adapters_do_not_claim_transfer_ready_without_cluster_activation() {
+        let state = StateStore::open(":memory:").unwrap();
+        let registry = std::sync::Arc::new(PrimaryAuthorityRegistry::default());
+        registry
+            .register_fencing_provider(std::sync::Arc::new(RegisteredFenceProvider))
+            .unwrap();
+        registry
+            .register_quorum_provider(std::sync::Arc::new(RegisteredQuorumProvider))
+            .unwrap();
+
+        let nodes = NodesPlugin::default();
+        nodes
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        nodes
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode": "master_slave",
+                    "local_node_id": "node-b",
+                    "master_node_id": "node-a"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let provider = NodesPrimarySecondaryPlugin::with_authority_registry(registry);
+        provider
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+        let status = provider
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["leadership"]["fencing_provider_id"], "fence.test");
+        assert_eq!(status["leadership"]["quorum_provider_id"], "quorum.test");
+        assert_eq!(status["leadership"]["policy_mutation_guard_ready"], true);
+        assert_eq!(status["leadership"]["transfer_supported"], false);
+        assert_eq!(
+            status["leadership"]["transfer_state"],
+            "blocked_cluster_activation_missing"
+        );
+        assert!(
+            status["leadership"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("member rollout")
+        );
+        assert!(
+            provider
+                .operations()
+                .iter()
+                .all(|operation| operation.id != "coordinate_primary_transfer")
+        );
+        assert!(
+            provider
+                .invoke("coordinate_primary_transfer", serde_json::json!({}))
+                .await
+                .is_err()
         );
     }
 }

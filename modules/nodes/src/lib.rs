@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+pub use homekhelper_core::PolicyAuthorityState;
 use homekhelper_core::{AclRule, PolicyEngine};
 use homekhelper_core::{
-    NODE_AUTHORITY_STATE_KEY, NODE_AUTHORITY_STATE_NAMESPACE, PolicyAuthorityState,
-    PolicyMutationAuthorityContext, PolicyMutationAuthorityGuard, PolicyReplicaAuthority,
+    NODE_AUTHORITY_STATE_KEY, NODE_AUTHORITY_STATE_NAMESPACE, PolicyMutationAuthorityContext,
+    PolicyMutationAuthorityGuard, PolicyReplicaAuthority,
 };
 use homekhelper_events::{Event, EventBus};
 use homekhelper_plugin_api::{
@@ -22,6 +23,9 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod handover;
+use handover::{Commit as GracefulHandoverCommit, Prepare as GracefulHandoverPrepare};
 
 pub const CONFIG_NAMESPACE: &str = "nodes.config";
 const PEERS_NAMESPACE: &str = "nodes.peers";
@@ -315,6 +319,126 @@ pub struct PrimaryTransferFenceReceipt {
     pub provider_proof: String,
 }
 
+/// One enrolled member's explicit acknowledgement of a proposed leadership epoch. Its signature
+/// is verified against the member key already stored by nodes.core; public keys supplied with an
+/// acknowledgement are never trusted.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryTransferMemberAcknowledgement {
+    pub version: u32,
+    pub node_id: String,
+    pub cluster_id: String,
+    pub current_primary_id: String,
+    pub replacement_primary_id: String,
+    pub authority_epoch: u64,
+    pub operation_id: String,
+    pub issued_at_unix_seconds: u64,
+    pub signature: String,
+}
+
+impl PrimaryTransferMemberAcknowledgement {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "homekhelper/primary-transfer-ack/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.version,
+            self.node_id,
+            self.cluster_id,
+            self.current_primary_id,
+            self.replacement_primary_id,
+            self.authority_epoch,
+            self.operation_id,
+            self.issued_at_unix_seconds,
+        )
+        .into_bytes()
+    }
+
+    pub fn validate_binding(&self, request: &PrimaryTransferFenceRequest, now: u64) -> Result<()> {
+        request.validate()?;
+        validate_node_id(&self.node_id)?;
+        if self.version != 1
+            || self.cluster_id != request.cluster_id
+            || self.current_primary_id != request.current_primary_id
+            || self.replacement_primary_id != request.replacement_primary_id
+            || self.authority_epoch != request.next_authority_epoch
+            || self.operation_id != request.operation_id
+            || self.issued_at_unix_seconds > now
+            || now.saturating_sub(self.issued_at_unix_seconds) > 120
+            || self.signature.is_empty()
+            || self.signature.len() > 128
+        {
+            bail!("primary transfer acknowledgement does not match the request")
+        }
+        Ok(())
+    }
+
+    pub fn verify_signature(&self, enrolled_public_key: &str) -> Result<()> {
+        let key = decode_hex::<32>(enrolled_public_key, "transfer acknowledgement public key")?;
+        let signature = decode_hex::<64>(&self.signature, "transfer acknowledgement signature")?;
+        VerifyingKey::from_bytes(&key)
+            .map_err(|_| anyhow!("transfer acknowledgement public key is invalid"))?
+            .verify(&self.signing_bytes(), &Signature::from_bytes(&signature))
+            .map_err(|_| anyhow!("transfer acknowledgement signature is invalid"))
+    }
+}
+
+/// Durable quorum-provider attestation that a particular member set approved one transfer.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryTransferQuorumReceipt {
+    pub version: u32,
+    pub provider_id: String,
+    pub cluster_id: String,
+    pub current_primary_id: String,
+    pub replacement_primary_id: String,
+    pub authority_epoch: u64,
+    pub operation_id: String,
+    pub acknowledged_node_ids: Vec<String>,
+    pub issued_at_unix_seconds: u64,
+    pub provider_proof: String,
+}
+
+impl PrimaryTransferQuorumReceipt {
+    pub fn validate_binding(
+        &self,
+        request: &PrimaryTransferFenceRequest,
+        acknowledgements: &[PrimaryTransferMemberAcknowledgement],
+        expected_provider_id: &str,
+    ) -> Result<()> {
+        let mut acknowledged = self.acknowledged_node_ids.clone();
+        acknowledged.sort();
+        acknowledged.dedup();
+        let mut requested: Vec<_> = acknowledgements
+            .iter()
+            .map(|acknowledgement| acknowledgement.node_id.clone())
+            .collect();
+        requested.sort();
+        requested.dedup();
+        if self.version != 1
+            || self.provider_id != expected_provider_id
+            || self.cluster_id != request.cluster_id
+            || self.current_primary_id != request.current_primary_id
+            || self.replacement_primary_id != request.replacement_primary_id
+            || self.authority_epoch != request.next_authority_epoch
+            || self.operation_id != request.operation_id
+            || self.issued_at_unix_seconds == 0
+            || acknowledged != self.acknowledged_node_ids
+            || acknowledged != requested
+            || self.provider_proof.is_empty()
+            || self.provider_proof.len() > 8_192
+        {
+            bail!("primary transfer quorum receipt does not match its acknowledgements")
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrimaryTransferOutcome {
+    pub quorum_receipt: PrimaryTransferQuorumReceipt,
+    pub fencing_receipt: PrimaryTransferFenceReceipt,
+    pub new_authority_lease: PolicyAuthorityState,
+}
+
 impl PrimaryTransferFenceReceipt {
     /// Check the fields common to all providers before verifying their provider-specific proof.
     pub fn validate_binding(
@@ -375,6 +499,7 @@ pub trait PrimaryFencingProvider: Send + Sync {
 /// Synchronous view of a quorum-backed authority lease. Providers verify locally cached,
 /// quorum-authenticated leases and fail closed when the epoch is stale, expired, or no longer
 /// backed by a quorum. This is deliberately separate from app endpoint routing and latency hints.
+#[async_trait]
 pub trait PrimaryQuorumLeaseProvider: Send + Sync {
     fn provider_id(&self) -> &str;
 
@@ -383,6 +508,36 @@ pub trait PrimaryQuorumLeaseProvider: Send + Sync {
     fn ensure_current_quorum_lease(&self, lease: &PolicyAuthorityState) -> Result<()>;
 
     fn quorum_available(&self, cluster_id: &str) -> Result<bool>;
+
+    /// Obtain a durable quorum decision for one leadership change. Providers that only validate
+    /// ordinary leases must keep this default-deny implementation.
+    async fn authorize_primary_transfer(
+        &self,
+        _request: &PrimaryTransferFenceRequest,
+        _acknowledgements: &[PrimaryTransferMemberAcknowledgement],
+    ) -> Result<PrimaryTransferQuorumReceipt> {
+        bail!("quorum provider does not implement primary-transfer authorization")
+    }
+
+    /// Verify the provider's durable quorum decision before any fence is requested.
+    async fn verify_primary_transfer_quorum(
+        &self,
+        _request: &PrimaryTransferFenceRequest,
+        _acknowledgements: &[PrimaryTransferMemberAcknowledgement],
+        _receipt: &PrimaryTransferQuorumReceipt,
+    ) -> Result<()> {
+        bail!("quorum provider does not implement primary-transfer verification")
+    }
+
+    /// Commit the new authority epoch only after the previous primary is fenced.
+    async fn commit_primary_transfer(
+        &self,
+        _request: &PrimaryTransferFenceRequest,
+        _quorum_receipt: &PrimaryTransferQuorumReceipt,
+        _fencing_receipt: &PrimaryTransferFenceReceipt,
+    ) -> Result<PolicyAuthorityState> {
+        bail!("quorum provider does not implement primary-transfer commit")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,8 +545,10 @@ pub struct PrimaryAuthorityReadiness {
     pub fencing_provider_id: Option<String>,
     pub quorum_provider_id: Option<String>,
     pub mutation_guard_ready: bool,
-    /// No transfer coordinator is implemented. Merely registering providers never enables it.
+    /// Cluster-wide authority activation is not implemented; registered providers alone never
+    /// make a leadership transfer ready.
     pub transfer_supported: bool,
+    pub transfer_state: String,
     pub reason: String,
 }
 
@@ -457,19 +614,126 @@ impl PrimaryAuthorityRegistry {
             .as_ref()
             .map(|provider| provider.provider_id().to_owned());
         let mutation_guard_ready = fencing_provider_id.is_some() && quorum_provider_id.is_some();
-        let reason = match (fencing_provider_id.is_some(), quorum_provider_id.is_some()) {
-            (true, true) => "quorum and fencing providers are registered; transfer coordinator remains unavailable",
-            (true, false) => "quorum lease provider is missing",
-            (false, true) => "persistent fencing provider is missing",
-            (false, false) => "quorum and fencing providers are not configured",
-        }
-        .to_owned();
+        let (transfer_state, reason) = match (
+            fencing_provider_id.is_some(),
+            quorum_provider_id.is_some(),
+        ) {
+            (true, true) => (
+                "blocked_cluster_activation_missing",
+                "quorum and fencing providers are registered, but durable cluster activation and member rollout are not implemented",
+            ),
+            (true, false) => (
+                "blocked_quorum_provider_missing",
+                "quorum lease provider is missing",
+            ),
+            (false, true) => (
+                "blocked_fencing_provider_missing",
+                "persistent fencing provider is missing",
+            ),
+            (false, false) => (
+                "blocked_providers_missing",
+                "quorum and fencing providers are not configured",
+            ),
+        };
         Ok(PrimaryAuthorityReadiness {
             fencing_provider_id,
             quorum_provider_id,
             mutation_guard_ready,
             transfer_supported: false,
-            reason,
+            transfer_state: transfer_state.to_owned(),
+            reason: reason.to_owned(),
+        })
+    }
+
+    /// Coordinate a transfer only when independently implemented quorum and persistent-fencing
+    /// adapters are installed. `member_keys` must come from the caller's enrolled-node registry,
+    /// never from the request or acknowledgement payload. This returns a committed lease, but
+    /// does not mutate local role/configuration; cluster-wide activation and lease distribution
+    /// remain intentionally disabled until that protocol is implemented.
+    pub async fn coordinate_primary_transfer(
+        &self,
+        request: &PrimaryTransferFenceRequest,
+        acknowledgements: &[PrimaryTransferMemberAcknowledgement],
+        member_keys: &BTreeMap<String, String>,
+        current_lease: &PolicyAuthorityState,
+    ) -> Result<PrimaryTransferOutcome> {
+        request.validate()?;
+        validate_authority_lease(current_lease)?;
+        if current_lease.cluster_id != request.cluster_id
+            || current_lease.local_node_id != request.current_primary_id
+            || request.next_authority_epoch != current_lease.authority_epoch.saturating_add(1)
+        {
+            bail!("primary transfer request does not advance the current authority lease")
+        }
+        let quorum = self
+            .quorum_provider
+            .read()
+            .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("primary quorum provider is not registered"))?;
+        let fencing = self
+            .fencing_provider
+            .read()
+            .map_err(|_| anyhow!("primary fencing registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("persistent primary-fencing provider is not registered"))?;
+        if current_lease.provider_id != quorum.provider_id()
+            || !quorum.quorum_available(&request.cluster_id)?
+        {
+            bail!("current authority lease has no available registered quorum")
+        }
+        quorum.verify_lease(current_lease)?;
+        quorum.ensure_current_quorum_lease(current_lease)?;
+        if acknowledgements.len() < 2 {
+            bail!("primary transfer requires acknowledgements from multiple enrolled members")
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for acknowledgement in acknowledgements {
+            acknowledgement.validate_binding(request, now_unix_seconds()?)?;
+            if !seen.insert(acknowledgement.node_id.as_str()) {
+                bail!("duplicate primary transfer acknowledgement")
+            }
+            let public_key = member_keys.get(&acknowledgement.node_id).ok_or_else(|| {
+                anyhow!("primary transfer acknowledgement is from an unenrolled member")
+            })?;
+            acknowledgement.verify_signature(public_key)?;
+        }
+        if !seen.contains(request.current_primary_id.as_str())
+            || !seen.contains(request.replacement_primary_id.as_str())
+        {
+            bail!("both current and replacement primary must acknowledge the transfer")
+        }
+
+        let quorum_receipt = quorum
+            .authorize_primary_transfer(request, acknowledgements)
+            .await?;
+        quorum_receipt.validate_binding(request, acknowledgements, quorum.provider_id())?;
+        quorum
+            .verify_primary_transfer_quorum(request, acknowledgements, &quorum_receipt)
+            .await?;
+
+        // A failure after this point is fail-safe but may require operator recovery: the old
+        // primary is fenced before the quorum provider grants the new epoch.
+        let fencing_receipt = fencing.fence_primary(request).await?;
+        fencing_receipt.validate_binding(request, fencing.provider_id())?;
+        fencing.verify_receipt(request, &fencing_receipt).await?;
+        let new_authority_lease = quorum
+            .commit_primary_transfer(request, &quorum_receipt, &fencing_receipt)
+            .await?;
+        validate_authority_lease(&new_authority_lease)?;
+        if new_authority_lease.cluster_id != request.cluster_id
+            || new_authority_lease.local_node_id != request.replacement_primary_id
+            || new_authority_lease.authority_epoch != request.next_authority_epoch
+            || new_authority_lease.provider_id != quorum.provider_id()
+        {
+            bail!("quorum provider returned a lease that does not match the committed transfer")
+        }
+        quorum.verify_lease(&new_authority_lease)?;
+        quorum.ensure_current_quorum_lease(&new_authority_lease)?;
+        Ok(PrimaryTransferOutcome {
+            quorum_receipt,
+            fencing_receipt,
+            new_authority_lease,
         })
     }
 
@@ -642,6 +906,7 @@ pub enum PrimaryTransferState {
 #[cfg(test)]
 mod primary_transfer_contract_tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
 
     struct TestFenceProvider {
         fenced: bool,
@@ -695,6 +960,7 @@ mod primary_transfer_contract_tests {
         available: bool,
     }
 
+    #[async_trait]
     impl PrimaryQuorumLeaseProvider for TestQuorumProvider {
         fn provider_id(&self) -> &str {
             "quorum.test"
@@ -815,6 +1081,125 @@ mod primary_transfer_contract_tests {
             .unwrap();
         assert!(valid.readiness().unwrap().mutation_guard_ready);
         assert!(!valid.readiness().unwrap().transfer_supported);
+    }
+
+    #[tokio::test]
+    async fn transfer_coordinator_fails_closed_without_real_adapters_or_current_acks() {
+        let request = PrimaryTransferFenceRequest {
+            version: 1,
+            cluster_id: "family-home".into(),
+            current_primary_id: "node-a".into(),
+            replacement_primary_id: "node-b".into(),
+            next_authority_epoch: 8,
+            operation_id: "transfer-8".into(),
+        };
+        let lease = policy_context(Some(7)).lease.unwrap();
+        let members = BTreeMap::from([
+            (
+                "node-a".into(),
+                hex_encode(&SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes()),
+            ),
+            (
+                "node-b".into(),
+                hex_encode(&SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes()),
+            ),
+        ]);
+
+        // Merely having signed acknowledgements cannot start fencing without durable providers.
+        let empty = PrimaryAuthorityRegistry::default();
+        assert!(
+            empty
+                .coordinate_primary_transfer(&request, &[], &members, &lease)
+                .await
+                .is_err()
+        );
+        assert!(!empty.readiness().unwrap().transfer_supported);
+
+        // Legacy lease providers do not implicitly gain transfer authority: their default
+        // transfer methods deny the operation before the fencing provider is called.
+        let partial = PrimaryAuthorityRegistry::default();
+        partial
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+        partial
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        assert!(
+            partial
+                .coordinate_primary_transfer(&request, &[], &members, &lease)
+                .await
+                .is_err()
+        );
+        assert!(!partial.readiness().unwrap().transfer_supported);
+    }
+
+    #[tokio::test]
+    async fn transfer_coordinator_rejects_stale_epoch_before_provider_side_effects() {
+        use ed25519_dalek::Signer;
+
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+        registry
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        let request = PrimaryTransferFenceRequest {
+            version: 1,
+            cluster_id: "family-home".into(),
+            current_primary_id: "node-a".into(),
+            replacement_primary_id: "node-b".into(),
+            next_authority_epoch: 8,
+            operation_id: "transfer-8".into(),
+        };
+        let keys = [
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+        ];
+        let now = now_unix_seconds().unwrap();
+        let acknowledgements: Vec<_> = ["node-a", "node-b"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| {
+                let mut ack = PrimaryTransferMemberAcknowledgement {
+                    version: 1,
+                    node_id: node_id.into(),
+                    cluster_id: request.cluster_id.clone(),
+                    current_primary_id: request.current_primary_id.clone(),
+                    replacement_primary_id: request.replacement_primary_id.clone(),
+                    authority_epoch: request.next_authority_epoch,
+                    operation_id: request.operation_id.clone(),
+                    issued_at_unix_seconds: now.saturating_sub(121),
+                    signature: String::new(),
+                };
+                ack.signature = hex_encode(&key.sign(&ack.signing_bytes()).to_bytes());
+                ack
+            })
+            .collect();
+        let members = BTreeMap::from([
+            (
+                "node-a".into(),
+                hex_encode(&keys[0].verifying_key().to_bytes()),
+            ),
+            (
+                "node-b".into(),
+                hex_encode(&keys[1].verifying_key().to_bytes()),
+            ),
+        ]);
+        let lease = policy_context(Some(7)).lease.unwrap();
+        assert!(
+            registry
+                .coordinate_primary_transfer(&request, &acknowledgements, &members, &lease)
+                .await
+                .is_err()
+        );
+        assert!(!registry.readiness().unwrap().transfer_supported);
     }
 
     #[test]
@@ -1074,6 +1459,7 @@ pub struct NodesPlugin {
     transport: Option<Arc<dyn NodeTransport>>,
     authority_registry: Arc<PrimaryAuthorityRegistry>,
     probe_semaphore: Arc<tokio::sync::Semaphore>,
+    handover_lock: tokio::sync::Mutex<()>,
     sync_worker_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -1086,6 +1472,7 @@ impl Default for NodesPlugin {
             transport: None,
             authority_registry: Arc::new(PrimaryAuthorityRegistry::default()),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
+            handover_lock: tokio::sync::Mutex::new(()),
             sync_worker_shutdown: Mutex::new(None),
         }
     }
@@ -3749,6 +4136,8 @@ fn validate_transport_operation(operation: &str) -> Result<()> {
     match operation {
         "accept_enrollment"
         | "apply_policy_snapshot"
+        | "prepare_graceful_handover"
+        | "commit_graceful_handover"
         | "publish_endpoint"
         | "list_endpoint_advertisements"
         | "probe" => Ok(()),
@@ -4536,6 +4925,7 @@ impl Plugin for NodesPlugin {
             transport: self.transport.clone(),
             authority_registry: Arc::clone(&self.authority_registry),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
+            handover_lock: tokio::sync::Mutex::new(()),
             sync_worker_shutdown: Mutex::new(None),
         };
         tokio::spawn(worker.automatic_policy_sync_loop(event_bus.subscribe(), shutdown_receiver));
@@ -4764,6 +5154,38 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "start_graceful_handover".into(),
+                title: "Hand over primary leadership".into(),
+                description: "Voluntary online handover. Requires every active enrolled member to durably prepare and sign the same membership epoch; the current primary demotes itself before publishing the commit. This does not provide crash failover.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.handover.manage".into(),
+                input_example: serde_json::json!({"replacement_primary_id":"home-secondary"}),
+            },
+            PluginOperation {
+                id: "prepare_graceful_handover".into(),
+                title: "Prepare primary handover".into(),
+                description: "Internal peer operation that durably records a signed unanimous-handover proposal and returns this node's identity-signed acknowledgement.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.handover.manage".into(),
+                input_example: serde_json::json!({"version":1,"operation_id":"<32 hex chars>","current_primary_id":"home-primary","replacement_primary_id":"home-secondary","previous_epoch":0,"next_epoch":1,"policy_revision":12,"policy_digest":"<sha256>","membership":[],"membership_digest":"<sha256>","issued_at_unix_seconds":1900000000,"signature":"<128 hex chars>"}),
+            },
+            PluginOperation {
+                id: "commit_graceful_handover".into(),
+                title: "Commit primary handover".into(),
+                description: "Internal peer operation that validates unanimous signed acknowledgements and atomically applies the new authority, epoch, and durable commit journal.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.handover.manage".into(),
+                input_example: serde_json::json!({"prepare":{},"acknowledgements":[],"committed_at_unix_seconds":1900000001,"primary_signature":"<128 hex chars>"}),
+            },
+            PluginOperation {
+                id: "repair_graceful_handover".into(),
+                title: "Repair handover propagation".into(),
+                description: "Idempotently re-send the durable commit certificate to members that did not receive it. Any member with the committed journal may repair propagation.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.handover.manage".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "publish_endpoint_to_peer".into(),
                 title: "Publish endpoint to peer".into(),
                 description: "Sign and deliver a short-lived HTTPS endpoint hint with a bounded operator-configured capacity weight to one configured peer. Endpoint selection never bypasses authorization.".into(),
@@ -4795,6 +5217,10 @@ impl Plugin for NodesPlugin {
             "status" | "configure" | "create_enrollment_request" | "probe" => {
                 Ok("plugin:nodes.core".into())
             }
+            "start_graceful_handover"
+            | "prepare_graceful_handover"
+            | "commit_graceful_handover"
+            | "repair_graceful_handover" => Ok("node-handover:cluster".into()),
             "upsert_peer"
             | "revoke_peer"
             | "remove_peer"
@@ -5259,6 +5685,34 @@ impl Plugin for NodesPlugin {
                 }
                 self.sync_policy_to_secondaries().await
             }
+            "start_graceful_handover" => {
+                let target = input
+                    .get("replacement_primary_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("replacement_primary_id is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("start_graceful_handover accepts only replacement_primary_id")
+                }
+                self.start_graceful_handover(target).await
+            }
+            "prepare_graceful_handover" => {
+                let prepare: GracefulHandoverPrepare = serde_json::from_value(input)?;
+                self.receive_graceful_prepare(prepare).await
+            }
+            "commit_graceful_handover" => {
+                let commit: GracefulHandoverCommit = serde_json::from_value(input)?;
+                self.receive_graceful_commit(commit).await
+            }
+            "repair_graceful_handover" => {
+                if input != serde_json::json!({}) {
+                    bail!("repair_graceful_handover accepts no input")
+                }
+                let results = self.repair_graceful_handover().await?;
+                let complete = results
+                    .iter()
+                    .all(|result| result["committed"].as_bool() == Some(true));
+                Ok(serde_json::json!({"complete":complete,"results":results}))
+            }
             "publish_endpoint_to_peer" => {
                 #[derive(Deserialize)]
                 struct Input {
@@ -5413,6 +5867,9 @@ mod tests {
     struct RoutedTransport {
         targets: Mutex<BTreeMap<String, Arc<NodesPlugin>>>,
         credentials: Mutex<BTreeMap<String, String>>,
+        failures: Mutex<BTreeSet<(String, String)>>,
+        policy_mutations: Mutex<BTreeMap<String, (StateStore, AclRule)>>,
+        membership_mutations: Mutex<BTreeMap<String, (StateStore, NodePeer)>>,
     }
 
     impl RoutedTransport {
@@ -5426,6 +5883,37 @@ mod tests {
 
         fn remove_target(&self, endpoint: &str) {
             self.targets.lock().unwrap().remove(endpoint);
+        }
+
+        fn fail_once(&self, endpoint: &str, operation: &str) {
+            self.failures
+                .lock()
+                .unwrap()
+                .insert((endpoint.into(), operation.into()));
+        }
+
+        fn mutate_policy_after_prepare_once(
+            &self,
+            endpoint: &str,
+            state: StateStore,
+            rule: AclRule,
+        ) {
+            self.policy_mutations
+                .lock()
+                .unwrap()
+                .insert(endpoint.into(), (state, rule));
+        }
+
+        fn mutate_membership_after_prepare_once(
+            &self,
+            endpoint: &str,
+            state: StateStore,
+            peer: NodePeer,
+        ) {
+            self.membership_mutations
+                .lock()
+                .unwrap()
+                .insert(endpoint.into(), (state, peer));
         }
     }
 
@@ -5541,6 +6029,14 @@ mod tests {
             if bearer_token != expected {
                 bail!("in-process peer credential was rejected")
             }
+            if self
+                .failures
+                .lock()
+                .unwrap()
+                .remove(&(key.clone(), operation.to_owned()))
+            {
+                bail!("in-process peer transport injected a one-time failure")
+            }
             let target = self
                 .targets
                 .lock()
@@ -5548,7 +6044,29 @@ mod tests {
                 .get(&key)
                 .cloned()
                 .context("in-process peer endpoint is not configured")?;
-            target.invoke(operation, input).await
+            let output = target.invoke(operation, input).await?;
+            if operation == "prepare_graceful_handover"
+                && let Some((state, rule)) = self.policy_mutations.lock().unwrap().remove(&key)
+            {
+                state.put("policy.acl", &rule.id, &serde_json::to_string(&rule)?)?;
+                let revision = state
+                    .get("policy.metadata", "revision")?
+                    .map(|value| value.parse::<u64>())
+                    .transpose()?
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                state.put("policy.metadata", "revision", &revision.to_string())?;
+            }
+            if operation == "prepare_graceful_handover"
+                && let Some((state, peer)) = self.membership_mutations.lock().unwrap().remove(&key)
+            {
+                state.put(
+                    PEERS_NAMESPACE,
+                    &peer.node_id,
+                    &serde_json::to_string(&peer)?,
+                )?;
+            }
+            Ok(output)
         }
     }
 
@@ -10646,5 +11164,402 @@ mod tests {
                 .is_err()
         );
         assert!(transport.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unanimous_graceful_handover_demotes_old_primary_before_repairable_commit() {
+        let router = Arc::new(RoutedTransport::default());
+        let node_ids = ["node-a", "node-b", "node-c"];
+        let keys = [
+            SigningKey::from_bytes(&[101; 32]),
+            SigningKey::from_bytes(&[102; 32]),
+            SigningKey::from_bytes(&[103; 32]),
+        ];
+        let states: Vec<_> = node_ids
+            .iter()
+            .map(|_| StateStore::open(":memory:").unwrap())
+            .collect();
+        let mut plugins = Vec::new();
+        let mut credentials = Vec::new();
+
+        for (index, node_id) in node_ids.iter().enumerate() {
+            let secrets = Arc::new(TestSecrets::default());
+            secrets
+                .put(
+                    IDENTITY_SECRET_NAMESPACE,
+                    IDENTITY_SECRET_KEY,
+                    &keys[index].to_bytes(),
+                )
+                .await
+                .unwrap();
+            let plugin = Arc::new(NodesPlugin::with_secret_store_and_transport(
+                secrets.clone(),
+                router.clone(),
+            ));
+            *plugin.state.write().unwrap() = Some(states[index].clone());
+            states[index]
+                .put(
+                    CONFIG_NAMESPACE,
+                    CONFIG_KEY,
+                    &serde_json::to_string(&NodeConfiguration {
+                        mode: NodeMode::MasterSlave,
+                        local_node_id: (*node_id).into(),
+                        master_node_id: Some("node-a".into()),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            for (peer_index, peer_id) in node_ids.iter().enumerate() {
+                if peer_index == index {
+                    continue;
+                }
+                let peer = NodePeer {
+                    node_id: (*peer_id).into(),
+                    identity_public_key: hex_encode(&keys[peer_index].verifying_key().to_bytes()),
+                    revoked: false,
+                };
+                states[index]
+                    .put(
+                        PEERS_NAMESPACE,
+                        peer_id,
+                        &serde_json::to_string(&peer).unwrap(),
+                    )
+                    .unwrap();
+                let endpoint = format!("https://{peer_id}.example.test/");
+                let credential_key = format!("credential-{peer_id}");
+                let token = format!("token-{peer_id}");
+                secrets
+                    .put(
+                        TRANSPORT_SECRET_NAMESPACE,
+                        &credential_key,
+                        token.as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                states[index]
+                    .put(
+                        TRANSPORT_CONFIG_NAMESPACE,
+                        peer_id,
+                        &serde_json::to_string(&NodeTransportConfiguration {
+                            node_id: (*peer_id).into(),
+                            endpoint: endpoint.clone(),
+                            credential_secret_key: credential_key,
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+                credentials.push((endpoint, token));
+            }
+            plugins.push(plugin);
+        }
+        // The prepare stage must not demote the primary when one member is unavailable.
+        router.add_target(
+            "https://node-b.example.test/",
+            "token-node-b",
+            plugins[1].clone(),
+        );
+        let partial = plugins[0]
+            .invoke(
+                "start_graceful_handover",
+                serde_json::json!({"replacement_primary_id":"node-b"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial["committed"], false);
+        assert_eq!(partial["old_primary_still_active"], true);
+        assert_eq!(
+            configured_mode(&states[0])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-a")
+        );
+        assert!(
+            states[1]
+                .get("nodes.primary-handover", "pending")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            states[0]
+                .get("nodes.primary-handover", "pending")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            PolicyEngine::new(states[0].clone())
+                .remove_rule("handover-denied")
+                .is_ok()
+        );
+
+        // Even an online member refuses the prepare if its ACL snapshot differs.
+        for (index, node_id) in node_ids.iter().enumerate() {
+            let endpoint = format!("https://{node_id}.example.test/");
+            let token = credentials
+                .iter()
+                .find(|entry| entry.0 == endpoint)
+                .unwrap()
+                .1
+                .clone();
+            router.add_target(&endpoint, &token, plugins[index].clone());
+        }
+        let original_peer = states[2].get(PEERS_NAMESPACE, "node-a").unwrap().unwrap();
+        let mut changed_peer: NodePeer = serde_json::from_str(&original_peer).unwrap();
+        changed_peer.identity_public_key = "ab".repeat(32);
+        states[2]
+            .put(
+                PEERS_NAMESPACE,
+                "node-a",
+                &serde_json::to_string(&changed_peer).unwrap(),
+            )
+            .unwrap();
+        let changed_membership = plugins[0]
+            .invoke(
+                "start_graceful_handover",
+                serde_json::json!({"replacement_primary_id":"node-b"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed_membership["committed"], false);
+        assert_eq!(
+            configured_mode(&states[0])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-a")
+        );
+        assert!(
+            states[0]
+                .get("nodes.primary-handover", "pending")
+                .unwrap()
+                .is_none()
+        );
+        states[2]
+            .put(PEERS_NAMESPACE, "node-a", &original_peer)
+            .unwrap();
+
+        states[2]
+            .put("nodes.primary-handover", "epoch", "1")
+            .unwrap();
+        let stale_epoch = plugins[0]
+            .invoke(
+                "start_graceful_handover",
+                serde_json::json!({"replacement_primary_id":"node-b"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_epoch["committed"], false);
+        assert!(
+            states[2]
+                .get("nodes.primary-handover", "pending")
+                .unwrap()
+                .is_none()
+        );
+        states[2].delete("nodes.primary-handover", "epoch").unwrap();
+
+        let divergent = AclRule {
+            id: "stale-local-rule".into(),
+            priority: 1,
+            subject: AclSubject::Everyone,
+            resource: "app:private".into(),
+            action: "app.open".into(),
+            effect: AclEffect::Deny,
+        };
+        states[2]
+            .put(
+                "policy.acl",
+                &divergent.id,
+                &serde_json::to_string(&divergent).unwrap(),
+            )
+            .unwrap();
+        states[2].put("policy.metadata", "revision", "1").unwrap();
+        let mismatch = plugins[0]
+            .invoke(
+                "start_graceful_handover",
+                serde_json::json!({"replacement_primary_id":"node-b"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch["committed"], false);
+        assert_eq!(
+            configured_mode(&states[0])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-a")
+        );
+        assert!(
+            states[2]
+                .get("nodes.primary-handover", "pending")
+                .unwrap()
+                .is_none()
+        );
+        states[2].delete("policy.acl", &divergent.id).unwrap();
+        states[2].delete("policy.metadata", "revision").unwrap();
+
+        let concurrent_rule = AclRule {
+            id: "concurrent-policy-change".into(),
+            priority: 2,
+            subject: AclSubject::Everyone,
+            resource: "app:concurrent".into(),
+            action: "app.open".into(),
+            effect: AclEffect::Deny,
+        };
+        router.mutate_policy_after_prepare_once(
+            "https://node-c.example.test/",
+            states[0].clone(),
+            concurrent_rule.clone(),
+        );
+        assert!(
+            plugins[0]
+                .invoke(
+                    "start_graceful_handover",
+                    serde_json::json!({"replacement_primary_id":"node-b"}),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            configured_mode(&states[0])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-a")
+        );
+        states[0].delete("policy.acl", &concurrent_rule.id).unwrap();
+        states[0].delete("policy.metadata", "revision").unwrap();
+
+        // Membership is re-read under the same SQLite transaction that demotes the old
+        // primary. An enrollment racing after the final acknowledgement must abort commit.
+        let late_member = NodePeer {
+            node_id: "node-d".into(),
+            identity_public_key: hex_encode(
+                &SigningKey::from_bytes(&[104; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            ),
+            revoked: false,
+        };
+        router.mutate_membership_after_prepare_once(
+            "https://node-c.example.test/",
+            states[0].clone(),
+            late_member.clone(),
+        );
+        assert!(
+            plugins[0]
+                .invoke(
+                    "start_graceful_handover",
+                    serde_json::json!({"replacement_primary_id":"node-b"}),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            configured_mode(&states[0])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-a"),
+            "late enrollment must leave the current primary active"
+        );
+        assert_eq!(
+            states[0].get("nodes.primary-handover", "epoch").unwrap(),
+            None,
+            "late enrollment must not advance the authority epoch"
+        );
+        assert!(
+            states[0]
+                .get("nodes.primary-handover", "pending")
+                .unwrap()
+                .is_none(),
+            "late enrollment must not persist a commit certificate"
+        );
+        states[0]
+            .delete(PEERS_NAMESPACE, &late_member.node_id)
+            .unwrap();
+
+        // A fresh prepare replaces incomplete same-epoch preparations, obtains every ack, then
+        // demotes node-a before attempting the member rollout.
+        router.fail_once("https://node-c.example.test/", "commit_graceful_handover");
+        let result = plugins[0]
+            .invoke(
+                "start_graceful_handover",
+                serde_json::json!({"replacement_primary_id":"node-b"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["committed"], true);
+        assert_eq!(result["complete"], false);
+        assert_eq!(
+            configured_mode(&states[2])
+                .unwrap()
+                .unwrap()
+                .master_node_id
+                .as_deref(),
+            Some("node-a")
+        );
+        let post_handover_rule = AclRule {
+            id: "new-primary-rule".into(),
+            priority: 10,
+            subject: AclSubject::Everyone,
+            resource: "app:shared".into(),
+            action: "app.open".into(),
+            effect: AclEffect::Allow,
+        };
+        PolicyEngine::new(states[1].clone())
+            .upsert_rule(&post_handover_rule)
+            .unwrap();
+        let repair = plugins[1]
+            .invoke("repair_graceful_handover", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(repair["complete"], true);
+        let sync = plugins[1]
+            .invoke("sync_policy_to_secondaries", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(sync["complete"], true);
+        for state in &states {
+            let config = configured_mode(state).unwrap().unwrap();
+            assert_eq!(config.master_node_id.as_deref(), Some("node-b"));
+            assert_eq!(
+                state
+                    .get("nodes.primary-handover", "epoch")
+                    .unwrap()
+                    .as_deref(),
+                Some("1")
+            );
+        }
+        assert!(
+            PolicyEngine::new(states[2].clone())
+                .rules()
+                .unwrap()
+                .iter()
+                .any(|rule| rule.id.starts_with("node-policy.") && rule.resource == "app:shared")
+        );
+        assert!(
+            PolicyEngine::new(states[0].clone())
+                .remove_rule("handover-denied")
+                .is_err()
+        );
+        assert!(
+            !plugins[0]
+                .primary_authority_registry()
+                .readiness()
+                .unwrap()
+                .transfer_supported
+        );
+        assert_eq!(
+            plugins[1]
+                .invoke("repair_graceful_handover", serde_json::json!({}))
+                .await
+                .unwrap()["complete"],
+            true
+        );
     }
 }

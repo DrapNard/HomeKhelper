@@ -28,6 +28,9 @@ const NODE_CONFIGURATION_NAMESPACE: &str = "nodes.config";
 const NODE_CONFIGURATION_KEY: &str = "current";
 pub const NODE_AUTHORITY_STATE_NAMESPACE: &str = "nodes.authority";
 pub const NODE_AUTHORITY_STATE_KEY: &str = "current";
+const NODE_PRIMARY_HANDOVER_NAMESPACE: &str = "nodes.primary-handover";
+const NODE_PRIMARY_HANDOVER_PENDING_KEY: &str = "pending";
+const NODE_PRIMARY_HANDOVER_MAX_AGE_SECONDS: u64 = 600;
 const AUDIT_NAMESPACE: &str = "audit.records";
 const AUDIT_RETENTION: usize = 10_000;
 const MAX_AUDIT_SUBJECT_CHARS: usize = 128;
@@ -475,6 +478,37 @@ fn ensure_policy_mutation_authority(
         }
         return Ok(());
     };
+    // A unanimous voluntary handover freezes ACL writes on members that durably prepared. This
+    // read is in the same SQLite transaction as the ACL mutation, so a racing write cannot slip
+    // between a member's prepare record and the later authority commit. An abandoned prepare
+    // expires after the same bounded window enforced by nodes.core, otherwise one unreachable
+    // peer could freeze replicated policy updates forever.
+    let handover_journal: Option<String> = transaction
+        .query_row(
+            "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+            (
+                NODE_PRIMARY_HANDOVER_NAMESPACE,
+                NODE_PRIMARY_HANDOVER_PENDING_KEY,
+            ),
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(journal) = handover_journal {
+        let journal: serde_json::Value = serde_json::from_str(&journal)
+            .context("stored primary handover journal is invalid; ACL writes are disabled")?;
+        if journal.get("commit").is_none_or(serde_json::Value::is_null) {
+            let issued_at = journal
+                .pointer("/prepare/issued_at_unix_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .context("stored handover prepare timestamp is invalid; ACL writes are disabled")?;
+            let now = current_unix();
+            if issued_at > now.saturating_add(30)
+                || now.saturating_sub(issued_at) <= NODE_PRIMARY_HANDOVER_MAX_AGE_SECONDS
+            {
+                bail!("ACL writes are frozen while a unanimous primary handover is prepared")
+            }
+        }
+    }
     let configuration: serde_json::Value = serde_json::from_str(&configuration)
         .context("stored Nodes authority configuration is invalid; ACL writes are disabled")?;
     let mode = configuration
