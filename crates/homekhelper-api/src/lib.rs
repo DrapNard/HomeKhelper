@@ -7866,8 +7866,14 @@ mod tests {
                 })
                 .unwrap();
         }
+        let source_key = SigningKey::from_bytes(&[141; 32]);
         let node_plugin = Arc::new(RemotePowerHandoffTestPlugin {
             local_user_id: user.id,
+            trusted_issuer: homekhelper_module_nodes::NodePeer {
+                node_id: "node-a".into(),
+                identity_public_key: hex::encode(source_key.verifying_key().to_bytes()),
+                revoked: false,
+            },
             consumed: AtomicBool::new(false),
         });
         let power_plugin = Arc::new(MockSystemPowerPlugin {
@@ -7877,21 +7883,13 @@ mod tests {
         core.plugins.register(power_plugin.clone()).await.unwrap();
 
         let request_id = uuid::Uuid::new_v4();
-        let handoff = serde_json::json!({
-            "version": 1,
-            "issuer_node_id": "node-a",
-            "audience_node_id": "node-b",
-            "subject_id": uuid::Uuid::new_v4(),
-            "subject_username": "source-name-may-differ",
-            "resource": "node:node-b",
-            "action": "power.reboot",
-            "confirmation": "REBOOT NODE node-b",
-            "request_id": request_id,
-            "nonce": "42".repeat(32),
-            "signature": "fixture-signature",
-        });
+        let handoff = signed_test_remote_power_handoff(&source_key, user.id, request_id);
         let state = State(ApiState::new(Arc::clone(&core), false, true));
-        let response = remote_power_handoff(state.clone(), Json(handoff.clone())).await;
+        let response = remote_power_handoff(
+            state.clone(),
+            Json(serde_json::to_value(handoff.clone()).unwrap()),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -7902,7 +7900,8 @@ mod tests {
         assert_eq!(payload["request_id"], request_id.to_string());
         assert_eq!(power_plugin.invocations.load(Ordering::SeqCst), 1);
 
-        let replay = remote_power_handoff(state, Json(handoff)).await;
+        let replay =
+            remote_power_handoff(state, Json(serde_json::to_value(handoff).unwrap())).await;
         assert_eq!(replay.status(), StatusCode::FORBIDDEN);
         assert_eq!(
             power_plugin.invocations.load(Ordering::SeqCst),
@@ -7925,6 +7924,257 @@ mod tests {
                 && !record.allowed
                 && record.reason.contains("replayed")
         }));
+    }
+
+    #[tokio::test]
+    async fn remote_power_handoff_uses_https_transport_and_api_with_peer_key_and_acl_checks() {
+        use homekhelper_module_nodes::NodeTransport;
+        use tokio_rustls::TlsAcceptor;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_root = std::env::temp_dir().join(format!(
+            "homekhelper-remote-power-tls-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tls_root).unwrap();
+        let certificate_pem = tls_root.join("localhost-ca.pem");
+        let certificate_der = tls_root.join("localhost-cert.der");
+        let private_key_pem = tls_root.join("localhost-key.pem");
+        let private_key_der = tls_root.join("localhost-key.der");
+        assert!(
+            std::process::Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                    "-addext",
+                    "basicConstraints=critical,CA:FALSE",
+                    "-addext",
+                    "extendedKeyUsage=serverAuth",
+                    "-keyout",
+                ])
+                .arg(&private_key_pem)
+                .arg("-out")
+                .arg(&certificate_pem)
+                .status()
+                .unwrap()
+                .success(),
+            "openssl is required for the loopback TLS fixture"
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["x509", "-in"])
+                .arg(&certificate_pem)
+                .args(["-outform", "DER", "-out"])
+                .arg(&certificate_der)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            std::process::Command::new("openssl")
+                .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
+                .arg(&private_key_pem)
+                .args(["-outform", "DER", "-out"])
+                .arg(&private_key_der)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let source_key = SigningKey::from_bytes(&[151; 32]);
+        let local_subject_id = uuid::Uuid::new_v4();
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "loopback-power-operator",
+                "Loopback Power Operator",
+                "loopback-power-operator-password-long-enough",
+                false,
+            )
+            .unwrap();
+        for (id, resource) in [
+            ("loopback-node-power", "node:node-b"),
+            ("loopback-host-power", "host:power"),
+        ] {
+            core.policy
+                .upsert_rule(&AclRule {
+                    id: id.into(),
+                    priority: 100,
+                    subject: homekhelper_core::AclSubject::User(user.username.clone()),
+                    resource: resource.into(),
+                    action: "power.reboot".into(),
+                    effect: homekhelper_core::AclEffect::Allow,
+                })
+                .unwrap();
+        }
+        let node_plugin = Arc::new(RemotePowerHandoffTestPlugin {
+            local_user_id: user.id,
+            trusted_issuer: homekhelper_module_nodes::NodePeer {
+                node_id: "node-a".into(),
+                identity_public_key: hex::encode(source_key.verifying_key().to_bytes()),
+                revoked: false,
+            },
+            consumed: AtomicBool::new(false),
+        });
+        let power_plugin = Arc::new(MockSystemPowerPlugin {
+            invocations: AtomicUsize::new(0),
+        });
+        core.plugins.register(node_plugin).await.unwrap();
+        core.plugins.register(power_plugin.clone()).await.unwrap();
+
+        let certificate =
+            rustls::pki_types::CertificateDer::from(std::fs::read(&certificate_der).unwrap());
+        let private_key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(std::fs::read(&private_key_der).unwrap()),
+        );
+        let server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], private_key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = router(ApiState::new(Arc::clone(&core), false, true));
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let io = hyper_util::rt::TokioIo::new(tls_stream);
+                    let service = hyper_util::service::TowerToHyperService::new(app);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        let endpoint = url::Url::parse(&format!("https://{address}/")).unwrap();
+        let transport = homekhelper_module_nodes::HttpsNodeTransport::new_with_custom_ca(Some(
+            &certificate_pem,
+        ))
+        .unwrap();
+        let make_handoff = |key: &SigningKey| {
+            signed_test_remote_power_handoff(key, local_subject_id, uuid::Uuid::new_v4())
+        };
+
+        let successful_handoff = make_handoff(&source_key);
+        let result = transport
+            .deliver_remote_power_handoff(&endpoint, successful_handoff.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["scheduled"], "reboot");
+        assert_eq!(result["node_id"], "node-b");
+        assert_eq!(power_plugin.invocations.load(Ordering::SeqCst), 1);
+
+        assert!(
+            homekhelper_module_nodes::HttpsNodeTransport::new()
+                .unwrap()
+                .deliver_remote_power_handoff(&endpoint, make_handoff(&source_key))
+                .await
+                .is_err(),
+            "TLS server certificate must be rooted in the configured peer CA"
+        );
+
+        let untrusted_key = SigningKey::from_bytes(&[152; 32]);
+        assert!(
+            transport
+                .deliver_remote_power_handoff(&endpoint, make_handoff(&untrusted_key))
+                .await
+                .is_err(),
+            "the enrolled source node key must sign the authorization"
+        );
+
+        assert!(
+            transport
+                .deliver_remote_power_handoff(&endpoint, successful_handoff)
+                .await
+                .is_err(),
+            "the already-consumed request must be rejected as a replay"
+        );
+
+        core.policy.remove_rule("loopback-node-power").unwrap();
+        assert!(
+            transport
+                .deliver_remote_power_handoff(&endpoint, make_handoff(&source_key))
+                .await
+                .is_err(),
+            "the target node ACL must be checked locally"
+        );
+        core.policy.remove_rule("loopback-host-power").unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "loopback-node-power-restored".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User(user.username.clone()),
+                resource: "node:node-b".into(),
+                action: "power.reboot".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        assert!(
+            transport
+                .deliver_remote_power_handoff(&endpoint, make_handoff(&source_key))
+                .await
+                .is_err(),
+            "the target host power ACL must also be checked locally"
+        );
+        assert_eq!(
+            power_plugin.invocations.load(Ordering::SeqCst),
+            1,
+            "denials, untrusted keys, and replay must never invoke real host power"
+        );
+
+        server.abort();
+        let _ = core.plugins.shutdown().await;
+        std::fs::remove_dir_all(tls_root).unwrap();
+    }
+
+    fn signed_test_remote_power_handoff(
+        source_key: &SigningKey,
+        source_subject_id: uuid::Uuid,
+        request_id: uuid::Uuid,
+    ) -> homekhelper_module_nodes::RemotePowerAuthorizationHandoff {
+        use ed25519_dalek::Signer;
+
+        let issued_at_unix_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut handoff = homekhelper_module_nodes::RemotePowerAuthorizationHandoff {
+            version: 1,
+            issuer_node_id: "node-a".into(),
+            audience_node_id: "node-b".into(),
+            subject_id: source_subject_id.to_string(),
+            subject_username: "source-account-name".into(),
+            resource: "node:node-b".into(),
+            action: "power.reboot".into(),
+            confirmation: "REBOOT NODE node-b".into(),
+            request_id: request_id.to_string(),
+            issued_at_unix_seconds,
+            expires_at_unix_seconds: issued_at_unix_seconds + 30,
+            nonce: hex::encode(uuid::Uuid::new_v4().as_bytes()).repeat(2),
+            signature: String::new(),
+        };
+        handoff.signature = hex::encode(
+            source_key
+                .sign(&homekhelper_module_nodes::remote_power_handoff_signing_bytes(&handoff))
+                .to_bytes(),
+        );
+        handoff
     }
 
     #[derive(Default)]
@@ -9037,6 +9287,7 @@ mod tests {
 
     struct RemotePowerHandoffTestPlugin {
         local_user_id: uuid::Uuid,
+        trusted_issuer: homekhelper_module_nodes::NodePeer,
         consumed: AtomicBool,
     }
 
@@ -9079,24 +9330,31 @@ mod tests {
         ) -> anyhow::Result<serde_json::Value> {
             match operation {
                 "validate_remote_power_handoff_claims" => {
-                    let handoff = input
-                        .get("handoff")
-                        .and_then(serde_json::Value::as_object)
-                        .ok_or_else(|| anyhow::anyhow!("handoff required"))?;
-                    anyhow::ensure!(
-                        handoff.get("signature").and_then(serde_json::Value::as_str)
-                            == Some("fixture-signature"),
-                        "fixture signature did not match"
-                    );
+                    let handoff: homekhelper_module_nodes::RemotePowerAuthorizationHandoff =
+                        serde_json::from_value(
+                            input
+                                .get("handoff")
+                                .cloned()
+                                .ok_or_else(|| anyhow::anyhow!("handoff required"))?,
+                        )?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs();
+                    homekhelper_module_nodes::validate_remote_power_handoff(
+                        &handoff,
+                        &self.trusted_issuer,
+                        "node-b",
+                        now,
+                    )?;
                     Ok(serde_json::json!({
-                        "issuer_node_id":handoff["issuer_node_id"],
-                        "audience_node_id":handoff["audience_node_id"],
-                        "subject_id":handoff["subject_id"],
-                        "subject_username":handoff["subject_username"],
-                        "resource":handoff["resource"],
-                        "action":handoff["action"],
-                        "request_id":handoff["request_id"],
-                        "confirmation":handoff["confirmation"],
+                        "issuer_node_id":handoff.issuer_node_id,
+                        "audience_node_id":handoff.audience_node_id,
+                        "subject_id":handoff.subject_id,
+                        "subject_username":handoff.subject_username,
+                        "resource":handoff.resource,
+                        "action":handoff.action,
+                        "request_id":handoff.request_id,
+                        "confirmation":handoff.confirmation,
                     }))
                 }
                 "resolve_remote_power_user" => Ok(serde_json::json!({
