@@ -15,8 +15,8 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use homekhelper_auth::{
-    AuthService, BrowserSession, HostAccessPolicy, SecondFactorRequirement, Session, Subject,
-    UserUpdate,
+    AuthService, BrowserSession, HostAccessPolicy, HostAccessToken, SecondFactorRequirement,
+    Session, Subject, UserUpdate,
 };
 use homekhelper_core::{AclRule, Core, PolicyRequest};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
@@ -366,6 +366,32 @@ impl ApiState {
             .map_err(|_| anyhow::anyhow!("host access policy lock is poisoned"))
     }
 
+    /// Serialize the final policy check and token creation with policy updates. Without this
+    /// critical section, a challenge that read an older policy could mint a token after an update
+    /// had already revoked all tokens issued under that policy.
+    fn issue_host_access_token(
+        &self,
+        user_id: uuid::Uuid,
+        session_token: &str,
+        second_factor_verified: bool,
+    ) -> std::result::Result<HostAccessToken, HostAccessTokenIssueError> {
+        let policy = self
+            .host_access_policy
+            .lock()
+            .map_err(|_| HostAccessTokenIssueError::Internal)?;
+        if policy.second_factor() == SecondFactorRequirement::Required && !second_factor_verified {
+            return Err(HostAccessTokenIssueError::SecondFactorRequired);
+        }
+        self.core
+            .auth
+            .issue_host_access_token_with_lifetime(
+                user_id,
+                session_token,
+                policy.lifetime_seconds(),
+            )
+            .map_err(|_| HostAccessTokenIssueError::Internal)
+    }
+
     pub fn with_external_plugins(
         mut self,
         external_plugins: Arc<dyn ExternalPluginController>,
@@ -394,6 +420,12 @@ impl ApiState {
         self.openvscode = Some(controller);
         self
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostAccessTokenIssueError {
+    SecondFactorRequired,
+    Internal,
 }
 
 const LOGIN_FAILURE_LIMIT: u8 = 5;
@@ -2970,11 +3002,7 @@ async fn create_host_access_challenge(
             }
         }
     }
-    match state.core.auth.issue_host_access_token_with_lifetime(
-        subject.id,
-        cookie,
-        host_access_policy.lifetime_seconds(),
-    ) {
+    match state.issue_host_access_token(subject.id, cookie, false) {
         Ok(token) => {
             state.login_throttle.clear(&subject.username);
             let _ = state.core.audit.record(
@@ -2993,7 +3021,12 @@ async fn create_host_access_challenge(
             })
             .into_response()
         }
-        Err(_) => ApiErrorResponse::new(
+        Err(HostAccessTokenIssueError::SecondFactorRequired) => ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "host access policy now requires a passkey; restart the elevation flow",
+        )
+        .into_response(),
+        Err(HostAccessTokenIssueError::Internal) => ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not create host filesystem elevation",
         )
@@ -3071,21 +3104,7 @@ async fn create_host_access_token(
         return ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "passkey verification failed")
             .into_response();
     }
-    let host_access_policy = match state.current_host_access_policy() {
-        Ok(policy) => policy,
-        Err(_) => {
-            return ApiErrorResponse::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "host access policy is unavailable",
-            )
-            .into_response();
-        }
-    };
-    match state.core.auth.issue_host_access_token_with_lifetime(
-        subject.id,
-        cookie,
-        host_access_policy.lifetime_seconds(),
-    ) {
+    match state.issue_host_access_token(subject.id, cookie, true) {
         Ok(token) => {
             state.login_throttle.clear(&subject.username);
             let _ = state.core.audit.record(
@@ -3101,7 +3120,12 @@ async fn create_host_access_token(
             })
             .into_response()
         }
-        Err(_) => ApiErrorResponse::new(
+        Err(HostAccessTokenIssueError::SecondFactorRequired) => ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "host access policy changed; restart the elevation flow",
+        )
+        .into_response(),
+        Err(HostAccessTokenIssueError::Internal) => ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not create host filesystem elevation",
         )
@@ -9987,6 +10011,46 @@ mod tests {
                 .unwrap()
                 .contains("second-factor verifier")
         );
+    }
+
+    #[test]
+    fn host_access_token_issue_rechecks_policy_at_the_commit_point() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let administrator = core
+            .auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = ApiState::new(Arc::clone(&core), false, true);
+
+        // Model a challenge that observed the initial optional policy before an administrator
+        // tightened it. The final issuance check must reject that password-only challenge.
+        assert_eq!(
+            state.current_host_access_policy().unwrap().second_factor(),
+            SecondFactorRequirement::WhenAvailable
+        );
+        *state.host_access_policy.lock().unwrap() =
+            HostAccessPolicy::new(240, SecondFactorRequirement::Required).unwrap();
+        assert!(matches!(
+            state.issue_host_access_token(administrator.id, &session.token, false),
+            Err(HostAccessTokenIssueError::SecondFactorRequired)
+        ));
+
+        // A policy change to a shorter lifetime is also observed by token creation itself.
+        *state.host_access_policy.lock().unwrap() =
+            HostAccessPolicy::new(30, SecondFactorRequirement::WhenAvailable).unwrap();
+        let before_issue = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = state
+            .issue_host_access_token(administrator.id, &session.token, false)
+            .unwrap();
+        assert!(token.expires_at_unix >= before_issue + 29);
+        assert!(token.expires_at_unix <= before_issue + 30);
     }
 
     #[tokio::test]
