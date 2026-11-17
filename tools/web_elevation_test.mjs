@@ -541,8 +541,12 @@ assert.ok(
   'editing a share must preserve SMB account restrictions',
 );
 assert.ok(
-  shareUi.includes('Password reference is stored in SecretStore.'),
-  'the Samba account UI must not show password values',
+  shareUi.includes("managerTextField('SecretStore key', 'password_secret_key'"),
+  'the Samba account UI must accept a SecretStore reference',
+);
+assert.ok(
+  !shareUi.includes("type: 'password'") && !shareUi.includes('password: fields.get('),
+  'the Samba account UI must not collect plaintext password values',
 );
 
 const parserContext = vm.createContext({});

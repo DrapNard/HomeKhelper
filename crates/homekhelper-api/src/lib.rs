@@ -619,6 +619,12 @@ struct BrowserRecoveryRequest {
 }
 
 #[derive(Deserialize)]
+struct BrowserRecoveryChallengeRequest {
+    username: String,
+    recovery_code: String,
+}
+
+#[derive(Deserialize)]
 struct HostAccessChallengeRequest {
     password: String,
 }
@@ -1114,6 +1120,18 @@ fn browser_session_cookie(headers: &HeaderMap) -> Result<&str, ApiErrorResponse>
                 .find_map(|part| part.strip_prefix("homekhelper_session="))
         })
         .ok_or_else(|| ApiErrorResponse::new(StatusCode::UNAUTHORIZED, "authentication required"))
+}
+
+fn browser_recovery_cookie(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("cookie")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .split(';')
+                .map(str::trim)
+                .find_map(|part| part.strip_prefix("homekhelper_recovery="))
+        })
 }
 
 async fn authorize(
@@ -2018,9 +2036,94 @@ async fn login(State(state): State<ApiState>, Json(request): Json<LoginRequest>)
     }
 }
 
-/// Complete an explicitly root-authorized, single-use local recovery ceremony. The code is a
-/// short-lived bearer secret issued by `homectl` on the machine; this endpoint does not mint a
-/// session, so the user must sign in again with the replacement password.
+/// Bind a root-issued recovery code to a short-lived HttpOnly browser cookie and CSRF token.
+async fn begin_browser_recovery(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<BrowserRecoveryChallengeRequest>,
+) -> Response {
+    if !state.secure_cookies {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "browser recovery requires configured HTTPS; use homectl locally instead",
+        )
+        .into_response();
+    }
+    if !valid_same_origin(&state, &headers)
+        || headers
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| !value.eq_ignore_ascii_case("same-origin"))
+    {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "browser recovery requires a same-origin request",
+        )
+        .into_response();
+    }
+    if !state.login_throttle.allows(&request.username) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", LOGIN_THROTTLE_DELAY.as_secs().to_string())],
+            Json(ApiError {
+                error: "too many recovery attempts; retry later".into(),
+            }),
+        )
+            .into_response();
+    }
+
+    match state
+        .core
+        .auth
+        .begin_browser_recovery(&request.username, &request.recovery_code)
+    {
+        Ok(recovery) => {
+            state.login_throttle.clear(&request.username);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or_default();
+            let max_age = recovery.expires_at_unix.saturating_sub(now);
+            let cookie = format!(
+                "homekhelper_recovery={}; HttpOnly; SameSite=Strict; Path=/api/v1/auth/recovery; Max-Age={max_age}; Secure",
+                recovery.token
+            );
+            let _ = state.core.audit.record(
+                "anonymous",
+                "auth",
+                "auth.recovery.challenge",
+                true,
+                "root-issued recovery code bound to a short-lived browser session",
+            );
+            (
+                [(axum::http::header::SET_COOKIE, cookie)],
+                Json(serde_json::json!({
+                    "csrf_token": recovery.csrf_token,
+                    "expires_at_unix": recovery.expires_at_unix,
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => {
+            state.login_throttle.record_failure(&request.username);
+            let _ = state.core.audit.record(
+                "anonymous",
+                "auth",
+                "auth.recovery.challenge",
+                false,
+                "invalid or expired browser recovery challenge",
+            );
+            ApiErrorResponse::new(
+                StatusCode::UNAUTHORIZED,
+                "recovery code is invalid, expired, or already in use",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// Complete an explicitly root-authorized recovery session. Password reset, code consumption,
+/// and credential revocation happen atomically; the user must sign in afterward.
 async fn recover_password(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -2040,10 +2143,6 @@ async fn recover_password(
         )
         .into_response();
     }
-    // Recovery codes are bearer credentials. Require a same-origin browser submission so a
-    // hostile site cannot use a code that happens to be present in the victim's browser context.
-    // This deliberately uses daemon HTTPS configuration and the request Host/Origin pair;
-    // forwarded scheme headers supplied by a client are not trusted here.
     if !valid_same_origin(&state, &headers)
         || headers
             .get("sec-fetch-site")
@@ -2074,9 +2173,29 @@ async fn recover_password(
             .into_response();
     }
 
-    match state.core.auth.recover_password_with_browser_code(
+    let recovery_cookie = match browser_recovery_cookie(&headers) {
+        Some(cookie) => cookie,
+        None => {
+            return ApiErrorResponse::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired browser recovery session",
+            )
+            .into_response();
+        }
+    };
+    let csrf = match csrf_header(&headers) {
+        Some(csrf) => csrf,
+        None => {
+            return ApiErrorResponse::new(StatusCode::FORBIDDEN, "CSRF token required")
+                .into_response();
+        }
+    };
+
+    match state.core.auth.recover_password_with_browser_session(
         &request.username,
         &request.recovery_code,
+        recovery_cookie,
+        csrf,
         &request.new_password,
     ) {
         Ok(user) => {
@@ -2099,7 +2218,12 @@ async fn recover_password(
                 )
                 .into_response();
             }
-            Json(serde_json::json!({ "recovered": true })).into_response()
+            let clear_cookie = "homekhelper_recovery=; HttpOnly; SameSite=Strict; Path=/api/v1/auth/recovery; Max-Age=0; Secure";
+            (
+                [(axum::http::header::SET_COOKIE, clear_cookie)],
+                Json(serde_json::json!({ "recovered": true })),
+            )
+                .into_response()
         }
         Err(_) => {
             state.login_throttle.record_failure(&request.username);
@@ -6539,6 +6663,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/status", get(authentication_status))
         .route("/api/v1/auth/bootstrap", post(bootstrap))
         .route("/api/v1/auth/login", post(login))
+        .route(
+            "/api/v1/auth/recovery/challenge",
+            post(begin_browser_recovery),
+        )
         .route("/api/v1/auth/recovery/password", post(recover_password))
         .route(
             "/api/v1/auth/passkeys/register/start",
@@ -6816,6 +6944,46 @@ mod tests {
         );
         headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         headers
+    }
+
+    async fn begin_browser_recovery_for_test(
+        state: ApiState,
+        mut headers: HeaderMap,
+        username: &str,
+        recovery_code: &str,
+    ) -> (HeaderMap, StatusCode) {
+        let response = begin_browser_recovery(
+            State(state),
+            headers.clone(),
+            Json(BrowserRecoveryChallengeRequest {
+                username: username.into(),
+                recovery_code: recovery_code.into(),
+            }),
+        )
+        .await;
+        let status = response.status();
+        if status.is_success() {
+            let cookie = response
+                .headers()
+                .get(axum::http::header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .expect("recovery session cookie")
+                .to_owned();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let challenge: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            headers.insert(
+                axum::http::header::COOKIE,
+                HeaderValue::from_str(&cookie).unwrap(),
+            );
+            headers.insert(
+                "x-csrf-token",
+                HeaderValue::from_str(challenge["csrf_token"].as_str().unwrap()).unwrap(),
+            );
+        }
+        (headers, status)
     }
 
     #[test]
@@ -9052,9 +9220,18 @@ mod tests {
             .issue_host_access_token(user.id, &old_session.token)
             .unwrap();
         let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
-        let response = recover_password(
-            State(ApiState::new(core.clone(), false, true)),
+        let state = ApiState::new(core.clone(), false, true);
+        let (recovery_headers, challenge_status) = begin_browser_recovery_for_test(
+            state.clone(),
             browser_recovery_headers(),
+            "admin",
+            &recovery_code,
+        )
+        .await;
+        assert_eq!(challenge_status, StatusCode::OK);
+        let response = recover_password(
+            State(state.clone()),
+            recovery_headers.clone(),
             Json(BrowserRecoveryRequest {
                 username: "admin".into(),
                 recovery_code: recovery_code.clone(),
@@ -9063,12 +9240,25 @@ mod tests {
         )
         .await;
 
+        let mut csrf_missing = recovery_headers.clone();
+        csrf_missing.remove("x-csrf-token");
+        let rejected_csrf = recover_password(
+            State(state.clone()),
+            csrf_missing,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(rejected_csrf.status(), StatusCode::FORBIDDEN);
+
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
             response
                 .headers()
-                .get(axum::http::header::SET_COOKIE)
-                .is_none()
+                .contains_key(axum::http::header::SET_COOKIE)
         );
         assert!(
             core.auth
@@ -9092,8 +9282,8 @@ mod tests {
                 .is_err()
         );
         let replay = recover_password(
-            State(ApiState::new(core, false, true)),
-            browser_recovery_headers(),
+            State(state),
+            recovery_headers,
             Json(BrowserRecoveryRequest {
                 username: "admin".into(),
                 recovery_code,
@@ -9110,13 +9300,12 @@ mod tests {
         core.auth
             .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
             .unwrap();
-        let response = recover_password(
+        let response = begin_browser_recovery(
             State(ApiState::new(core, false, true)),
             browser_recovery_headers(),
-            Json(BrowserRecoveryRequest {
+            Json(BrowserRecoveryChallengeRequest {
                 username: "admin".into(),
                 recovery_code: "0".repeat(64),
-                new_password: "a replacement password long enough".into(),
             }),
         )
         .await;
@@ -9128,7 +9317,7 @@ mod tests {
         let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(
             error["error"],
-            "recovery code is invalid, expired, or the password does not meet requirements"
+            "recovery code is invalid, expired, or already in use"
         );
     }
 
@@ -9151,13 +9340,12 @@ mod tests {
             )
             .unwrap();
 
-        let response = recover_password(
+        let response = begin_browser_recovery(
             State(ApiState::new(core.clone(), false, true)),
             browser_recovery_headers(),
-            Json(BrowserRecoveryRequest {
+            Json(BrowserRecoveryChallengeRequest {
                 username: "admin".into(),
                 recovery_code,
-                new_password: "a replacement password long enough".into(),
             }),
         )
         .await;
@@ -9187,13 +9375,12 @@ mod tests {
             .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
             .unwrap();
         let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
-        let response = recover_password(
+        let response = begin_browser_recovery(
             State(ApiState::new(core.clone(), false, false)),
             browser_recovery_headers(),
-            Json(BrowserRecoveryRequest {
+            Json(BrowserRecoveryChallengeRequest {
                 username: "admin".into(),
                 recovery_code: recovery_code.clone(),
-                new_password: "a replacement password long enough".into(),
             }),
         )
         .await;
@@ -9203,9 +9390,18 @@ mod tests {
                 .authenticate_password("admin", "correct horse battery staple")
                 .is_ok()
         );
-        let retry = recover_password(
-            State(ApiState::new(core, false, true)),
+        let state = ApiState::new(core, false, true);
+        let (recovery_headers, challenge_status) = begin_browser_recovery_for_test(
+            state.clone(),
             browser_recovery_headers(),
+            "admin",
+            &recovery_code,
+        )
+        .await;
+        assert_eq!(challenge_status, StatusCode::OK);
+        let retry = recover_password(
+            State(state),
+            recovery_headers,
             Json(BrowserRecoveryRequest {
                 username: "admin".into(),
                 recovery_code,
@@ -9224,8 +9420,17 @@ mod tests {
             .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
             .unwrap();
         let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+        let state = ApiState::new(core.clone(), false, true);
+        let (recovery_headers, challenge_status) = begin_browser_recovery_for_test(
+            state.clone(),
+            browser_recovery_headers(),
+            "admin",
+            &recovery_code,
+        )
+        .await;
+        assert_eq!(challenge_status, StatusCode::OK);
 
-        let mut hostile_origin = browser_recovery_headers();
+        let mut hostile_origin = recovery_headers.clone();
         hostile_origin.insert(
             axum::http::header::ORIGIN,
             HeaderValue::from_static("https://attacker.test"),
@@ -9248,10 +9453,10 @@ mod tests {
                 .is_ok()
         );
 
-        let mut cross_site = browser_recovery_headers();
+        let mut cross_site = recovery_headers.clone();
         cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         let response = recover_password(
-            State(ApiState::new(core.clone(), false, true)),
+            State(state.clone()),
             cross_site,
             Json(BrowserRecoveryRequest {
                 username: "admin".into(),
@@ -9264,10 +9469,10 @@ mod tests {
 
         // A proxy's X-Forwarded-Proto is not treated as authority. HTTPS is accepted only when
         // the daemon is configured for external TLS and the browser origin matches Host.
-        let mut https_through_proxy = browser_recovery_headers();
+        let mut https_through_proxy = recovery_headers;
         https_through_proxy.insert("x-forwarded-proto", HeaderValue::from_static("http"));
         let response = recover_password(
-            State(ApiState::new(core.clone(), false, true)),
+            State(state),
             https_through_proxy,
             Json(BrowserRecoveryRequest {
                 username: "admin".into(),
@@ -9328,9 +9533,18 @@ mod tests {
                 .is_ok()
         );
 
-        let accepted = recover_password(
-            State(ApiState::new(core.clone(), false, true)),
+        let state = ApiState::new(core.clone(), false, true);
+        let (recovery_headers, challenge_status) = begin_browser_recovery_for_test(
+            state.clone(),
             browser_recovery_headers(),
+            "admin",
+            &recovery_code,
+        )
+        .await;
+        assert_eq!(challenge_status, StatusCode::OK);
+        let accepted = recover_password(
+            State(state),
+            recovery_headers,
             Json(BrowserRecoveryRequest {
                 username: "admin".into(),
                 recovery_code,
@@ -9493,10 +9707,9 @@ mod tests {
             .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
             .unwrap();
         let request = || {
-            Json(BrowserRecoveryRequest {
+            Json(BrowserRecoveryChallengeRequest {
                 username: "admin".into(),
                 recovery_code: "invalid-recovery-code".into(),
-                new_password: "replacement password that is long enough".into(),
             })
         };
 
@@ -9507,7 +9720,8 @@ mod tests {
             axum::http::header::ORIGIN,
             "http://home.test".parse().unwrap(),
         );
-        let insecure = recover_password(State(insecure_state), insecure_headers, request()).await;
+        let insecure =
+            begin_browser_recovery(State(insecure_state), insecure_headers, request()).await;
         assert_eq!(insecure.status(), StatusCode::FORBIDDEN);
 
         let state = ApiState::new(Arc::clone(&core), false, true);
@@ -9519,7 +9733,7 @@ mod tests {
         );
         cross_origin_headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
         let cross_origin =
-            recover_password(State(state.clone()), cross_origin_headers, request()).await;
+            begin_browser_recovery(State(state.clone()), cross_origin_headers, request()).await;
         assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
         assert!(state.login_throttle.allows("admin"));
 
@@ -9531,13 +9745,16 @@ mod tests {
         );
         same_origin_headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
         for _ in 0..LOGIN_FAILURE_LIMIT {
-            let failed =
-                recover_password(State(state.clone()), same_origin_headers.clone(), request())
-                    .await;
+            let failed = begin_browser_recovery(
+                State(state.clone()),
+                same_origin_headers.clone(),
+                request(),
+            )
+            .await;
             assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
         }
         let throttled =
-            recover_password(State(state.clone()), same_origin_headers, request()).await;
+            begin_browser_recovery(State(state.clone()), same_origin_headers, request()).await;
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(!state.login_throttle.allows("admin"));
         assert!(

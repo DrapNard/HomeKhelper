@@ -41,6 +41,8 @@ const MAX_ACTIVE_HOST_ACCESS_TOKENS: usize = 256;
 const BROWSER_RECOVERY_CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const MAX_ACTIVE_BROWSER_RECOVERY_CODES: usize = 64;
 const BROWSER_RECOVERY_CODES_NAMESPACE: &str = "auth.browser-recovery-codes";
+const BROWSER_RECOVERY_SESSIONS_NAMESPACE: &str = "auth.browser-recovery-sessions";
+const BROWSER_RECOVERY_SESSION_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Subject {
@@ -135,6 +137,17 @@ struct StoredHostAccessToken {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct StoredBrowserRecoveryCode {
     user_id: Uuid,
+    expires_at_unix: u64,
+    #[serde(default)]
+    claimed_by_session_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct StoredBrowserRecoverySession {
+    user_id: Uuid,
+    username: String,
+    recovery_code_hash: String,
+    csrf_token_hash: String,
     expires_at_unix: u64,
 }
 
@@ -276,6 +289,15 @@ impl Default for HostAccessPolicy {
 pub struct BrowserSession {
     pub csrf_token: String,
     pub subject: Subject,
+    pub expires_at_unix: u64,
+}
+
+/// A short-lived, recovery-only browser context. The cookie and CSRF token are returned once;
+/// only their digests are stored.
+#[derive(Clone, Debug)]
+pub struct BrowserRecoverySession {
+    pub token: String,
+    pub csrf_token: String,
     pub expires_at_unix: u64,
 }
 
@@ -616,12 +638,14 @@ impl AuthService {
                     active_count += 1;
                 }
             }
+            recovery_credentials::revoke_browser_recovery_sessions(transaction, user.id)?;
             if active_count >= MAX_ACTIVE_BROWSER_RECOVERY_CODES {
                 bail!("too many active browser recovery codes")
             }
             let value = serde_json::to_string(&StoredBrowserRecoveryCode {
                 user_id: user.id,
                 expires_at_unix,
+                claimed_by_session_hash: None,
             })?;
             transaction.execute(
                 "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
@@ -630,6 +654,240 @@ impl AuthService {
             Ok(())
         })?;
         Ok((token, expires_at_unix))
+    }
+
+    /// Claim a root-issued recovery code into a short-lived browser-only session. The code is
+    /// bound to the generated cookie hash and the session's CSRF token in one SQLite transaction.
+    pub fn begin_browser_recovery(
+        &self,
+        username: &str,
+        code: &str,
+    ) -> Result<BrowserRecoverySession> {
+        let username = normalize_username(username)?;
+        let code_hash = token_hash(code)?;
+        let session_token = random_token()?;
+        let csrf_token = random_token()?;
+        let session_hash = token_hash(&session_token)?;
+        let csrf_token_hash = token_hash(&csrf_token)?;
+        let now = now_unix()?;
+
+        let expires_at_unix = self.state.transaction(|transaction| {
+            let code_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (BROWSER_RECOVERY_CODES_NAMESPACE, &code_hash),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(code_value) = code_value else {
+                return Ok(None);
+            };
+            let mut recovery: StoredBrowserRecoveryCode = serde_json::from_str(&code_value)
+                .context("stored browser recovery code is invalid")?;
+            if recovery.expires_at_unix <= now {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (BROWSER_RECOVERY_CODES_NAMESPACE, &code_hash),
+                )?;
+                return Ok(None);
+            }
+            if let Some(claimed_session_hash) = recovery.claimed_by_session_hash.as_deref() {
+                let previous_session = transaction
+                    .query_row(
+                        "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                        (BROWSER_RECOVERY_SESSIONS_NAMESPACE, claimed_session_hash),
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if let Some(previous_session) = previous_session {
+                    let previous_session: StoredBrowserRecoverySession =
+                        serde_json::from_str(&previous_session)
+                            .context("stored browser recovery session is invalid")?;
+                    if previous_session.expires_at_unix > now {
+                        return Ok(None);
+                    }
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (BROWSER_RECOVERY_SESSIONS_NAMESPACE, claimed_session_hash),
+                    )?;
+                }
+                recovery.claimed_by_session_hash = None;
+            }
+            let user_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (USERS_NAMESPACE, &username),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(user_value) = user_value else {
+                return Ok(None);
+            };
+            let user: StoredUser =
+                serde_json::from_str(&user_value).context("stored user is invalid")?;
+            if user.user.id != recovery.user_id || !user.user.enabled {
+                return Ok(None);
+            }
+
+            let session_expiry = now.saturating_add(BROWSER_RECOVERY_SESSION_LIFETIME.as_secs());
+            let expires_at_unix = recovery.expires_at_unix.min(session_expiry);
+            recovery.claimed_by_session_hash = Some(session_hash.clone());
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (
+                    BROWSER_RECOVERY_CODES_NAMESPACE,
+                    &code_hash,
+                    serde_json::to_string(&recovery)?,
+                ),
+            )?;
+            let stored_session = StoredBrowserRecoverySession {
+                user_id: user.user.id,
+                username: username.clone(),
+                recovery_code_hash: code_hash.clone(),
+                csrf_token_hash: csrf_token_hash.clone(),
+                expires_at_unix,
+            };
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (
+                    BROWSER_RECOVERY_SESSIONS_NAMESPACE,
+                    &session_hash,
+                    serde_json::to_string(&stored_session)?,
+                ),
+            )?;
+            Ok(Some(expires_at_unix))
+        })?;
+
+        let Some(expires_at_unix) = expires_at_unix else {
+            bail!("invalid or expired browser recovery code")
+        };
+
+        Ok(BrowserRecoverySession {
+            token: session_token,
+            csrf_token,
+            expires_at_unix,
+        })
+    }
+
+    /// Complete browser recovery with the cookie and CSRF token from `begin_browser_recovery`.
+    /// Password update, recovery-code consumption, and credential revocation commit atomically.
+    pub fn recover_password_with_browser_session(
+        &self,
+        username: &str,
+        recovery_code: &str,
+        session_token: &str,
+        csrf_token: &str,
+        password: &str,
+    ) -> Result<UserRecord> {
+        let username = normalize_username(username)?;
+        validate_password(password)?;
+        let password_hash = hash_password(password)?;
+        let session_hash = token_hash(session_token)?;
+        let csrf_token_hash = token_hash(csrf_token)?;
+        let recovery_code_hash = token_hash(recovery_code)?;
+        let now = now_unix()?;
+        let recovered = self.state.transaction(|transaction| {
+            let session_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (BROWSER_RECOVERY_SESSIONS_NAMESPACE, &session_hash),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(session_value) = session_value else {
+                bail!("invalid or expired browser recovery session")
+            };
+            let session: StoredBrowserRecoverySession = serde_json::from_str(&session_value)
+                .context("stored browser recovery session is invalid")?;
+            if session.expires_at_unix <= now {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (BROWSER_RECOVERY_SESSIONS_NAMESPACE, &session_hash),
+                )?;
+                if let Some(code_value) = transaction
+                    .query_row(
+                        "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                        (
+                            BROWSER_RECOVERY_CODES_NAMESPACE,
+                            &session.recovery_code_hash,
+                        ),
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    let mut recovery: StoredBrowserRecoveryCode = serde_json::from_str(&code_value)
+                        .context("stored browser recovery code is invalid")?;
+                    if recovery.claimed_by_session_hash.as_deref() == Some(&session_hash) {
+                        recovery.claimed_by_session_hash = None;
+                        transaction.execute(
+                            "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                            (
+                                BROWSER_RECOVERY_CODES_NAMESPACE,
+                                &session.recovery_code_hash,
+                                serde_json::to_string(&recovery)?,
+                            ),
+                        )?;
+                    }
+                }
+                return Ok(None);
+            }
+            if session.csrf_token_hash != csrf_token_hash {
+                bail!("invalid browser recovery CSRF token")
+            }
+            if session.username != username || session.recovery_code_hash != recovery_code_hash {
+                bail!("invalid browser recovery session")
+            }
+
+            let code_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (
+                        BROWSER_RECOVERY_CODES_NAMESPACE,
+                        &session.recovery_code_hash,
+                    ),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(code_value) = code_value else {
+                bail!("invalid or expired browser recovery code")
+            };
+            let recovery: StoredBrowserRecoveryCode = serde_json::from_str(&code_value)
+                .context("stored browser recovery code is invalid")?;
+            if recovery.expires_at_unix <= now
+                || recovery.user_id != session.user_id
+                || recovery.claimed_by_session_hash.as_deref() != Some(&session_hash)
+            {
+                bail!("invalid or expired browser recovery code")
+            }
+
+            let user_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (USERS_NAMESPACE, &session.username),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(user_value) = user_value else {
+                bail!("invalid or expired browser recovery code")
+            };
+            let mut stored: StoredUser =
+                serde_json::from_str(&user_value).context("stored user is invalid")?;
+            if stored.user.id != session.user_id || !stored.user.enabled {
+                bail!("invalid or expired browser recovery code")
+            }
+            stored.password_hash = password_hash.clone();
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (
+                    USERS_NAMESPACE,
+                    &session.username,
+                    serde_json::to_string(&stored)?,
+                ),
+            )?;
+            Self::revoke_user_credentials_in_transaction(transaction, session.user_id)?;
+            Ok(Some(stored.user))
+        })?;
+        recovered.ok_or_else(|| anyhow::anyhow!("invalid or expired browser recovery session"))
     }
 
     /// Consume a root-issued browser recovery code, atomically change the password and revoke
@@ -667,6 +925,9 @@ impl AuthService {
                 // Commit removal of expired credentials. Returning an error from the transaction
                 // closure would roll this deletion back and leave stale recovery records behind.
                 return Ok(None);
+            }
+            if recovery.claimed_by_session_hash.is_some() {
+                bail!("browser recovery code is already bound to a recovery session")
             }
 
             let user_value = transaction
@@ -727,6 +988,7 @@ impl AuthService {
                 }
             }
             recovery_credentials::revoke_browser_recovery_codes(transaction, recovery.user_id)?;
+            recovery_credentials::revoke_browser_recovery_sessions(transaction, recovery.user_id)?;
             Ok(Some(stored.user))
         })?;
         recovered.ok_or_else(|| anyhow::anyhow!("invalid or expired browser recovery code"))
@@ -1085,6 +1347,7 @@ impl AuthService {
             }
         }
         recovery_credentials::revoke_browser_recovery_codes(transaction, user_id)?;
+        recovery_credentials::revoke_browser_recovery_sessions(transaction, user_id)?;
         Ok(())
     }
 
@@ -1685,6 +1948,87 @@ mod tests {
     }
 
     #[test]
+    fn browser_recovery_session_binds_code_cookie_and_csrf_then_consumes_atomically() {
+        let auth = service();
+        let user = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let old_session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let api_token = auth.issue_api_token(user.id).unwrap();
+        let elevation = auth
+            .issue_host_access_token(user.id, &old_session.token)
+            .unwrap();
+        let (code, _) = auth.issue_browser_recovery_code("admin").unwrap();
+        let recovery = auth.begin_browser_recovery("admin", &code).unwrap();
+
+        assert!(auth.begin_browser_recovery("admin", &code).is_err());
+        let stored_session = auth
+            .state
+            .get(
+                BROWSER_RECOVERY_SESSIONS_NAMESPACE,
+                &token_hash(&recovery.token).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!stored_session.contains(&recovery.token));
+        assert!(!stored_session.contains(&recovery.csrf_token));
+        assert!(!stored_session.contains(&code));
+
+        assert!(
+            auth.recover_password_with_browser_session(
+                "admin",
+                &code,
+                &recovery.token,
+                "wrong-csrf-token",
+                "a new browser recovery password",
+            )
+            .is_err()
+        );
+        assert!(auth.authenticate_session(&old_session.token).is_ok());
+
+        let recovered = auth
+            .recover_password_with_browser_session(
+                "admin",
+                &code,
+                &recovery.token,
+                &recovery.csrf_token,
+                "a new browser recovery password",
+            )
+            .unwrap();
+        assert_eq!(recovered.id, user.id);
+        assert!(auth.authenticate_session(&old_session.token).is_err());
+        assert!(auth.authenticate_api_token(&api_token.token).is_err());
+        assert!(
+            auth.authenticate_host_access_token(&old_session.token, &elevation.token)
+                .is_err()
+        );
+        assert!(
+            auth.state
+                .list(BROWSER_RECOVERY_CODES_NAMESPACE)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            auth.state
+                .list(BROWSER_RECOVERY_SESSIONS_NAMESPACE)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            auth.recover_password_with_browser_session(
+                "admin",
+                &code,
+                &recovery.token,
+                &recovery.csrf_token,
+                "another browser recovery password",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn password_change_revokes_outstanding_browser_recovery_codes_atomically() {
         let auth = service();
         auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
@@ -1750,6 +2094,7 @@ mod tests {
         let value = serde_json::to_string(&StoredBrowserRecoveryCode {
             user_id: auth.load_user_by_username("admin").unwrap().user.id,
             expires_at_unix: 0,
+            claimed_by_session_hash: None,
         })
         .unwrap();
         auth.state

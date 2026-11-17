@@ -135,6 +135,46 @@ export TEST_REAL_SYNC=$(command -v sync)
 export PATH="$stubs:$PATH"
 : > "$TEST_SYSTEMCTL_LOG"
 : > "$TEST_SYNC_LOG"
+
+# Exercise the same unit-stop function used by install-debian.sh's in-process rollback. A stop
+# error or indeterminate systemd state must block file replacement; a truly absent optional unit
+# is the only state that can be skipped safely.
+stop_function=$(sed -n '/^stop_transaction_units() {$/,/^}$/p' "$installer_script")
+[[ -n $stop_function ]] \
+    || { printf '%s\n' 'installer rollback stop function is missing' >&2; exit 1; }
+rollback_function=$(sed -n '/^finish_install() {$/,/^}$/p' "$installer_script")
+grep -Fq 'if ! stop_transaction_units "${state_units[@]}"; then' <<<"$rollback_function" \
+    || { printf '%s\n' 'installer rollback does not require every transaction unit to stop' >&2; exit 1; }
+grep -Fq 'preserving the recovery snapshot without replacing files' <<<"$rollback_function" \
+    || { printf '%s\n' 'failed installer rollback does not preserve the recovery snapshot' >&2; exit 1; }
+stop_guard_line=$(grep -nF 'if ! stop_transaction_units' <<<"$rollback_function" | cut -d: -f1)
+restore_loop_line=$(grep -nF 'for target in "${install_targets[@]}"; do' <<<"$rollback_function" | cut -d: -f1)
+(( stop_guard_line < restore_loop_line )) \
+    || { printf '%s\n' 'installer rollback can replace files before stopping its units' >&2; exit 1; }
+eval "$stop_function"
+: > "$TEST_SYSTEMCTL_LOG"
+if TEST_SYSTEMCTL_STOP_FAILURE=yes stop_transaction_units \
+    homekhelper-privileged.service homekhelperd.service; then
+    printf '%s\n' 'installer rollback accepted a failed service stop' >&2
+    exit 1
+fi
+grep -Fxq 'stop homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
+grep -Fxq 'stop homekhelper-privileged.service' "$TEST_SYSTEMCTL_LOG"
+: > "$TEST_SYSTEMCTL_LOG"
+if TEST_SYSTEMCTL_LOAD_STATE=error stop_transaction_units homekhelperd.service; then
+    printf '%s\n' 'installer rollback accepted an indeterminate systemd load state' >&2
+    exit 1
+fi
+if grep -Fxq 'stop homekhelperd.service' "$TEST_SYSTEMCTL_LOG"; then
+    printf '%s\n' 'installer rollback attempted to modify files after an unknown unit state' >&2
+    exit 1
+fi
+TEST_SYSTEMCTL_LOAD_STATE=not-found stop_transaction_units homekhelper-builder.service
+if grep -Fxq 'stop homekhelper-builder.service' "$TEST_SYSTEMCTL_LOG"; then
+    printf '%s\n' 'installer rollback tried to stop an absent optional service' >&2
+    exit 1
+fi
+
 readonly success_root="$temporary_root/success-root"
 readonly success_transaction='homekhelper-installer-rollback.fixture'
 mkdir -p -- "$success_root"

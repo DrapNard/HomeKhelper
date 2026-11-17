@@ -2,20 +2,23 @@
 //! with O_NOFOLLOW. ACL resource paths therefore cannot redirect through symlinks, and replacing
 //! a parent path after traversal cannot redirect a write away from the pinned directory.
 use crate::{
-    HostFilesystemEntry, HostFilesystemEntryKind, MAX_HOST_DIRECTORY_ENTRIES,
+    HostFilesystemArchiveRequest, HostFilesystemEntry, HostFilesystemEntryKind,
+    MAX_HOST_ARCHIVE_BYTES, MAX_HOST_ARCHIVE_ENTRIES, MAX_HOST_DIRECTORY_ENTRIES,
     MAX_HOST_TEXT_WRITE_BYTES,
 };
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::BTreeSet,
     ffi::{CStr, CString},
     fs::File,
-    io::Write,
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
     },
     path::{Component, Path},
 };
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 fn open_directory(path: &Path) -> Result<File> {
     crate::validate_host_directory_path(path)?;
@@ -217,10 +220,429 @@ pub fn write_text(path: &Path, content: &str) -> Result<usize> {
     write_at(&parent, &name, content)
 }
 
+enum ArchiveEntry {
+    Directory(String),
+    File {
+        name: String,
+        file: File,
+        size: u64,
+        device: u64,
+        inode: u64,
+        modified: i64,
+        changed: i64,
+    },
+}
+
+fn duplicate_names(directory: &File) -> Result<Vec<CString>> {
+    // SAFETY: duplicating an owned live directory FD returns a new descriptor for fdopendir.
+    let copied = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if copied < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: fdopendir takes ownership on success; on failure the copied FD remains ours.
+    let stream = unsafe { libc::fdopendir(copied) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fdopendir failed and therefore did not consume `copied`.
+        unsafe { libc::close(copied) };
+        return Err(error.into());
+    }
+    let stream = DirectoryStream(stream);
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: errno is thread local and readdir consumes the owned live stream.
+        unsafe { *errno_pointer() = 0 };
+        // SAFETY: the stream is alive and exclusively used by this loop.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                return Err(error.into());
+            }
+            break;
+        }
+        // SAFETY: readdir returned an entry with a NUL-terminated d_name.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        names.push(CString::new(name.to_bytes())?);
+        if names.len() > MAX_HOST_ARCHIVE_ENTRIES {
+            bail!("host archive exceeds its entry limit")
+        }
+    }
+    names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    Ok(names)
+}
+
+fn open_child_directory(parent: &File, name: &CStr) -> Result<File> {
+    // SAFETY: the name is NUL-terminated, parent is a live pinned directory, and O_NOFOLLOW
+    // prevents an attacker from redirecting traversal through a symlink.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: openat produced a new uniquely owned descriptor.
+    let directory = unsafe { File::from_raw_fd(fd) };
+    reject_pseudofilesystem(&directory)?;
+    Ok(directory)
+}
+
+fn collect_directory(
+    directory: &File,
+    archive_prefix: &str,
+    entries: &mut Vec<ArchiveEntry>,
+    names: &mut BTreeSet<String>,
+    total_size: &mut u64,
+) -> Result<()> {
+    for name in duplicate_names(directory)? {
+        // Archive paths are UTF-8; reject other host names rather than lossy aliasing them.
+        let name_text = std::str::from_utf8(name.as_bytes())?;
+        validate_zip_component(name_text)?;
+        let archive_name = format!("{archive_prefix}/{name_text}");
+        // SAFETY: directory is pinned and name is a copied NUL-terminated entry name. lstat-style
+        // inspection prevents following links before opening the entry itself.
+        let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: both descriptor and output metadata are valid for this call.
+        if unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                &mut metadata,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        match metadata.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if entries.len() >= MAX_HOST_ARCHIVE_ENTRIES {
+                    bail!("host archive exceeds its entry limit")
+                }
+                register_archive_name(names, format!("{archive_name}/"))?;
+                entries.push(ArchiveEntry::Directory(format!("{archive_name}/")));
+                let child = open_child_directory(directory, &name)?;
+                collect_directory(&child, &archive_name, entries, names, total_size)?;
+            }
+            libc::S_IFREG => {
+                if entries.len() >= MAX_HOST_ARCHIVE_ENTRIES {
+                    bail!("host archive exceeds its entry limit")
+                }
+                // SAFETY: this open is relative to a pinned directory and refuses symlinks and
+                // special device behavior. The resulting descriptor pins the exact file inode.
+                let fd = unsafe {
+                    libc::openat(
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                // SAFETY: openat returned a new descriptor with unique ownership.
+                let file = unsafe { File::from_raw_fd(fd) };
+                let file_metadata = file.metadata()?;
+                use std::os::unix::fs::MetadataExt;
+                if !file_metadata.is_file() || file_metadata.nlink() != 1 {
+                    bail!("host archives require regular files with exactly one link")
+                }
+                *total_size = total_size
+                    .checked_add(file_metadata.len())
+                    .context("host archive size overflow")?;
+                if *total_size > MAX_HOST_ARCHIVE_BYTES {
+                    bail!("host archive input exceeds its byte limit")
+                }
+                register_archive_name(names, archive_name.clone())?;
+                entries.push(ArchiveEntry::File {
+                    name: archive_name,
+                    file,
+                    size: file_metadata.len(),
+                    device: file_metadata.dev(),
+                    inode: file_metadata.ino(),
+                    modified: file_metadata.mtime(),
+                    changed: file_metadata.ctime(),
+                });
+            }
+            _ => bail!("host archives refuse symbolic links and special files"),
+        }
+    }
+    Ok(())
+}
+
+fn collect_input(
+    root: &File,
+    relative: &Path,
+    entries: &mut Vec<ArchiveEntry>,
+    names: &mut BTreeSet<String>,
+    total_size: &mut u64,
+) -> Result<()> {
+    let components = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => CString::new(name.as_bytes()).map_err(anyhow::Error::from),
+            _ => bail!("host archive path component is invalid"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (name, parents) = components
+        .split_last()
+        .context("host archive input path is empty")?;
+    let mut parent = root.try_clone()?;
+    for component in parents {
+        parent = open_child_directory(&parent, component)?;
+    }
+    // SAFETY: parent FD pins the traversal and name is a safe, NUL-terminated child component.
+    let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid parent FD and output metadata, no symlink following.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut metadata,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let archive_components = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(part) => {
+                let name = part.to_str().context("host archive name is not UTF-8")?;
+                validate_zip_component(name)?;
+                Ok(name)
+            }
+            _ => bail!("host archive path component is invalid"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let archive_name = archive_components.join("/");
+    match metadata.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => {
+            if entries.len() >= MAX_HOST_ARCHIVE_ENTRIES {
+                bail!("host archive exceeds its entry limit")
+            }
+            register_archive_name(names, format!("{archive_name}/"))?;
+            entries.push(ArchiveEntry::Directory(format!("{archive_name}/")));
+            let directory = open_child_directory(&parent, name)?;
+            collect_directory(&directory, &archive_name, entries, names, total_size)
+        }
+        libc::S_IFREG => {
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let file = unsafe { File::from_raw_fd(fd) };
+            let file_metadata = file.metadata()?;
+            use std::os::unix::fs::MetadataExt;
+            if !file_metadata.is_file() || file_metadata.nlink() != 1 {
+                bail!("host archives require regular files with exactly one link")
+            }
+            *total_size = total_size
+                .checked_add(file_metadata.len())
+                .context("host archive size overflow")?;
+            if *total_size > MAX_HOST_ARCHIVE_BYTES {
+                bail!("host archive input exceeds its byte limit")
+            }
+            if entries.len() >= MAX_HOST_ARCHIVE_ENTRIES {
+                bail!("host archive exceeds its entry limit")
+            }
+            register_archive_name(names, archive_name.clone())?;
+            entries.push(ArchiveEntry::File {
+                name: archive_name,
+                file,
+                size: file_metadata.len(),
+                device: file_metadata.dev(),
+                inode: file_metadata.ino(),
+                modified: file_metadata.mtime(),
+                changed: file_metadata.ctime(),
+            });
+            Ok(())
+        }
+        _ => bail!("host archives refuse symbolic links and special files"),
+    }
+}
+
+fn validate_zip_component(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('\\')
+        || name.contains(':')
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(char::is_control)
+    {
+        bail!("host filename cannot be represented safely in a portable ZIP path")
+    }
+    Ok(())
+}
+
+fn register_archive_name(names: &mut BTreeSet<String>, name: String) -> Result<()> {
+    if !names.insert(name) {
+        bail!("host archive inputs overlap and produce duplicate ZIP paths")
+    }
+    Ok(())
+}
+
+fn destination_parent(root: &File, path: &Path) -> Result<(File, CString)> {
+    let components = path
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => CString::new(name.as_bytes()).map_err(anyhow::Error::from),
+            _ => bail!("host archive destination component is invalid"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (name, parents) = components
+        .split_last()
+        .context("host archive destination is empty")?;
+    let mut parent = root.try_clone()?;
+    for component in parents {
+        parent = open_child_directory(&parent, component)?;
+    }
+    Ok((parent, name.clone()))
+}
+
+pub fn create_archive(request: &HostFilesystemArchiveRequest) -> Result<(usize, u64)> {
+    request.validate()?;
+    let root = open_directory(&request.root)?;
+    let (parent, destination) = destination_parent(&root, &request.destination)?;
+    // Refuse an existing destination before potentially expensive source traversal. The final
+    // linkat remains the authoritative atomic no-replace check against races.
+    let mut existing: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            destination.as_ptr(),
+            &mut existing,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        bail!("host archive destination already exists")
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return Err(error.into());
+    }
+    let mut entries = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut total_size = 0u64;
+    for input in &request.entries {
+        collect_input(&root, input, &mut entries, &mut names, &mut total_size)?;
+        if entries.len() > MAX_HOST_ARCHIVE_ENTRIES {
+            bail!("host archive exceeds its entry limit")
+        }
+    }
+    if entries.is_empty() {
+        bail!("host archive has no entries")
+    }
+    let temp_name = CString::new(format!(".homekhelper-archive-{}.tmp", uuid::Uuid::new_v4()))?;
+    // Stage only after pinning all archive inputs, so a destination nested in an archived source
+    // directory cannot become part of its own archive.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            temp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let staged = unsafe { File::from_raw_fd(fd) };
+    let mut published = false;
+    let result = (|| {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut archive = ZipWriter::new(staged);
+        let mut bytes_written = 0u64;
+        for entry in entries.iter_mut() {
+            match entry {
+                ArchiveEntry::Directory(name) => archive.add_directory(name.as_str(), options)?,
+                ArchiveEntry::File {
+                    name,
+                    file,
+                    size,
+                    device,
+                    inode,
+                    modified,
+                    changed,
+                } => {
+                    archive.start_file(name.as_str(), options)?;
+                    let count = std::io::copy(&mut file.take(*size + 1), &mut archive)?;
+                    if count != *size {
+                        bail!("host archive source changed size while being read")
+                    }
+                    bytes_written = bytes_written
+                        .checked_add(count)
+                        .context("host archive size overflow")?;
+                    use std::os::unix::fs::MetadataExt;
+                    let after = file.metadata()?;
+                    if after.dev() != *device
+                        || after.ino() != *inode
+                        || after.len() != *size
+                        || after.mtime() != *modified
+                        || after.ctime() != *changed
+                    {
+                        bail!("host archive source changed while being read")
+                    }
+                }
+            }
+        }
+        let file = archive.finish()?;
+        file.sync_all()?;
+        // linkat is an atomic no-replace publication within one filesystem. It fails if the
+        // destination exists, so archive creation never overwrites a file or follows a link.
+        if unsafe {
+            libc::linkat(
+                parent.as_raw_fd(),
+                temp_name.as_ptr(),
+                parent.as_raw_fd(),
+                destination.as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        published = true;
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0) } != 0 {
+            unsafe { libc::unlinkat(parent.as_raw_fd(), destination.as_ptr(), 0) };
+            published = false;
+            bail!("archive staging cleanup failed; published archive was rolled back")
+        }
+        parent.sync_all()?;
+        Ok((entries.len(), bytes_written))
+    })();
+    if result.is_err() {
+        // SAFETY: parent FD and temp name are pinned/owned; unlinking this generated name cannot
+        // affect any path outside the destination directory.
+        unsafe { libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0) };
+        if published {
+            unsafe { libc::unlinkat(parent.as_raw_fd(), destination.as_ptr(), 0) };
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{fs, os::unix::fs::symlink, path::PathBuf};
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -288,6 +710,97 @@ mod tests {
         assert!(list(&directory_link).is_err());
         assert!(write_text(&directory_link.join("escape"), "bad").is_err());
         assert!(!directory.join("escape").exists());
+    }
+    #[test]
+    fn creates_zip_from_pinned_regular_files_without_overwriting() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("docs");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("note.txt"), "archive content").unwrap();
+        fs::write(fixture.0.join("top.txt"), "top").unwrap();
+        let request = HostFilesystemArchiveRequest {
+            root: fixture.0.clone(),
+            entries: vec![PathBuf::from("docs"), PathBuf::from("top.txt")],
+            destination: PathBuf::from("docs/bundle.zip"),
+        };
+        let (entries, bytes) = create_archive(&request).unwrap();
+        assert_eq!(entries, 3);
+        assert_eq!(bytes, 18);
+        let archive_file = File::open(fixture.0.join("docs/bundle.zip")).unwrap();
+        let mut archive = zip::ZipArchive::new(archive_file).unwrap();
+        assert!(archive.by_name("docs/").unwrap().is_dir());
+        let mut note = archive.by_name("docs/note.txt").unwrap();
+        let mut contents = String::new();
+        note.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "archive content");
+        drop(note);
+        assert!(archive.by_name("docs/bundle.zip").is_err());
+        assert!(archive.by_name("../escape").is_err());
+        assert!(
+            create_archive(&request).is_err(),
+            "existing destination must be preserved"
+        );
+        assert!(fixture.0.join("docs/bundle.zip").is_file());
+        assert!(fs::read_dir(fixture.0.join("docs")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+    }
+
+    #[test]
+    fn archive_refuses_symlinks_and_special_files_without_publishing() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("target.txt");
+        fs::write(&target, "safe").unwrap();
+        symlink(&target, fixture.0.join("link.txt")).unwrap();
+        let request = HostFilesystemArchiveRequest {
+            root: fixture.0.clone(),
+            entries: vec![PathBuf::from("link.txt")],
+            destination: PathBuf::from("bundle.zip"),
+        };
+        assert!(create_archive(&request).is_err());
+        assert!(!fixture.0.join("bundle.zip").exists());
+        assert!(fs::read_dir(&fixture.0).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+    }
+
+    #[test]
+    fn archive_rejects_overlapping_inputs_and_portable_path_aliases_before_staging() {
+        let fixture = Fixture::new();
+        let docs = fixture.0.join("docs");
+        fs::create_dir(&docs).unwrap();
+        fs::write(docs.join("note.txt"), "one").unwrap();
+        let overlapping = HostFilesystemArchiveRequest {
+            root: fixture.0.clone(),
+            entries: vec![PathBuf::from("docs"), PathBuf::from("docs/note.txt")],
+            destination: PathBuf::from("bundle.zip"),
+        };
+        assert!(create_archive(&overlapping).is_err());
+        assert!(!fixture.0.join("bundle.zip").exists());
+        assert!(
+            HostFilesystemArchiveRequest {
+                root: fixture.0.clone(),
+                entries: vec![PathBuf::from(r"docs\note.txt")],
+                destination: PathBuf::from("bundle.zip"),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(fs::read_dir(&fixture.0).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
     }
     #[test]
     fn directory_replacement_cannot_redirect_a_pinned_write() {

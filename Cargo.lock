@@ -2181,6 +2181,7 @@ dependencies = [
  "serde_json",
  "uuid",
  "zeroize",
+ "zip",
 ]
 
 [[package]]
@@ -2313,6 +2314,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "futures-util",
+ "hex",
  "homekhelper-api",
  "homekhelper-auth",
  "homekhelper-backup-source",

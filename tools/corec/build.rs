@@ -2,6 +2,7 @@
 mod source_digest;
 
 use anyhow::Context;
+use sha2::Digest;
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn version(command: &str, args: &[&str]) -> String {
@@ -17,6 +18,12 @@ fn version(command: &str, args: &[&str]) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn file_sha256(path: &PathBuf) -> String {
+    hex::encode(sha2::Sha256::digest(fs::read(path).unwrap_or_else(
+        |error| panic!("read build input {}: {error}", path.display()),
+    )))
 }
 
 fn main() {
@@ -35,6 +42,9 @@ fn main() {
     let toolchain = fs::read_to_string(&toolchain_path)
         .unwrap_or_else(|error| panic!("read pinned Rust toolchain identity: {error}"));
     let toolchain = toolchain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cargo_lock_path = workspace.join("Cargo.lock");
+    let cargo_lock_sha256 = file_sha256(&cargo_lock_path);
+    let rust_toolchain_sha256 = file_sha256(&toolchain_path);
     let rustc = version(
         &env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned()),
         &["--version", "--verbose"],
@@ -46,5 +56,15 @@ fn main() {
     println!("cargo:rustc-env=HOMEKHELPER_RUST_TOOLCHAIN={toolchain}");
     println!("cargo:rustc-env=HOMEKHELPER_RUSTC_VERSION={rustc}");
     println!("cargo:rustc-env=HOMEKHELPER_CARGO_VERSION={cargo}");
+    println!("cargo:rustc-env=HOMEKHELPER_CARGO_LOCK_SHA256={cargo_lock_sha256}");
+    println!("cargo:rustc-env=HOMEKHELPER_RUST_TOOLCHAIN_SHA256={rust_toolchain_sha256}");
+    println!(
+        "cargo:rustc-env=HOMEKHELPER_BUILDER_HOST={}",
+        env::var("HOST").expect("Cargo builder host identity")
+    );
+    println!(
+        "cargo:rustc-env=HOMEKHELPER_BUILD_PROFILE={}",
+        env::var("PROFILE").expect("Cargo build profile")
+    );
     println!("cargo:rustc-env=HOMEKHELPER_SOURCE_DIGEST={source_digest}");
 }

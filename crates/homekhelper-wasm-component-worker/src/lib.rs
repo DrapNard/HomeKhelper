@@ -15,6 +15,33 @@ pub const MAX_FRAME_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_ERROR_BYTES: usize = 4096;
 pub const WORKER_IDLE_SHUTDOWN_SECS: u64 = 60;
 pub const WORKER_REQUEST_READ_TIMEOUT_SECS: u64 = 10;
+pub const MAX_PLUGIN_STATE_ENTRIES: usize = 64;
+pub const MAX_PLUGIN_STATE_KEY_BYTES: usize = 128;
+pub const MAX_PLUGIN_STATE_VALUE_BYTES: usize = 4096;
+pub const MAX_PLUGIN_STATE_TOTAL_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginStateSeed {
+    pub read_allowed: bool,
+    pub write_allowed: bool,
+    pub delete_allowed: bool,
+    pub entries: Vec<PluginStateEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginStateEntry {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginStateMutation {
+    pub key: String,
+    pub value: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +59,8 @@ pub struct Request {
     pub max_component_handles: usize,
     pub max_hostcall_fuel: usize,
     pub capabilities: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_state: Option<PluginStateSeed>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -39,6 +68,8 @@ pub struct Request {
 pub struct Response {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_state: Option<Vec<PluginStateMutation>>,
 }
 
 pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
@@ -57,8 +88,32 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
             .capabilities
             .iter()
             .any(|code| !matches!(code, 1..=3))
+        || request.plugin_state.as_ref().is_some_and(|state| {
+            !request.capabilities.contains(&1)
+                || state.entries.len() > MAX_PLUGIN_STATE_ENTRIES
+                || (!state.read_allowed && !state.entries.is_empty())
+                || state.entries.iter().any(|entry| {
+                    !valid_state_key(&entry.key) || entry.value.len() > MAX_PLUGIN_STATE_VALUE_BYTES
+                })
+                || state
+                    .entries
+                    .iter()
+                    .map(|entry| entry.value.len())
+                    .sum::<usize>()
+                    > MAX_PLUGIN_STATE_TOTAL_BYTES
+        })
     {
         bail!("component invocation limits are invalid")
+    }
+    if let Some(state) = &request.plugin_state {
+        let mut keys = std::collections::BTreeSet::new();
+        if state
+            .entries
+            .iter()
+            .any(|entry| !keys.insert(entry.key.as_str()))
+        {
+            bail!("component plugin-state seed contains duplicate keys")
+        }
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&request.component_base64)
@@ -71,6 +126,14 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
         bail!("component input exceeds its byte limit")
     }
     Ok(bytes)
+}
+
+fn valid_state_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_PLUGIN_STATE_KEY_BYTES
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 pub fn parse_request_frame(line: &[u8]) -> Result<Request> {
@@ -487,6 +550,111 @@ mod ui_bindings {
 struct HostState {
     limits: wasmtime::StoreLimits,
     capabilities: std::collections::BTreeSet<i32>,
+    plugin_state: Option<PluginStateSession>,
+}
+
+#[cfg(feature = "worker")]
+#[derive(Default)]
+struct PluginStateSession {
+    read_allowed: bool,
+    write_allowed: bool,
+    delete_allowed: bool,
+    entries: std::collections::BTreeMap<String, String>,
+    mutations: std::collections::BTreeMap<String, Option<String>>,
+}
+
+#[cfg(feature = "worker")]
+impl PluginStateSession {
+    fn new(seed: PluginStateSeed) -> Self {
+        Self {
+            read_allowed: seed.read_allowed,
+            write_allowed: seed.write_allowed,
+            delete_allowed: seed.delete_allowed,
+            entries: seed
+                .entries
+                .into_iter()
+                .map(|entry| (entry.key, entry.value))
+                .collect(),
+            mutations: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn state_get(&self, key: &str) -> Result<Option<String>, StateCallError> {
+        if !self.read_allowed {
+            return Err(StateCallError::Denied);
+        }
+        if !valid_state_key(key) {
+            return Err(StateCallError::Invalid);
+        }
+        Ok(self.entries.get(key).cloned())
+    }
+
+    fn state_set(&mut self, key: &str, value: &str) -> Result<(), StateCallError> {
+        if !self.write_allowed {
+            return Err(StateCallError::Denied);
+        }
+        if !valid_state_key(key) || value.len() > MAX_PLUGIN_STATE_VALUE_BYTES {
+            return Err(StateCallError::Invalid);
+        }
+        let old = self.entries.get(key).map_or(0, String::len);
+        let count = self.entries.len() + usize::from(!self.entries.contains_key(key));
+        let bytes = self
+            .entries
+            .values()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_sub(old)
+            .saturating_add(value.len());
+        if count > MAX_PLUGIN_STATE_ENTRIES || bytes > MAX_PLUGIN_STATE_TOTAL_BYTES {
+            return Err(StateCallError::QuotaExceeded);
+        }
+        if !self.mutations.contains_key(key) && self.mutations.len() >= MAX_PLUGIN_STATE_ENTRIES {
+            return Err(StateCallError::QuotaExceeded);
+        }
+        self.entries.insert(key.to_owned(), value.to_owned());
+        self.mutations
+            .insert(key.to_owned(), Some(value.to_owned()));
+        Ok(())
+    }
+
+    fn state_delete(&mut self, key: &str) -> Result<(), StateCallError> {
+        if !self.delete_allowed {
+            return Err(StateCallError::Denied);
+        }
+        if !valid_state_key(key) {
+            return Err(StateCallError::Invalid);
+        }
+        if !self.mutations.contains_key(key) && self.mutations.len() >= MAX_PLUGIN_STATE_ENTRIES {
+            return Err(StateCallError::QuotaExceeded);
+        }
+        self.entries.remove(key);
+        self.mutations.insert(key.to_owned(), None);
+        Ok(())
+    }
+
+    fn take_mutations(&mut self) -> Vec<PluginStateMutation> {
+        std::mem::take(&mut self.mutations)
+            .into_iter()
+            .map(|(key, value)| PluginStateMutation { key, value })
+            .collect()
+    }
+}
+
+#[cfg(feature = "worker")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateCallError {
+    Denied,
+    Invalid,
+    QuotaExceeded,
+}
+
+#[cfg(feature = "worker")]
+fn valid_state_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_PLUGIN_STATE_KEY_BYTES
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 #[cfg(feature = "worker")]
@@ -517,6 +685,64 @@ impl bindings::homekhelper::guest::host::Host for HostState {
         }
         0
     }
+
+    fn state_get(
+        &mut self,
+        key: String,
+    ) -> Result<Option<String>, bindings::homekhelper::guest::host::PluginStateError> {
+        use bindings::homekhelper::guest::host::PluginStateError as Error;
+        if !self.capabilities.contains(&1) {
+            return Err(Error::Denied);
+        }
+        self.plugin_state
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .state_get(&key)
+            .map_err(|error| match error {
+                StateCallError::Denied => Error::Denied,
+                StateCallError::Invalid => Error::Invalid,
+                StateCallError::QuotaExceeded => Error::QuotaExceeded,
+            })
+    }
+
+    fn state_set(
+        &mut self,
+        key: String,
+        value: String,
+    ) -> Result<(), bindings::homekhelper::guest::host::PluginStateError> {
+        use bindings::homekhelper::guest::host::PluginStateError as Error;
+        if !self.capabilities.contains(&1) {
+            return Err(Error::Denied);
+        }
+        self.plugin_state
+            .as_mut()
+            .ok_or(Error::Unavailable)?
+            .state_set(&key, &value)
+            .map_err(|error| match error {
+                StateCallError::Denied => Error::Denied,
+                StateCallError::Invalid => Error::Invalid,
+                StateCallError::QuotaExceeded => Error::QuotaExceeded,
+            })
+    }
+
+    fn state_delete(
+        &mut self,
+        key: String,
+    ) -> Result<(), bindings::homekhelper::guest::host::PluginStateError> {
+        use bindings::homekhelper::guest::host::PluginStateError as Error;
+        if !self.capabilities.contains(&1) {
+            return Err(Error::Denied);
+        }
+        self.plugin_state
+            .as_mut()
+            .ok_or(Error::Unavailable)?
+            .state_delete(&key)
+            .map_err(|error| match error {
+                StateCallError::Denied => Error::Denied,
+                StateCallError::Invalid => Error::Invalid,
+                StateCallError::QuotaExceeded => Error::QuotaExceeded,
+            })
+    }
 }
 
 #[cfg(feature = "worker")]
@@ -546,6 +772,64 @@ impl ui_bindings::homekhelper::guest::host::Host for HostState {
             _ => unreachable!(),
         }
         0
+    }
+
+    fn state_get(
+        &mut self,
+        key: String,
+    ) -> Result<Option<String>, ui_bindings::homekhelper::guest::host::PluginStateError> {
+        use ui_bindings::homekhelper::guest::host::PluginStateError as Error;
+        if !self.capabilities.contains(&1) {
+            return Err(Error::Denied);
+        }
+        self.plugin_state
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .state_get(&key)
+            .map_err(|error| match error {
+                StateCallError::Denied => Error::Denied,
+                StateCallError::Invalid => Error::Invalid,
+                StateCallError::QuotaExceeded => Error::QuotaExceeded,
+            })
+    }
+
+    fn state_set(
+        &mut self,
+        key: String,
+        value: String,
+    ) -> Result<(), ui_bindings::homekhelper::guest::host::PluginStateError> {
+        use ui_bindings::homekhelper::guest::host::PluginStateError as Error;
+        if !self.capabilities.contains(&1) {
+            return Err(Error::Denied);
+        }
+        self.plugin_state
+            .as_mut()
+            .ok_or(Error::Unavailable)?
+            .state_set(&key, &value)
+            .map_err(|error| match error {
+                StateCallError::Denied => Error::Denied,
+                StateCallError::Invalid => Error::Invalid,
+                StateCallError::QuotaExceeded => Error::QuotaExceeded,
+            })
+    }
+
+    fn state_delete(
+        &mut self,
+        key: String,
+    ) -> Result<(), ui_bindings::homekhelper::guest::host::PluginStateError> {
+        use ui_bindings::homekhelper::guest::host::PluginStateError as Error;
+        if !self.capabilities.contains(&1) {
+            return Err(Error::Denied);
+        }
+        self.plugin_state
+            .as_mut()
+            .ok_or(Error::Unavailable)?
+            .state_delete(&key)
+            .map_err(|error| match error {
+                StateCallError::Denied => Error::Denied,
+                StateCallError::Invalid => Error::Invalid,
+                StateCallError::QuotaExceeded => Error::QuotaExceeded,
+            })
     }
 }
 
@@ -960,6 +1244,13 @@ fn typed_ui_component_to_json(
 
 #[cfg(feature = "worker")]
 pub fn execute_component(request: &Request) -> Result<serde_json::Value> {
+    execute_component_with_state(request).map(|(value, _)| value)
+}
+
+#[cfg(feature = "worker")]
+pub fn execute_component_with_state(
+    request: &Request,
+) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
     if request.invocation_abi_version == 3 {
         return execute_typed_ui_component(request);
     }
@@ -986,6 +1277,7 @@ pub fn execute_component(request: &Request) -> Result<serde_json::Value> {
         HostState {
             limits,
             capabilities: request.capabilities.iter().copied().collect(),
+            plugin_state: request.plugin_state.clone().map(PluginStateSession::new),
         },
     );
     store.limiter(|state| &mut state.limits);
@@ -1017,11 +1309,18 @@ pub fn execute_component(request: &Request) -> Result<serde_json::Value> {
         "component output is not valid JSON",
     )?;
     validate_component_tree_result(&value)?;
-    Ok(value)
+    let plugin_state = store
+        .data_mut()
+        .plugin_state
+        .as_mut()
+        .map(PluginStateSession::take_mutations);
+    Ok((value, plugin_state))
 }
 
 #[cfg(feature = "worker")]
-fn execute_typed_ui_component(request: &Request) -> Result<serde_json::Value> {
+fn execute_typed_ui_component(
+    request: &Request,
+) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
     use wasmtime::component::{Component, HasSelf, Linker};
     use wasmtime::error::Context as WasmtimeContext;
     use wasmtime::{Config, Engine, Store, StoreLimitsBuilder};
@@ -1047,6 +1346,7 @@ fn execute_typed_ui_component(request: &Request) -> Result<serde_json::Value> {
         HostState {
             limits,
             capabilities: request.capabilities.iter().copied().collect(),
+            plugin_state: request.plugin_state.clone().map(PluginStateSession::new),
         },
     );
     store.limiter(|state| &mut state.limits);
@@ -1068,7 +1368,13 @@ fn execute_typed_ui_component(request: &Request) -> Result<serde_json::Value> {
         instance.call_run_ui(&mut store, &payload),
         "call typed component run-ui export",
     )?;
-    typed_ui_component_to_json(output)
+    let value = typed_ui_component_to_json(output)?;
+    let plugin_state = store
+        .data_mut()
+        .plugin_state
+        .as_mut()
+        .map(PluginStateSession::take_mutations);
+    Ok((value, plugin_state))
 }
 
 pub fn validate_socket_activation(
@@ -1144,14 +1450,18 @@ where
     .await;
     let response = match frame {
         Ok(Some(frame)) => {
-            match parse_request_frame(&frame).and_then(|request| execute_component(&request)) {
-                Ok(result) => Response {
+            match parse_request_frame(&frame)
+                .and_then(|request| execute_component_with_state(&request))
+            {
+                Ok((result, plugin_state)) => Response {
                     result: Some(result),
                     error: None,
+                    plugin_state,
                 },
                 Err(error) => Response {
                     result: None,
                     error: Some(error.to_string().chars().take(MAX_ERROR_BYTES).collect()),
+                    plugin_state: None,
                 },
             }
         }
@@ -1159,10 +1469,11 @@ where
         Err(error) => Response {
             result: None,
             error: Some(error.to_string().chars().take(MAX_ERROR_BYTES).collect()),
+            plugin_state: None,
         },
     };
     let mut frame = serde_json::to_vec(&response)?;
-    if frame.len() + 1 > MAX_ERROR_BYTES + 64 * 1024 {
+    if frame.len() + 1 > 256 * 1024 {
         bail!("component worker response exceeds its frame limit")
     }
     frame.push(b'\n');
@@ -1304,6 +1615,7 @@ mod tests {
             max_component_handles: 1024,
             max_hostcall_fuel: MAX_INVOCATION_BYTES,
             capabilities: vec![1],
+            plugin_state: None,
         }
     }
 
@@ -1680,6 +1992,7 @@ mod tests {
             max_component_handles: 1024,
             max_hostcall_fuel: MAX_INVOCATION_BYTES,
             capabilities: vec![],
+            plugin_state: None,
         };
         assert!(decode_request_component(&request).is_err());
         assert!(
@@ -1695,6 +2008,7 @@ mod tests {
                 max_component_handles: 1024,
                 max_hostcall_fuel: MAX_INVOCATION_BYTES,
                 capabilities: vec![],
+                plugin_state: None,
             })
             .is_err()
         );
@@ -1711,6 +2025,29 @@ mod tests {
         let mut logging = request(&component, 100_000, 64 * 1024);
         logging.capabilities = vec![3];
         assert!(decode_request_component(&logging).is_ok());
+
+        let mut missing_grant = request(&component, 100_000, 64 * 1024);
+        missing_grant.capabilities.clear();
+        missing_grant.plugin_state = Some(PluginStateSeed::default());
+        assert!(decode_request_component(&missing_grant).is_err());
+
+        let mut duplicate_state = request(&component, 100_000, 64 * 1024);
+        duplicate_state.plugin_state = Some(PluginStateSeed {
+            read_allowed: true,
+            write_allowed: false,
+            delete_allowed: false,
+            entries: vec![
+                PluginStateEntry {
+                    key: "same".into(),
+                    value: "one".into(),
+                },
+                PluginStateEntry {
+                    key: "same".into(),
+                    value: "two".into(),
+                },
+            ],
+        });
+        assert!(decode_request_component(&duplicate_state).is_err());
 
         let mut invalid = request(&component, 100_000, 64 * 1024);
         invalid.max_memory_bytes = 32 * 1024;
@@ -1734,6 +2071,7 @@ mod tests {
         let mut state = HostState {
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             capabilities: std::collections::BTreeSet::new(),
+            plugin_state: None,
         };
         assert_ne!(state.log(3, "backup finished".into()), 0);
         state.capabilities.insert(3);
@@ -1741,5 +2079,82 @@ mod tests {
         assert_ne!(state.log(5, "bad level".into()), 0);
         assert_ne!(state.log(3, "\nforged record".into()), 0);
         assert_ne!(state.log(3, "x".repeat(4097)), 0);
+    }
+
+    #[test]
+    fn plugin_state_session_is_scoped_bounded_and_denies_ungranted_actions() {
+        let mut session = PluginStateSession::new(PluginStateSeed {
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: true,
+            entries: vec![PluginStateEntry {
+                key: "cached".into(),
+                value: "initial".into(),
+            }],
+        });
+        assert_eq!(session.state_get("cached"), Ok(Some("initial".into())));
+        session.state_set("cached", "updated").unwrap();
+        session.state_set("new", "value").unwrap();
+        session.state_delete("cached").unwrap();
+        assert_eq!(session.state_get("cached"), Ok(None));
+        assert_eq!(
+            session.take_mutations(),
+            vec![
+                PluginStateMutation {
+                    key: "cached".into(),
+                    value: None,
+                },
+                PluginStateMutation {
+                    key: "new".into(),
+                    value: Some("value".into()),
+                },
+            ]
+        );
+        assert_eq!(
+            session.state_set("../escape", "x"),
+            Err(StateCallError::Invalid)
+        );
+
+        let read_denied = PluginStateSession::new(PluginStateSeed {
+            read_allowed: false,
+            write_allowed: true,
+            delete_allowed: false,
+            entries: vec![],
+        });
+        assert_eq!(read_denied.state_get("cached"), Err(StateCallError::Denied));
+        let mut write_denied = PluginStateSession::new(PluginStateSeed {
+            read_allowed: true,
+            write_allowed: false,
+            delete_allowed: false,
+            entries: vec![],
+        });
+        assert_eq!(
+            write_denied.state_set("key", "value"),
+            Err(StateCallError::Denied)
+        );
+        assert_eq!(
+            write_denied.state_delete("key"),
+            Err(StateCallError::Denied)
+        );
+
+        let mut full = PluginStateSession::new(PluginStateSeed {
+            read_allowed: false,
+            write_allowed: true,
+            delete_allowed: false,
+            entries: (0..MAX_PLUGIN_STATE_ENTRIES)
+                .map(|index| PluginStateEntry {
+                    key: format!("k{index}"),
+                    value: String::from("v"),
+                })
+                .collect(),
+        });
+        assert_eq!(
+            full.state_set("overflow", "v"),
+            Err(StateCallError::QuotaExceeded)
+        );
+        assert_eq!(
+            full.state_set("k0", &"x".repeat(MAX_PLUGIN_STATE_VALUE_BYTES + 1)),
+            Err(StateCallError::Invalid)
+        );
     }
 }

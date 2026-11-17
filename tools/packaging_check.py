@@ -231,6 +231,38 @@ def check_optional_builder_deployment() -> None:
     ):
         if required not in server:
             raise RuntimeError(f"builder readiness and capacity diagnostics are missing {required}")
+    builder_build_script = (ROOT / "tools/corec/build.rs").read_text()
+    daemon_build_script_path = ROOT / "crates/homekhelper-daemon/build.rs"
+    if not daemon_build_script_path.is_file():
+        raise RuntimeError("daemon must embed the same checked source snapshot as corec")
+    daemon_build_script = daemon_build_script_path.read_text()
+    plugin_builder = (ROOT / "crates/homekhelper-daemon/src/plugin_builder.rs").read_text()
+    for required in (
+        "HOMEKHELPER_CARGO_LOCK_SHA256",
+        "HOMEKHELPER_RUST_TOOLCHAIN_SHA256",
+        "HOMEKHELPER_BUILDER_HOST",
+        "HOMEKHELPER_BUILD_PROFILE",
+    ):
+        if required not in builder_build_script:
+            raise RuntimeError(f"corec must attest its hermetic build input identity: {required}")
+    for required in (
+        "source_tree_snapshot(&workspace)",
+        "cargo:rustc-env=HOMEKHELPER_SOURCE_DIGEST={source_digest}",
+    ):
+        if required not in daemon_build_script:
+            raise RuntimeError(f"daemon must pin the same source snapshot: {required}")
+    for required in (
+        "attestation.format_version != 2",
+        'env!("HOMEKHELPER_SOURCE_DIGEST")',
+        'include_bytes!("../../../Cargo.lock")',
+        '"../../../rust-toolchain.toml"',
+        "corec_sha256",
+    ):
+        if required not in plugin_builder:
+            raise RuntimeError(f"daemon builder verification omits an input identity: {required}")
+    if "const INSTALL_PROTOCOL_VERSION: u32 = 3;" not in server or \
+        "const REMOVE_PROTOCOL_VERSION: u32 = 4;" not in server:
+        raise RuntimeError("builder input attestation changes must use the versioned v3/v4 protocol")
     if "location / {\n        return 404;" not in proxy:
         raise RuntimeError("builder health diagnostics must remain local-only in the HTTPS example")
     corec = (ROOT / "tools/corec/src/main.rs").read_text()
@@ -423,13 +455,16 @@ def check_debian_installer() -> None:
     rollback_start = installer.index("finish_install() {")
     rollback_end = installer.index("\ninstall_atomically() {", rollback_start)
     rollback = installer[rollback_start:rollback_end]
-    if "unit_index = ${#state_units[@]} - 1" not in rollback:
+    if 'stop_transaction_units "${state_units[@]}"' not in rollback:
         raise RuntimeError("rollback must stop only units captured for this install transaction")
     if 'for unit in "${state_units[@]}"; do' not in rollback:
         raise RuntimeError("rollback must restore active state only for captured units")
-    stop_start = rollback.index("unit_index = ${#state_units[@]} - 1")
-    stop_end = rollback.index("for target in", stop_start)
-    if "homekhelper-wasm-component-worker.socket" in rollback[stop_start:stop_end]:
+    stop_start = installer.index("stop_transaction_units() {")
+    stop_end = installer.index("\nfinish_install() {", stop_start)
+    stop_helper = installer[stop_start:stop_end]
+    if "unit=${units[$index]}" not in stop_helper or "${#units[@]} - 1" not in stop_helper:
+        raise RuntimeError("rollback stop helper must traverse only its explicitly captured unit list")
+    if "homekhelper-wasm-component-worker.socket" in stop_helper:
         raise RuntimeError("legacy package rollback must not stop an uncaptured component worker")
     forbidden = ("rm -rf /", "rm -rf -- /", "mkfs", "parted", "fdisk", "curl |", "wget |")
     for unsafe in forbidden:

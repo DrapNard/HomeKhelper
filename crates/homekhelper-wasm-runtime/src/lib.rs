@@ -212,16 +212,20 @@ struct HostState {
 #[derive(Clone)]
 struct WasmPluginState {
     store: StateStore,
-    /// Shared namespace is stable across invocations and package updates for this plugin ID.
+    /// State belongs to exactly one plugin, operation, and authenticated user.
     namespace: String,
     /// Derived from the authenticated subject by the host; guest input cannot select a user.
     user_prefix: String,
     /// Serializes quota check plus write for concurrent calls on one registered plugin instance.
     mutation_lock: Arc<Mutex<()>>,
+    read_allowed: bool,
+    write_allowed: bool,
+    delete_allowed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PluginStateCallError {
+    Denied,
     Invalid,
     QuotaExceeded,
     Backend,
@@ -322,10 +326,8 @@ impl WasmPlugin {
             bail!("WASM plugin module exceeds its configured size limit")
         }
         let component_model = is_component_binary(&module);
-        if capabilities.contains(WasmCapability::PluginState)
-            && (invocation_abi_version < 2 || component_model)
-        {
-            bail!("plugin.state is available only to core-WASM invocation ABI v2+ plugins")
+        if capabilities.contains(WasmCapability::PluginState) && invocation_abi_version < 2 {
+            bail!("plugin.state requires invocation ABI v2 or newer")
         }
         if component_model && invocation_abi_version == 2 && export != "run" {
             bail!("component-model ABI v2 plugins must select the WIT `run` export")
@@ -499,12 +501,32 @@ impl Plugin for WasmPlugin {
             .read()
             .map_err(|_| anyhow::anyhow!("WASM plugin state lock is poisoned"))?
             .clone();
-        let state = state_store.map(|store| WasmPluginState {
-            store,
-            namespace: format!("wasm.plugin.{}", self.metadata.id),
-            user_prefix: format!("{}:", context.subject.id),
-            mutation_lock: self.state_mutation_lock.clone(),
-        });
+        let state = if self.capabilities.contains(WasmCapability::PluginState) {
+            if let Some(store) = state_store {
+                let resource = format!("plugin-state:{}:{operation}", self.metadata.id);
+                let resource_request = InvocationAuthorizationRequest {
+                    resource: resource.clone(),
+                    action: "plugin.state.read".into(),
+                };
+                resource_request.validate()?;
+                let read_allowed = context.can(&resource, "plugin.state.read").await?;
+                let write_allowed = context.can(&resource, "plugin.state.write").await?;
+                let delete_allowed = context.can(&resource, "plugin.state.delete").await?;
+                Some(WasmPluginState {
+                    store,
+                    namespace: format!("wasm.plugin.{}.{}", self.metadata.id, operation),
+                    user_prefix: format!("{}:", context.subject.id),
+                    mutation_lock: self.state_mutation_lock.clone(),
+                    read_allowed,
+                    write_allowed,
+                    delete_allowed,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.invoke_guest(operation, input, state).await
     }
 }
@@ -536,15 +558,32 @@ impl WasmPlugin {
         }
         let input = serde_json::to_vec(&input).context("serialize WASM operation input")?;
         if self.component_model {
-            return component_worker::invoke(
+            let seed = state
+                .as_ref()
+                .map(component_plugin_state_seed)
+                .transpose()?;
+            let (result, mutations) = component_worker::invoke_with_state(
                 &self.module,
                 &input,
                 self.invocation_abi_version,
                 self.runtime.limits.fuel,
                 self.runtime.limits.max_memory_bytes,
                 self.capabilities.codes(),
+                seed,
             )
-            .await;
+            .await?;
+            if let Some(access) = &state {
+                let mutations = mutations
+                    .as_deref()
+                    .context("component worker omitted plugin-state updates")?;
+                if mutations.len() > WASM_GUEST_MAX_STATE_ENTRIES {
+                    bail!("component worker returned too many plugin-state updates")
+                }
+                component_plugin_state_commit(access, mutations)?;
+            } else if mutations.is_some() {
+                bail!("component worker returned undeclared plugin-state updates")
+            }
+            return Ok(result);
         }
         let output = self.runtime.invoke_json_with_state(
             &self.module,
@@ -575,6 +614,9 @@ fn plugin_state_write(
     key: &str,
     value: &str,
 ) -> std::result::Result<(), PluginStateCallError> {
+    if !access.write_allowed {
+        return Err(PluginStateCallError::Denied);
+    }
     if !valid_plugin_state_key(key) {
         return Err(PluginStateCallError::Invalid);
     }
@@ -628,6 +670,9 @@ fn plugin_state_write(
 }
 
 fn plugin_state_read(access: &WasmPluginState, key: &str) -> Result<Option<String>> {
+    if !access.read_allowed {
+        bail!("plugin state read permission denied")
+    }
     if !valid_plugin_state_key(key) {
         bail!("plugin state key is invalid")
     }
@@ -636,6 +681,9 @@ fn plugin_state_read(access: &WasmPluginState, key: &str) -> Result<Option<Strin
 }
 
 fn plugin_state_delete(access: &WasmPluginState, key: &str) -> Result<()> {
+    if !access.delete_allowed {
+        bail!("plugin state delete permission denied")
+    }
     if !valid_plugin_state_key(key) {
         bail!("plugin state key is invalid")
     }
@@ -648,6 +696,128 @@ fn plugin_state_delete(access: &WasmPluginState, key: &str) -> Result<()> {
     Ok(())
 }
 
+fn component_plugin_state_seed(
+    access: &WasmPluginState,
+) -> Result<component_worker::PluginStateSeed> {
+    let entries = if access.read_allowed {
+        access
+            .store
+            .list(&access.namespace)?
+            .into_iter()
+            .filter_map(|(key, value)| {
+                key.strip_prefix(&access.user_prefix).map(|key| {
+                    component_worker::PluginStateEntry {
+                        key: key.to_owned(),
+                        value,
+                    }
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(component_worker::PluginStateSeed {
+        read_allowed: access.read_allowed,
+        write_allowed: access.write_allowed,
+        delete_allowed: access.delete_allowed,
+        entries,
+    })
+}
+
+fn component_plugin_state_commit(
+    access: &WasmPluginState,
+    mutations: &[component_worker::PluginStateMutation],
+) -> Result<()> {
+    let mut unique = BTreeSet::new();
+    for mutation in mutations {
+        if !valid_plugin_state_key(&mutation.key) || !unique.insert(mutation.key.as_str()) {
+            bail!("component worker returned invalid or repeated plugin-state keys")
+        }
+        match &mutation.value {
+            Some(_) if !access.write_allowed => {
+                bail!("component worker returned a write without plugin.state.write permission")
+            }
+            Some(value) if value.len() > WASM_GUEST_MAX_STATE_VALUE_BYTES => {
+                bail!("component worker returned an oversized plugin-state value")
+            }
+            None if !access.delete_allowed => {
+                bail!("component worker returned a delete without plugin.state.delete permission")
+            }
+            _ => {}
+        }
+    }
+    if mutations.is_empty() {
+        return Ok(());
+    }
+
+    let _guard = access
+        .mutation_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("plugin state lock is poisoned"))?;
+    let entries = access.store.list(&access.namespace)?;
+    let mut user_entries = entries
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix(&access.user_prefix)
+                .map(|key| (key.to_owned(), value.clone()))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for mutation in mutations {
+        match &mutation.value {
+            Some(value) => {
+                user_entries.insert(mutation.key.clone(), value.clone());
+            }
+            None => {
+                user_entries.remove(&mutation.key);
+            }
+        }
+    }
+    if user_entries.len() > WASM_GUEST_MAX_STATE_ENTRIES
+        || user_entries.values().map(String::len).sum::<usize>() > WASM_GUEST_MAX_STATE_TOTAL_BYTES
+    {
+        bail!("component plugin-state update exceeds the per-user quota")
+    }
+    let removed_count = entries
+        .iter()
+        .filter(|(key, _)| key.starts_with(&access.user_prefix))
+        .count();
+    let removed_bytes = entries
+        .iter()
+        .filter(|(key, _)| key.starts_with(&access.user_prefix))
+        .map(|(_, value)| value.len())
+        .sum::<usize>();
+    let total_count = entries.len().saturating_sub(removed_count) + user_entries.len();
+    let total_bytes = entries
+        .iter()
+        .map(|(_, value)| value.len())
+        .sum::<usize>()
+        .saturating_sub(removed_bytes)
+        .saturating_add(user_entries.values().map(String::len).sum::<usize>());
+    if total_count > WASM_GUEST_MAX_PLUGIN_STATE_ENTRIES
+        || total_bytes > WASM_GUEST_MAX_PLUGIN_STATE_TOTAL_BYTES
+    {
+        bail!("component plugin-state update exceeds the plugin quota")
+    }
+
+    let namespace = &access.namespace;
+    let user_prefix = &access.user_prefix;
+    access.store.transaction(|transaction| {
+        for mutation in mutations {
+            let key = format!("{user_prefix}{}", mutation.key);
+            if let Some(value) = &mutation.value {
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (namespace, key, value),
+                )?;
+            } else {
+                transaction.execute("DELETE FROM kv WHERE namespace=?1 AND key=?2", (namespace, key))?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
 mod component_worker {
     use anyhow::{Context, Result, bail};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -656,7 +826,7 @@ mod component_worker {
     use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     pub(super) const MAX_REQUEST_BYTES: usize = 6 * 1024 * 1024;
-    const MAX_RESPONSE_BYTES: usize = 68 * 1024;
+    const MAX_RESPONSE_BYTES: usize = 256 * 1024;
     const SOCKET_PATH_ENV: &str = "HOMEKHELPER_WASM_COMPONENT_SOCKET";
     const DEFAULT_SOCKET_PATH: &str = "/run/homekhelper/wasm-component.sock";
 
@@ -673,6 +843,28 @@ mod component_worker {
         max_component_handles: usize,
         max_hostcall_fuel: usize,
         capabilities: &'a [i32],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plugin_state: Option<PluginStateSeed>,
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    pub(super) struct PluginStateSeed {
+        pub read_allowed: bool,
+        pub write_allowed: bool,
+        pub delete_allowed: bool,
+        pub entries: Vec<PluginStateEntry>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub(super) struct PluginStateEntry {
+        pub key: String,
+        pub value: String,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub(super) struct PluginStateMutation {
+        pub key: String,
+        pub value: Option<String>,
     }
 
     #[derive(Deserialize)]
@@ -680,42 +872,72 @@ mod component_worker {
     struct Response {
         result: Option<serde_json::Value>,
         error: Option<String>,
+        #[serde(default)]
+        plugin_state: Option<Vec<PluginStateMutation>>,
+    }
+
+    pub(super) struct ComponentInvocation<'a> {
+        pub(super) component: &'a [u8],
+        pub(super) input: &'a [u8],
+        pub(super) invocation_abi_version: u32,
+        pub(super) fuel: u64,
+        pub(super) max_memory_bytes: usize,
+        pub(super) capabilities: Vec<i32>,
+        pub(super) plugin_state: Option<PluginStateSeed>,
     }
 
     #[cfg(unix)]
-    pub(super) async fn invoke(
+    pub(super) async fn invoke_with_state(
         component: &[u8],
         input: &[u8],
         invocation_abi_version: u32,
         fuel: u64,
         max_memory_bytes: usize,
         capabilities: Vec<i32>,
-    ) -> Result<serde_json::Value> {
+        plugin_state: Option<PluginStateSeed>,
+    ) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
         let socket_path = std::env::var_os(SOCKET_PATH_ENV)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
-        invoke_at(
+        invoke_at_with_state(
             &socket_path,
+            ComponentInvocation {
+                component,
+                input,
+                invocation_abi_version,
+                fuel,
+                max_memory_bytes,
+                capabilities,
+                plugin_state,
+            },
+        )
+        .await
+    }
+
+    #[cfg(all(unix, test))]
+    pub(super) async fn invoke_at(
+        socket_path: &std::path::Path,
+        invocation: ComponentInvocation<'_>,
+    ) -> Result<serde_json::Value> {
+        invoke_at_with_state(socket_path, invocation)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    #[cfg(unix)]
+    async fn invoke_at_with_state(
+        socket_path: &std::path::Path,
+        invocation: ComponentInvocation<'_>,
+    ) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
+        let ComponentInvocation {
             component,
             input,
             invocation_abi_version,
             fuel,
             max_memory_bytes,
             capabilities,
-        )
-        .await
-    }
-
-    #[cfg(unix)]
-    pub(super) async fn invoke_at(
-        socket_path: &std::path::Path,
-        component: &[u8],
-        input: &[u8],
-        invocation_abi_version: u32,
-        fuel: u64,
-        max_memory_bytes: usize,
-        capabilities: Vec<i32>,
-    ) -> Result<serde_json::Value> {
+            plugin_state,
+        } = invocation;
         if component.is_empty() || component.len() > super::WASM_MAX_MODULE_BYTES {
             bail!("WASM component exceeds its byte limit")
         }
@@ -724,6 +946,7 @@ mod component_worker {
         }
         let input: serde_json::Value =
             serde_json::from_slice(input).context("component input must be valid JSON")?;
+        let request_has_state = plugin_state.is_some();
         let request = Request {
             component_base64: STANDARD.encode(component),
             invocation_abi_version,
@@ -736,6 +959,7 @@ mod component_worker {
             max_component_handles: 1024,
             max_hostcall_fuel: super::WASM_MAX_INVOCATION_BYTES,
             capabilities: &capabilities,
+            plugin_state,
         };
         let mut frame = serde_json::to_vec(&request).context("encode component request")?;
         if frame.len() > MAX_REQUEST_BYTES {
@@ -777,21 +1001,29 @@ mod component_worker {
             .await
             .map_err(|_| anyhow::anyhow!("component worker invocation timed out"))??;
         match (response.result, response.error) {
-            (Some(result), None) => Ok(result),
+            (Some(result), None) if request_has_state => response
+                .plugin_state
+                .map(|mutations| (result, Some(mutations)))
+                .context("component worker omitted the plugin-state delta"),
+            (Some(result), None) if response.plugin_state.is_none() => Ok((result, None)),
+            (Some(_), None) => Err(anyhow::anyhow!(
+                "component worker returned an undeclared plugin-state delta"
+            )),
             (None, Some(error)) => Err(anyhow::anyhow!(error)),
             _ => Err(anyhow::anyhow!("component worker response is malformed")),
         }
     }
 
     #[cfg(not(unix))]
-    pub(super) async fn invoke(
+    pub(super) async fn invoke_with_state(
         _: &[u8],
         _: &[u8],
         _: u32,
         _: u64,
         _: usize,
         _: Vec<i32>,
-    ) -> Result<serde_json::Value> {
+        _: Option<PluginStateSeed>,
+    ) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
         bail!("component worker transport is supported only on Unix systems")
     }
 
@@ -1057,6 +1289,9 @@ impl WasmRuntime {
                     let Some(access) = caller.data().plugin_state.clone() else {
                         return -1;
                     };
+                    if !access.read_allowed {
+                        return -1;
+                    }
                     let Some(memory) = caller
                         .get_export("memory")
                         .and_then(wasmi::Extern::into_memory)
@@ -1146,6 +1381,7 @@ impl WasmRuntime {
                     };
                     if let Err(error) = plugin_state_write(&access, key, value) {
                         return match error {
+                            PluginStateCallError::Denied => -1,
                             PluginStateCallError::Invalid => -1,
                             PluginStateCallError::QuotaExceeded => -2,
                             PluginStateCallError::Backend => -4,
@@ -1172,6 +1408,9 @@ impl WasmRuntime {
                     let Some(access) = caller.data().plugin_state.clone() else {
                         return -1;
                     };
+                    if !access.delete_allowed {
+                        return -1;
+                    }
                     let Some(memory) = caller
                         .get_export("memory")
                         .and_then(wasmi::Extern::into_memory)
@@ -1414,7 +1653,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_state_is_persistent_and_namespaced_by_plugin() {
+    fn plugin_state_is_persistent_and_namespaced_by_plugin_operation() {
         let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
         let store = StateStore::open(":memory:").unwrap();
         let state = |namespace: &str| WasmPluginState {
@@ -1422,6 +1661,9 @@ mod tests {
             namespace: namespace.to_owned(),
             user_prefix: "user-1:".to_owned(),
             mutation_lock: Arc::new(Mutex::new(())),
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: true,
         };
         let capabilities = WasmCapabilities::new([WasmCapability::PluginState]);
         let set_module = wasm(
@@ -1607,6 +1849,70 @@ mod tests {
         assert_eq!(bob_value, serde_json::Value::Null);
     }
 
+    #[tokio::test]
+    async fn plugin_state_host_calls_require_daemon_acl_for_plugin_and_operation() {
+        struct DenyState;
+
+        #[async_trait]
+        impl homekhelper_plugin_api::InvocationAuthorizer for DenyState {
+            async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let plugin = WasmPlugin::new_with_options(
+            "example.acl-state",
+            "ACL state",
+            "1.0.0",
+            wasm(
+                r#"(module
+                  (import "homekhelper" "state_set"
+                    (func $set (param i32 i32 i32 i32) (result i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "key")
+                  (data (i32.const 16) "value")
+                  (data (i32.const 64) "null")
+                  (func (export "alloc") (param i32) (result i32) i32.const 256)
+                  (func (export "run") (param i32 i32) (result i64)
+                    i32.const 0 i32.const 3 i32.const 16 i32.const 5 call $set
+                    i32.eqz
+                    if unreachable end
+                    i64.const 4 i64.const 32 i64.shl i64.const 64 i64.or))"#,
+            ),
+            "run",
+            WasmPluginOptions {
+                invocation_abi_version: 2,
+                capabilities: WasmCapabilities::new([WasmCapability::PluginState]),
+                ..WasmPluginOptions::default()
+            },
+        )
+        .unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        Plugin::init(
+            &plugin,
+            homekhelper_plugin_api::PluginContext {
+                events: homekhelper_events::EventBus::default(),
+                state: state.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let context = homekhelper_plugin_api::InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(DenyState),
+        );
+        let result = Plugin::invoke_with_context(&plugin, "run", serde_json::json!({}), context)
+            .await
+            .unwrap();
+        assert_eq!(result, serde_json::Value::Null);
+        assert!(
+            state
+                .list("wasm.plugin.example.acl-state.run")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn plugin_state_host_calls_fail_closed_without_grant_or_registered_state() {
         let runtime = WasmRuntime::new(WasmLimits::default()).unwrap();
@@ -1643,6 +1949,9 @@ mod tests {
             namespace: "wasm.plugin.quota".into(),
             user_prefix: "user-1:".into(),
             mutation_lock: Arc::new(Mutex::new(())),
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: true,
         };
         for index in 0..WASM_GUEST_MAX_STATE_ENTRIES {
             plugin_state_write(&access, &format!("key-{index}"), "x").unwrap();
@@ -1660,6 +1969,9 @@ mod tests {
             namespace: "wasm.plugin.bytes".into(),
             user_prefix: "user-1:".into(),
             mutation_lock: Arc::new(Mutex::new(())),
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: true,
         };
         for index in 0..WASM_GUEST_MAX_STATE_TOTAL_BYTES / WASM_GUEST_MAX_STATE_VALUE_BYTES {
             plugin_state_write(&byte_limited, &format!("chunk-{index}"), &full).unwrap();
@@ -1685,6 +1997,9 @@ mod tests {
             namespace: "wasm.plugin.global-count".into(),
             user_prefix: "new-user:".into(),
             mutation_lock: Arc::new(Mutex::new(())),
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: true,
         };
         assert!(plugin_state_write(&global_limit_access, "key", "x").is_err());
 
@@ -1703,8 +2018,72 @@ mod tests {
             namespace: "wasm.plugin.global-bytes".into(),
             user_prefix: "new-user:".into(),
             mutation_lock: Arc::new(Mutex::new(())),
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: true,
         };
         assert!(plugin_state_write(&global_bytes_access, "key", "x").is_err());
+    }
+
+    #[test]
+    fn component_state_delta_is_validated_and_committed_atomically_in_its_operation_scope() {
+        let store = StateStore::open(":memory:").unwrap();
+        let access = WasmPluginState {
+            store: store.clone(),
+            namespace: "wasm.plugin.example.one.run".into(),
+            user_prefix: "user-1:".into(),
+            mutation_lock: Arc::new(Mutex::new(())),
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: true,
+        };
+        component_plugin_state_commit(
+            &access,
+            &[component_worker::PluginStateMutation {
+                key: "token".into(),
+                value: Some("bounded".into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            store.get(&access.namespace, "user-1:token").unwrap(),
+            Some("bounded".into())
+        );
+        assert!(
+            store
+                .list("wasm.plugin.example.one.other")
+                .unwrap()
+                .is_empty()
+        );
+
+        let invalid_batch = [
+            component_worker::PluginStateMutation {
+                key: "safe".into(),
+                value: Some("staged".into()),
+            },
+            component_worker::PluginStateMutation {
+                key: "../escape".into(),
+                value: Some("bad".into()),
+            },
+        ];
+        assert!(component_plugin_state_commit(&access, &invalid_batch).is_err());
+        assert_eq!(store.get(&access.namespace, "user-1:safe").unwrap(), None);
+
+        let denied = WasmPluginState {
+            write_allowed: false,
+            ..access.clone()
+        };
+        assert!(
+            component_plugin_state_commit(
+                &denied,
+                &[component_worker::PluginStateMutation {
+                    key: "new".into(),
+                    value: Some("blocked".into()),
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(store.get(&access.namespace, "user-1:new").unwrap(), None);
     }
 
     #[test]
@@ -1796,7 +2175,7 @@ mod tests {
                 ..WasmPluginOptions::default()
             },
         );
-        assert!(component_state.is_err());
+        assert!(component_state.unwrap().component_model);
     }
 
     #[test]
@@ -1942,12 +2321,15 @@ mod tests {
 
         let result = component_worker::invoke_at(
             &path,
-            b"\0asm\x0d\0\x01\0",
-            b"{\"query\":\"status\"}",
-            2,
-            1234,
-            64 * 1024,
-            vec![1, 2],
+            component_worker::ComponentInvocation {
+                component: b"\0asm\x0d\0\x01\0",
+                input: b"{\"query\":\"status\"}",
+                invocation_abi_version: 2,
+                fuel: 1234,
+                max_memory_bytes: 64 * 1024,
+                capabilities: vec![1, 2],
+                plugin_state: None,
+            },
         )
         .await
         .unwrap();

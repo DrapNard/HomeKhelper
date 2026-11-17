@@ -7,20 +7,21 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerRuntime, ContainerVolume,
-    ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths, HostFilesystemEntry,
-    LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksOpenAndMountCommand,
-    LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
-    LuksRotateRecoveryKeyCommand, LuksStatusCommand, ManagedBackupSnapshotCleanup,
-    ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
-    ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
-    ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback,
-    ManagedVolumeRetirement, ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT,
-    OpenVpnClientApply, OpenVpnClientDnsApply, OpenVpnServerApply, OpenVsCodeAction,
-    OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction, PrivilegedRequest, PrivilegedResponse,
-    SambaAccountApply, ShareDefinition, ShareProvider, StorageFilesystemFormat,
-    StorageFormatCommand, StorageMountCommand, StorageMountRecoveryCommand, StorageUnmountCommand,
-    SystemActions, TailnetDnsApply, WireGuardInterfaceApply, handle_request, plan,
-    redact_openvscode_diagnostic, request_from_reader, validate_openvscode_endpoint,
+    ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths,
+    HostFilesystemArchiveRequest, HostFilesystemEntry, LuksCloseCommand,
+    LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksOpenAndMountCommand, LuksOpenCommand,
+    LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand,
+    LuksStatusCommand, ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease,
+    ManagedBackupSnapshotLeaseSummary, ManagedBackupSnapshotOrphanSummary,
+    ManagedBackupVolumeSource, ManagedStorageFilesystem, ManagedStorageMount, ManagedVolumeCopy,
+    ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
+    ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply, OpenVpnClientDnsApply,
+    OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction,
+    PrivilegedRequest, PrivilegedResponse, SambaAccountApply, ShareDefinition, ShareProvider,
+    StorageFilesystemFormat, StorageFormatCommand, StorageMountCommand,
+    StorageMountRecoveryCommand, StorageUnmountCommand, SystemActions, TailnetDnsApply,
+    WireGuardInterfaceApply, handle_request, plan, redact_openvscode_diagnostic,
+    request_from_reader, validate_openvscode_endpoint,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -61,6 +62,8 @@ const MAX_UNTRACKED_BACKUP_SNAPSHOT_ENTRIES: usize = 4096;
 /// Durable desired state for explicitly enabled, HomeKhelper-owned inbound HTTPS rules. The
 /// privileged service reapplies this exact set at startup after distro firewall restoration.
 const EXTERNAL_FIREWALL_STATE_FILE: &str = "/var/lib/homekhelper-privileged/external-firewall.json";
+const EXTERNAL_NFTABLES_STATE_FILE: &str =
+    "/var/lib/homekhelper-privileged/external-firewall-nftables.json";
 // The unprivileged share client waits five seconds for a helper reply. Keep Samba identity
 // commands below that transport deadline so a stuck local passdb tool is killed and reaped
 // before the caller gives up and retries.
@@ -2012,6 +2015,167 @@ fn check_external_firewall_live(bindings: &[ExternalFirewallBinding]) -> Result<
     Ok(())
 }
 
+fn nft_rule_prefix(binding: &ExternalFirewallBinding) -> String {
+    let address = if binding.address.is_ipv4() {
+        format!("ip daddr {}", binding.address)
+    } else {
+        format!("ip6 daddr {}", binding.address)
+    };
+    format!("{address} tcp dport 443")
+}
+
+fn nft_rule_command(binding: &ExternalFirewallBinding) -> String {
+    format!(
+        "{} ct state {{ established, new }} accept comment \"homekhelper-managed-exposure:{}\"",
+        nft_rule_prefix(binding),
+        binding.exposure_id
+    )
+}
+
+#[cfg(test)]
+fn nft_rule_listing(binding: &ExternalFirewallBinding) -> String {
+    format!(
+        "{} ct state established,new accept comment \"homekhelper-managed-exposure:{}\"",
+        nft_rule_prefix(binding),
+        binding.exposure_id
+    )
+}
+
+fn parse_owned_nft_rules(listing: &str) -> Result<Vec<(ExternalFirewallBinding, u64)>> {
+    let mut bindings = Vec::new();
+    for line in listing
+        .lines()
+        .filter(|line| line.contains(EXTERNAL_FIREWALL_COMMENT_PREFIX))
+    {
+        let (rule, handle) = line
+            .rsplit_once(" # handle ")
+            .context("managed nftables rule has no handle")?;
+        let handle = handle.parse::<u64>().context("managed nftables handle")?;
+        let fields: Vec<_> = rule.split_whitespace().collect();
+        if fields.len() != 12
+            || !matches!(fields[0], "ip" | "ip6")
+            || fields[1] != "daddr"
+            || fields[3] != "tcp"
+            || fields[4] != "dport"
+            || fields[5] != "443"
+            || fields[6] != "ct"
+            || fields[7] != "state"
+            || fields[8] != "established,new"
+            || fields[9] != "accept"
+            || fields[10] != "comment"
+        {
+            bail!("managed nftables rule has an unexpected shape; refusing to alter it")
+        }
+        let address: std::net::IpAddr = fields[2].parse().context("nftables destination")?;
+        if (fields[0] == "ip") != address.is_ipv4() {
+            bail!("managed nftables rule is in the wrong address family")
+        }
+        let marker = fields[11..].join(" ");
+        let marker = marker
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .context("managed nftables marker has malformed quotes")?;
+        let exposure_id = marker
+            .strip_prefix(EXTERNAL_FIREWALL_COMMENT_PREFIX)
+            .context("managed nftables marker is malformed")?;
+        let binding = ExternalFirewallBinding {
+            exposure_id: exposure_id.into(),
+            address,
+            port: 443,
+        };
+        homekhelper_privileged::validate_external_firewall_bindings(std::slice::from_ref(
+            &binding,
+        ))?;
+        if bindings.iter().any(|(prior, _)| prior == &binding) {
+            bail!("duplicate managed nftables rules require manual repair")
+        }
+        bindings.push((binding, handle));
+    }
+    if bindings.len() > 128 {
+        bail!("managed nftables rule limit exceeded")
+    }
+    Ok(bindings)
+}
+
+fn render_nftables_reconcile_script(
+    current: &[(ExternalFirewallBinding, u64)],
+    desired: &[ExternalFirewallBinding],
+) -> Result<String> {
+    homekhelper_privileged::validate_external_firewall_bindings(desired)?;
+    let mut script = String::new();
+    for (_, handle) in current {
+        script.push_str(&format!("delete rule inet filter input handle {handle}\n"));
+    }
+    for binding in desired {
+        script.push_str(&format!(
+            "insert rule inet filter input {}\n",
+            nft_rule_command(binding)
+        ));
+    }
+    Ok(script)
+}
+
+fn owned_nft_rules() -> Result<Vec<(ExternalFirewallBinding, u64)>> {
+    let output = system_command("/usr/sbin/nft")
+        .args(["-a", "list", "chain", "inet", "filter", "input"])
+        .output()
+        .context("read current nftables input chain")?;
+    if !output.status.success() {
+        bail!("could not read inet filter input chain from nftables")
+    }
+    let listing = String::from_utf8(output.stdout).context("nftables listing is not UTF-8")?;
+    parse_owned_nft_rules(&listing)
+}
+
+fn check_external_nftables_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    if !Path::new("/usr/sbin/nft").is_file() {
+        bail!("configured Linux nftables frontend is unavailable")
+    }
+    owned_nft_rules()?;
+    Ok(())
+}
+
+fn apply_nftables_batch(script: &str) -> Result<()> {
+    if script.is_empty() {
+        return Ok(());
+    }
+    let mut child = system_command("/usr/sbin/nft")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start fixed nftables batch")?;
+    child
+        .stdin
+        .take()
+        .context("open nftables batch input")?
+        .write_all(script.as_bytes())
+        .context("write nftables batch")?;
+    let status = child.wait().context("wait for nftables batch")?;
+    if !status.success() {
+        bail!("nftables rejected the managed firewall transaction")
+    }
+    Ok(())
+}
+
+fn apply_external_nftables_live(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    homekhelper_privileged::validate_external_firewall_bindings(bindings)?;
+    let current = owned_nft_rules()?;
+    let script = render_nftables_reconcile_script(&current, bindings)?;
+    apply_nftables_batch(&script)
+}
+
+fn apply_external_nftables_rules(bindings: &[ExternalFirewallBinding]) -> Result<()> {
+    reconcile_persisted_firewall_bindings(
+        Path::new(EXTERNAL_NFTABLES_STATE_FILE),
+        bindings,
+        true,
+        apply_external_nftables_live,
+    )
+}
+
 /// Parse only rules carrying HomeKhelper's ownership marker. Kept pure so reconciliation shape
 /// and fail-closed behavior can be tested without reading or changing the host firewall.
 fn parse_owned_firewall_rules(
@@ -2284,6 +2448,66 @@ fn apply_samba_accounts_with_preflight(
     Ok(())
 }
 
+/// Apply one account's passdb state as a small transaction. Creating accounts is compensated by
+/// removing a partial passdb entry. Rotations require the prior SecretStore password so a failed
+/// service reload can restore the old credential without ever serializing it to disk.
+fn apply_samba_account_with_compensation(
+    account: &SambaAccountApply,
+    existed: bool,
+    mut set_password: impl FnMut(&str, bool) -> Result<()>,
+    mut set_enabled: impl FnMut(bool) -> Result<()>,
+    mut reload: impl FnMut() -> Result<()>,
+    mut remove_new: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    if existed && account.previous_password.is_none() {
+        bail!("rotating an existing Samba account requires its prior SecretStore credential")
+    }
+    if existed && account.previous_enabled.is_none() {
+        bail!("rotating an existing Samba account requires its prior enabled state")
+    }
+
+    let apply = set_password(&account.password, !existed)
+        .and_then(|()| set_enabled(account.enabled))
+        .and_then(|()| reload());
+    let Err(apply_error) = apply else {
+        return Ok(());
+    };
+
+    let rollback = if existed {
+        let old_password = account.previous_password.as_deref().unwrap_or_default();
+        let old_enabled = account.previous_enabled.unwrap_or(true);
+        set_password(old_password, false)
+            .and_then(|()| set_enabled(old_enabled))
+            .and_then(|()| reload())
+    } else {
+        remove_new().and_then(|()| reload())
+    };
+    match rollback {
+        Ok(()) => Err(apply_error).context("Samba account apply failed; previous passdb state restored"),
+        Err(rollback_error) => Err(apply_error).context(format!(
+            "Samba account apply failed and passdb/service compensation also failed: {rollback_error:#}"
+        )),
+    }
+}
+
+fn set_samba_account_enabled_with_compensation(
+    previous_enabled: bool,
+    enabled: bool,
+    mut set_enabled: impl FnMut(bool) -> Result<()>,
+    mut reload: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let apply = set_enabled(enabled).and_then(|()| reload());
+    let Err(apply_error) = apply else {
+        return Ok(());
+    };
+    match set_enabled(previous_enabled).and_then(|()| reload()) {
+        Ok(()) => Err(apply_error).context("Samba service reload failed; previous account state restored"),
+        Err(rollback_error) => Err(apply_error).context(format!(
+            "Samba account state apply failed and service compensation also failed: {rollback_error:#}"
+        )),
+    }
+}
+
 impl SystemActions for LinuxActions {
     fn encrypt_tpm_credential(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.len() > homekhelper_privileged::MAX_TPM_CREDENTIAL_BYTES {
@@ -2313,6 +2537,14 @@ impl SystemActions for LinuxActions {
 
     fn check_external_firewall(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
         check_external_firewall_live(bindings)
+    }
+
+    fn apply_external_nftables(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        apply_external_nftables_rules(bindings)
+    }
+
+    fn check_external_nftables(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        check_external_nftables_live(bindings)
     }
 
     fn validate_samba(&self, configuration: &Path) -> Result<()> {
@@ -2359,47 +2591,105 @@ impl SystemActions for LinuxActions {
                 Ok(status.success())
             },
             |account| {
-                let mut child = system_command("/usr/bin/smbpasswd")
-                    .args(["-a", "-s", &account.username])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("start Samba account provisioning")?;
-                let Some(mut stdin) = child.stdin.take() else {
-                    let _ = wait_for_child_with_timeout(
-                        &mut child,
-                        Duration::ZERO,
-                        "clean up Samba provisioning without password input",
-                    );
-                    bail!("open Samba password input")
-                };
-                // smbpasswd reads the password twice. It is never passed through argv, a file,
-                // or a log, and the child is waited on before this transient buffer is dropped.
-                let password_write = stdin
-                    .write_all(account.password.as_bytes())
-                    .and_then(|()| stdin.write_all(b"\n"))
-                    .and_then(|()| stdin.write_all(account.password.as_bytes()))
-                    .and_then(|()| stdin.write_all(b"\n"));
-                drop(stdin);
-                if let Err(error) = password_write {
-                    let _ = wait_for_child_with_timeout(
-                        &mut child,
-                        Duration::ZERO,
-                        "clean up Samba provisioning after password input failed",
-                    );
-                    return Err(error).context("write Samba password input");
-                }
-                let status = wait_for_child_with_timeout(
-                    &mut child,
-                    SAMBA_ACCOUNT_COMMAND_TIMEOUT,
-                    "Samba account provisioning",
-                )?;
+                let existed = self.samba_account_exists(&account.username)?;
+                apply_samba_account_with_compensation(
+                    account,
+                    existed,
+                    |password, is_new| {
+                        let mut command = system_command("/usr/bin/smbpasswd");
+                        if is_new {
+                            command.args(["-a", "-s", &account.username]);
+                        } else {
+                            // `-a` is only valid for first-time provisioning. Existing passdb
+                            // identities use the administrator password-reset form for rotation.
+                            command.args(["-s", &account.username]);
+                        }
+                        let mut child = command
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .context("start Samba account password update")?;
+                        let Some(mut stdin) = child.stdin.take() else {
+                            let _ = wait_for_child_with_timeout(
+                                &mut child,
+                                Duration::ZERO,
+                                "clean up Samba password update without input",
+                            );
+                            bail!("open Samba password input")
+                        };
+                        let password_write = stdin
+                            .write_all(password.as_bytes())
+                            .and_then(|()| stdin.write_all(b"\n"))
+                            .and_then(|()| stdin.write_all(password.as_bytes()))
+                            .and_then(|()| stdin.write_all(b"\n"));
+                        drop(stdin);
+                        if let Err(error) = password_write {
+                            let _ = wait_for_child_with_timeout(
+                                &mut child,
+                                Duration::ZERO,
+                                "clean up Samba password update after input failure",
+                            );
+                            return Err(error).context("write Samba password input");
+                        }
+                        let status = wait_for_child_with_timeout(
+                            &mut child,
+                            SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+                            "Samba account password update",
+                        )?;
+                        if !status.success() {
+                            bail!("Samba account password update failed")
+                        }
+                        Ok(())
+                    },
+                    |enabled| {
+                        let action = if enabled { "-e" } else { "-d" };
+                        let status = system_command("/usr/bin/smbpasswd")
+                            .args([action, &account.username])
+                            .status()?;
+                        if !status.success() {
+                            bail!("Samba account enabled state update failed")
+                        }
+                        Ok(())
+                    },
+                    || self.reload_samba(),
+                    || {
+                        let status = system_command("/usr/bin/pdbedit")
+                            .args(["-x", &account.username])
+                            .status()?;
+                        if !status.success() {
+                            bail!("remove partially created Samba account failed")
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        )
+    }
+
+    fn set_samba_account_enabled(
+        &self,
+        username: &str,
+        previous_enabled: bool,
+        enabled: bool,
+    ) -> Result<()> {
+        if !self.samba_account_exists(username)? {
+            bail!("Samba account does not exist")
+        }
+        set_samba_account_enabled_with_compensation(
+            previous_enabled,
+            enabled,
+            |state| {
+                let action = if state { "-e" } else { "-d" };
+                let status = system_command("/usr/bin/smbpasswd")
+                    .args([action, username])
+                    .status()?;
                 if !status.success() {
-                    bail!("Samba account provisioning failed")
+                    bail!("Samba account enabled state update failed")
                 }
                 Ok(())
             },
+            || self.reload_samba(),
         )
     }
 
@@ -3524,6 +3814,10 @@ impl SystemActions for LinuxActions {
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
         homekhelper_privileged::hostfs::write_text(path, content)
     }
+
+    fn create_host_archive(&self, request: &HostFilesystemArchiveRequest) -> Result<(usize, u64)> {
+        homekhelper_privileged::hostfs::create_archive(request)
+    }
 }
 
 /// Narrow macOS privileged backend.  It deliberately implements only operations with a reviewed
@@ -3647,6 +3941,10 @@ impl SystemActions for MacosActions {
 
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
         homekhelper_privileged::hostfs::write_text(path, content)
+    }
+
+    fn create_host_archive(&self, request: &HostFilesystemArchiveRequest) -> Result<(usize, u64)> {
+        homekhelper_privileged::hostfs::create_archive(request)
     }
 
     fn format_storage(&self, _: &StorageFormatCommand) -> Result<()> {
@@ -7394,8 +7692,15 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
         validate_existing_managed_subvolume(&target, &target_container)?;
         ensure_no_nested_btrfs_subvolumes(&source)?;
         ensure_no_nested_btrfs_subvolumes(&target)?;
-        retire_verified_managed_volume_source(&source, &target, delete_managed_subvolume)
-            .context("retire old managed application volume after verified migration")?;
+        let target_subvolume_uuid = btrfs_subvolume_uuid(&target)?;
+        retire_verified_managed_volume_source(
+            &source,
+            &target,
+            &retirement.target_subvolume_uuid,
+            &target_subvolume_uuid,
+            delete_managed_subvolume,
+        )
+        .context("retire old managed application volume after receipt-verified migration")?;
         remove_empty_managed_container_root(&source_container, &source_root)?;
         sync_directory(&source_root)?;
         Ok(())
@@ -7405,6 +7710,8 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
 fn retire_verified_managed_volume_source(
     source: &Path,
     target: &Path,
+    expected_target_uuid: &str,
+    actual_target_uuid: &str,
     retire_source: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let source_metadata = fs::symlink_metadata(source)
@@ -7422,6 +7729,9 @@ fn retire_verified_managed_volume_source(
     let target = fs::canonicalize(target)?;
     if source == target || source.starts_with(&target) || target.starts_with(&source) {
         bail!("managed volume retirement source and target are not distinct subvolumes")
+    }
+    if expected_target_uuid != actual_target_uuid {
+        bail!("managed volume retirement receipt does not match the current destination")
     }
     retire_source(&source)
 }
@@ -8751,6 +9061,14 @@ fn restore_registered_external_firewall() {
     if let Err(error) = result {
         eprintln!("HomeKhelper external firewall restore skipped: {error:#}");
     }
+    let nft_state = Path::new(EXTERNAL_NFTABLES_STATE_FILE);
+    if nft_state.exists() {
+        let result = read_persisted_firewall_bindings(nft_state, true)
+            .and_then(|bindings| apply_external_nftables_live(&bindings));
+        if let Err(error) = result {
+            eprintln!("HomeKhelper nftables external firewall restore skipped: {error:#}");
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -8779,6 +9097,9 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&entries)?);
                 }
                 PrivilegedResponse::HostFilesystemWritten { bytes } => println!("{bytes}"),
+                PrivilegedResponse::HostFilesystemArchiveCreated { entries, bytes } => {
+                    println!("{} {}", entries, bytes);
+                }
                 PrivilegedResponse::StorageFormatted { device, filesystem } => {
                     println!(
                         "{} {}",
@@ -8860,6 +9181,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -9006,10 +9328,16 @@ mod tests {
             SambaAccountApply {
                 username: "family".into(),
                 password: "one-secret".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
             },
             SambaAccountApply {
                 username: "guest".into(),
                 password: "another-secret".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
             },
         ];
         let mut checked = Vec::new();
@@ -9038,10 +9366,16 @@ mod tests {
             SambaAccountApply {
                 username: "family".into(),
                 password: "one-secret".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
             },
             SambaAccountApply {
                 username: "guest".into(),
                 password: "another-secret".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
             },
         ];
         let mut checked = Vec::new();
@@ -9062,6 +9396,116 @@ mod tests {
 
         assert_eq!(checked, ["family", "guest"]);
         assert_eq!(applied, ["family", "guest"]);
+    }
+
+    #[test]
+    fn samba_new_account_is_removed_when_service_reload_fails() {
+        let account = SambaAccountApply {
+            username: "family".into(),
+            password: "new-secret".into(),
+            previous_password: None,
+            enabled: true,
+            previous_enabled: None,
+        };
+        let passdb = std::cell::RefCell::new(None::<String>);
+        let reloads = Cell::new(0);
+        let removes = Cell::new(0);
+
+        let result = apply_samba_account_with_compensation(
+            &account,
+            false,
+            |password, is_new| {
+                assert!(is_new);
+                *passdb.borrow_mut() = Some(password.to_owned());
+                Ok(())
+            },
+            |_| Ok(()),
+            || {
+                let count = reloads.get() + 1;
+                reloads.set(count);
+                if count == 1 {
+                    bail!("injected smbd reload failure")
+                }
+                Ok(())
+            },
+            || {
+                removes.set(removes.get() + 1);
+                *passdb.borrow_mut() = None;
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(*passdb.borrow(), None);
+        assert_eq!(removes.get(), 1);
+        assert_eq!(reloads.get(), 2);
+    }
+
+    #[test]
+    fn samba_rotation_restores_prior_secret_and_enabled_state_after_reload_failure() {
+        let account = SambaAccountApply {
+            username: "family".into(),
+            password: "new-secret".into(),
+            previous_password: Some("old-secret".into()),
+            enabled: false,
+            previous_enabled: Some(true),
+        };
+        let passdb = std::cell::RefCell::new("old-secret".to_owned());
+        let enabled = Cell::new(true);
+        let reloads = Cell::new(0);
+
+        let result = apply_samba_account_with_compensation(
+            &account,
+            true,
+            |password, is_new| {
+                assert!(!is_new);
+                *passdb.borrow_mut() = password.to_owned();
+                Ok(())
+            },
+            |state| {
+                enabled.set(state);
+                Ok(())
+            },
+            || {
+                let count = reloads.get() + 1;
+                reloads.set(count);
+                if count == 1 {
+                    bail!("injected smbd reload failure")
+                }
+                Ok(())
+            },
+            || unreachable!("existing identities are restored, not removed"),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(*passdb.borrow(), "old-secret");
+        assert!(enabled.get());
+        assert_eq!(reloads.get(), 2);
+    }
+
+    #[test]
+    fn samba_disable_compensates_after_service_reload_failure() {
+        let enabled = Cell::new(true);
+        let reloads = Cell::new(0);
+        let result = set_samba_account_enabled_with_compensation(
+            true,
+            false,
+            |state| {
+                enabled.set(state);
+                Ok(())
+            },
+            || {
+                let count = reloads.get() + 1;
+                reloads.set(count);
+                if count == 1 {
+                    bail!("injected smbd reload failure")
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(enabled.get());
+        assert_eq!(reloads.get(), 2);
     }
 
     #[test]
@@ -9491,6 +9935,94 @@ mod tests {
             parse_owned_firewall_rules("/usr/sbin/iptables", &format!("{malformed_owned_rule}\n"),)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn nftables_parser_and_atomic_plan_accept_only_exact_owned_rules() {
+        let binding = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        let listing = format!(
+            "table inet filter {{\n chain input {{\n  type filter hook input priority filter; policy accept;\n  tcp dport 22 accept # handle 8\n  {} # handle 12\n }}\n}}\n",
+            nft_rule_listing(&binding)
+        );
+        let current = parse_owned_nft_rules(&listing).unwrap();
+        assert_eq!(current, [(binding.clone(), 12)]);
+        assert_eq!(
+            render_nftables_reconcile_script(&current, std::slice::from_ref(&binding)).unwrap(),
+            format!(
+                "delete rule inet filter input handle 12\ninsert rule inet filter input {}\n",
+                nft_rule_command(&binding)
+            )
+        );
+        assert!(parse_owned_nft_rules(&listing.replace("tcp dport 443", "tcp dport 80")).is_err());
+        assert!(parse_owned_nft_rules(&listing.replace("# handle 12", "# handle nope")).is_err());
+        assert!(
+            render_nftables_reconcile_script(
+                &[],
+                &[ExternalFirewallBinding {
+                    address: "8.8.8.8".parse().unwrap(),
+                    ..binding
+                }]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn nftables_persisted_apply_failure_restores_previous_typed_state() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-nftables-rollback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let state_path = root.join("nftables.json");
+        let previous = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        let desired = ExternalFirewallBinding {
+            exposure_id: "music".into(),
+            address: "192.168.1.11".parse().unwrap(),
+            port: 443,
+        };
+        let live = std::cell::RefCell::new(Vec::new());
+        reconcile_persisted_firewall_bindings(
+            &state_path,
+            std::slice::from_ref(&previous),
+            false,
+            |bindings| {
+                *live.borrow_mut() = bindings.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        let result = reconcile_persisted_firewall_bindings(
+            &state_path,
+            std::slice::from_ref(&desired),
+            false,
+            |bindings| {
+                *live.borrow_mut() = bindings.to_vec();
+                if bindings == std::slice::from_ref(&desired) {
+                    bail!("fake nftables transaction failed")
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(live.borrow().as_slice(), std::slice::from_ref(&previous));
+        assert_eq!(
+            read_persisted_firewall_bindings(&state_path, false).unwrap(),
+            [previous]
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -10797,9 +11329,10 @@ mod tests {
         fs::write(source.join("old"), "source data").unwrap();
         fs::write(target.join("new"), "verified destination data").unwrap();
 
+        let receipt = "123e4567-e89b-42d3-a456-426614174000";
         let canonical_source = fs::canonicalize(&source).unwrap();
         let retired_path = std::cell::RefCell::new(None);
-        retire_verified_managed_volume_source(&source, &target, |path| {
+        retire_verified_managed_volume_source(&source, &target, receipt, receipt, |path| {
             *retired_path.borrow_mut() = Some(path.to_path_buf());
             fs::remove_dir_all(path)?;
             Ok(())
@@ -10811,6 +11344,48 @@ mod tests {
         assert_eq!(
             fs::read_to_string(target.join("new")).unwrap(),
             "verified destination data"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_retirement_rejects_replaced_destination_receipt() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-retirement-receipt-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("old-root/app/config");
+        let target = root.join("new-root/app/config");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("keep"), "source must remain").unwrap();
+        fs::write(target.join("new"), "replacement destination").unwrap();
+
+        let mut delete_called = false;
+        let error = retire_verified_managed_volume_source(
+            &source,
+            &target,
+            "123e4567-e89b-42d3-a456-426614174000",
+            "123e4567-e89b-42d3-a456-426614174001",
+            |_| {
+                delete_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("receipt does not match"));
+        assert!(!delete_called);
+        assert_eq!(
+            fs::read_to_string(source.join("keep")).unwrap(),
+            "source must remain"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("new")).unwrap(),
+            "replacement destination"
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -10868,10 +11443,16 @@ mod tests {
 
         let mut delete_called = false;
         assert!(
-            retire_verified_managed_volume_source(&source_alias, &target, |_| {
-                delete_called = true;
-                Ok(())
-            })
+            retire_verified_managed_volume_source(
+                &source_alias,
+                &target,
+                "123e4567-e89b-42d3-a456-426614174000",
+                "123e4567-e89b-42d3-a456-426614174000",
+                |_| {
+                    delete_called = true;
+                    Ok(())
+                },
+            )
             .is_err()
         );
 

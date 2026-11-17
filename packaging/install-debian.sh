@@ -395,6 +395,28 @@ sync -f "$manifest_temporary"
 mv -f -- "$manifest_temporary" "$rollback_directory/manifest"
 sync -f "$rollback_directory"
 
+stop_transaction_units() {
+    local index unit load_state stop_failed=false
+    local -a units=("$@")
+    for ((index = ${#units[@]} - 1; index >= 0; index--)); do
+        unit=${units[$index]}
+        load_state=$(systemctl show --property=LoadState --value "$unit" 2>/dev/null) || {
+            stop_failed=true
+            continue
+        }
+        case "$load_state" in
+            not-found) continue ;;
+            loaded|merged|masked|stub) ;;
+            *)
+                stop_failed=true
+                continue
+                ;;
+        esac
+        systemctl stop "$unit" >/dev/null 2>&1 || stop_failed=true
+    done
+    [[ $stop_failed == false ]]
+}
+
 finish_install() {
     local status=$1 rollback_failed=false unit target key temporary_restore enabled_state
     trap - EXIT ERR INT TERM HUP
@@ -407,64 +429,66 @@ finish_install() {
         printf '%s\n' 'HomeKhelper installer failed; restoring the previous executable and unit set.' >&2
         # Stop only the units whose state was captured for this transaction. In particular, a
         # legacy package without the optional worker must not stop a worker left by an earlier
-        # release, because that worker is outside this installer transaction.
-        for ((unit_index = ${#state_units[@]} - 1; unit_index >= 0; unit_index--)); do
-            unit=${state_units[$unit_index]}
-            systemctl stop "$unit" >/dev/null 2>&1 || true
-        done
-        if [[ $legacy_container_migrated == true \
-            && ! -e $legacy_container_directory && ! -L $legacy_container_directory \
-            && -d $privileged_state_directory/containers \
-            && ! -L $privileged_state_directory/containers ]]; then
-            mv -- "$privileged_state_directory/containers" "$legacy_container_directory" \
-                || rollback_failed=true
-            rm -f -- "$privileged_state_directory/container-root-migration-v1.pending" \
-                || rollback_failed=true
-            sync -f "$privileged_state_directory" || rollback_failed=true
-        fi
-        for target in "${install_targets[@]}"; do
-            key=${target//\//_}
-            if [[ ${target_was_present[$target]} == true ]]; then
-                temporary_restore=$(mktemp "$(dirname -- "$target")/.homekhelper-rollback.XXXXXXXX") || {
-                    rollback_failed=true
-                    continue
-                }
-                if ! cp -a -- "$rollback_directory/$key" "$temporary_restore" \
-                    || ! mv -f -- "$temporary_restore" "$target"; then
-                    rm -f -- "$temporary_restore"
-                    rollback_failed=true
-                fi
-            elif [[ -e $target || -L $target ]]; then
-                # An originally absent path may have been created concurrently. Remove it only if
-                # it still exactly matches the candidate file this transaction was installing.
-                if [[ -f $target && ! -L $target ]] && cmp --silent -- "${target_sources[$target]}" "$target"; then
-                    rm -f -- "$target" || rollback_failed=true
-                else
-                    printf 'Rollback left an unrecognized file untouched: %s\n' "$target" >&2
-                    rollback_failed=true
-                fi
-            fi
-        done
-        systemctl daemon-reload >/dev/null 2>&1 || rollback_failed=true
-        for unit in "${state_units[@]}"; do
-            enabled_state=${enabled_before[$unit]:-}
-            case "$enabled_state" in
-                enabled) systemctl enable "$unit" >/dev/null 2>&1 || rollback_failed=true ;;
-                enabled-runtime) systemctl enable --runtime "$unit" >/dev/null 2>&1 || rollback_failed=true ;;
-                disabled|not-found) systemctl disable "$unit" >/dev/null 2>&1 || true ;;
-                *) : ;; # Preserve static, linked and masked states exactly as captured.
-            esac
-        done
-        for unit in "${state_units[@]}"; do
-            if [[ ${active_before[$unit]:-false} == true ]]; then
-                systemctl restart "$unit" >/dev/null 2>&1 || rollback_failed=true
-            else
-                systemctl stop "$unit" >/dev/null 2>&1 || true
-            fi
-        done
-        if [[ ${active_before[homekhelperd.service]:-false} == true ]] \
-            && ! wait_for_daemon_health; then
+        # release, because that worker is outside this installer transaction. Never overwrite
+        # executable or unit files if systemd cannot confirm it can stop the current service set.
+        if ! stop_transaction_units "${state_units[@]}"; then
             rollback_failed=true
+            printf '%s\n' 'HomeKhelper installer rollback could not stop every transaction unit; preserving the recovery snapshot without replacing files.' >&2
+        else
+            if [[ $legacy_container_migrated == true \
+                && ! -e $legacy_container_directory && ! -L $legacy_container_directory \
+                && -d $privileged_state_directory/containers \
+                && ! -L $privileged_state_directory/containers ]]; then
+                mv -- "$privileged_state_directory/containers" "$legacy_container_directory" \
+                    || rollback_failed=true
+                rm -f -- "$privileged_state_directory/container-root-migration-v1.pending" \
+                    || rollback_failed=true
+                sync -f "$privileged_state_directory" || rollback_failed=true
+            fi
+            for target in "${install_targets[@]}"; do
+                key=${target//\//_}
+                if [[ ${target_was_present[$target]} == true ]]; then
+                    temporary_restore=$(mktemp "$(dirname -- "$target")/.homekhelper-rollback.XXXXXXXX") || {
+                        rollback_failed=true
+                        continue
+                    }
+                    if ! cp -a -- "$rollback_directory/$key" "$temporary_restore" \
+                        || ! mv -f -- "$temporary_restore" "$target"; then
+                        rm -f -- "$temporary_restore"
+                        rollback_failed=true
+                    fi
+                elif [[ -e $target || -L $target ]]; then
+                    # An originally absent path may have been created concurrently. Remove it only if
+                    # it still exactly matches the candidate file this transaction was installing.
+                    if [[ -f $target && ! -L $target ]] && cmp --silent -- "${target_sources[$target]}" "$target"; then
+                        rm -f -- "$target" || rollback_failed=true
+                    else
+                        printf 'Rollback left an unrecognized file untouched: %s\n' "$target" >&2
+                        rollback_failed=true
+                    fi
+                fi
+            done
+            systemctl daemon-reload >/dev/null 2>&1 || rollback_failed=true
+            for unit in "${state_units[@]}"; do
+                enabled_state=${enabled_before[$unit]:-}
+                case "$enabled_state" in
+                    enabled) systemctl enable "$unit" >/dev/null 2>&1 || rollback_failed=true ;;
+                    enabled-runtime) systemctl enable --runtime "$unit" >/dev/null 2>&1 || rollback_failed=true ;;
+                    disabled|not-found) systemctl disable "$unit" >/dev/null 2>&1 || true ;;
+                    *) : ;; # Preserve static, linked and masked states exactly as captured.
+                esac
+            done
+            for unit in "${state_units[@]}"; do
+                if [[ ${active_before[$unit]:-false} == true ]]; then
+                    systemctl restart "$unit" >/dev/null 2>&1 || rollback_failed=true
+                else
+                    systemctl stop "$unit" >/dev/null 2>&1 || true
+                fi
+            done
+            if [[ ${active_before[homekhelperd.service]:-false} == true ]] \
+                && ! wait_for_daemon_health; then
+                rollback_failed=true
+            fi
         fi
         if [[ $rollback_failed == true ]]; then
             printf '%s\n' 'HomeKhelper installer rollback could not restore all prior files/services; inspect the service journal.' >&2

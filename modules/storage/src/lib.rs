@@ -816,7 +816,7 @@ impl Plugin for StoragePlugin {
                 PluginOperation {
                     id: "retire_managed_volume".into(),
                     title: "Retire the old application volume".into(),
-                    description: "After verifying the migrated copy, remove exactly the old source Btrfs subvolume. The workload must be stopped or removed; the target copy is checked and never deleted. This is irreversible and requires the full confirmation phrase.".into(),
+                    description: "Remove exactly the old source Btrfs subvolume only when the destination UUID still matches the copy receipt. The workload must be stopped or removed; the target copy is never deleted. This is irreversible and requires the full confirmation phrase.".into(),
                     kind: OperationKind::Command,
                     capability: "storage.manage".into(),
                     input_example: serde_json::json!({
@@ -825,7 +825,8 @@ impl Plugin for StoragePlugin {
                         "volume":"config",
                         "source_root":"default",
                         "target_root":"fast-storage",
-                        "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage"
+                        "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
+                        "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000"
                     }),
                 },
                 ]);
@@ -1385,7 +1386,8 @@ mod tests {
             "volume":"config",
             "source_root":"default",
             "target_root":"fast-storage",
-            "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage"
+            "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
+            "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000"
         });
         assert_eq!(
             enabled
@@ -1464,6 +1466,7 @@ mod tests {
                         "volume":"config",
                         "source_root":"default",
                         "target_root":"fast-storage",
+                        "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
                         "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config"
                     }),
                 )
@@ -1580,7 +1583,8 @@ mod tests {
             "volume":"config",
             "source_root":"default",
             "target_root":"fast-storage",
-            "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage"
+            "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
+            "confirmation":"RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000"
         });
         assert_eq!(
             plugin
@@ -1925,8 +1929,12 @@ mod tests {
                     assert_eq!(retirement.source_root, "default");
                     assert_eq!(retirement.target_root, "fast-btrfs");
                     assert_eq!(
+                        retirement.target_subvolume_uuid,
+                        "123e4567-e89b-42d3-a456-426614174000"
+                    );
+                    assert_eq!(
                         retirement.confirmation,
-                        "RETIRE OLD MANAGED VOLUME media-app/config FROM default AFTER COPY TO fast-btrfs"
+                        "RETIRE OLD MANAGED VOLUME media-app/config FROM default AFTER COPY TO fast-btrfs UUID 123e4567-e89b-42d3-a456-426614174000"
                     );
                 }
                 other => panic!("unexpected privileged request: {other:?}"),
@@ -1955,7 +1963,8 @@ mod tests {
                     "volume":"config",
                     "source_root":"default",
                     "target_root":"fast-btrfs",
-                    "confirmation":"RETIRE OLD MANAGED VOLUME media-app/config FROM default AFTER COPY TO fast-btrfs"
+                    "target_subvolume_uuid":"123e4567-e89b-42d3-a456-426614174000",
+                    "confirmation":"RETIRE OLD MANAGED VOLUME media-app/config FROM default AFTER COPY TO fast-btrfs UUID 123e4567-e89b-42d3-a456-426614174000"
                 }),
             )
             .await

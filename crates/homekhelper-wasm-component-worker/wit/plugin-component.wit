@@ -8,6 +8,22 @@ interface host {
     /// Emit bounded diagnostics only when the signed `logging` capability (code 3) is granted.
     /// Messages must be non-empty UTF-8, at most 4096 bytes, and contain no control characters.
     log: func(level: u32, message: string) -> s32;
+
+    /// Errors from operation-scoped persistent state. State calls are available only when the
+    /// signed plugin grants capability 1 and daemon ACL permits the requested action.
+    enum plugin-state-error {
+        denied,
+        invalid,
+        quota-exceeded,
+        unavailable,
+    }
+
+    /// Read UTF-8 state private to this plugin, operation, and authenticated user.
+    state-get: func(key: string) -> result<option<string>, plugin-state-error>;
+    /// Stage a bounded UTF-8 value. The daemon validates ACL and quotas before committing.
+    state-set: func(key: string, value: string) -> result<_, plugin-state-error>;
+    /// Stage deletion of one key from this plugin/operation/user namespace.
+    state-delete: func(key: string) -> result<_, plugin-state-error>;
 }
 
 /// Declarative UI values for the optional typed component-model plugin world. These are plain

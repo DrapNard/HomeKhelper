@@ -187,7 +187,7 @@ configured builder a separate typed request:
 
 ```json
 {
-  "format_version": 2,
+  "format_version": 3,
   "request_id": "<uuid>",
   "plugin_id": "example.notify",
   "version_requirement": "^1.2.0",
@@ -200,22 +200,26 @@ configured builder a separate typed request:
 The same flow updates an installed plugin: the server-settings UI can select an installed plugin
 and submit a new SemVer requirement (default `*`, resolved by the trusted builder). The builder
 preserves the other desired plugins from the base generation while replacing the selected plugin
-with the matching signed package. Install/update protocol v2 binds the request and attestation.
-Older v1 builders and clients are rejected. Plugin removal uses the separately versioned protocol
+with the matching signed package. Install/update protocol v3 binds the request and attestation.
+Older v2 builders and clients are rejected. Plugin removal uses the separately versioned protocol
 described below; older builders fail closed.
 
 The builder resolves the signed registry, preserves the base generation's desired plugins,
 assembles a target-compatible generation, signs it with the generation key already trusted by the
 server, and returns that generation as bounded base64-encoded regular files. Its response also
 contains the request selector and ID, generation ID, a SHA-256 digest over the sorted decoded
-file set, a builder attestation, its Ed25519 signature, and an envelope signature. The attestation
+file set, a builder attestation, its Ed25519 signature, and an envelope signature. Attestation v2
 binds the exact source digest copied from `generation.json`, the configured `rust-toolchain.toml`
-identity, the builder's Rust and Cargo version strings, target OS/architecture, generation ID, and
-a sorted path-to-SHA-256 map for every output file. Its Ed25519 signature is checked against the
+identity and file digest, the workspace `Cargo.lock` digest, Rust/Cargo versions, rustc host triple,
+Cargo profile, running `corec` executable digest, target OS/architecture, generation ID, and a
+sorted path-to-SHA-256 map for every output file. The source snapshot hashes included source paths
+and bytes; the same digest is embedded by both daemon and `corec`, so a builder from a different
+checkout or lockfile fails closed. Its Ed25519 signature is checked against the
 locally pinned builder key. The envelope signature also binds the attestation digest and the
 request fields. The client compares every attested digest to the downloaded bytes and checks the
-toolchain configuration against HomeKhelper's pinned `rust-toolchain.toml` before returning the
-bundle for staging. This is a signed builder claim, not independent reproduction. The locally
+toolchain configuration, lockfile digest and HomeKhelper source digest before returning the bundle
+for staging. This identifies and signs the declared build inputs; it is not independent
+reproduction. The locally
 pinned builder key
 must authenticate this envelope, and its request ID, selector, target and base generation must
 match. The API checks safe relative paths, duplicate names, the generation ID and artifact digest,
@@ -237,18 +241,18 @@ the persisted job ID to observe the final health-gated result. The protocol does
 arbitrary commands, registry URLs, trust keys, signing material, or unsigned bundles from the
 browser.
 
-## Trusted builder plugin-removal protocol v3
+## Trusted builder plugin-removal protocol v4
 
 The builder client has a distinct removal operation. It does not encode removal as an empty or
-special SemVer request, and it never retries the request as install/update protocol v2. A builder
-that does not implement protocol v3 must reject the request or return an incompatible response;
+special SemVer request, and it never retries the request as install/update protocol v3. A builder
+that does not implement protocol v4 must reject the request or return an incompatible response;
 the client fails closed.
 
 Removal requires the exact, non-nil base generation ID. The request body is:
 
 ```json
 {
-  "format_version": 3,
+  "format_version": 4,
   "operation": "remove_plugin",
   "request_id": "<uuid>",
   "plugin_id": "example.notify",
@@ -259,12 +263,12 @@ Removal requires the exact, non-nil base generation ID. The request body is:
 ```
 
 The `request_id` is the durable generation-job UUID and is reused if the daemon retries after a
-restart or a lost HTTPS response. The builder must deduplicate an identical v3 removal request and
+restart or a lost HTTPS response. The builder must deduplicate an identical v4 removal request and
 return its original signed response; it must reject the same ID with a different operation, plugin,
 base generation, or target.
 
-The response uses the same bounded base64 file bundle and signed attestation as install/update v2,
-and adds these envelope fields in order: `format_version` (3), `operation` (`remove_plugin`),
+The response uses the same bounded base64 file bundle and signed input attestation as install/update v3,
+and adds these envelope fields in order: `format_version` (4), `operation` (`remove_plugin`),
 `request_id`, `plugin_id`, `base_generation_id`, `target_os`, `target_arch`, `generation_id`,
 `artifact_sha256`, and `attestation_sha256`. The Ed25519 envelope signature covers those fields;
 `files`, `attestation`, `attestation_signature`, and `signature` are excluded from that envelope.
@@ -285,6 +289,6 @@ activation path.
 The API exposes removal only to a CSRF-protected administrator with generation-management access,
 requires the explicit `REMOVE PLUGIN <plugin-id>` confirmation, and creates a normal recoverable
 generation job. The settings UI disables removal while another installed plugin depends on the
-target and shows a rollback warning. An older builder that lacks protocol v3 fails closed; it is
-never retried as install/update. The builder service must implement this v3 request before removal
+target and shows a rollback warning. An older builder that lacks protocol v4 fails closed; it is
+never retried as install/update. The builder service must implement this v4 request before removal
 can succeed on that installation. No generation directory is edited or deleted in place.

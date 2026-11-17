@@ -25,8 +25,8 @@ const FILE_LIMIT: usize = 4096;
 const DECODED_LIMIT: usize = 64 * 1024 * 1024;
 const CACHE_ENTRY_LIMIT: i64 = 4096;
 const CACHE_BYTE_LIMIT: i64 = 2 * 1024 * 1024 * 1024;
-const INSTALL_PROTOCOL_VERSION: u32 = 2;
-const REMOVE_PROTOCOL_VERSION: u32 = 3;
+const INSTALL_PROTOCOL_VERSION: u32 = 3;
+const REMOVE_PROTOCOL_VERSION: u32 = 4;
 const BUILDER_TOKEN_LENGTH: usize = 43;
 #[cfg(test)]
 const TEST_BUILDER_TOKEN: &str = "1234567890123456789012345678901234567890123";
@@ -87,9 +87,20 @@ struct BuilderToolchainIdentity {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct BuilderInputIdentity {
+    cargo_lock_sha256: String,
+    rust_toolchain_sha256: String,
+    builder_host: String,
+    build_profile: String,
+    corec_sha256: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct BuilderAttestation {
     format_version: u32,
     source_digest: String,
+    inputs: BuilderInputIdentity,
     toolchain: BuilderToolchainIdentity,
     target_os: String,
     target_arch: String,
@@ -217,8 +228,15 @@ fn build_attestation(
         }
     }
     Ok(BuilderAttestation {
-        format_version: 1,
+        format_version: 2,
         source_digest: manifest.source_digest,
+        inputs: BuilderInputIdentity {
+            cargo_lock_sha256: env!("HOMEKHELPER_CARGO_LOCK_SHA256").to_owned(),
+            rust_toolchain_sha256: env!("HOMEKHELPER_RUST_TOOLCHAIN_SHA256").to_owned(),
+            builder_host: env!("HOMEKHELPER_BUILDER_HOST").to_owned(),
+            build_profile: env!("HOMEKHELPER_BUILD_PROFILE").to_owned(),
+            corec_sha256: current_executable_sha256()?,
+        },
         toolchain: BuilderToolchainIdentity {
             rust_toolchain: env!("HOMEKHELPER_RUST_TOOLCHAIN").to_owned(),
             rustc: env!("HOMEKHELPER_RUSTC_VERSION").to_owned(),
@@ -229,6 +247,22 @@ fn build_attestation(
         generation_id,
         output_sha256,
     })
+}
+
+fn current_executable_sha256() -> Result<String> {
+    const MAX_COREC_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+    let executable = std::env::current_exe().context("resolve running corec executable")?;
+    let metadata = fs::metadata(&executable)
+        .with_context(|| format!("inspect running corec executable {}", executable.display()))?;
+    if !metadata.is_file() || metadata.len() > MAX_COREC_BINARY_BYTES {
+        bail!("running corec executable is not a bounded regular file")
+    }
+    let bytes = fs::read(&executable)
+        .with_context(|| format!("read running corec executable {}", executable.display()))?;
+    if bytes.len() as u64 != metadata.len() {
+        bail!("running corec executable changed while its digest was computed")
+    }
+    Ok(hex(&Sha256::digest(bytes)))
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -1411,6 +1445,26 @@ mod tests {
         assert_eq!(attestation.source_digest, "a".repeat(64));
         assert_eq!(attestation.generation_id, generation_id);
         assert_eq!(attestation.output_sha256.len(), files.len());
+        assert_eq!(attestation.format_version, 2);
+        assert_eq!(
+            attestation.inputs.cargo_lock_sha256,
+            hex(&Sha256::digest(include_bytes!("../../../Cargo.lock")))
+        );
+        assert_eq!(
+            attestation.inputs.rust_toolchain_sha256,
+            hex(&Sha256::digest(include_bytes!(
+                "../../../rust-toolchain.toml"
+            )))
+        );
+        assert_eq!(
+            attestation.inputs.builder_host,
+            env!("HOMEKHELPER_BUILDER_HOST")
+        );
+        assert_eq!(
+            attestation.inputs.build_profile,
+            env!("HOMEKHELPER_BUILD_PROFILE")
+        );
+        assert_eq!(attestation.inputs.corec_sha256.len(), 64);
         assert_eq!(
             attestation.output_sha256["web/index.html"],
             hex(&Sha256::digest(b"hello"))
@@ -1421,7 +1475,15 @@ mod tests {
     }
 
     #[test]
-    fn removal_requires_the_exact_v3_contract() {
+    fn running_corec_input_digest_is_stable_and_sha256_sized() {
+        let first = current_executable_sha256().unwrap();
+        let second = current_executable_sha256().unwrap();
+        assert_eq!(first, second);
+        assert!(valid_sha256(&first));
+    }
+
+    #[test]
+    fn removal_requires_the_exact_v4_contract() {
         let request = RemoveRequest {
             format_version: REMOVE_PROTOCOL_VERSION,
             operation: "remove_plugin".into(),

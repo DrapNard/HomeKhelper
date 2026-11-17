@@ -1129,6 +1129,24 @@ for (const evidence of [
   assert.ok(browserFlow.includes(evidence), `the same authenticated browser run asserts ${evidence}`);
 }
 assert.ok(browserFlow.includes('return result\n    finally:'), 'normal-user results are returned after checking each profile');
+const adminAclFlowOrder = [
+  'const rolePromotionSaved',
+  'const roleDemotionSaved',
+  'const membershipSaved',
+  'const accessAppSaved',
+  'const accessUserAppSaved',
+  'file_acl_ui = json.loads(',
+  'restricted_app_and_file_allow = verify_restricted_apps_workspace(',
+  'admin_acl_acceptance = {',
+].map((marker) => browserFlow.indexOf(marker));
+assert.ok(
+  adminAclFlowOrder.every((position, index) => position >= 0 && (index === 0 || position > adminAclFlowOrder[index - 1])),
+  'one authenticated browser run performs role, membership, app grants, file ACL, then normal-user checks',
+);
+assert.ok(
+  (browserFlow.match(/start_chromium\(profile, debug_port, BASE_URL\)/g) || []).length >= 2,
+  'administrator and restricted-user profiles exercise the same daemon origin',
+);
 assert.ok(makefile.includes('ui-candidate-vm-e2e:'));
 assert.ok(browserLauncher.includes('candidate_artifact.sh" verify'));
 assert.ok(browserLauncher.includes('ui_isolated_vm_e2e.py'));

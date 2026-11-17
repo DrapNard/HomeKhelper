@@ -226,13 +226,13 @@ impl FirewallProvider for ReadOnlyFirewallProvider {
             return Ok(());
         }
         bail!(
-            "external HTTPS needs a configured host firewall provider; enable HOMEKHELPER_EXTERNAL_FIREWALL=iptables on Linux or configure a platform firewall provider"
+            "external HTTPS needs a configured host firewall provider; set HOMEKHELPER_EXTERNAL_FIREWALL=iptables or nftables on Linux"
         )
     }
 
     async fn apply(&self, _: Vec<ExternalFirewallBinding>) -> Result<()> {
         bail!(
-            "Linux external firewall provider is disabled; set HOMEKHELPER_EXTERNAL_FIREWALL=iptables to enable it"
+            "Linux external firewall provider is disabled; set HOMEKHELPER_EXTERNAL_FIREWALL=iptables or nftables to enable it"
         )
     }
     fn id(&self) -> &'static str {
@@ -243,12 +243,27 @@ impl FirewallProvider for ReadOnlyFirewallProvider {
 /// Linux-only adapter which asks the root helper to apply the exact managed HTTPS rule set.
 pub struct UnixSocketFirewallProvider {
     socket: PathBuf,
+    backend: ExternalFirewallBackend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExternalFirewallBackend {
+    Iptables,
+    Nftables,
 }
 
 impl UnixSocketFirewallProvider {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            backend: ExternalFirewallBackend::Iptables,
+        }
+    }
+
+    pub fn new_nftables(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            backend: ExternalFirewallBackend::Nftables,
         }
     }
 
@@ -294,19 +309,34 @@ impl FirewallProvider for UnixSocketFirewallProvider {
 
     async fn preflight(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
         self.prepare(bindings)?;
-        self.call_helper(PrivilegedRequest::CheckExternalFirewall {
-            bindings: bindings.to_vec(),
-        })
-        .await
+        let request = match self.backend {
+            ExternalFirewallBackend::Iptables => PrivilegedRequest::CheckExternalFirewall {
+                bindings: bindings.to_vec(),
+            },
+            ExternalFirewallBackend::Nftables => PrivilegedRequest::CheckExternalNftables {
+                bindings: bindings.to_vec(),
+            },
+        };
+        self.call_helper(request).await
     }
 
     async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()> {
         self.prepare(&bindings)?;
-        self.call_helper(PrivilegedRequest::ApplyExternalFirewall { bindings })
-            .await
+        let request = match self.backend {
+            ExternalFirewallBackend::Iptables => {
+                PrivilegedRequest::ApplyExternalFirewall { bindings }
+            }
+            ExternalFirewallBackend::Nftables => {
+                PrivilegedRequest::ApplyExternalNftables { bindings }
+            }
+        };
+        self.call_helper(request).await
     }
     fn id(&self) -> &'static str {
-        "linux.iptables"
+        match self.backend {
+            ExternalFirewallBackend::Iptables => "linux.iptables",
+            ExternalFirewallBackend::Nftables => "linux.nftables",
+        }
     }
 }
 
@@ -533,7 +563,7 @@ impl ExternalExposurePlugin {
             "Forward only the listed TCP HTTPS ports; PCP applies these mappings only when explicitly enabled, otherwise configure them manually.".into(),
             "The explicit apply operation writes the listed A records to dns.core and synchronizes them through the configured public DNS provider.".into(),
             "Apply the matching host firewall rules only after confirming the proxy provider is configured and the router forwards TCP 443 to this private address.".into(),
-            "The optional iptables provider stores only its managed rule set and the privileged helper restores it after distro firewall services on boot.".into(),
+            "An optional iptables or nftables provider stores only its managed rule set and the privileged helper restores it after distro firewall services on boot.".into(),
             "This plan does not open a host firewall port or change DNS by itself.".into(),
         ];
         if vpn_only_intents > 0 {
@@ -1001,6 +1031,57 @@ mod tests {
             .preflight(&[binding])
             .await
             .unwrap();
+        fixture.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nftables_provider_uses_typed_preflight_and_apply_requests() {
+        let binding = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        let socket = std::env::temp_dir().join(format!(
+            "homekhelper-exposure-nftables-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let expected = binding.clone();
+        let fixture = tokio::spawn(async move {
+            for expected_request in [
+                PrivilegedRequest::CheckExternalNftables {
+                    bindings: vec![expected.clone()],
+                },
+                PrivilegedRequest::ApplyExternalNftables {
+                    bindings: vec![expected],
+                },
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<PrivilegedRequest>(&request).unwrap(),
+                    expected_request
+                );
+                stream
+                    .write_all(&serde_json::to_vec(&PrivilegedResponse::Applied).unwrap())
+                    .await
+                    .unwrap();
+            }
+        });
+        let provider = UnixSocketFirewallProvider::new_nftables(&socket);
+        assert_eq!(provider.id(), "linux.nftables");
+        provider
+            .preflight(std::slice::from_ref(&binding))
+            .await
+            .unwrap();
+        provider.apply(vec![binding]).await.unwrap();
         fixture.await.unwrap();
         std::fs::remove_file(socket).unwrap();
     }

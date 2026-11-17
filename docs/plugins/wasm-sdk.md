@@ -53,6 +53,15 @@ typed card with a badge and text. Component guests select `export: "run-ui"` and
 the JSON-string `run` export. This SDK feature supplies guest bindings and a source example; it does
 not package or sign the component artifact, which remains the generation builder's responsibility.
 
+The component WIT host interface also exposes typed `state_get`, `state_set`, and `state_delete`
+calls when the signed manifest grants `plugin.state`. The SDK's `component_model` module provides
+matching Rust helpers and typed errors. State is scoped to the plugin ID, operation ID, and
+authenticated user. Each operation's state read/write/delete ACL (`plugin.state.read`,
+`plugin.state.write`, `plugin.state.delete`) is evaluated by the daemon before dispatch. The worker
+receives only that user's snapshot when read is allowed and returns a bounded delta; the daemon
+validates ACL, namespace, key/value limits and quotas before committing it atomically. No state
+database or global storage interface is exposed to the component.
+
 Keep host unit tests separate from the `no_std` guest example. With the Rust target installed, the
 SDK checks are:
 
@@ -84,16 +93,15 @@ this generic adapter. Set `invocation_abi_version` to `2` in the signed plugin m
 Omitting it preserves the legacy no-input ABI, so existing v1 guests keep their previous behavior.
 
 Capability IDs are stable within guest API v1: `1` is `PluginState`, `2` is `Notifications`, and
-`3` is `Logging`. Core-WASM ABI v2 plugins may use bounded plugin state when the signed manifest
-grants `plugin.state`. State is isolated by both plugin ID and authenticated HomeKhelper user ID;
+`3` is `Logging`. Core-WASM ABI v2 and component-model ABI v2/v3 plugins may use bounded plugin
+state when the signed manifest grants `plugin.state`. State is isolated by plugin ID, operation ID,
+and authenticated HomeKhelper user ID;
 keys are 1–128 ASCII letters, digits, `.`, `_`, or `-`, values are UTF-8 strings up to 4096 bytes,
 and each plugin/user pair is limited to 64 entries and 32 KiB of value data. Each plugin is also
 capped at 512 entries and 256 KiB across all users, including state left behind after an account
 is removed. The SDK's `state_get`, `state_set`, and `state_delete` helpers use these imports. State
-is not a SecretStore: plugins must
-not save credentials or other secrets there. ABI v1 and component-model plugins cannot request
-`plugin.state`; the loader rejects those manifests until a host-state bridge is available to the
-isolated component worker. `Notifications` remains a discovery hint without a guest service call.
+is not a SecretStore: plugins must not save credentials or other secrets there. ABI v1 plugins
+cannot request `plugin.state`. `Notifications` remains a discovery hint without a guest service call.
 
 The SDK also provides `state_get_json<T>` and `state_set_json<T>` for generated serde request or
 result records. These helpers serialize one value as JSON and enforce the same 4 KiB per-value
@@ -130,7 +138,8 @@ fixed WIT world in
 The worker preserves ABI v2 `run(string) -> string` and adds an opt-in ABI v3 `run-ui(string) ->
 component-tree` world. ABI v3 returns a flat WIT record containing a root index and typed node table;
 container children refer to node indices. Both worlds expose only version, capability-discovery,
-and capability-gated bounded logging imports. WASI and every other import are rejected. ABI v3
+capability-gated bounded logging, and bounded plugin-state imports. WASI and every other import are
+rejected. ABI v3
 manifests select `export: "run-ui"` and `invocation_abi_version: 3`; existing ABI v2 manifests and
 component exports remain unchanged. ABI v2 continues to validate JSON input/output, including any
 JSON `component_tree` it returns. ABI v3 validates the typed graph, rejects invalid indices,

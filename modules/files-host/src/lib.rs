@@ -6,10 +6,15 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationAuthorizationRequest, MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, Plugin,
+    PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use homekhelper_privileged::{HostFilesystemEntry, PrivilegedRequest, PrivilegedResponse};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -18,6 +23,10 @@ const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 pub trait HostFilesystemApplier: Send + Sync {
     async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>>;
     async fn write_text(&self, path: PathBuf, content: String) -> Result<usize>;
+    async fn create_archive(
+        &self,
+        request: homekhelper_privileged::HostFilesystemArchiveRequest,
+    ) -> Result<(usize, u64)>;
 }
 
 pub struct UnixSocketHostFilesystemApplier {
@@ -99,6 +108,44 @@ impl HostFilesystemApplier for UnixSocketHostFilesystemApplier {
         .await
         .context("privileged host filesystem helper did not respond within five seconds")?
     }
+
+    async fn create_archive(
+        &self,
+        request: homekhelper_privileged::HostFilesystemArchiveRequest,
+    ) -> Result<(usize, u64)> {
+        request.validate()?;
+        let request =
+            serde_json::to_vec(&PrivilegedRequest::HostFilesystemCreateArchive { request })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("host archive request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| anyhow!("connect to privileged host archive helper: {error}"))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("privileged helper response exceeds 1 MiB")
+            }
+            match serde_json::from_slice(&response)? {
+                PrivilegedResponse::HostFilesystemArchiveCreated { entries, bytes } => {
+                    Ok((entries, bytes))
+                }
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged host archive request rejected: {message}")
+                }
+                _ => bail!("privileged helper returned an unexpected archive response"),
+            }
+        })
+        .await
+        .context("privileged host archive helper did not respond within five seconds")?
+    }
 }
 
 pub struct HostFilesPlugin {
@@ -112,6 +159,9 @@ impl HostFilesPlugin {
 }
 
 fn host_resource(path: &str) -> Result<String> {
+    if path.contains('\0') {
+        bail!("host filesystem path is invalid")
+    }
     let path = std::path::Path::new(path);
     if !path.is_absolute()
         || path
@@ -133,6 +183,147 @@ fn host_resource(path: &str) -> Result<String> {
     } else {
         format!("host-file:/{normalized}")
     })
+}
+
+fn relative_archive_path(value: &str) -> Result<PathBuf> {
+    let path = Path::new(value);
+    if value.is_empty()
+        || value.len() > 1024
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || path.components().count() > 64
+    {
+        bail!("archive paths must be bounded, non-empty relative paths without traversal")
+    }
+    Ok(path.to_path_buf())
+}
+
+fn archive_input(
+    input: &serde_json::Value,
+) -> Result<homekhelper_privileged::HostFilesystemArchiveRequest> {
+    let root = input
+        .get("root")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("root is required"))?;
+    let root_resource = host_resource(root)?;
+    let root = PathBuf::from(
+        root_resource
+            .strip_prefix("host-file:")
+            .expect("host resource"),
+    );
+    let entries = input
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("entries must be an array"))?;
+    let entries = entries
+        .iter()
+        .map(|entry| {
+            relative_archive_path(
+                entry
+                    .as_str()
+                    .ok_or_else(|| anyhow!("archive entry paths must be strings"))?,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let destination = relative_archive_path(
+        input
+            .get("destination")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("destination is required"))?,
+    )?;
+    let request = homekhelper_privileged::HostFilesystemArchiveRequest {
+        root,
+        entries,
+        destination,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+fn archive_child_resource(parent: &Path, entry: &HostFilesystemEntry) -> Result<String> {
+    if !matches!(
+        entry.kind,
+        homekhelper_privileged::HostFilesystemEntryKind::Directory
+            | homekhelper_privileged::HostFilesystemEntryKind::File
+    ) {
+        bail!("archives refuse symbolic links and special files")
+    }
+    let expected = parent.join(&entry.name);
+    if entry.path != expected {
+        bail!("host filesystem provider returned an entry outside its requested directory")
+    }
+    host_resource(
+        expected
+            .to_str()
+            .ok_or_else(|| anyhow!("host archive path is not UTF-8"))?,
+    )
+}
+
+async fn archive_authorization_requirements(
+    applier: &dyn HostFilesystemApplier,
+    request: &homekhelper_privileged::HostFilesystemArchiveRequest,
+) -> Result<Vec<InvocationAuthorizationRequest>> {
+    let mut requirements = BTreeSet::new();
+    let root_string = request
+        .root
+        .to_str()
+        .ok_or_else(|| anyhow!("host archive root is not UTF-8"))?;
+    requirements.insert(InvocationAuthorizationRequest {
+        resource: host_resource(root_string)?,
+        action: "filesystem.host.read".into(),
+    });
+    for source in &request.entries {
+        let mut parent = request.root.clone();
+        let parts = source.components().collect::<Vec<_>>();
+        for (index, component) in parts.iter().enumerate() {
+            let Component::Normal(name) = component else {
+                bail!("archive source path is invalid")
+            };
+            let name = name
+                .to_str()
+                .ok_or_else(|| anyhow!("host archive path is not UTF-8"))?;
+            let children = applier.list(parent.clone()).await?;
+            let child = children
+                .iter()
+                .find(|child| child.name == name)
+                .ok_or_else(|| anyhow!("archive source is not present in the host directory"))?;
+            let resource = archive_child_resource(&parent, child)?;
+            requirements.insert(InvocationAuthorizationRequest {
+                resource,
+                action: "filesystem.host.read".into(),
+            });
+            parent = parent.join(name);
+            if index + 1 == parts.len() {
+                let mut pending = VecDeque::new();
+                if child.kind == homekhelper_privileged::HostFilesystemEntryKind::Directory {
+                    pending.push_back(parent.clone());
+                }
+                while let Some(directory) = pending.pop_front() {
+                    for descendant in applier.list(directory.clone()).await? {
+                        let resource = archive_child_resource(&directory, &descendant)?;
+                        requirements.insert(InvocationAuthorizationRequest {
+                            resource,
+                            action: "filesystem.host.read".into(),
+                        });
+                        if descendant.kind
+                            == homekhelper_privileged::HostFilesystemEntryKind::Directory
+                        {
+                            pending.push_back(descendant.path);
+                        }
+                        if requirements.len() > MAX_INVOCATION_AUTHORIZATION_REQUESTS {
+                            bail!("archive tree exceeds the central authorization item limit")
+                        }
+                    }
+                }
+            }
+            if requirements.len() > MAX_INVOCATION_AUTHORIZATION_REQUESTS {
+                bail!("archive tree exceeds the central authorization item limit")
+            }
+        }
+    }
+    Ok(requirements.into_iter().collect())
 }
 
 #[async_trait]
@@ -175,9 +366,26 @@ impl Plugin for HostFilesPlugin {
                 capability: "filesystem.host.write".into(),
                 input_example: serde_json::json!({"path":"/root/example.txt","content":"Hello from HomeKhelper"}),
             },
+            PluginOperation {
+                id: "create_archive".into(),
+                title: "Create ZIP archive".into(),
+                description: "Create a bounded ZIP from selected host files without following symlinks or replacing an existing archive.".into(),
+                kind: OperationKind::Command,
+                capability: "filesystem.host.write".into(),
+                input_example: serde_json::json!({"root":"/home/alice","entries":["Documents","notes.txt"],"destination":"Documents.zip"}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
+        if operation == "create_archive" {
+            let request = archive_input(input)?;
+            let destination = request.root.join(&request.destination);
+            return host_resource(
+                destination
+                    .to_str()
+                    .ok_or_else(|| anyhow!("archive destination is not UTF-8"))?,
+            );
+        }
         if operation != "list" && operation != "write_text" {
             bail!("unknown host filesystem operation")
         }
@@ -190,7 +398,22 @@ impl Plugin for HostFilesPlugin {
         }
         host_resource(path)
     }
+    async fn authorization_requirements(
+        &self,
+        operation: &str,
+        input: &serde_json::Value,
+    ) -> Result<Vec<InvocationAuthorizationRequest>> {
+        if operation != "create_archive" {
+            return Ok(Vec::new());
+        }
+        let request = archive_input(input)?;
+        archive_authorization_requirements(self.applier.as_ref(), &request).await
+    }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        if operation == "create_archive" {
+            let (entries, bytes) = self.applier.create_archive(archive_input(&input)?).await?;
+            return Ok(serde_json::json!({"entries": entries, "bytes": bytes}));
+        }
         if operation != "list" && operation != "write_text" {
             bail!("unknown host filesystem operation")
         }
@@ -243,6 +466,17 @@ mod tests {
         async fn write_text(&self, path: PathBuf, _: String) -> Result<usize> {
             self.requested.lock().unwrap().push(path);
             Ok(1)
+        }
+
+        async fn create_archive(
+            &self,
+            request: homekhelper_privileged::HostFilesystemArchiveRequest,
+        ) -> Result<(usize, u64)> {
+            self.requested
+                .lock()
+                .unwrap()
+                .push(request.root.join(&request.destination));
+            Ok((request.entries.len(), 9))
         }
     }
 
@@ -313,5 +547,113 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    struct ArchiveApplier;
+
+    #[async_trait]
+    impl HostFilesystemApplier for ArchiveApplier {
+        async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>> {
+            let entries = if path == Path::new("/srv") {
+                vec![HostFilesystemEntry {
+                    name: "docs".into(),
+                    path: PathBuf::from("/srv/docs"),
+                    kind: homekhelper_privileged::HostFilesystemEntryKind::Directory,
+                }]
+            } else if path == Path::new("/srv/docs") {
+                vec![HostFilesystemEntry {
+                    name: "note.txt".into(),
+                    path: PathBuf::from("/srv/docs/note.txt"),
+                    kind: homekhelper_privileged::HostFilesystemEntryKind::File,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(entries)
+        }
+
+        async fn write_text(&self, _: PathBuf, _: String) -> Result<usize> {
+            unreachable!("archive authorization does not write text")
+        }
+
+        async fn create_archive(
+            &self,
+            _: homekhelper_privileged::HostFilesystemArchiveRequest,
+        ) -> Result<(usize, u64)> {
+            Ok((2, 12))
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_checks_read_acl_for_root_directory_and_each_nested_file() {
+        let plugin = HostFilesPlugin::with_applier(Arc::new(ArchiveApplier));
+        let requirements = plugin
+            .authorization_requirements(
+                "create_archive",
+                &serde_json::json!({
+                    "root":"/srv",
+                    "entries":["docs"],
+                    "destination":"docs.zip"
+                }),
+            )
+            .await
+            .unwrap();
+        let resources = requirements
+            .iter()
+            .map(|requirement| requirement.resource.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            resources,
+            BTreeSet::from([
+                "host-file:/srv",
+                "host-file:/srv/docs",
+                "host-file:/srv/docs/note.txt",
+            ])
+        );
+        assert!(
+            requirements
+                .iter()
+                .all(|requirement| requirement.action == "filesystem.host.read")
+        );
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "create_archive",
+                    &serde_json::json!({"root":"/srv","entries":["docs"],"destination":"docs.zip"})
+                )
+                .unwrap(),
+            "host-file:/srv/docs.zip"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_request_rejects_traversal_and_reports_creation() {
+        let plugin = HostFilesPlugin::with_applier(Arc::new(ArchiveApplier));
+        assert!(
+            plugin
+                .operation_resource(
+                    "create_archive",
+                    &serde_json::json!({"root":"/srv","entries":["../secret"],"destination":"out.zip"})
+                )
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "create_archive",
+                    serde_json::json!({"root":"/srv","entries":["docs"],"destination":"../out.zip"})
+                )
+                .await
+                .is_err()
+        );
+        let response = plugin
+            .invoke(
+                "create_archive",
+                serde_json::json!({"root":"/srv","entries":["docs"],"destination":"out.zip"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response["entries"], 2);
+        assert_eq!(response["bytes"], 12);
     }
 }

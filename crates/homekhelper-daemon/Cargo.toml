@@ -97,6 +97,12 @@ homekhelper-module-office-preview = { path = "../../modules/office-preview" }
 [target.'cfg(target_os = "macos")'.dependencies]
 homekhelper-module-macos-virtualization = { path = "../../modules/macos-virtualization" }
 
+[build-dependencies]
+anyhow.workspace = true
+hex.workspace = true
+libc.workspace = true
+sha2.workspace = true
+
 [dev-dependencies]
 wat.workspace = true
 tokio-rustls.workspace = true

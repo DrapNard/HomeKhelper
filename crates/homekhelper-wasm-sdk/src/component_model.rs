@@ -13,8 +13,67 @@ wit_bindgen::generate!({
 use crate::ui::{
     BadgeTone, Component, ComponentTreeError, FormFieldType, StackDirection, TextTone,
 };
+use alloc::string::String;
 use alloc::vec::Vec;
+use homekhelper::guest::host as wit_host;
 use homekhelper::guest::ui as wit;
+
+/// Result errors returned by the callback-scoped component plugin-state interface.
+pub use homekhelper::guest::host::PluginStateError as HostStateError;
+
+/// Read one value from state scoped to this plugin, operation, and authenticated user.
+/// The host independently checks the signed capability and `plugin.state.read` ACL.
+pub fn state_get(key: &str) -> Result<Option<String>, HostStateError> {
+    if !valid_state_key(key) {
+        return Err(HostStateError::Invalid);
+    }
+    wit_host::state_get(String::from(key))
+}
+
+/// Write one bounded UTF-8 value. The daemon validates the `plugin.state.write` ACL and quotas.
+pub fn state_set(key: &str, value: &str) -> Result<(), HostStateError> {
+    if !valid_state_key(key) || value.len() > crate::MAX_PLUGIN_STATE_VALUE_BYTES {
+        return Err(HostStateError::Invalid);
+    }
+    wit_host::state_set(String::from(key), String::from(value))
+}
+
+/// Delete one key. The daemon validates the `plugin.state.delete` ACL.
+pub fn state_delete(key: &str) -> Result<(), HostStateError> {
+    if !valid_state_key(key) {
+        return Err(HostStateError::Invalid);
+    }
+    wit_host::state_delete(String::from(key))
+}
+
+fn valid_state_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= crate::MAX_PLUGIN_STATE_KEY_BYTES
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+#[cfg(test)]
+mod plugin_state_tests {
+    use super::{HostStateError, state_delete, state_get, state_set};
+
+    #[test]
+    fn component_state_sdk_rejects_invalid_and_overlong_values_before_host_calls() {
+        assert!(matches!(
+            state_get("../secret"),
+            Err(HostStateError::Invalid)
+        ));
+        assert!(matches!(state_delete(""), Err(HostStateError::Invalid)));
+        assert!(matches!(
+            state_set(
+                "valid",
+                &"x".repeat(crate::MAX_PLUGIN_STATE_VALUE_BYTES + 1)
+            ),
+            Err(HostStateError::Invalid)
+        ));
+    }
+}
 
 /// Convert the SDK's ergonomic recursive UI description to the flat ABI v3 WIT result.
 ///

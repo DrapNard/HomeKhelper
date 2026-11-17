@@ -113,7 +113,9 @@ from the source snapshot's replication identity before it is made writable. The 
 never changed or removed by the copy operation. After verifying the destination, an administrator
 can separately retire the source with the exact typed confirmation shown by
 `storage.core/retire_managed_volume`. Retirement requires the workload to be absent and both
-registered Btrfs subvolumes to exist; the helper removes only the old source. A successful copy
+registered Btrfs subvolumes to exist; it also requires the target subvolume UUID returned by the
+copy operation and rechecks that exact receipt immediately before deleting the old source. The
+helper removes only the old source. A successful copy
 also returns the destination Btrfs subvolume UUID as a rollback receipt. If workload replacement
 fails, `storage.core/rollback_managed_volume_copy` removes only the destination whose live UUID
 matches that receipt, while requiring the original source to remain and the workload to be absent.

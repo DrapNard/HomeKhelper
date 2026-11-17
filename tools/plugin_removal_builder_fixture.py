@@ -14,6 +14,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import socket
 import socketserver
@@ -58,8 +59,24 @@ def _builder_attestation(
         if line.strip().startswith("channel")
     )
     attestation = {
-        "format_version": 1,
+        "format_version": 2,
         "source_digest": generation["source_digest"],
+        "inputs": {
+            "cargo_lock_sha256": hashlib.sha256(
+                (Path(__file__).resolve().parents[1] / "Cargo.lock").read_bytes()
+            ).hexdigest(),
+            "rust_toolchain_sha256": hashlib.sha256(toolchain_path.read_bytes()).hexdigest(),
+            "builder_host": platform.machine(),
+            "build_profile": "release",
+            "corec_sha256": hashlib.sha256(
+                Path(
+                    os.environ.get(
+                        "HOMEKHELPER_E2E_COREC",
+                        Path(__file__).resolve().parents[1] / "target/debug/corec",
+                    )
+                ).read_bytes()
+            ).hexdigest(),
+        },
         "toolchain": {
             "rust_toolchain": toolchain_config,
             "rustc": f"rustc {channel} (fixture)",
@@ -151,13 +168,13 @@ class _RemovalBuilder:
     def handle(self, request: dict[str, object]) -> tuple[int, dict[str, object]]:
         with self.lock:
             self.requests.append(request)
-            if request.get("format_version") == 2:
+            if request.get("format_version") == 3:
                 mode = self.install_modes.pop(0) if self.install_modes else "valid"
-            elif request.get("format_version") == 3:
+            elif request.get("format_version") == 4:
                 mode = self.removal_modes.pop(0) if self.removal_modes else "valid"
             else:
                 return 400, {"error": "unsupported builder protocol version"}
-        if request.get("format_version") == 2:
+        if request.get("format_version") == 3:
             return self._build_install_or_update(request, mode)
         return self._build_removal(request, mode)
 
@@ -237,7 +254,7 @@ class _RemovalBuilder:
             or not isinstance(request.get("plugin_id"), str)
             or not isinstance(request.get("version_requirement"), str)
         ):
-            return 400, {"error": "request did not bind the exact v2 build operation"}
+            return 400, {"error": "request did not bind the exact v3 build operation"}
         if mode == "reject":
             return 503, {"error": "fixture rejected this build request"}
         plugin_id = request["plugin_id"]
@@ -249,7 +266,7 @@ class _RemovalBuilder:
             str(request["target_arch"]),
         )
         unsigned = {
-            "format_version": 2,
+            "format_version": 3,
             "request_id": request["request_id"],
             "plugin_id": plugin_id,
             "version_requirement": requirement,
@@ -280,7 +297,7 @@ class _RemovalBuilder:
     ) -> tuple[int, dict[str, object]]:
         base = self._base_manifest()
         if (
-            request.get("format_version") != 3
+            request.get("format_version") != 4
             or request.get("operation") != "remove_plugin"
             or request.get("plugin_id") != "generation.wasm"
             or request.get("base_generation_id") != base["id"]
@@ -288,7 +305,7 @@ class _RemovalBuilder:
             or request.get("target_os") != "linux"
             or request.get("target_arch") != os.uname().machine
         ):
-            return 400, {"error": "request did not bind the exact v3 removal operation"}
+            return 400, {"error": "request did not bind the exact v4 removal operation"}
 
         plugin_manifest_path = None
         plugin_payload_path = None
@@ -341,7 +358,7 @@ class _RemovalBuilder:
             str(request["target_arch"]),
         )
         response_unsigned = {
-            "format_version": 3,
+            "format_version": 4,
             "operation": operation,
             "request_id": request["request_id"],
             "plugin_id": request["plugin_id"],
@@ -567,7 +584,7 @@ def run_plugin_removal_e2e(daemon: Path, generation_root: Path, base_generation_
         server_thread.start()
 
         # Prove the self-signed TLS root, loopback route and POST handler work before involving
-        # the daemon's separately configured reqwest client. A deliberately invalid v2 body must
+        # the daemon's separately configured reqwest client. A deliberately invalid v3 body must
         # be rejected by this fixture with HTTP 400.
         builder_url = f"https://127.0.0.1:{port}/api/v1/plugins/build"
         probe_opener = urllib.request.build_opener(
@@ -709,10 +726,10 @@ def run_plugin_removal_e2e(daemon: Path, generation_root: Path, base_generation_
                 raise RuntimeError(f"valid signed removal was not staged and handed to the helper: HTTP {status}, {job}")
             if len(fixture.requests) != 3 or len(helper.jobs) != 1:
                 raise RuntimeError("accepted signed removal did not reach the fixed helper handoff")
-            if any(request.get("format_version") != 3 or request.get("operation") != "remove_plugin"
+            if any(request.get("format_version") != 4 or request.get("operation") != "remove_plugin"
                    or request.get("base_generation_id") != base_generation_id
                    for request in fixture.requests):
-                raise RuntimeError("builder requests did not bind v3 operation and exact base generation")
+                raise RuntimeError("builder requests did not bind v4 operation and exact base generation")
 
             status, jobs = _api_request(opener, api_url, "/api/v1/generations/jobs", headers=headers)
             if status != 200 or not isinstance(jobs, list):
@@ -723,7 +740,7 @@ def run_plugin_removal_e2e(daemon: Path, generation_root: Path, base_generation_
             if (generation_root / "current").read_text().strip() != base_generation_id:
                 raise RuntimeError("the fake helper unexpectedly changed the active generation")
             print(
-                "PASS: plugin removal E2E v3 request binding, signed attestation/artifact acceptance, "
+                "PASS: plugin removal E2E v4 request binding, signed attestation/artifact acceptance, "
                 "wrong-operation/bundle rejection, dependency guard and mismatched receipt rejection"
             )
             from plugin_lifecycle_browser_e2e import run_plugin_lifecycle_browser_e2e

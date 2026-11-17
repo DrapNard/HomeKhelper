@@ -112,6 +112,64 @@ pub struct HostFilesystemEntry {
     pub kind: HostFilesystemEntryKind,
 }
 
+/// Build a ZIP archive from paths relative to one ACL-authorized host directory. Paths remain
+/// relative across the helper boundary so the helper can pin the root directory descriptor and
+/// reject traversal and symlinks while walking the tree.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HostFilesystemArchiveRequest {
+    pub root: PathBuf,
+    pub entries: Vec<PathBuf>,
+    pub destination: PathBuf,
+}
+
+impl HostFilesystemArchiveRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_host_directory_path(&self.root)?;
+        if self.entries.is_empty() || self.entries.len() > MAX_HOST_ARCHIVE_INPUTS {
+            bail!("host archive requires between 1 and {MAX_HOST_ARCHIVE_INPUTS} input paths")
+        }
+        validate_host_archive_relative_path(&self.destination)?;
+        let mut unique = BTreeSet::new();
+        for entry in &self.entries {
+            validate_host_archive_relative_path(entry)?;
+            if !unique.insert(entry) {
+                bail!("host archive input paths must be unique")
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_HOST_ARCHIVE_INPUTS: usize = 32;
+pub const MAX_HOST_ARCHIVE_ENTRIES: usize = 64;
+pub const MAX_HOST_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn validate_host_archive_relative_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        bail!("host archive paths must be non-empty relative paths")
+    }
+    let components = path.components().collect::<Vec<_>>();
+    if components.is_empty()
+        || components.len() > 64
+        || components.iter().any(|component| {
+            !matches!(component, Component::Normal(name) if name.to_str().is_some_and(|name| {
+                !name.is_empty()
+                    && !name.contains('\\')
+                    && !name.contains(':')
+                    && !name.ends_with('.')
+                    && !name.ends_with(' ')
+                    && !name.chars().any(char::is_control)
+            }))
+        })
+        || path
+            .to_str()
+            .is_none_or(|value| value.len() > 1024 || value.contains('\0'))
+    {
+        bail!("host archive path is invalid")
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HostFilesystemEntryKind {
@@ -256,8 +314,8 @@ pub struct ManagedVolumeCopyRollback {
 }
 
 /// Retire the original managed Btrfs volume after a copied destination has been selected and
-/// verified. The helper requires both roots and the exact volume identity; it never accepts a
-/// host path or deletes the destination.
+/// verified against the UUID receipt returned by the copy operation. The helper requires both
+/// roots and the exact volume identity; it never accepts a host path or deletes the destination.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedVolumeRetirement {
@@ -266,6 +324,7 @@ pub struct ManagedVolumeRetirement {
     pub volume: String,
     pub source_root: String,
     pub target_root: String,
+    pub target_subvolume_uuid: String,
     pub confirmation: String,
 }
 
@@ -755,6 +814,20 @@ pub struct ShareDefinition {
 pub struct SambaAccountApply {
     pub username: String,
     pub password: String,
+    /// Previous credential for a rotation. It is transient and lets the helper compensate if
+    /// setting the new credential or reloading Samba fails.
+    #[serde(default)]
+    pub previous_password: Option<String>,
+    /// Desired passdb state, retained while a password is rotated.
+    #[serde(default = "samba_account_enabled_by_default")]
+    pub enabled: bool,
+    /// Prior passdb state for rotation rollback.
+    #[serde(default)]
+    pub previous_enabled: Option<bool>,
+}
+
+fn samba_account_enabled_by_default() -> bool {
+    true
 }
 
 impl Drop for SambaAccountApply {
@@ -762,6 +835,9 @@ impl Drop for SambaAccountApply {
         use zeroize::Zeroize;
 
         self.password.zeroize();
+        if let Some(previous_password) = &mut self.previous_password {
+            previous_password.zeroize();
+        }
     }
 }
 
@@ -771,6 +847,11 @@ impl std::fmt::Debug for SambaAccountApply {
             .debug_struct("SambaAccountApply")
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
+            .field(
+                "previous_password",
+                &self.previous_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("enabled", &self.enabled)
             .finish()
     }
 }
@@ -987,6 +1068,12 @@ pub enum PrivilegedRequest {
     ApplySambaAccounts {
         accounts: Vec<SambaAccountApply>,
     },
+    /// Enable or disable a Samba login without changing the local Unix identity.
+    SetSambaAccountEnabled {
+        username: String,
+        previous_enabled: bool,
+        enabled: bool,
+    },
     /// Remove Samba passdb entries only. This never deletes or disables the matching local Unix
     /// identities, and the helper accepts only validated names rather than arbitrary arguments.
     RemoveSambaAccounts {
@@ -1004,6 +1091,14 @@ pub enum PrivilegedRequest {
     },
     /// Check the configured firewall frontends and managed-rule shapes without applying rules.
     CheckExternalFirewall {
+        bindings: Vec<ExternalFirewallBinding>,
+    },
+    /// Apply only the HomeKhelper-owned inbound HTTPS rules through Linux nftables.
+    ApplyExternalNftables {
+        bindings: Vec<ExternalFirewallBinding>,
+    },
+    /// Check nftables availability and the owned rule shapes without changing state.
+    CheckExternalNftables {
         bindings: Vec<ExternalFirewallBinding>,
     },
     /// Atomically render, validate and reload an administrator-enabled Traefik dynamic file.
@@ -1181,6 +1276,11 @@ pub enum PrivilegedRequest {
         path: PathBuf,
         content: String,
     },
+    /// Create a bounded ZIP under a pinned host directory. The helper refuses links, special
+    /// files, existing destinations and entries that exceed the fixed size/count limits.
+    HostFilesystemCreateArchive {
+        request: HostFilesystemArchiveRequest,
+    },
     /// Format exactly one unmounted direct block device after the helper has repeated all
     /// preflight checks. It is intentionally separate from inventory and mount management.
     FormatStorage {
@@ -1309,6 +1409,10 @@ pub enum PrivilegedResponse {
     },
     HostFilesystemWritten {
         bytes: usize,
+    },
+    HostFilesystemArchiveCreated {
+        entries: usize,
+        bytes: u64,
     },
     StorageFormatted {
         device: PathBuf,
@@ -1612,6 +1716,10 @@ pub trait SystemActions {
     fn remove_samba_accounts(&self, _: &[String]) -> Result<()> {
         bail!("Samba account removal is unavailable")
     }
+    /// Set the passdb enabled flag and reload Samba, compensating on service failure.
+    fn set_samba_account_enabled(&self, _: &str, _: bool, _: bool) -> Result<()> {
+        bail!("Samba account state changes are unavailable")
+    }
     /// Check that an SMB identity exists in Samba's passdb. A default error is safer than
     /// silently accepting an account restriction when a platform cannot verify it.
     fn samba_account_exists(&self, _: &str) -> Result<bool> {
@@ -1626,6 +1734,12 @@ pub trait SystemActions {
     }
     fn check_external_firewall(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
         bail!("Linux external firewall provider readiness check is unavailable")
+    }
+    fn apply_external_nftables(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+        bail!("Linux nftables external firewall provider is unavailable")
+    }
+    fn check_external_nftables(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+        bail!("Linux nftables external firewall readiness check is unavailable")
     }
     fn validate_traefik(&self, _: &Path) -> Result<()> {
         bail!("Traefik support is unavailable")
@@ -1711,6 +1825,9 @@ pub trait SystemActions {
     }
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
+    fn create_host_archive(&self, _: &HostFilesystemArchiveRequest) -> Result<(usize, u64)> {
+        bail!("host archive creation is unavailable")
+    }
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()>;
     fn mount_storage(&self, _: &StorageMountCommand) -> Result<PathBuf> {
         bail!("storage mounting is unavailable")
@@ -1862,6 +1979,28 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::SetSambaAccountEnabled {
+            username,
+            previous_enabled,
+            enabled,
+        } => {
+            if !samba_username(username) {
+                return PrivilegedResponse::Rejected {
+                    message: "Samba account username is invalid".into(),
+                };
+            }
+            if previous_enabled == enabled {
+                return PrivilegedResponse::Rejected {
+                    message: "Samba account state transition must change state".into(),
+                };
+            }
+            match actions.set_samba_account_enabled(username, *previous_enabled, *enabled) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::RemoveSambaAccounts { usernames } => {
             match validate_samba_account_removals(usernames) {
                 Ok(()) => match actions.remove_samba_accounts(usernames) {
@@ -1893,6 +2032,22 @@ pub fn handle_request(
         }
         PrivilegedRequest::CheckExternalFirewall { bindings } => {
             match check_external_firewall(bindings, actions) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ApplyExternalNftables { bindings } => {
+            match apply_external_nftables(bindings, actions) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::CheckExternalNftables { bindings } => {
+            match check_external_nftables(bindings, actions) {
                 Ok(()) => PrivilegedResponse::Applied,
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -2402,6 +2557,24 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::HostFilesystemCreateArchive { request } => match request.validate() {
+            Ok(()) => match actions.create_host_archive(request) {
+                Ok((entries, bytes))
+                    if entries <= MAX_HOST_ARCHIVE_ENTRIES && bytes <= MAX_HOST_ARCHIVE_BYTES =>
+                {
+                    PrivilegedResponse::HostFilesystemArchiveCreated { entries, bytes }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "host archive exceeds its entry or byte limit".into(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::ManageApfsVolume { command } => match command
             .validate()
             .and_then(|()| actions.manage_apfs_volume(command))
@@ -2959,9 +3132,18 @@ pub fn validate_managed_volume_retirement(retirement: &ManagedVolumeRetirement) 
     {
         bail!("managed workload volume retirement identity is invalid")
     }
+    let target_uuid = uuid::Uuid::parse_str(&retirement.target_subvolume_uuid)
+        .context("managed volume retirement receipt is not a Btrfs subvolume UUID")?;
+    if target_uuid.is_nil() || target_uuid.to_string() != retirement.target_subvolume_uuid {
+        bail!("managed volume retirement receipt is not a canonical Btrfs subvolume UUID")
+    }
     let expected = format!(
-        "RETIRE OLD MANAGED VOLUME {}/{} FROM {} AFTER COPY TO {}",
-        retirement.container, retirement.volume, retirement.source_root, retirement.target_root
+        "RETIRE OLD MANAGED VOLUME {}/{} FROM {} AFTER COPY TO {} UUID {}",
+        retirement.container,
+        retirement.volume,
+        retirement.source_root,
+        retirement.target_root,
+        retirement.target_subvolume_uuid
     );
     if retirement.confirmation != expected {
         bail!("managed workload volume retirement confirmation does not match the request")
@@ -3623,6 +3805,14 @@ fn validate_samba_accounts(accounts: &[SambaAccountApply]) -> Result<()> {
         {
             bail!("Samba account password is invalid")
         }
+        if account.previous_password.as_ref().is_some_and(|password| {
+            password.is_empty() || password.len() > 1024 || password.contains(['\0', '\n', '\r'])
+        }) {
+            bail!("previous Samba account password is invalid")
+        }
+        if account.previous_password.is_some() != account.previous_enabled.is_some() {
+            bail!("Samba account rotation compensation is incomplete")
+        }
     }
     Ok(())
 }
@@ -3811,6 +4001,22 @@ pub fn check_external_firewall(
 ) -> Result<()> {
     validate_external_firewall_bindings(bindings)?;
     actions.check_external_firewall(bindings)
+}
+
+pub fn apply_external_nftables(
+    bindings: &[ExternalFirewallBinding],
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    validate_external_firewall_bindings(bindings)?;
+    actions.apply_external_nftables(bindings)
+}
+
+pub fn check_external_nftables(
+    bindings: &[ExternalFirewallBinding],
+    actions: &dyn SystemActions,
+) -> Result<()> {
+    validate_external_firewall_bindings(bindings)?;
+    actions.check_external_nftables(bindings)
 }
 
 pub fn apply_caddy(
@@ -5258,7 +5464,8 @@ mod tests {
             volume: "config".into(),
             source_root: "default".into(),
             target_root: "fast-storage".into(),
-            confirmation: "RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage".into(),
+            target_subvolume_uuid: "123e4567-e89b-42d3-a456-426614174000".into(),
+            confirmation: "RETIRE OLD MANAGED VOLUME media-server/config FROM default AFTER COPY TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000".into(),
         };
         assert!(validate_managed_volume_retirement(&retirement).is_ok());
 
@@ -5270,13 +5477,19 @@ mod tests {
         retirement.volume = "..".into();
         assert!(validate_managed_volume_retirement(&retirement).is_err());
         retirement.volume = "config".into();
+        retirement.target_subvolume_uuid = "../outside".into();
+        assert!(validate_managed_volume_retirement(&retirement).is_err());
+        retirement.target_subvolume_uuid = "123e4567-e89b-42d3-a456-426614174000".into();
+        retirement.target_subvolume_uuid = "123e4567-e89b-42d3-a456-426614174001".into();
+        assert!(validate_managed_volume_retirement(&retirement).is_err());
+        retirement.target_subvolume_uuid = "123e4567-e89b-42d3-a456-426614174000".into();
         retirement.target_root = "default".into();
         assert!(validate_managed_volume_retirement(&retirement).is_err());
         retirement.target_root = "fast-storage".into();
         retirement.confirmation = "RETIRE MANAGED VOLUME".into();
         assert!(validate_managed_volume_retirement(&retirement).is_err());
         retirement.confirmation =
-            "RETIRE OLD MANAGED VOLUME ../escape/config FROM default AFTER COPY TO fast-storage"
+            "RETIRE OLD MANAGED VOLUME ../escape/config FROM default AFTER COPY TO fast-storage UUID 123e4567-e89b-42d3-a456-426614174000"
                 .into();
         retirement.container = "../escape".into();
         assert!(validate_managed_volume_retirement(&retirement).is_err());
@@ -5641,11 +5854,14 @@ mod tests {
         samba_account_present: Cell<bool>,
         fail_samba_account_lookup: Cell<bool>,
         samba_removals: Cell<u8>,
+        samba_account_state_changes: Cell<u8>,
         nfs_reloads: Cell<u8>,
         webdav_updates: Cell<u8>,
         caddy_reloads: Cell<u8>,
         external_firewall_applies: Cell<u8>,
         external_firewall_checks: Cell<u8>,
+        external_nftables_applies: Cell<u8>,
+        external_nftables_checks: Cell<u8>,
         fail_first_external_firewall_apply: Cell<bool>,
         dnsmasq_reloads: Cell<u8>,
         unbound_reloads: Cell<u8>,
@@ -5667,11 +5883,14 @@ mod tests {
                 samba_account_present: Cell::new(false),
                 fail_samba_account_lookup: Cell::new(false),
                 samba_removals: Cell::new(0),
+                samba_account_state_changes: Cell::new(0),
                 nfs_reloads: Cell::new(0),
                 webdav_updates: Cell::new(0),
                 caddy_reloads: Cell::new(0),
                 external_firewall_applies: Cell::new(0),
                 external_firewall_checks: Cell::new(0),
+                external_nftables_applies: Cell::new(0),
+                external_nftables_checks: Cell::new(0),
                 fail_first_external_firewall_apply: Cell::new(false),
                 dnsmasq_reloads: Cell::new(0),
                 unbound_reloads: Cell::new(0),
@@ -5727,6 +5946,18 @@ mod tests {
             Ok(())
         }
 
+        fn apply_external_nftables(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+            self.external_nftables_applies
+                .set(self.external_nftables_applies.get() + 1);
+            Ok(())
+        }
+
+        fn check_external_nftables(&self, _: &[ExternalFirewallBinding]) -> Result<()> {
+            self.external_nftables_checks
+                .set(self.external_nftables_checks.get() + 1);
+            Ok(())
+        }
+
         fn samba_account_exists(&self, _: &str) -> Result<bool> {
             self.samba_account_checks
                 .set(self.samba_account_checks.get() + 1);
@@ -5738,6 +5969,12 @@ mod tests {
 
         fn remove_samba_accounts(&self, _: &[String]) -> Result<()> {
             self.samba_removals.set(self.samba_removals.get() + 1);
+            Ok(())
+        }
+
+        fn set_samba_account_enabled(&self, _: &str, _: bool, _: bool) -> Result<()> {
+            self.samba_account_state_changes
+                .set(self.samba_account_state_changes.get() + 1);
             Ok(())
         }
 
@@ -5945,6 +6182,9 @@ mod tests {
         let account = SambaAccountApply {
             username: "family".into(),
             password: "correct horse battery staple".into(),
+            previous_password: None,
+            enabled: true,
+            previous_enabled: None,
         };
         validate_samba_accounts(std::slice::from_ref(&account)).unwrap();
         let debug = format!("{account:?}");
@@ -5957,6 +6197,9 @@ mod tests {
         let invalid = SambaAccountApply {
             username: "family".into(),
             password: "line\nbreak".into(),
+            previous_password: None,
+            enabled: true,
+            previous_enabled: None,
         };
         let response = handle_request(
             &PrivilegedRequest::ApplySambaAccounts {
@@ -6199,6 +6442,44 @@ mod tests {
         // An empty complete desired set is the typed rollback operation.
         assert!(apply_external_firewall(&[], &actions).is_ok());
         assert_eq!(actions.external_firewall_applies.get(), 3);
+    }
+
+    #[test]
+    fn typed_nftables_requests_are_validated_and_dispatched_without_host_access() {
+        let binding = ExternalFirewallBinding {
+            exposure_id: "photos".into(),
+            address: "192.168.1.10".parse().unwrap(),
+            port: 443,
+        };
+        let actions = TestActions::stable();
+        assert!(check_external_nftables(std::slice::from_ref(&binding), &actions).is_ok());
+        assert_eq!(actions.external_nftables_checks.get(), 1);
+        assert_eq!(actions.external_nftables_applies.get(), 0);
+        assert!(matches!(
+            handle_request(
+                &PrivilegedRequest::ApplyExternalNftables {
+                    bindings: vec![binding.clone()],
+                },
+                &HelperPaths::default(),
+                &actions,
+            ),
+            PrivilegedResponse::Applied
+        ));
+        assert_eq!(actions.external_nftables_applies.get(), 1);
+        assert!(matches!(
+            handle_request(
+                &PrivilegedRequest::CheckExternalNftables {
+                    bindings: vec![ExternalFirewallBinding {
+                        address: "8.8.8.8".parse().unwrap(),
+                        ..binding
+                    }],
+                },
+                &HelperPaths::default(),
+                &actions,
+            ),
+            PrivilegedResponse::Rejected { .. }
+        ));
+        assert_eq!(actions.external_nftables_checks.get(), 1);
     }
 
     #[test]

@@ -55,6 +55,12 @@ pub struct Share {
 pub struct SambaAccountPlan {
     pub username: String,
     pub password_secret_key: String,
+    #[serde(default = "samba_account_enabled")]
+    pub enabled: bool,
+}
+
+fn samba_account_enabled() -> bool {
+    true
 }
 
 /// A normalized definition passed across the share-core/transport boundary. The transport never
@@ -81,6 +87,12 @@ pub trait ShareApplier: Send + Sync {
 pub trait SambaAccountApplier: Send + Sync {
     async fn apply_account(&self, account: SambaAccountApply) -> Result<()>;
     async fn remove_account(&self, username: String) -> Result<()>;
+    async fn set_account_enabled(
+        &self,
+        username: String,
+        previous_enabled: bool,
+        enabled: bool,
+    ) -> Result<()>;
 }
 
 /// Typed client for the separately deployed privileged helper. The daemon never executes a
@@ -186,6 +198,45 @@ impl SambaAccountApplier for UnixSocketShareApplier {
         .await
         .context("privileged Samba helper did not respond within five seconds")?
     }
+
+    async fn set_account_enabled(
+        &self,
+        username: String,
+        previous_enabled: bool,
+        enabled: bool,
+    ) -> Result<()> {
+        let request = serde_json::to_vec(&PrivilegedRequest::SetSambaAccountEnabled {
+            username,
+            previous_enabled,
+            enabled,
+        })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("Samba account state request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| anyhow!("connect to privileged Samba helper: {error}"))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            match serde_json::from_slice(&response)
+                .map_err(|error| anyhow!("invalid privileged Samba response: {error}"))?
+            {
+                PrivilegedResponse::Applied => Ok(()),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged Samba account state change rejected: {message}")
+                }
+                _ => bail!("privileged Samba helper returned an unexpected response"),
+            }
+        })
+        .await
+        .context("privileged Samba helper did not respond within five seconds")?
+    }
 }
 
 #[async_trait]
@@ -220,6 +271,9 @@ impl ShareApplier for UnixSocketShareApplier {
                     bail!("privileged share helper returned an unexpected host filesystem response")
                 }
                 PrivilegedResponse::HostFilesystemWritten { .. } => {
+                    bail!("privileged share helper returned an unexpected host filesystem response")
+                }
+                PrivilegedResponse::HostFilesystemArchiveCreated { .. } => {
                     bail!("privileged share helper returned an unexpected host filesystem response")
                 }
                 PrivilegedResponse::StorageFormatted { .. }
@@ -384,9 +438,133 @@ impl SharesPlugin {
             .ok_or_else(|| anyhow!("Samba account privileged provider is unavailable"))?
             .apply_account(SambaAccountApply {
                 username: plan.username,
-                password,
+                password: password.clone(),
+                // This operation converges the passdb to the currently configured secret. If a
+                // prior call completed but its response was lost, retrying remains safe and the
+                // helper can restore the declared credential after a reload failure.
+                previous_password: Some(password),
+                enabled: plan.enabled,
+                previous_enabled: Some(plan.enabled),
             })
             .await
+    }
+
+    async fn rotate_samba_account(&self, username: &str, new_secret_key: &str) -> Result<()> {
+        if !samba_username(username) {
+            bail!("Samba account username is invalid")
+        }
+        if !secret_key_reference(new_secret_key) {
+            bail!("Samba password secret reference is invalid")
+        }
+        let store = self.store()?;
+        let value = store
+            .get(SAMBA_ACCOUNTS_NAMESPACE, username)?
+            .ok_or_else(|| anyhow!("Samba account plan does not exist"))?;
+        let previous: SambaAccountPlan = serde_json::from_str(&value)?;
+        Self::validate_samba_account(&previous)?;
+        if previous.password_secret_key == new_secret_key {
+            bail!("choose a new SecretStore key before rotating a Samba password")
+        }
+        let secrets = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| anyhow!("Samba SecretStore access is unavailable"))?;
+        let previous_bytes = Zeroizing::new(
+            secrets
+                .get("shares.samba", &previous.password_secret_key)
+                .await?
+                .ok_or_else(|| anyhow!("current Samba password is not present in SecretStore"))?,
+        );
+        let next_bytes = Zeroizing::new(
+            secrets
+                .get("shares.samba", new_secret_key)
+                .await?
+                .ok_or_else(|| anyhow!("new Samba password is not present in SecretStore"))?,
+        );
+        let previous_password = String::from_utf8(previous_bytes.to_vec())
+            .map_err(|_| anyhow!("current Samba password is not valid UTF-8"))?;
+        let next_password = String::from_utf8(next_bytes.to_vec())
+            .map_err(|_| anyhow!("new Samba password is not valid UTF-8"))?;
+        let applier = self
+            .samba_account_applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("Samba account privileged provider is unavailable"))?;
+        applier
+            .apply_account(SambaAccountApply {
+                username: username.to_owned(),
+                password: next_password.clone(),
+                previous_password: Some(previous_password.clone()),
+                enabled: previous.enabled,
+                previous_enabled: Some(previous.enabled),
+            })
+            .await?;
+        let next = SambaAccountPlan {
+            username: username.to_owned(),
+            password_secret_key: new_secret_key.to_owned(),
+            enabled: previous.enabled,
+        };
+        if let Err(state_error) = store.put(
+            SAMBA_ACCOUNTS_NAMESPACE,
+            username,
+            &serde_json::to_string(&next)?,
+        ) {
+            let rollback = applier
+                .apply_account(SambaAccountApply {
+                    username: username.to_owned(),
+                    password: previous_password,
+                    previous_password: Some(next_password),
+                    enabled: previous.enabled,
+                    previous_enabled: Some(previous.enabled),
+                })
+                .await;
+            return match rollback {
+                Ok(()) => Err(state_error).context("restore Samba account after state commit failure"),
+                Err(rollback_error) => Err(state_error).context(format!(
+                    "Samba account state commit failed and password compensation failed: {rollback_error:#}"
+                )),
+            };
+        }
+        Ok(())
+    }
+
+    async fn set_samba_account_enabled(&self, username: &str, enabled: bool) -> Result<()> {
+        if !samba_username(username) {
+            bail!("Samba account username is invalid")
+        }
+        let store = self.store()?;
+        let value = store
+            .get(SAMBA_ACCOUNTS_NAMESPACE, username)?
+            .ok_or_else(|| anyhow!("Samba account plan does not exist"))?;
+        let mut plan: SambaAccountPlan = serde_json::from_str(&value)?;
+        Self::validate_samba_account(&plan)?;
+        if plan.enabled == enabled {
+            return Ok(());
+        }
+        let applier = self
+            .samba_account_applier
+            .as_ref()
+            .ok_or_else(|| anyhow!("Samba account privileged provider is unavailable"))?;
+        applier
+            .set_account_enabled(username.to_owned(), plan.enabled, enabled)
+            .await?;
+        let previous = plan.enabled;
+        plan.enabled = enabled;
+        if let Err(state_error) = store.put(
+            SAMBA_ACCOUNTS_NAMESPACE,
+            username,
+            &serde_json::to_string(&plan)?,
+        ) {
+            let rollback = applier
+                .set_account_enabled(username.to_owned(), enabled, previous)
+                .await;
+            return match rollback {
+                Ok(()) => Err(state_error).context("restore Samba account after state commit failure"),
+                Err(rollback_error) => Err(state_error).context(format!(
+                    "Samba account state commit failed and enable-state compensation failed: {rollback_error:#}"
+                )),
+            };
+        }
+        Ok(())
     }
 
     async fn remove_samba_account(&self, username: &str, confirmation: &str) -> Result<()> {
@@ -698,11 +876,27 @@ impl Plugin for SharesPlugin {
             },
             PluginOperation {
                 id: "provision_samba_account".into(),
-                title: "Provision Samba account".into(),
-                description: "Resolve a password transiently from SecretStore and set it for an existing local account through the privileged helper.".into(),
+                title: "Create or apply Samba password".into(),
+                description: "Resolve the configured SecretStore value transiently and apply it through the privileged helper. Failed first-time application removes a partially created passdb entry.".into(),
                 kind: OperationKind::Command,
                 capability: "share.manage".into(),
                 input_example: serde_json::json!({"username":"family"}),
+            },
+            PluginOperation {
+                id: "rotate_samba_account".into(),
+                title: "Rotate Samba password".into(),
+                description: "Apply a new SecretStore reference. The prior password remains available to the helper for rollback until the new password and Samba service reload succeed.".into(),
+                kind: OperationKind::Command,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({"username":"family","password_secret_key":"family-password-next"}),
+            },
+            PluginOperation {
+                id: "set_samba_account_enabled".into(),
+                title: "Enable or disable Samba login".into(),
+                description: "Disable or re-enable only this Samba passdb identity. The Unix account and files remain unchanged; helper failures restore the previous state.".into(),
+                kind: OperationKind::Command,
+                capability: "share.manage".into(),
+                input_example: serde_json::json!({"username":"family","enabled":false}),
             },
             PluginOperation {
                 id: "remove_samba_account".into(),
@@ -726,7 +920,11 @@ impl Plugin for SharesPlugin {
                     .ok_or_else(|| anyhow!("share id is required"))?;
                 Ok(format!("share:{id}"))
             }
-            "upsert_samba_account" | "provision_samba_account" | "remove_samba_account" => {
+            "upsert_samba_account"
+            | "provision_samba_account"
+            | "rotate_samba_account"
+            | "set_samba_account_enabled"
+            | "remove_samba_account" => {
                 let username = input
                     .get("username")
                     .and_then(serde_json::Value::as_str)
@@ -778,7 +976,24 @@ impl Plugin for SharesPlugin {
             "upsert_samba_account" => {
                 let plan: SambaAccountPlan = serde_json::from_value(input)?;
                 Self::validate_samba_account(&plan)?;
-                self.store()?.put(
+                let store = self.store()?;
+                if let Some(value) = store.get(SAMBA_ACCOUNTS_NAMESPACE, &plan.username)? {
+                    let previous: SambaAccountPlan = serde_json::from_str(&value)?;
+                    if previous.password_secret_key != plan.password_secret_key {
+                        bail!("use rotate_samba_account to change a Samba password reference")
+                    }
+                    let mut plan = plan;
+                    plan.enabled = previous.enabled;
+                    store.put(
+                        SAMBA_ACCOUNTS_NAMESPACE,
+                        &plan.username,
+                        &serde_json::to_string(&plan)?,
+                    )?;
+                    return Ok(serde_json::to_value(plan)?);
+                }
+                let mut plan = plan;
+                plan.enabled = true;
+                store.put(
                     SAMBA_ACCOUNTS_NAMESPACE,
                     &plan.username,
                     &serde_json::to_string(&plan)?,
@@ -792,6 +1007,31 @@ impl Plugin for SharesPlugin {
                     .ok_or_else(|| anyhow!("Samba account username is required"))?;
                 self.provision_samba_account(username).await?;
                 Ok(serde_json::json!({"provisioned": username}))
+            }
+            "rotate_samba_account" => {
+                let username = input
+                    .get("username")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("Samba account username is required"))?;
+                let password_secret_key = input
+                    .get("password_secret_key")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("new Samba password secret reference is required"))?;
+                self.rotate_samba_account(username, password_secret_key)
+                    .await?;
+                Ok(serde_json::json!({"rotated": username}))
+            }
+            "set_samba_account_enabled" => {
+                let username = input
+                    .get("username")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("Samba account username is required"))?;
+                let enabled = input
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .ok_or_else(|| anyhow!("Samba account enabled state is required"))?;
+                self.set_samba_account_enabled(username, enabled).await?;
+                Ok(serde_json::json!({"username": username, "enabled": enabled}))
             }
             "remove_samba_account" => {
                 let username = input
@@ -874,6 +1114,9 @@ mod tests {
         fail_next_provision_after_commit: AtomicBool,
         fail_next_remove_before_commit: AtomicBool,
         fail_next_remove_after_commit: AtomicBool,
+        enabled: Mutex<BTreeMap<String, bool>>,
+        fail_next_state_before_commit: AtomicBool,
+        fail_next_state_after_commit: AtomicBool,
     }
 
     #[async_trait]
@@ -885,6 +1128,10 @@ mod tests {
 
         async fn remove_account(&self, _: String) -> Result<()> {
             bail!("account removal was not expected in this test")
+        }
+
+        async fn set_account_enabled(&self, _: String, _: bool, _: bool) -> Result<()> {
+            bail!("account state update was not expected in this test")
         }
     }
 
@@ -906,6 +1153,14 @@ mod tests {
                 .fail_next_provision_after_commit
                 .swap(false, Ordering::SeqCst)
             {
+                if let Some(previous) = account.previous_password.as_ref() {
+                    self.active
+                        .lock()
+                        .unwrap()
+                        .insert(account.username.clone(), previous.clone());
+                } else {
+                    self.active.lock().unwrap().remove(&account.username);
+                }
                 bail!("injected provision response loss after helper commit")
             }
             Ok(())
@@ -925,6 +1180,38 @@ mod tests {
                 .swap(false, Ordering::SeqCst)
             {
                 bail!("injected removal response loss after helper commit")
+            }
+            Ok(())
+        }
+
+        async fn set_account_enabled(
+            &self,
+            username: String,
+            previous_enabled: bool,
+            enabled: bool,
+        ) -> Result<()> {
+            if self
+                .fail_next_state_before_commit
+                .swap(false, Ordering::SeqCst)
+            {
+                bail!("injected enable-state failure before helper commit")
+            }
+            let mut states = self.enabled.lock().unwrap();
+            let current = states.entry(username.clone()).or_insert(previous_enabled);
+            if *current != previous_enabled {
+                bail!("stale Samba enabled state")
+            }
+            *current = enabled;
+            drop(states);
+            if self
+                .fail_next_state_after_commit
+                .swap(false, Ordering::SeqCst)
+            {
+                self.enabled
+                    .lock()
+                    .unwrap()
+                    .insert(username, previous_enabled);
+                bail!("injected enable-state response loss after helper commit")
             }
             Ok(())
         }
@@ -999,6 +1286,7 @@ mod tests {
             SharesPlugin::validate_samba_account(&SambaAccountPlan {
                 username: "-option".into(),
                 password_secret_key: "password".into(),
+                enabled: true,
             })
             .is_err()
         );
@@ -1070,6 +1358,193 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn samba_rotation_uses_both_secretstore_values_and_commits_plan_only_after_helper() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets(
+            Mutex::new(BTreeMap::new()),
+            AtomicBool::new(false),
+        ));
+        secrets
+            .put("shares.samba", "old-key", b"old-password")
+            .await
+            .unwrap();
+        secrets
+            .put("shares.samba", "new-key", b"new-password")
+            .await
+            .unwrap();
+        let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+        accounts
+            .active
+            .lock()
+            .unwrap()
+            .insert("family".into(), "old-password".into());
+        let previous = SambaAccountPlan {
+            username: "family".into(),
+            password_secret_key: "old-key".into(),
+            enabled: false,
+        };
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                "family",
+                &serde_json::to_string(&previous).unwrap(),
+            )
+            .unwrap();
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            secrets,
+            accounts.clone(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        accounts
+            .fail_next_provision_after_commit
+            .store(true, Ordering::SeqCst);
+        assert!(
+            plugin
+                .invoke(
+                    "rotate_samba_account",
+                    serde_json::json!({"username":"family","password_secret_key":"new-key"}),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            accounts
+                .active
+                .lock()
+                .unwrap()
+                .get("family")
+                .map(String::as_str),
+            Some("old-password")
+        );
+        let stored: SambaAccountPlan = serde_json::from_str(
+            &state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.password_secret_key, "old-key");
+
+        plugin
+            .invoke(
+                "rotate_samba_account",
+                serde_json::json!({"username":"family","password_secret_key":"new-key"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            accounts
+                .active
+                .lock()
+                .unwrap()
+                .get("family")
+                .map(String::as_str),
+            Some("new-password")
+        );
+        let stored: SambaAccountPlan = serde_json::from_str(
+            &state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.password_secret_key, "new-key");
+        assert!(!stored.enabled);
+        let request = accounts.provisioned.lock().unwrap().last().unwrap().clone();
+        assert_eq!(request.previous_password.as_deref(), Some("old-password"));
+        assert_eq!(request.password, "new-password");
+        assert!(!request.enabled);
+        assert_eq!(request.previous_enabled, Some(false));
+    }
+
+    #[tokio::test]
+    async fn samba_enable_state_failure_keeps_desired_state_and_helper_state_aligned() {
+        let state = StateStore::open(":memory:").unwrap();
+        let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+        accounts
+            .enabled
+            .lock()
+            .unwrap()
+            .insert("family".into(), true);
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                "family",
+                &serde_json::to_string(&SambaAccountPlan {
+                    username: "family".into(),
+                    password_secret_key: "family-password".into(),
+                    enabled: true,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            Arc::new(TestSecrets(
+                Mutex::new(BTreeMap::new()),
+                AtomicBool::new(false),
+            )),
+            accounts.clone(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        accounts
+            .fail_next_state_after_commit
+            .store(true, Ordering::SeqCst);
+        assert!(
+            plugin
+                .invoke(
+                    "set_samba_account_enabled",
+                    serde_json::json!({"username":"family","enabled":false}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(*accounts.enabled.lock().unwrap().get("family").unwrap());
+        let stored: SambaAccountPlan = serde_json::from_str(
+            &state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(stored.enabled);
+
+        plugin
+            .invoke(
+                "set_samba_account_enabled",
+                serde_json::json!({"username":"family","enabled":false}),
+            )
+            .await
+            .unwrap();
+        assert!(!*accounts.enabled.lock().unwrap().get("family").unwrap());
+        let stored: SambaAccountPlan = serde_json::from_str(
+            &state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!stored.enabled);
+    }
+
+    #[tokio::test]
     async fn samba_account_lifecycle_retries_after_commit_and_secret_cleanup_failures() {
         let state = StateStore::open(":memory:").unwrap();
         let secrets = Arc::new(TestSecrets(
@@ -1097,6 +1572,7 @@ mod tests {
         let plan = SambaAccountPlan {
             username: "family".into(),
             password_secret_key: "family-password".into(),
+            enabled: true,
         };
         state
             .put(
@@ -1305,6 +1781,7 @@ mod tests {
         let plan = SambaAccountPlan {
             username: "family".into(),
             password_secret_key: "family-password".into(),
+            enabled: true,
         };
         state
             .put(
@@ -1366,6 +1843,7 @@ mod tests {
                 &serde_json::to_string(&SambaAccountPlan {
                     username: "family-friend".into(),
                     password_secret_key: "family-password".into(),
+                    enabled: true,
                 })
                 .unwrap(),
             )

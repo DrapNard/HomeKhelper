@@ -1,7 +1,7 @@
 # Managed Linux external firewall rules
 
-The Linux external firewall provider is disabled by default. Enable it explicitly with
-`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` in the daemon's service environment. The daemon also
+The Linux external firewall provider is disabled by default. Enable one provider explicitly with
+`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables` in the daemon's service environment. The daemon also
 needs its configured privileged-helper socket. The exposed operation accepts only the reviewed
 HomeKhelper external HTTPS bindings: private destination addresses, TCP 443, and portable
 exposure identifiers. It does not accept arbitrary ports, chains, commands, or rule fragments.
@@ -29,10 +29,16 @@ parses the current IPv4/IPv6 filter tables to reject malformed HomeKhelper-owned
 does not change firewall state. Apply still repeats validation and live reconciliation under the
 helper, because readiness can change between preflight and mutation.
 
-This provider uses iptables and ip6tables frontends. It does not manage nftables tables directly,
-persist arbitrary firewall policy, configure router NAT, or publish DNS. Those actions remain
-separate explicit providers. The rules are narrowly scoped to the listed proxy address and TCP
-443; they do not establish public router reachability by themselves.
+The `iptables` provider uses iptables and ip6tables frontends. The optional `nftables` provider
+uses the existing `inet filter input` chain and changes only rules carrying the fixed HomeKhelper
+comment marker. It requires that table and chain to exist; it does not create or replace firewall
+tables or chains. Each nftables change is submitted as one atomic `nft -f -` transaction, with
+typed desired state stored separately from the iptables provider. Startup replay is enabled for
+each provider that has saved state.
+
+Neither provider persists arbitrary firewall policy, configures router NAT, or publishes DNS.
+Those actions remain separate explicit providers. Rules are narrowly scoped to the listed proxy
+address and TCP 443; they do not establish public router reachability by themselves.
 
 During upgrade, the helper imports the former state path only when it is a single-link regular
 root-owned mode-`0600` file and its complete typed contents pass the firewall policy checks. It
@@ -42,4 +48,4 @@ state is later removed. Invalid or conflicting legacy files fail closed with rec
 
 Unit tests exercise ownership parsing, failed reconciliation rollback, typed state persistence,
 startup replay, strict path checks and one-time migration with temporary files and fake apply
-closures. They never invoke iptables on the test host.
+closures. They never invoke iptables or nftables on the test host.

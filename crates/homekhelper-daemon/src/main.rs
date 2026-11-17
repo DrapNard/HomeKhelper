@@ -2003,13 +2003,14 @@ fn cloudflare_dns_configuration_from_environment() -> Result<Option<CloudflareCo
     }
 }
 
-fn external_firewall_enabled_from_environment() -> Result<bool> {
+fn external_firewall_provider_from_environment() -> Result<Option<&'static str>> {
     match std::env::var("HOMEKHELPER_EXTERNAL_FIREWALL") {
-        Ok(provider) if provider == "iptables" => Ok(true),
-        Ok(_) => anyhow::bail!(
-            "HOMEKHELPER_EXTERNAL_FIREWALL supports only the explicit value `iptables`"
-        ),
-        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(provider) if provider == "iptables" => Ok(Some("iptables")),
+        Ok(provider) if provider == "nftables" => Ok(Some("nftables")),
+        Ok(_) => {
+            anyhow::bail!("HOMEKHELPER_EXTERNAL_FIREWALL supports only `iptables` or `nftables`")
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(error).context("read external firewall provider setting"),
     }
 }
@@ -2176,19 +2177,25 @@ async fn main() -> Result<()> {
     let (nat_provider, nat_enabled) = external_nat_provider_from_environment(state_store.clone())?;
     let integration_nat_provider = nat_provider.clone();
     let public_dns_provider = external_public_dns_provider_from_environment()?;
-    let external_firewall_enabled = external_firewall_enabled_from_environment()?;
-    let firewall_provider: Arc<dyn FirewallProvider> = if external_firewall_enabled {
+    let external_firewall_provider = external_firewall_provider_from_environment()?;
+    let firewall_provider: Arc<dyn FirewallProvider> = if let Some(provider) =
+        external_firewall_provider
+    {
         #[cfg(target_os = "linux")]
         {
             let socket = config
                 .privileged_socket
                 .clone()
                 .context("external firewall provider requires the privileged helper socket")?;
-            Arc::new(UnixSocketFirewallProvider::new(socket))
+            match provider {
+                "iptables" => Arc::new(UnixSocketFirewallProvider::new(socket)),
+                "nftables" => Arc::new(UnixSocketFirewallProvider::new_nftables(socket)),
+                _ => unreachable!("environment provider was validated above"),
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            anyhow::bail!("the iptables external firewall provider is available only on Linux")
+            anyhow::bail!("the {provider} external firewall provider is available only on Linux")
         }
     } else {
         Arc::new(ReadOnlyFirewallProvider)

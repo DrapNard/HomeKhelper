@@ -22,8 +22,8 @@ for DNS, proxy, PCP, and firewall state; Compose also removes a newly created wo
 when publication fails.
 
 Router forwarding remains manual unless PCP is explicitly enabled. External HTTPS requires a
-configured host firewall provider: on Linux enable the privileged iptables adapter with
-`HOMEKHELPER_EXTERNAL_FIREWALL=iptables`. Preflight refuses external publication with an actionable
+configured host firewall provider: on Linux enable the privileged iptables or nftables adapter with
+`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables`. Preflight refuses external publication with an actionable
 error while the provider is unavailable. The coordinator applies the complete HomeKhelper-managed
 firewall binding set; failures restore the previous set and preserve existing exposure bindings.
 Disabling an exposure restores its proxy route to VPN-only mode, removes only that exposure’s

@@ -635,23 +635,21 @@ impl NodesPlugin {
         node_id: &str,
         resource: &str,
         sequence: u64,
-        now: u64,
+        _now: u64,
     ) -> Result<bool> {
         let key = endpoint_conflict_key(node_id, resource);
         let store = self.store()?;
         let Some(value) = store.get(ENDPOINT_CONFLICTS_NAMESPACE, &key)? else {
             return Ok(false);
         };
-        let marker = serde_json::from_str::<EndpointConflict>(&value);
-        let Ok(marker) = marker else {
-            store.delete(ENDPOINT_CONFLICTS_NAMESPACE, &key)?;
-            return Ok(false);
-        };
-        if marker.expires_at_unix_seconds <= now {
-            store.delete(ENDPOINT_CONFLICTS_NAMESPACE, &key)?;
-            return Ok(false);
+        let marker = serde_json::from_str::<EndpointConflict>(&value)
+            .context("stored endpoint conflict marker is invalid")?;
+        if marker.resource != resource || marker.sequence == 0 {
+            bail!("stored endpoint conflict marker does not match its key")
         }
-        Ok(marker.resource == resource && sequence <= marker.sequence)
+        // A lease expiry only ends the old route; it must not erase evidence that this revision
+        // equivocated. Keep the tombstone until a strictly newer signed revision is imported.
+        Ok(sequence <= marker.sequence)
     }
 
     fn endpoint_routes_globally_quarantined(&self, now: u64) -> Result<bool> {
@@ -696,6 +694,14 @@ impl NodesPlugin {
                 if advertisement.resource != resource
                     || validate_advertisement(&advertisement, &peer, now).is_err()
                 {
+                    continue;
+                }
+                if self.endpoint_revision_is_quarantined(
+                    &peer.node_id,
+                    &advertisement.resource,
+                    advertisement.sequence,
+                    now,
+                )? {
                     continue;
                 }
                 advertisements.push(advertisement);
@@ -903,9 +909,10 @@ impl NodesPlugin {
                         )?;
                         let marker = serde_json::from_str::<EndpointConflict>(&marker_value)
                             .context("stored endpoint conflict marker is invalid")?;
-                        if marker.expires_at_unix_seconds > now
-                            && advertisement.sequence <= marker.sequence
-                        {
+                        if marker.resource != advertisement.resource || marker.sequence == 0 {
+                            bail!("stored endpoint conflict marker does not match its key")
+                        }
+                        if advertisement.sequence <= marker.sequence {
                             conflicts.insert((node_id.clone(), advertisement.resource.clone()), marker);
                             continue;
                         }
@@ -931,24 +938,36 @@ impl NodesPlugin {
             }
 
             if !conflicts.is_empty() {
-                let mut markers = transaction
-                    .prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
-                let current = markers
-                    .query_map([ENDPOINT_CONFLICTS_NAMESPACE], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                drop(markers);
-                for (key, value) in current {
-                    if serde_json::from_str::<EndpointConflict>(&value)
-                        .is_ok_and(|marker| marker.expires_at_unix_seconds <= now)
-                    {
-                        transaction.execute(
-                            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
-                            (ENDPOINT_CONFLICTS_NAMESPACE, key),
-                        )?;
-                    }
+                // The marker is a per-resource high-water tombstone. A later-arriving batch can
+                // itself equivocate at a lower sequence than an existing marker, so never let
+                // that batch lower the quarantine watermark.
+                let mut effective_conflicts = BTreeMap::new();
+                for ((node_id, resource), incoming) in &conflicts {
+                    let key = endpoint_conflict_key(node_id, resource);
+                    let previous = transaction.query_row(
+                        "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                        (ENDPOINT_CONFLICTS_NAMESPACE, &key),
+                        |row| row.get::<_, String>(0),
+                    )?;
+                    let marker = if !previous.is_empty() {
+                        let previous = serde_json::from_str::<EndpointConflict>(&previous)
+                            .context("stored endpoint conflict marker is invalid")?;
+                        if previous.resource != *resource || previous.sequence == 0 {
+                            bail!("stored endpoint conflict marker does not match its key")
+                        }
+                        EndpointConflict {
+                            resource: resource.clone(),
+                            sequence: previous.sequence.max(incoming.sequence),
+                            expires_at_unix_seconds: previous
+                                .expires_at_unix_seconds
+                                .max(incoming.expires_at_unix_seconds),
+                        }
+                    } else {
+                        incoming.clone()
+                    };
+                    effective_conflicts.insert((node_id.clone(), resource.clone()), marker);
                 }
+                let conflicts = effective_conflicts;
                 let mut inventories = BTreeMap::<String, Vec<NodeEndpointAdvertisement>>::new();
                 let mut global_quarantine_required = false;
                 for ((node_id, resource), marker) in &conflicts {
@@ -7771,11 +7790,12 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_revisions_reject_replays_and_conflicting_content() {
+        let state = StateStore::open(":memory:").unwrap();
         let plugin = NodesPlugin::default();
         plugin
             .init(PluginContext {
                 events: EventBus::default(),
-                state: StateStore::open(":memory:").unwrap(),
+                state: state.clone(),
             })
             .await
             .unwrap();
@@ -7821,6 +7841,40 @@ mod tests {
         assert!(
             plugin
                 .upsert_endpoint_advertisement(newest.clone())
+                .is_err()
+        );
+        assert!(plugin.endpoint_advertisements("peer").unwrap().is_empty());
+        let conflict_key = endpoint_conflict_key("peer", "app:photos");
+        let mut conflict: EndpointConflict = serde_json::from_str(
+            &state
+                .get(ENDPOINT_CONFLICTS_NAMESPACE, &conflict_key)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        // Even after the contested lease expires, the old sequence remains poisoned until a
+        // strictly newer signed revision arrives. An old publisher must not be able to refresh
+        // that lease and implicitly resurrect one side of an equivocation.
+        conflict.expires_at_unix_seconds = now.saturating_sub(1);
+        state
+            .put(
+                ENDPOINT_CONFLICTS_NAMESPACE,
+                &conflict_key,
+                &serde_json::to_string(&conflict).unwrap(),
+            )
+            .unwrap();
+        let refreshed_old_revision = advertisement_with_sequence(
+            &signing_key,
+            "peer",
+            "app:photos",
+            "https://node-refreshed-old.test/photos",
+            10,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            2,
+        );
+        assert!(
+            plugin
+                .upsert_endpoint_advertisement(refreshed_old_revision)
                 .is_err()
         );
         assert!(plugin.endpoint_advertisements("peer").unwrap().is_empty());
@@ -8063,6 +8117,245 @@ mod tests {
                 .endpoint_candidates("app:photos", now)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_revision_batch_order_converges_to_the_same_quarantine() {
+        let signing_key = SigningKey::from_bytes(&[107; 32]);
+        let now = now_unix_seconds().unwrap();
+        let first = advertisement_with_sequence(
+            &signing_key,
+            "mesh-peer",
+            "app:photos",
+            "https://mesh-peer.test/photos-a",
+            5,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            8,
+        );
+        let second = advertisement_with_sequence(
+            &signing_key,
+            "mesh-peer",
+            "app:photos",
+            "https://mesh-peer.test/photos-b",
+            5,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            8,
+        );
+        let mut markers = Vec::new();
+        for batch in [
+            vec![first.clone(), second.clone()],
+            vec![second.clone(), first.clone()],
+        ] {
+            let state = StateStore::open(":memory:").unwrap();
+            let plugin = NodesPlugin::default();
+            plugin
+                .init(PluginContext {
+                    events: EventBus::default(),
+                    state: state.clone(),
+                })
+                .await
+                .unwrap();
+            plugin
+                .invoke(
+                    "upsert_peer",
+                    serde_json::json!({
+                        "node_id":"mesh-peer",
+                        "identity_public_key":hex_encode(&signing_key.verifying_key().to_bytes()),
+                        "revoked":false,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert!(plugin.upsert_endpoint_advertisements(batch).is_err());
+            assert!(
+                plugin
+                    .endpoint_advertisements("mesh-peer")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                plugin
+                    .endpoint_candidates("app:photos", now)
+                    .unwrap()
+                    .is_empty()
+            );
+            markers.push(
+                state
+                    .get(
+                        ENDPOINT_CONFLICTS_NAMESPACE,
+                        &endpoint_conflict_key("mesh-peer", "app:photos"),
+                    )
+                    .unwrap()
+                    .expect("both arrival orders must persist a quarantine marker"),
+            );
+        }
+        assert_eq!(markers[0], markers[1]);
+    }
+
+    #[tokio::test]
+    async fn newer_existing_quarantine_watermark_survives_lower_conflict_batch() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[109; 32]);
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"mesh-peer",
+                    "identity_public_key":hex_encode(&signing_key.verifying_key().to_bytes()),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        let marker_key = endpoint_conflict_key("mesh-peer", "app:photos");
+        state
+            .put(
+                ENDPOINT_CONFLICTS_NAMESPACE,
+                &marker_key,
+                &serde_json::to_string(&EndpointConflict {
+                    resource: "app:photos".into(),
+                    sequence: 9,
+                    expires_at_unix_seconds: now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+        let conflicting_batch = vec![
+            advertisement_with_sequence(
+                &signing_key,
+                "mesh-peer",
+                "app:photos",
+                "https://mesh-peer.test/photos-a",
+                8,
+                now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                8,
+            ),
+            advertisement_with_sequence(
+                &signing_key,
+                "mesh-peer",
+                "app:photos",
+                "https://mesh-peer.test/photos-b",
+                8,
+                now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                8,
+            ),
+        ];
+        assert!(
+            plugin
+                .upsert_endpoint_advertisements(conflicting_batch)
+                .is_err()
+        );
+        let marker: EndpointConflict = serde_json::from_str(
+            &state
+                .get(ENDPOINT_CONFLICTS_NAMESPACE, &marker_key)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker.sequence, 9);
+        assert!(
+            plugin
+                .endpoint_advertisements("mesh-peer")
+                .unwrap()
+                .is_empty()
+        );
+
+        let same_revision = advertisement_with_sequence(
+            &signing_key,
+            "mesh-peer",
+            "app:photos",
+            "https://mesh-peer.test/photos-replayed",
+            9,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            9,
+        );
+        assert!(plugin.upsert_endpoint_advertisement(same_revision).is_err());
+        assert!(
+            plugin
+                .endpoint_advertisements("mesh-peer")
+                .unwrap()
+                .is_empty()
+        );
+
+        let recovery = advertisement_with_sequence(
+            &signing_key,
+            "mesh-peer",
+            "app:photos",
+            "https://mesh-peer.test/photos-recovered",
+            10,
+            now + MAX_ENDPOINT_LIFETIME_SECONDS,
+            10,
+        );
+        plugin
+            .upsert_endpoint_advertisement(recovery.clone())
+            .unwrap();
+        assert_eq!(
+            plugin.endpoint_advertisements("mesh-peer").unwrap(),
+            vec![recovery]
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_conflict_marker_fails_closed_without_being_deleted() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[108; 32]);
+        let peer = NodePeer {
+            node_id: "mesh-peer".into(),
+            identity_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        plugin
+            .invoke("upsert_peer", serde_json::to_value(&peer).unwrap())
+            .await
+            .unwrap();
+        let now = now_unix_seconds().unwrap();
+        plugin
+            .upsert_endpoint_advertisement(advertisement_with_sequence(
+                &signing_key,
+                "mesh-peer",
+                "app:photos",
+                "https://mesh-peer.test/photos",
+                5,
+                now + MAX_ENDPOINT_LIFETIME_SECONDS,
+                8,
+            ))
+            .unwrap();
+        let marker_key = endpoint_conflict_key("mesh-peer", "app:photos");
+        state
+            .put(ENDPOINT_CONFLICTS_NAMESPACE, &marker_key, "not-json")
+            .unwrap();
+
+        assert!(plugin.endpoint_candidates("app:photos", now).is_err());
+        assert!(
+            plugin
+                .valid_endpoint_advertisements("app:photos", now)
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .get(ENDPOINT_CONFLICTS_NAMESPACE, &marker_key)
+                .unwrap()
+                .as_deref(),
+            Some("not-json")
         );
     }
 

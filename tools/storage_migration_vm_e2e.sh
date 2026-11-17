@@ -84,6 +84,9 @@ readonly container_id="copy-e2e-$token"
 readonly volume_name=config
 readonly source_data="$source_mount/.homekhelper/containers/$container_id/$volume_name"
 readonly target_data="$target_mount/.homekhelper/containers/$container_id/$volume_name"
+readonly retirement_container_id="${container_id}-retire"
+readonly retirement_source_data="$source_mount/.homekhelper/containers/$retirement_container_id/$volume_name"
+readonly retirement_target_data="$target_mount/.homekhelper/containers/$retirement_container_id/$volume_name"
 readonly source_failure_data="$source_mount/.homekhelper/containers/$container_id/failure-data"
 readonly target_failure_data="$target_mount/.homekhelper/containers/$container_id/failure-data"
 readonly backup_snapshot_source="$source_mount/.homekhelper/containers/$container_id/backup-test"
@@ -530,6 +533,112 @@ if response != expected:
 PY
 test -f "$source_data/config.txt"
 test ! -e "$target_data"
+
+# A confirmed move uses the copy receipt to retire exactly the old source. A changed destination
+# UUID must keep both subvolumes intact, while the matching receipt may remove only the source.
+btrfs subvolume create "$source_mount/.homekhelper/containers/$retirement_container_id" >/dev/null
+btrfs subvolume create "$target_mount/.homekhelper/containers/$retirement_container_id" >/dev/null
+btrfs subvolume create "$retirement_source_data" >/dev/null
+printf 'retirement receipt fixture %s\n' "$token" > "$retirement_source_data/config.txt"
+python3 - "$stage/retirement-copy-request.json" "$retirement_container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+path, container, source, target = sys.argv[1:]
+copy = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "compression": "zstd",
+    "confirmation": f"COPY MANAGED VOLUME {container}/config FROM {source} TO {target}",
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"copy_managed_volume": {"copy": copy}}, output, separators=(",", ":"))
+PY
+"$helper" apply < "$stage/retirement-copy-request.json" > "$stage/retirement-copy-response.json"
+retirement_receipt=$(python3 - "$stage/retirement-copy-response.json" "$retirement_container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1], encoding="utf-8"))
+result = response.get("managed_volume_copied")
+if not isinstance(result, dict) or any(
+    result.get(key) != value
+    for key, value in zip(("container", "source_root", "target_root"), sys.argv[2:])
+):
+    raise SystemExit(f"unexpected retirement copy result: {response!r}")
+receipt = result.get("target_subvolume_uuid")
+if not isinstance(receipt, str):
+    raise SystemExit("retirement copy omitted its target subvolume UUID")
+print(receipt)
+PY
+)
+[[ $retirement_receipt =~ ^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$ ]]
+wrong_retirement_receipt=123e4567-e89b-42d3-a456-426614174002
+python3 - "$stage/retirement-wrong-receipt-request.json" "$retirement_container_id" "$source_root_id" "$target_root_id" "$wrong_retirement_receipt" <<'PY'
+import json
+import sys
+
+path, container, source, target, receipt = sys.argv[1:]
+retirement = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "target_subvolume_uuid": receipt,
+    "confirmation": f"RETIRE OLD MANAGED VOLUME {container}/config FROM {source} AFTER COPY TO {target} UUID {receipt}",
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"retire_managed_volume": {"retirement": retirement}}, output, separators=(",", ":"))
+PY
+if "$helper" apply < "$stage/retirement-wrong-receipt-request.json" > "$stage/retirement-wrong-receipt-response.json" 2>&1; then
+  echo 'managed-volume retirement unexpectedly accepted a substituted destination UUID' >&2
+  exit 1
+fi
+test -f "$retirement_source_data/config.txt"
+test -f "$retirement_target_data/config.txt"
+python3 - "$stage/retirement-request.json" "$retirement_container_id" "$source_root_id" "$target_root_id" "$retirement_receipt" <<'PY'
+import json
+import sys
+
+path, container, source, target, receipt = sys.argv[1:]
+retirement = {
+    "runtime": "docker",
+    "container": container,
+    "volume": "config",
+    "source_root": source,
+    "target_root": target,
+    "target_subvolume_uuid": receipt,
+    "confirmation": f"RETIRE OLD MANAGED VOLUME {container}/config FROM {source} AFTER COPY TO {target} UUID {receipt}",
+}
+with open(path, "x", encoding="utf-8") as output:
+    json.dump({"retire_managed_volume": {"retirement": retirement}}, output, separators=(",", ":"))
+PY
+"$helper" apply < "$stage/retirement-request.json" > "$stage/retirement-response.json"
+python3 - "$stage/retirement-response.json" "$retirement_container_id" "$source_root_id" "$target_root_id" <<'PY'
+import json
+import sys
+
+response = json.load(open(sys.argv[1], encoding="utf-8"))
+expected = {
+    "managed_volume_retired": {
+        "container": sys.argv[2],
+        "volume": "config",
+        "source_root": sys.argv[3],
+        "target_root": sys.argv[4],
+    }
+}
+if response != expected:
+    raise SystemExit(f"unexpected managed-volume retirement result: {response!r}")
+PY
+test ! -e "$retirement_source_data"
+test -f "$retirement_target_data/config.txt"
+# Keep the retirement fixture separate from the later copy and occupied-target scenarios.
+btrfs subvolume delete "$retirement_target_data" >/dev/null
+btrfs subvolume delete "$target_mount/.homekhelper/containers/$retirement_container_id" >/dev/null
 
 # A managed-volume backup lease gives the daemon one exact, read-only point-in-time tree. The
 # source is deliberately changed while the lease exists to prove the snapshot remains stable.

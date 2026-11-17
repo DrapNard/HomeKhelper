@@ -19,6 +19,7 @@ const AUTH: &str = "https://auth.docker.io/token";
 const MAX_RESPONSE: usize = 512 * 1024;
 const SEARCH_PAGE: u32 = 1;
 const SEARCH_PAGE_SIZE: usize = 25;
+const TAGS_PAGE_SIZE: usize = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HubResult {
@@ -28,9 +29,16 @@ pub struct HubResult {
     pub official: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HubTag {
+    pub name: String,
+    pub last_updated: Option<String>,
+}
+
 #[async_trait]
 pub trait DockerHubApi: Send + Sync {
     async fn search(&self, query: &str) -> Result<Vec<HubResult>>;
+    async fn tags(&self, repository: &str) -> Result<Vec<HubTag>>;
     async fn resolve(&self, repository: &str, tag: &str) -> Result<String>;
 }
 
@@ -98,6 +106,18 @@ struct SearchResult {
     star_count: u64,
     #[serde(default)]
     is_official: bool,
+}
+
+#[derive(Deserialize)]
+struct TagPage {
+    results: Vec<TagPageResult>,
+}
+
+#[derive(Deserialize)]
+struct TagPageResult {
+    name: String,
+    #[serde(default)]
+    last_updated: Option<String>,
 }
 
 #[async_trait]
@@ -186,6 +206,36 @@ impl DockerHubApi for HttpDockerHubApi {
             .ok_or_else(|| anyhow!("Docker Hub response did not contain a valid SHA-256 digest"))?;
         Ok(format!("{repository}@{digest}"))
     }
+
+    async fn tags(&self, repository: &str) -> Result<Vec<HubTag>> {
+        let url = tags_url(repository)?;
+        let value = self
+            .bounded_json(
+                self.client
+                    .get(url)
+                    .send()
+                    .await
+                    .context("list Docker Hub tags")?,
+            )
+            .await?;
+        let page: TagPage = serde_json::from_value(value).context("parse Docker Hub tag page")?;
+        if page.results.len() > TAGS_PAGE_SIZE {
+            bail!("Docker Hub returned more tags than the configured page limit")
+        }
+        page.results
+            .into_iter()
+            .map(|tag| {
+                validate_tag(&tag.name)?;
+                let last_updated = tag
+                    .last_updated
+                    .filter(|value| value.len() <= 40 && !value.chars().any(char::is_control));
+                Ok(HubTag {
+                    name: tag.name,
+                    last_updated,
+                })
+            })
+            .collect()
+    }
 }
 
 pub struct DockerHubStorePlugin {
@@ -235,6 +285,14 @@ impl Plugin for DockerHubStorePlugin {
                 capability: "app.catalog.view".into(),
                 input_example: serde_json::json!({"repository":"library/nginx","tag":"latest"}),
             },
+            PluginOperation {
+                id: "tags".into(),
+                title: "List recent image tags".into(),
+                description: "List a bounded page of recent Docker Hub tags for an existing repository; resolve a selected tag separately before updating an app.".into(),
+                kind: OperationKind::Query,
+                capability: "app.catalog.view".into(),
+                input_example: serde_json::json!({"repository":"library/nginx"}),
+            },
         ]
     }
 
@@ -257,6 +315,17 @@ impl Plugin for DockerHubStorePlugin {
                         .unwrap_or(""),
                 )?;
                 validate_tag(input.get("tag").and_then(Value::as_str).unwrap_or(""))?;
+            }
+            "tags" => {
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("Docker Hub tag listing accepts only a repository")
+                }
+                canonical_repository(
+                    input
+                        .get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )?;
             }
             _ => bail!("unknown Docker Hub operation"),
         }
@@ -283,6 +352,16 @@ impl Plugin for DockerHubStorePlugin {
                 validate_tag(tag)?;
                 Ok(serde_json::json!({"image":self.api.resolve(&repository, tag).await?}))
             }
+            "tags" => {
+                self.operation_resource(operation, &input)?;
+                let repository = canonical_repository(
+                    input
+                        .get("repository")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )?;
+                Ok(serde_json::to_value(self.api.tags(&repository).await?)?)
+            }
             _ => bail!("unknown Docker Hub operation"),
         }
     }
@@ -307,6 +386,26 @@ fn search_url(query: &str) -> Result<Url> {
         .append_pair("query", query.trim())
         .append_pair("page", &SEARCH_PAGE.to_string())
         .append_pair("page_size", &SEARCH_PAGE_SIZE.to_string());
+    Ok(url)
+}
+
+fn tags_url(repository: &str) -> Result<Url> {
+    let repository = canonical_repository(repository)?;
+    let mut url = Url::parse("https://hub.docker.com/v2/repositories/")?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow!("Docker Hub tags URL cannot accept path segments"))?;
+        segments.pop_if_empty();
+        for part in repository.split('/') {
+            segments.push(part);
+        }
+        segments.push("tags");
+    }
+    url.query_pairs_mut()
+        .append_pair("page", "1")
+        .append_pair("page_size", &TAGS_PAGE_SIZE.to_string())
+        .append_pair("ordering", "last_updated");
     Ok(url)
 }
 
@@ -374,6 +473,13 @@ mod tests {
                 official: true,
             }])
         }
+        async fn tags(&self, repository: &str) -> Result<Vec<HubTag>> {
+            self.0.lock().unwrap().push(format!("tags:{repository}"));
+            Ok(vec![HubTag {
+                name: "stable".into(),
+                last_updated: Some("2026-11-17T10:00:00Z".into()),
+            }])
+        }
         async fn resolve(&self, repository: &str, tag: &str) -> Result<String> {
             self.0
                 .lock()
@@ -399,6 +505,12 @@ mod tests {
             )
             .await
             .unwrap();
+        let tags = plugin
+            .invoke("tags", serde_json::json!({"repository":"nginx"}))
+            .await
+            .unwrap();
+        assert_eq!(tags[0]["name"], "stable");
+        assert_eq!(tags[0]["last_updated"], "2026-11-17T10:00:00Z");
         assert!(
             resolved["image"]
                 .as_str()
@@ -436,6 +548,22 @@ mod tests {
         assert_eq!(query.get("page").map(String::as_str), Some("1"));
         assert_eq!(query.get("page_size").map(String::as_str), Some("25"));
         assert!(search_url("https://example.invalid").is_err());
+    }
+
+    #[test]
+    fn tags_url_uses_fixed_origin_and_bounded_latest_page() {
+        let url = tags_url("nginx").unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("hub.docker.com"));
+        assert_eq!(url.path(), "/v2/repositories/library/nginx/tags");
+        let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("page").map(String::as_str), Some("1"));
+        assert_eq!(query.get("page_size").map(String::as_str), Some("25"));
+        assert_eq!(
+            query.get("ordering").map(String::as_str),
+            Some("last_updated")
+        );
+        assert!(tags_url("attacker.example/repo").is_err());
     }
 
     #[test]

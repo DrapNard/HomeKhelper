@@ -19,8 +19,8 @@ const MAX_BUILDER_RESPONSE_BYTES: usize = 90 * 1024 * 1024;
 const MAX_GENERATION_FILES: usize = 4096;
 const MAX_GENERATION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 512;
-const PLUGIN_BUILD_PROTOCOL_VERSION: u32 = 2;
-const PLUGIN_REMOVAL_PROTOCOL_VERSION: u32 = 3;
+const PLUGIN_BUILD_PROTOCOL_VERSION: u32 = 3;
+const PLUGIN_REMOVAL_PROTOCOL_VERSION: u32 = 4;
 const PLUGIN_REMOVAL_OPERATION: &str = "remove_plugin";
 const TRUST_FILE_FORMAT_VERSION: u32 = 1;
 const MAX_TRUSTED_BUILDER_KEYS: usize = 16;
@@ -149,7 +149,7 @@ struct PluginBuildResponse {
 }
 
 /// Versioned builder request for removing one plugin from an exact immutable base generation.
-/// This is intentionally separate from install/update v2 so an older builder cannot mistake a
+/// This is intentionally separate from install/update v3 so an older builder cannot mistake a
 /// removal request for an operation it supports.
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
@@ -226,9 +226,20 @@ struct BuilderToolchainIdentity {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct BuilderInputIdentity {
+    cargo_lock_sha256: String,
+    rust_toolchain_sha256: String,
+    builder_host: String,
+    build_profile: String,
+    corec_sha256: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct BuilderAttestation {
     format_version: u32,
     source_digest: String,
+    inputs: BuilderInputIdentity,
     toolchain: BuilderToolchainIdentity,
     target_os: String,
     target_arch: String,
@@ -405,7 +416,7 @@ impl PluginBuilderClient {
     }
 
     /// Remove a plugin for one durable daemon job. The persisted job UUID is the idempotency key
-    /// across retries; the signed v3 response must bind that same key and exact base generation.
+    /// across retries; the signed v4 response must bind that same key and exact base generation.
     pub async fn remove_plugin_with_request_id(
         &self,
         plugin_id: &str,
@@ -838,8 +849,9 @@ fn verify_builder_attestation(
     files: &[GenerationArtifactFile],
     trusted_keys: &[VerifyingKey],
 ) -> Result<String> {
-    if attestation.format_version != 1
+    if attestation.format_version != 2
         || attestation.source_digest != manifest.source_digest
+        || attestation.source_digest != env!("HOMEKHELPER_SOURCE_DIGEST")
         || attestation.generation_id != manifest.id
         || attestation.target_os != manifest.target_os
         || attestation.target_arch != manifest.target_arch
@@ -863,6 +875,29 @@ fn verify_builder_attestation(
         .join(" ");
     if attestation.toolchain.rust_toolchain != pinned_toolchain {
         bail!("builder attestation does not match the pinned Rust toolchain configuration")
+    }
+    let pinned_lock_sha256 = hex(&Sha256::digest(include_bytes!("../../../Cargo.lock")));
+    let pinned_toolchain_sha256 = hex(&Sha256::digest(include_bytes!(
+        "../../../rust-toolchain.toml"
+    )));
+    if attestation.inputs.cargo_lock_sha256 != pinned_lock_sha256
+        || attestation.inputs.rust_toolchain_sha256 != pinned_toolchain_sha256
+        || !valid_sha256(&attestation.inputs.corec_sha256)
+    {
+        bail!("builder attestation does not match the pinned lockfile and toolchain inputs")
+    }
+    for identity in [
+        &attestation.inputs.builder_host,
+        &attestation.inputs.build_profile,
+    ] {
+        if identity.is_empty()
+            || identity.len() > 128
+            || !identity
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            bail!("builder attestation input identity is invalid")
+        }
     }
     let pinned_channel = PINNED_RUST_TOOLCHAIN_CONFIG
         .lines()
@@ -1252,7 +1287,7 @@ mod tests {
             "id": generation_id,
             "target_os": std::env::consts::OS,
             "target_arch": std::env::consts::ARCH,
-            "source_digest": "a".repeat(64),
+            "source_digest": env!("HOMEKHELPER_SOURCE_DIGEST"),
         }))
         .unwrap()
     }
@@ -1262,8 +1297,17 @@ mod tests {
         generation_id: Uuid,
     ) -> BuilderAttestation {
         BuilderAttestation {
-            format_version: 1,
-            source_digest: "a".repeat(64),
+            format_version: 2,
+            source_digest: env!("HOMEKHELPER_SOURCE_DIGEST").into(),
+            inputs: BuilderInputIdentity {
+                cargo_lock_sha256: hex(&Sha256::digest(include_bytes!("../../../Cargo.lock"))),
+                rust_toolchain_sha256: hex(&Sha256::digest(include_bytes!(
+                    "../../../rust-toolchain.toml"
+                ))),
+                builder_host: env!("HOMEKHELPER_BUILDER_HOST").into(),
+                build_profile: env!("HOMEKHELPER_BUILD_PROFILE").into(),
+                corec_sha256: "c".repeat(64),
+            },
             toolchain: BuilderToolchainIdentity {
                 rust_toolchain: PINNED_RUST_TOOLCHAIN_CONFIG
                     .split_whitespace()
@@ -1617,6 +1661,25 @@ mod tests {
             serde_json::from_slice(&files[0].contents).unwrap();
         let mut attestation = response.attestation;
         attestation.toolchain.rustc = "rustc 1.96.0 (untrusted)".into();
+        let (_, signature) = sign_test_attestation(&attestation, &signing_key);
+        let trusted_key = signing_key.verifying_key();
+        assert!(
+            verify_builder_attestation(
+                &attestation,
+                &signature,
+                &manifest,
+                &files,
+                std::slice::from_ref(&trusted_key),
+            )
+            .is_err()
+        );
+
+        let (response, signing_key, _) = signed_response();
+        let files = decode_generation_files(response.files).unwrap();
+        let manifest: GenerationAttestationIdentity =
+            serde_json::from_slice(&files[0].contents).unwrap();
+        let mut attestation = response.attestation;
+        attestation.inputs.cargo_lock_sha256 = "d".repeat(64);
         let (_, signature) = sign_test_attestation(&attestation, &signing_key);
         let trusted_key = signing_key.verifying_key();
         assert!(
