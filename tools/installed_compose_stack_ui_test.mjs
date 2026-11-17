@@ -517,4 +517,109 @@ assert.deepEqual(proxyEvents, [
   'rollback',
 ]);
 
+const composeEntryStart = source.indexOf('function composeReconciliationEntry(');
+const composeEntryEnd = source.indexOf('\nfunction composeLauncherUpdate(', composeEntryStart);
+assert.ok(composeEntryStart >= 0 && composeEntryEnd > composeEntryStart);
+const proxySyncStart = source.indexOf('async function planCatalogProxyRouteSync(');
+const publishedPortsStart = source.indexOf('function catalogPublishedPorts(', proxySyncStart);
+const applyCatalogProxyStart = source.indexOf(
+  'async function applyCatalogProxyRoutePlan(',
+  publishedPortsStart,
+);
+const proxyRemovalStart = source.indexOf(
+  'async function planAppProxyRouteRemoval(',
+  applyCatalogProxyStart,
+);
+assert.ok(
+  proxySyncStart >= 0 &&
+    publishedPortsStart > proxySyncStart &&
+    applyCatalogProxyStart > publishedPortsStart &&
+    proxyRemovalStart > applyCatalogProxyStart,
+);
+const updateProxyEvents = [];
+let updateRoutes = [{ ...routePublication, upstream_port: 8080 }];
+let appliedProxyState = updateRoutes;
+let updateProviderApplies = 0;
+const updateProxyContext = vm.createContext({
+  visiblePluginIds: new Set(['vpn.reverse-proxy', 'vpn.reverse-proxy.caddy']),
+  pluginOperation: async (plugin, operation, input) => {
+    updateProxyEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'vpn.reverse-proxy' && operation === 'list') return updateRoutes;
+    if (plugin === 'vpn.reverse-proxy' && operation === 'upsert') {
+      updateRoutes = [...updateRoutes.filter((route) => route.id !== input.id), input];
+      return input;
+    }
+    if (plugin === 'vpn.reverse-proxy.caddy' && operation === 'apply') {
+      updateProviderApplies += 1;
+      appliedProxyState = JSON.parse(JSON.stringify(updateRoutes));
+      if (updateProviderApplies === 1) throw new Error('Caddy reload failed during update');
+      return {};
+    }
+    throw new Error(`Unexpected Compose update operation ${plugin}/${operation}`);
+  },
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(
+  source.slice(composeEntryStart, composeEntryEnd) +
+    '\n' +
+    source.slice(proxySyncStart, publishedPortsStart) +
+    source.slice(publishedPortsStart, applyCatalogProxyStart) +
+    source.slice(applyCatalogProxyStart, proxyRemovalStart),
+  updateProxyContext,
+);
+const retainedComposeVolume = {
+  name: 'web-data',
+  mount_path: '/data',
+  storage_root: '/srv/apps/media',
+  btrfs_compression: 'zstd',
+};
+const previousComposeEntry = {
+  id: 'media-web',
+  runtime: 'docker',
+  package: {
+    image: `example.invalid/web@sha256:${'a'.repeat(64)}`,
+    deployment: {
+      ports: [{ host_port: 8080, container_port: 80, protocol: 'tcp' }],
+      volumes: [retainedComposeVolume],
+    },
+  },
+};
+const desiredComposeEntry = {
+  ...previousComposeEntry,
+  package: {
+    ...previousComposeEntry.package,
+    deployment: { ports: [{ host_port: 8181, container_port: 80, protocol: 'tcp' }] },
+  },
+};
+const mergedComposeEntry = updateProxyContext.composeReconciliationEntry(
+  previousComposeEntry,
+  desiredComposeEntry,
+  [],
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(mergedComposeEntry.package.deployment.volumes)),
+  [retainedComposeVolume],
+  'an installed-stack edit that omits managed volume metadata retains its mount and storage policy',
+);
+const routeUpdate = await updateProxyContext.planCatalogProxyRouteSync(
+  'media-web',
+  previousComposeEntry.package.deployment,
+  mergedComposeEntry.package.deployment,
+);
+assert.equal(routeUpdate.length, 1);
+assert.equal(routeUpdate[0].next.upstream_port, 8181);
+await assert.rejects(
+  updateProxyContext.applyCatalogProxyRoutePlan(routeUpdate),
+  /Caddy reload failed during update/,
+  'a failed provider reload aborts the Compose update after restoring its route',
+);
+assert.deepEqual(updateRoutes, [{ ...routePublication, upstream_port: 8080 }]);
+assert.deepEqual(
+  appliedProxyState,
+  [{ ...routePublication, upstream_port: 8080 }],
+  'Caddy is reloaded with the previous route after the candidate route reload fails',
+);
+assert.equal(updateProviderApplies, 2);
+assert.ok(!updateProxyEvents.some((event) => event.startsWith('storage.core/')));
+
 console.log('Installed Compose edit, confirmation, preflight, and post-check tests passed.');

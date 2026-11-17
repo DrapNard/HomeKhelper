@@ -9558,8 +9558,10 @@ async function applyCatalogProxyRoutePlan(plan) {
       // commits, so restoring the old value is safe whether or not this write was observed.
       changed.push(item);
       await pluginOperation('vpn.reverse-proxy', 'upsert', item.next);
-      await pluginOperation(item.providerId, 'apply', {});
       appliedProviders.add(item.providerId);
+      // Stage before dispatch: a failed/lost reload may still have partially applied the new
+      // route, so the compensation path must reload the restored previous route as well.
+      await pluginOperation(item.providerId, 'apply', {});
     }
   } catch (error) {
     const rollbackErrors = [];
@@ -12995,11 +12997,17 @@ async function renderSharesManager(root) {
       }),
     );
     const configure = ui.button('Save account plan', { variant: 'primary', type: 'submit' });
+    const accountFeedback = document.createElement('p');
+    accountFeedback.className = 'login-error';
+    accountFeedback.setAttribute('role', 'alert');
+    accountFeedback.hidden = true;
     accountForm.append(configure);
+    accountForm.append(accountFeedback);
     accountForm.onsubmit = async (event) => {
       event.preventDefault();
       const fields = new FormData(accountForm);
       configure.disabled = true;
+      accountFeedback.hidden = true;
       try {
         await pluginOperation('shares.core', 'upsert_samba_account', {
           username: String(fields.get('username')).trim(),
@@ -13008,7 +13016,8 @@ async function renderSharesManager(root) {
         toast('Samba account plan saved');
         await renderSharesManager(root);
       } catch (error) {
-        toast(errorMessage(error, 'The Samba account could not be saved.'));
+        accountFeedback.textContent = errorMessage(error, 'The Samba account could not be saved.');
+        accountFeedback.hidden = false;
         configure.disabled = false;
       }
     };
@@ -13040,13 +13049,54 @@ async function renderSharesManager(root) {
             provision.disabled = false;
           }
         };
-        const rotate = ui.button('Rotate password', { variant: 'ghost' });
-        rotate.onclick = async () => {
-          const key = window.prompt(
-            'Enter the new SecretStore key. Store its value first with homectl secret put shares.samba <key>.',
-          );
-          if (!key || !/^[A-Za-z0-9._-]{1,128}$/.test(key)) return;
-          rotate.disabled = true;
+        const rotate = ui.button('Change password reference', { variant: 'ghost' });
+        const rotateForm = document.createElement('form');
+        rotateForm.className = 'manager-form';
+        rotateForm.hidden = true;
+        const rotateHelp = document.createElement('p');
+        rotateHelp.className = 'hint';
+        rotateHelp.textContent =
+          'Store the new password in SecretStore first, then enter its key here. The password value is never entered in this page.';
+        const rotateField = managerTextField('New SecretStore key', 'password_secret_key', '', {
+          required: true,
+          pattern: '[A-Za-z0-9._-]{1,128}',
+          placeholder: 'family-samba-password-next',
+        });
+        const rotateFeedback = document.createElement('p');
+        rotateFeedback.className = 'login-error';
+        rotateFeedback.setAttribute('role', 'alert');
+        rotateFeedback.hidden = true;
+        const rotateActions = document.createElement('div');
+        rotateActions.className = 'app-manager-controls';
+        const saveRotation = ui.button('Apply new reference', {
+          variant: 'primary',
+          type: 'submit',
+        });
+        const cancelRotation = ui.button('Cancel', {
+          variant: 'ghost',
+          onClick: () => {
+            rotateForm.reset();
+            rotateFeedback.hidden = true;
+            rotateForm.hidden = true;
+          },
+        });
+        rotateActions.append(saveRotation, cancelRotation);
+        rotateForm.append(rotateHelp, rotateField, rotateFeedback, rotateActions);
+        rotate.onclick = () => {
+          rotateForm.hidden = !rotateForm.hidden;
+          rotateFeedback.hidden = true;
+        };
+        rotateForm.onsubmit = async (event) => {
+          event.preventDefault();
+          const fields = new FormData(rotateForm);
+          const key = String(fields.get('password_secret_key') || '').trim();
+          if (!/^[A-Za-z0-9._-]{1,128}$/.test(key)) {
+            rotateFeedback.textContent = 'Enter a valid SecretStore key.';
+            rotateFeedback.hidden = false;
+            return;
+          }
+          saveRotation.disabled = true;
+          rotateFeedback.hidden = true;
           try {
             await pluginOperation('shares.core', 'rotate_samba_account', {
               username: account.username,
@@ -13055,8 +13105,12 @@ async function renderSharesManager(root) {
             toast('Samba password rotated');
             await renderSharesManager(root);
           } catch (error) {
-            toast(errorMessage(error, 'The Samba password could not be rotated.'));
-            rotate.disabled = false;
+            rotateFeedback.textContent = errorMessage(
+              error,
+              'The Samba password could not be rotated.',
+            );
+            rotateFeedback.hidden = false;
+            saveRotation.disabled = false;
           }
         };
         const toggle = ui.button(account.enabled === false ? 'Enable login' : 'Disable login', {
@@ -13109,7 +13163,7 @@ async function renderSharesManager(root) {
           }
         };
         actions.append(provision, rotate, toggle, remove);
-        card.append(username, description, actions);
+        card.append(username, description, actions, rotateForm);
         accountList.append(card);
       }
       accountSection.append(accountList);

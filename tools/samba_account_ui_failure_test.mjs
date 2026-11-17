@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Exercise the Samba account UI retry path without a server or filesystem changes.
+// Exercise Samba account create, edit, apply and remove flows without a server or host mutations.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -15,25 +15,56 @@ class TestElement {
   constructor(tagName = 'section') {
     this.tagName = tagName.toUpperCase();
     this.children = [];
+    this.attributes = new Map();
     this.textContent = '';
     this.disabled = false;
     this.hidden = false;
+    this.value = '';
   }
 
   append(...children) {
-    this.children.push(...children);
+    for (const child of children) {
+      if (child instanceof TestElement) child.parent = this;
+      this.children.push(child);
+    }
   }
 
   replaceChildren(...children) {
-    this.children = children;
+    this.children = [];
+    this.append(...children);
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
   }
 }
 
+const descendants = (element) => [
+  element,
+  ...element.children.flatMap((child) => (child instanceof TestElement ? descendants(child) : [])),
+];
 const messages = [];
 const requests = [];
-let failuresRemaining = 1;
+const confirmations = [];
+let accountPlans = [{ username: 'family', password_secret_key: 'family-samba', enabled: true }];
+const failures = new Map([
+  ['provision_samba_account', 1],
+  ['upsert_samba_account', 1],
+  ['rotate_samba_account', 1],
+  ['remove_samba_account', 1],
+]);
+
 const context = vm.createContext({
   document: { createElement: (tagName) => new TestElement(tagName) },
+  window: {
+    confirm: (message) => {
+      confirmations.push(message);
+      return true;
+    },
+    prompt: () => {
+      throw new Error('Samba key editing must use the page form, not a browser prompt');
+    },
+  },
   ui: {
     button(label, options = {}) {
       const button = new TestElement('button');
@@ -43,79 +74,185 @@ const context = vm.createContext({
       return button;
     },
   },
-  managerHeading: () => new TestElement('header'),
-  managerTextField: (label, name) => {
-    const field = new TestElement('label');
+  managerHeading: (_eyebrow, title, actionLabel, onAction) => {
+    const heading = new TestElement('header');
+    const titleElement = new TestElement('h2');
+    titleElement.textContent = title;
+    const action = new TestElement('button');
+    action.textContent = actionLabel;
+    action.onclick = onAction;
+    heading.append(titleElement, action);
+    return heading;
+  },
+  managerTextField: (label, name, value = '', options = {}) => {
+    const field = new TestElement('input');
     field.name = name;
+    field.value = value;
+    field.required = Boolean(options.required);
+    field.pattern = options.pattern;
+    field.placeholder = options.placeholder;
     field.textContent = label;
     return field;
   },
+  FormData: class {
+    constructor(form) {
+      this.form = form;
+    }
+    get(name) {
+      return descendants(this.form).find((element) => element.name === name)?.value ?? null;
+    }
+  },
   pluginOperation: async (plugin, operation, input) => {
     requests.push({ plugin, operation, input });
-    if (operation === 'list') return [];
-    if (operation === 'list_samba_accounts') {
-      return [{ username: 'family', password_secret_key: 'family-samba', enabled: true }];
+    assert.equal(plugin, 'shares.core');
+    const remaining = failures.get(operation) || 0;
+    if (remaining > 0) {
+      failures.set(operation, remaining - 1);
+      throw new Error(`simulated ${operation} failure`);
     }
-    if (operation === 'provision_samba_account' && failuresRemaining > 0) {
-      failuresRemaining -= 1;
-      throw new Error('privileged Samba helper is unavailable');
+    switch (operation) {
+      case 'list':
+        return [];
+      case 'list_samba_accounts':
+        return accountPlans.map((plan) => ({ ...plan }));
+      case 'upsert_samba_account':
+        accountPlans = [
+          ...accountPlans.filter((plan) => plan.username !== input.username),
+          { ...input, enabled: true },
+        ];
+        return input;
+      case 'provision_samba_account':
+        return { provisioned: input.username };
+      case 'rotate_samba_account':
+        accountPlans = accountPlans.map((plan) =>
+          plan.username === input.username
+            ? { ...plan, password_secret_key: input.password_secret_key }
+            : plan,
+        );
+        return { rotated: input.username };
+      case 'remove_samba_account':
+        accountPlans = accountPlans.filter((plan) => plan.username !== input.username);
+        return { removed: input.username };
+      default:
+        throw new Error(`unexpected Samba UI operation: ${operation}`);
     }
-    if (operation === 'provision_samba_account') return { applied: true };
-    throw new Error(`unexpected Samba UI operation: ${operation}`);
   },
   toast: (message) => messages.push(message),
   errorMessage: (error, fallback) => error?.message || fallback,
-  FormData: class {
-    constructor() {}
-    get() {
-      return '';
-    }
-  },
 });
 
 vm.runInContext(shareUi, context);
-const root = new TestElement();
-await context.renderSharesManager(root);
-
-const elements = [];
-const collect = (element) => {
-  if (!(element instanceof TestElement)) return;
-  elements.push(element);
-  for (const child of element.children) collect(child);
+const root = new TestElement('main');
+const render = () => context.renderSharesManager(root);
+const elements = () => descendants(root);
+const byText = (text) => elements().find((element) => element.textContent === text);
+const formFor = (name) =>
+  elements().find(
+    (element) =>
+      element.tagName === 'FORM' && descendants(element).some((field) => field.name === name),
+  );
+const setField = (form, name, value) => {
+  const field = descendants(form).find((element) => element.name === name);
+  assert.ok(field, `form contains ${name}`);
+  field.value = value;
 };
-collect(root);
-const applyButton = elements.find((element) => element.textContent === 'Create or apply password');
-assert.ok(applyButton, 'configured Samba account exposes its apply action');
+const submit = (form) => form.onsubmit({ preventDefault() {} });
 
-await applyButton.onclick();
-assert.equal(applyButton.disabled, false, 'failed apply leaves the action available for retry');
-assert.deepEqual(messages, ['privileged Samba helper is unavailable']);
+await render();
 
-await applyButton.onclick();
-assert.equal(applyButton.disabled, false, 'successful retry also leaves the action usable');
-assert.deepEqual(messages, [
-  'privileged Samba helper is unavailable',
-  'Samba account password applied',
+const provision = byText('Create or apply password');
+assert.ok(provision, 'existing account exposes its apply action');
+await provision.onclick();
+assert.equal(provision.disabled, false, 'failed provision remains retryable');
+assert.ok(messages.includes('simulated provision_samba_account failure'));
+await provision.onclick();
+assert.ok(messages.includes('Samba account password applied'));
+
+let createForm = formFor('username');
+assert.ok(createForm, 'account plan creation is available in the page');
+setField(createForm, 'username', 'guest');
+setField(createForm, 'password_secret_key', 'guest-samba-key');
+await submit(createForm);
+assert.match(
+  descendants(createForm).find((element) => element.attributes.get('role') === 'alert').textContent,
+  /simulated upsert_samba_account failure/,
+  'creation failure is shown inline',
+);
+const createButton = descendants(createForm).find(
+  (element) => element.textContent === 'Save account plan',
+);
+assert.equal(createButton.disabled, false, 'failed creation remains retryable');
+await submit(createForm);
+assert.ok(messages.includes('Samba account plan saved'));
+
+const guestName = byText('guest');
+assert.ok(guestName, 'created account appears in the account list');
+const guestCard = guestName.parent;
+const changeReference = descendants(guestCard).find(
+  (element) => element.textContent === 'Change password reference',
+);
+assert.ok(changeReference, 'account reference can be edited graphically');
+changeReference.onclick();
+const rotateForm = descendants(guestCard).find((element) => element.tagName === 'FORM');
+setField(rotateForm, 'password_secret_key', 'guest-samba-key-v2');
+await submit(rotateForm);
+assert.match(
+  descendants(rotateForm).find((element) => element.attributes.get('role') === 'alert').textContent,
+  /simulated rotate_samba_account failure/,
+  'reference update failure is shown inline',
+);
+assert.equal(
+  descendants(rotateForm).find((element) => element.textContent === 'Apply new reference').disabled,
+  false,
+  'failed reference update remains retryable',
+);
+await submit(rotateForm);
+assert.ok(messages.includes('Samba password rotated'));
+assert.ok(
+  requests.some(
+    (request) =>
+      request.operation === 'rotate_samba_account' &&
+      request.input.username === 'guest' &&
+      request.input.password_secret_key === 'guest-samba-key-v2',
+  ),
+  'rotation sends only the account name and SecretStore reference',
+);
+
+const refreshedGuest = byText('guest');
+const remove = descendants(refreshedGuest.parent).find(
+  (element) => element.textContent === 'Remove Samba login',
+);
+await remove.onclick();
+assert.equal(remove.disabled, false, 'failed removal remains retryable');
+assert.ok(messages.includes('simulated remove_samba_account failure'));
+await remove.onclick();
+assert.ok(messages.includes('Samba login removed'));
+assert.deepEqual(confirmations, [
+  'Remove guest from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.',
+  'Remove guest from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.',
 ]);
 assert.deepEqual(
   JSON.parse(
-    JSON.stringify(
-      requests.filter((request) => request.operation === 'provision_samba_account'),
-    ),
+    JSON.stringify(requests.filter((request) => request.operation === 'remove_samba_account')),
   ),
   [
     {
       plugin: 'shares.core',
-      operation: 'provision_samba_account',
-      input: { username: 'family' },
+      operation: 'remove_samba_account',
+      input: { username: 'guest', confirmation: 'remove-samba-account:guest' },
     },
     {
       plugin: 'shares.core',
-      operation: 'provision_samba_account',
-      input: { username: 'family' },
+      operation: 'remove_samba_account',
+      input: { username: 'guest', confirmation: 'remove-samba-account:guest' },
     },
   ],
-  'retry repeats the same account operation without exposing password material',
+  'removal sends the exact API confirmation contract',
 );
+assert.ok(
+  requests.every((request) => !Object.hasOwn(request.input, 'password')),
+  'the UI never sends a plaintext password',
+);
+assert.equal(byText('guest'), undefined, 'removed Samba account disappears after list refresh');
 
-console.log('Samba account UI failure and retry flow passed.');
+console.log('Samba account UI create, edit, provision, removal and failure flows passed.');
