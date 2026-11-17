@@ -281,6 +281,7 @@ impl ShareApplier for UnixSocketShareApplier {
                 | PrivilegedResponse::StorageUnmounted { .. }
                 | PrivilegedResponse::StorageMountRecovered { .. }
                 | PrivilegedResponse::StorageMounts { .. }
+                | PrivilegedResponse::MdRaidCreated { .. }
                 | PrivilegedResponse::LuksFormatted { .. }
                 | PrivilegedResponse::LuksOpened { .. }
                 | PrivilegedResponse::LuksMounted { .. }

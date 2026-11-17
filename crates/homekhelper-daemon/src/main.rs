@@ -2508,7 +2508,9 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(NetworkPlugin)).await?;
     #[cfg(target_os = "linux")]
-    core.plugins.register(Arc::new(RaidPlugin)).await?;
+    core.plugins
+        .register(Arc::new(RaidPlugin::new(config.privileged_socket.clone())))
+        .await?;
     #[cfg(target_os = "linux")]
     core.plugins.register(Arc::new(DevicesPlugin)).await?;
     #[cfg(target_os = "linux")]

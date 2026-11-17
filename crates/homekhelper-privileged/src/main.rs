@@ -15,13 +15,13 @@ use homekhelper_privileged::{
     ManagedBackupSnapshotLeaseSummary, ManagedBackupSnapshotOrphanSummary,
     ManagedBackupVolumeSource, ManagedStorageFilesystem, ManagedStorageMount, ManagedVolumeCopy,
     ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
-    ManagedVolumeRoot, OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply, OpenVpnClientDnsApply,
-    OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction,
-    PrivilegedRequest, PrivilegedResponse, SambaAccountApply, ShareDefinition, ShareProvider,
-    StorageFilesystemFormat, StorageFormatCommand, StorageMountCommand,
-    StorageMountRecoveryCommand, StorageUnmountCommand, SystemActions, TailnetDnsApply,
-    WireGuardInterfaceApply, handle_request, plan, redact_openvscode_diagnostic,
-    request_from_reader, validate_openvscode_endpoint,
+    ManagedVolumeRoot, MdRaidCreateCommand, OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply,
+    OpenVpnClientDnsApply, OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand,
+    OpenVsCodeEndpoint, PowerAction, PrivilegedRequest, PrivilegedResponse, SambaAccountApply,
+    ShareDefinition, ShareProvider, StorageFilesystemFormat, StorageFormatCommand,
+    StorageMountCommand, StorageMountRecoveryCommand, StorageUnmountCommand, SystemActions,
+    TailnetDnsApply, WireGuardInterfaceApply, handle_request, md_raid_create_arguments, plan,
+    redact_openvscode_diagnostic, request_from_reader, validate_openvscode_endpoint,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -69,6 +69,7 @@ const EXTERNAL_NFTABLES_STATE_FILE: &str =
 // before the caller gives up and retries.
 const SAMBA_ACCOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const SAMBA_ACCOUNT_LIST_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const MD_RAID_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 const LEGACY_EXTERNAL_FIREWALL_STATE_FILE: &str =
     "/var/lib/homekhelper/privileged-external-firewall.json";
 
@@ -2448,6 +2449,21 @@ fn apply_samba_accounts_with_preflight(
     Ok(())
 }
 
+/// Remove a newly created passdb entry only if it exists. `smbpasswd -a` can fail before it
+/// creates anything, so asking `pdbedit -x` to remove a nonexistent account is not a successful
+/// compensation. A listing error still fails closed instead of assuming the account is absent.
+fn remove_new_samba_account_if_present(
+    username: &str,
+    mut account_exists: impl FnMut(&str) -> Result<bool>,
+    mut remove_account: impl FnMut(&str) -> Result<()>,
+) -> Result<bool> {
+    if !account_exists(username)? {
+        return Ok(false);
+    }
+    remove_account(username)?;
+    Ok(true)
+}
+
 /// Apply one account's passdb state as a small transaction. Creating accounts is compensated by
 /// removing a partial passdb entry. Rotations require the prior SecretStore password so a failed
 /// service reload can restore the old credential without ever serializing it to disk.
@@ -2457,7 +2473,7 @@ fn apply_samba_account_with_compensation(
     mut set_password: impl FnMut(&str, bool) -> Result<()>,
     mut set_enabled: impl FnMut(bool) -> Result<()>,
     mut reload: impl FnMut() -> Result<()>,
-    mut remove_new: impl FnMut() -> Result<()>,
+    mut remove_new: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
     if existed && account.previous_password.is_none() {
         bail!("rotating an existing Samba account requires its prior SecretStore credential")
@@ -2480,7 +2496,7 @@ fn apply_samba_account_with_compensation(
             .and_then(|()| set_enabled(old_enabled))
             .and_then(|()| reload())
     } else {
-        remove_new().and_then(|()| reload())
+        remove_new().and_then(|removed| if removed { reload() } else { Ok(()) })
     };
     match rollback {
         Ok(()) => Err(apply_error).context("Samba account apply failed; previous passdb state restored"),
@@ -2654,13 +2670,19 @@ impl SystemActions for LinuxActions {
                     },
                     || self.reload_samba(),
                     || {
-                        let status = system_command("/usr/bin/pdbedit")
-                            .args(["-x", &account.username])
-                            .status()?;
-                        if !status.success() {
-                            bail!("remove partially created Samba account failed")
-                        }
-                        Ok(())
+                        remove_new_samba_account_if_present(
+                            &account.username,
+                            |username| self.samba_account_exists(username),
+                            |username| {
+                                let status = system_command("/usr/bin/pdbedit")
+                                    .args(["-x", username])
+                                    .status()?;
+                                if !status.success() {
+                                    bail!("remove partially created Samba account failed")
+                                }
+                                Ok(())
+                            },
+                        )
                     },
                 )
             },
@@ -3386,6 +3408,10 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn create_md_raid(&self, command: &MdRaidCreateCommand) -> Result<()> {
+        create_linux_md_raid(command)
+    }
+
     fn mount_storage(&self, command: &StorageMountCommand) -> Result<PathBuf> {
         mount_managed_storage(command)
     }
@@ -3979,6 +4005,155 @@ impl SystemActions for MacosActions {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MdRaidDeviceFacts {
+    device_type: String,
+    read_only: bool,
+    has_children: bool,
+    has_mounts: bool,
+    filesystem: Option<String>,
+    partition_table: Option<String>,
+    has_holders: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn validate_md_raid_member_facts(facts: &MdRaidDeviceFacts) -> Result<()> {
+    if facts.device_type != "disk" {
+        bail!("RAID members must be whole disks, not partitions or virtual devices")
+    }
+    if facts.read_only {
+        bail!("refusing read-only RAID member device")
+    }
+    if facts.has_children {
+        bail!("RAID member disks must not contain partitions")
+    }
+    if facts.has_mounts {
+        bail!("refusing mounted or active-swap RAID member device")
+    }
+    if facts
+        .filesystem
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
+        bail!("RAID member already contains a recognized filesystem signature")
+    }
+    if facts
+        .partition_table
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
+        bail!("RAID member already contains a partition table")
+    }
+    if facts.has_holders {
+        bail!("refusing RAID member device already held by another block device")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn create_linux_md_raid(command: &MdRaidCreateCommand) -> Result<()> {
+    command.validate()?;
+    let target = &command.array_device;
+    match fs::symlink_metadata(target) {
+        Ok(_) => bail!("RAID array target already exists"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect RAID array target"),
+    }
+    let sys_target = Path::new("/sys/block").join(
+        target
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("invalid RAID target"))?,
+    );
+    if sys_target.exists() {
+        bail!("RAID array target is already active in sysfs")
+    }
+
+    for device in &command.members {
+        let metadata = fs::symlink_metadata(device)
+            .with_context(|| format!("inspect RAID member {}", device.display()))?;
+        if !metadata.file_type().is_block_device() {
+            bail!(
+                "RAID member {} is not a direct block device",
+                device.display()
+            )
+        }
+        let output = system_command("/usr/bin/lsblk")
+            .args([
+                "--json",
+                "--tree",
+                "--output",
+                "PATH,TYPE,RO,MOUNTPOINTS,FSTYPE,PTTYPE",
+                "--",
+                &device.display().to_string(),
+            ])
+            .output()
+            .context("inspect RAID member using lsblk")?;
+        if !output.status.success() || output.stdout.len() > 256 * 1024 {
+            bail!("could not safely inspect RAID member {}", device.display())
+        }
+        let inventory: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("lsblk returned invalid RAID member JSON")?;
+        let blockdevices = inventory["blockdevices"]
+            .as_array()
+            .filter(|devices| devices.len() == 1)
+            .ok_or_else(|| anyhow::anyhow!("lsblk did not identify exactly one RAID member"))?;
+        let block = &blockdevices[0];
+        let path_matches = block["path"].as_str() == Some(device.to_string_lossy().as_ref());
+        if !path_matches {
+            bail!("lsblk resolved the RAID member to a different device")
+        }
+        let facts = MdRaidDeviceFacts {
+            device_type: block["type"].as_str().unwrap_or_default().to_owned(),
+            read_only: block["ro"].as_u64().unwrap_or(1) != 0,
+            has_children: block["children"]
+                .as_array()
+                .is_some_and(|children| !children.is_empty()),
+            has_mounts: storage_mounts_present(&inventory),
+            filesystem: block["fstype"].as_str().map(str::to_owned),
+            partition_table: block["pttype"].as_str().map(str::to_owned),
+            has_holders: block_device_has_holders(metadata.rdev())?,
+        };
+        validate_md_raid_member_facts(&facts).with_context(|| {
+            format!("RAID member {} failed live safety checks", device.display())
+        })?;
+    }
+
+    let arguments = md_raid_create_arguments(command)?;
+    let mut child = system_command("/usr/sbin/mdadm")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start fixed mdadm array creation command")?;
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        MD_RAID_CREATE_TIMEOUT,
+        "mdadm RAID array creation",
+    )?;
+    if !status.success() {
+        bail!("mdadm RAID array creation failed")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn block_device_has_holders(device_number: u64) -> Result<bool> {
+    let major = libc::major(device_number);
+    let minor = libc::minor(device_number);
+    let sysfs = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
+    let resolved = fs::canonicalize(&sysfs)
+        .with_context(|| format!("resolve block device {} in sysfs", sysfs.display()))?;
+    if resolved.join("partition").exists() {
+        bail!("RAID member is a partition, not a whole disk")
+    }
+    let holders = resolved.join("holders");
+    let mut entries = fs::read_dir(&holders)
+        .with_context(|| format!("inspect block device holders at {}", holders.display()))?;
+    Ok(entries.next().transpose()?.is_some())
 }
 
 /// `lsblk` is used only as a preflight check, never as a source of an argument. We fail closed
@@ -9110,7 +9285,8 @@ fn main() -> Result<()> {
                 response @ (PrivilegedResponse::StorageMounted { .. }
                 | PrivilegedResponse::StorageUnmounted { .. }
                 | PrivilegedResponse::StorageMountRecovered { .. }
-                | PrivilegedResponse::StorageMounts { .. }) => {
+                | PrivilegedResponse::StorageMounts { .. }
+                | PrivilegedResponse::MdRaidCreated { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 response @ (PrivilegedResponse::LuksFormatted { .. }
@@ -9183,6 +9359,43 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn md_raid_live_preflight_rejects_occupied_or_non_disk_members() {
+        let safe = MdRaidDeviceFacts {
+            device_type: "disk".into(),
+            read_only: false,
+            has_children: false,
+            has_mounts: false,
+            filesystem: None,
+            partition_table: None,
+            has_holders: false,
+        };
+        assert!(validate_md_raid_member_facts(&safe).is_ok());
+
+        let mut invalid = safe.clone();
+        invalid.device_type = "part".into();
+        assert!(validate_md_raid_member_facts(&invalid).is_err());
+        invalid = safe.clone();
+        invalid.read_only = true;
+        assert!(validate_md_raid_member_facts(&invalid).is_err());
+        invalid = safe.clone();
+        invalid.has_children = true;
+        assert!(validate_md_raid_member_facts(&invalid).is_err());
+        invalid = safe.clone();
+        invalid.has_mounts = true;
+        assert!(validate_md_raid_member_facts(&invalid).is_err());
+        invalid = safe.clone();
+        invalid.filesystem = Some("ext4".into());
+        assert!(validate_md_raid_member_facts(&invalid).is_err());
+        invalid = safe.clone();
+        invalid.partition_table = Some("gpt".into());
+        assert!(validate_md_raid_member_facts(&invalid).is_err());
+        invalid = safe;
+        invalid.has_holders = true;
+        assert!(validate_md_raid_member_facts(&invalid).is_err());
+    }
 
     #[test]
     fn retryable_container_lifecycle_actions_only_accept_their_converged_state() {
@@ -9429,9 +9642,15 @@ mod tests {
                 Ok(())
             },
             || {
-                removes.set(removes.get() + 1);
-                *passdb.borrow_mut() = None;
-                Ok(())
+                remove_new_samba_account_if_present(
+                    "family",
+                    |_| Ok(passdb.borrow().is_some()),
+                    |_| {
+                        removes.set(removes.get() + 1);
+                        *passdb.borrow_mut() = None;
+                        Ok(())
+                    },
+                )
             },
         );
 
@@ -9439,6 +9658,48 @@ mod tests {
         assert_eq!(*passdb.borrow(), None);
         assert_eq!(removes.get(), 1);
         assert_eq!(reloads.get(), 2);
+    }
+
+    #[test]
+    fn samba_password_failure_before_passdb_creation_skips_removal_and_reload() {
+        let account = SambaAccountApply {
+            username: "family".into(),
+            password: "new-secret".into(),
+            previous_password: None,
+            enabled: true,
+            previous_enabled: None,
+        };
+        let removals = Cell::new(0);
+        let reloads = Cell::new(0);
+
+        let result = apply_samba_account_with_compensation(
+            &account,
+            false,
+            |_, is_new| {
+                assert!(is_new);
+                bail!("injected smbpasswd failure before passdb creation")
+            },
+            |_| panic!("account enable should not run after password creation failed"),
+            || {
+                reloads.set(reloads.get() + 1);
+                Ok(())
+            },
+            || {
+                remove_new_samba_account_if_present(
+                    "family",
+                    |_| Ok(false),
+                    |_| {
+                        removals.set(removals.get() + 1);
+                        Ok(())
+                    },
+                )
+            },
+        );
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("injected smbpasswd failure before passdb creation"));
+        assert_eq!(removals.get(), 0);
+        assert_eq!(reloads.get(), 0);
     }
 
     #[test]

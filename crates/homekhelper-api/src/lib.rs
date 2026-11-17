@@ -5939,6 +5939,7 @@ fn operation_requires_administrator_elevation(
     input: &serde_json::Value,
 ) -> bool {
     matches!(plugin_id, "files.host" | "storage.format" | "storage.mount")
+        || (plugin_id == "storage.raid" && operation_id == "create_array")
         || (plugin_id == "network.external-exposure"
             && matches!(
                 operation_id,
@@ -6920,6 +6921,32 @@ mod tests {
         assert!(matches!(
             result,
             Err(PluginAuthorizationPreflightError::Denied(denied)) if denied == missing
+        ));
+
+        let raid_members = vec![
+            InvocationAuthorizationRequest {
+                resource: "storage-device:/dev/sdb".into(),
+                action: "storage.format".into(),
+            },
+            InvocationAuthorizationRequest {
+                resource: "storage-device:/dev/sdc".into(),
+                action: "storage.format".into(),
+            },
+        ];
+        let raid_authorizer = Arc::new(StaticInvocationAuthorizer {
+            results: BTreeMap::from([(
+                ("storage-device:/dev/sdb".into(), "storage.format".into()),
+                true,
+            )]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let raid_context = InvocationContext::new(Subject::bootstrap_admin(), raid_authorizer);
+        let raid_result =
+            evaluate_plugin_authorization_requirements(&raid_context, raid_members.clone()).await;
+        assert!(matches!(
+            raid_result,
+            Err(PluginAuthorizationPreflightError::Denied(denied))
+                if denied == raid_members[1]
         ));
 
         let invalid = InvocationAuthorizationRequest {
@@ -10816,6 +10843,20 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
+    }
+
+    #[test]
+    fn raid_array_creation_requires_fresh_administrator_elevation() {
+        assert!(operation_requires_administrator_elevation(
+            "storage.raid",
+            "create_array",
+            &serde_json::json!({"array_device":"/dev/md0"})
+        ));
+        assert!(!operation_requires_administrator_elevation(
+            "storage.raid",
+            "list_arrays",
+            &serde_json::json!({})
+        ));
     }
 
     #[test]

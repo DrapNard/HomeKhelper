@@ -1,5 +1,22 @@
 # Storage inventory and workload target assessment
 
+### Linux md RAID array creation
+
+`storage.raid` lists active md arrays on demand. If the privileged helper is configured, it also
+exposes `create_array` for RAID0, RAID1, RAID5, RAID6, and RAID10 with fixed metadata/layout
+options and at most eight members. The request names a direct `/dev/mdN` destination and direct
+whole-disk `/dev` members, and must include the exact confirmation phrase generated from the
+sorted member list. The API checks `storage.raid.create` on the destination and separately requires
+`storage.format` on every member device resource before invocation; the operation also requires a
+fresh administrator elevation token.
+
+Immediately before invoking fixed `/usr/sbin/mdadm` argv, the helper checks that the target is
+unused and each member is a writable whole disk with no partitions, recognized filesystem or
+partition-table signature, mount/swap use, or sysfs holders. Any uncertainty rejects the request.
+Array creation is destructive: all selected members must be disposable. The UI must make that
+consequence clear before requesting elevation. Existing arrays are not assembled, stopped, or
+reconfigured by this operation. macOS remains inventory-only through AppleRAID discovery.
+
 `storage.core` reports live devices and mounted filesystems on demand. Its
 `inspect_workload_target` query accepts exactly one absolute `path`, for example:
 

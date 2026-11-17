@@ -584,6 +584,149 @@ pub struct StorageFormatCommand {
     pub confirmation: String,
 }
 
+/// RAID levels exposed by the Linux md provider. Layout, chunk size, metadata format, and
+/// write-intent bitmap policy remain fixed by the helper.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MdRaidLevel {
+    Raid0,
+    Raid1,
+    Raid5,
+    Raid6,
+    Raid10,
+}
+
+impl MdRaidLevel {
+    pub const fn mdadm_name(self) -> &'static str {
+        match self {
+            Self::Raid0 => "0",
+            Self::Raid1 => "1",
+            Self::Raid5 => "5",
+            Self::Raid6 => "6",
+            Self::Raid10 => "10",
+        }
+    }
+
+    const fn minimum_members(self) -> usize {
+        match self {
+            Self::Raid0 | Self::Raid1 => 2,
+            Self::Raid5 => 3,
+            Self::Raid6 | Self::Raid10 => 4,
+        }
+    }
+}
+
+/// One intentionally destructive Linux md creation request. Members must be canonical direct
+/// device paths in lexical order; the helper repeats the exact confirmation and live checks.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MdRaidCreateCommand {
+    pub array_device: PathBuf,
+    pub level: MdRaidLevel,
+    pub members: Vec<PathBuf>,
+    pub confirmation: String,
+}
+
+impl MdRaidCreateCommand {
+    pub fn confirmation_phrase(&self) -> String {
+        format!(
+            "CREATE MD RAID{} {} FROM {}",
+            self.level.mdadm_name(),
+            self.array_device.display(),
+            self.members
+                .iter()
+                .map(|member| member.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_md_array_device(&self.array_device)?;
+        if self.members.len() < self.level.minimum_members() || self.members.len() > 8 {
+            bail!(
+                "md RAID{} requires between {} and 8 members",
+                self.level.mdadm_name(),
+                self.level.minimum_members()
+            )
+        }
+        if self.level == MdRaidLevel::Raid10 && self.members.len() % 2 != 0 {
+            bail!("md RAID10 requires an even number of member devices")
+        }
+        let mut previous: Option<&Path> = None;
+        for member in &self.members {
+            validate_md_member_device(member)?;
+            if member == &self.array_device {
+                bail!("md array target cannot also be a member device")
+            }
+            if previous.is_some_and(|previous| previous >= member.as_path()) {
+                bail!("md RAID members must be unique and sorted by device path")
+            }
+            previous = Some(member);
+        }
+        if self.confirmation != self.confirmation_phrase() {
+            bail!("md RAID creation confirmation does not match the selected level and devices")
+        }
+        Ok(())
+    }
+}
+
+fn validate_md_array_device(device: &Path) -> Result<()> {
+    let name = device.file_name().and_then(|part| part.to_str());
+    if !device.is_absolute()
+        || device.parent() != Some(Path::new("/dev"))
+        || !name.is_some_and(|name| {
+            name.strip_prefix("md").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+    {
+        bail!("md RAID target must be a direct /dev/mdN path")
+    }
+    Ok(())
+}
+
+fn validate_md_member_device(device: &Path) -> Result<()> {
+    let name = device.file_name().and_then(|part| part.to_str());
+    if !device.is_absolute()
+        || device.parent() != Some(Path::new("/dev"))
+        || !name.is_some_and(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    {
+        bail!("md RAID members must be direct portable /dev block-device paths")
+    }
+    Ok(())
+}
+
+/// Produce the fixed `mdadm` argument vector for tests and the Linux action backend. No raw argv,
+/// layout, metadata, force, or shell field crosses the privileged protocol.
+pub fn md_raid_create_arguments(command: &MdRaidCreateCommand) -> Result<Vec<String>> {
+    command.validate()?;
+    let mut arguments = vec![
+        "--create".into(),
+        "--run".into(),
+        "--metadata=1.2".into(),
+        format!("--level={}", command.level.mdadm_name()),
+        format!("--raid-devices={}", command.members.len()),
+    ];
+    if command.level != MdRaidLevel::Raid0 {
+        arguments.push("--bitmap=internal".into());
+    }
+    arguments.push(command.array_device.display().to_string());
+    arguments.extend(
+        command
+            .members
+            .iter()
+            .map(|device| device.display().to_string()),
+    );
+    Ok(arguments)
+}
+
 /// Filesystem types that the optional Linux storage-mount provider can attach by stable UUID.
 /// There is deliberately no arbitrary `mount` option or target path in this protocol.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1286,6 +1429,11 @@ pub enum PrivilegedRequest {
     FormatStorage {
         command: StorageFormatCommand,
     },
+    /// Create one md array from explicitly selected whole block devices. The helper accepts only
+    /// fixed layouts and independently validates the exact destructive confirmation.
+    CreateMdRaid {
+        command: MdRaidCreateCommand,
+    },
     /// Mount/unmount requests are routed through systemd's host manager by the isolated storage
     /// provider. They cannot contain a source path, mountpoint, executable, or mount options.
     MountStorage {
@@ -1417,6 +1565,11 @@ pub enum PrivilegedResponse {
     StorageFormatted {
         device: PathBuf,
         filesystem: StorageFilesystemFormat,
+    },
+    MdRaidCreated {
+        array_device: PathBuf,
+        level: MdRaidLevel,
+        members: Vec<PathBuf>,
     },
     StorageMounted {
         id: String,
@@ -1829,6 +1982,9 @@ pub trait SystemActions {
         bail!("host archive creation is unavailable")
     }
     fn format_storage(&self, command: &StorageFormatCommand) -> Result<()>;
+    fn create_md_raid(&self, _: &MdRaidCreateCommand) -> Result<()> {
+        bail!("Linux md RAID creation is unavailable")
+    }
     fn mount_storage(&self, _: &StorageMountCommand) -> Result<PathBuf> {
         bail!("storage mounting is unavailable")
     }
@@ -2593,6 +2749,19 @@ pub fn handle_request(
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
                 },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::CreateMdRaid { command } => match command
+            .validate()
+            .and_then(|()| actions.create_md_raid(command))
+        {
+            Ok(()) => PrivilegedResponse::MdRaidCreated {
+                array_device: command.array_device.clone(),
+                level: command.level,
+                members: command.members.clone(),
             },
             Err(error) => PrivilegedResponse::Rejected {
                 message: bounded_response_message(error.to_string()),
@@ -5270,6 +5439,93 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn md_raid_command_validates_level_devices_and_exact_confirmation() {
+        let command = MdRaidCreateCommand {
+            array_device: "/dev/md0".into(),
+            level: MdRaidLevel::Raid1,
+            members: vec!["/dev/sdb".into(), "/dev/sdc".into()],
+            confirmation: "CREATE MD RAID1 /dev/md0 FROM /dev/sdb,/dev/sdc".into(),
+        };
+        command.validate().unwrap();
+        assert_eq!(
+            md_raid_create_arguments(&command).unwrap(),
+            [
+                "--create",
+                "--run",
+                "--metadata=1.2",
+                "--level=1",
+                "--raid-devices=2",
+                "--bitmap=internal",
+                "/dev/md0",
+                "/dev/sdb",
+                "/dev/sdc",
+            ]
+        );
+        assert!(
+            md_raid_create_arguments(&command)
+                .unwrap()
+                .iter()
+                .all(|argument| !argument.contains(';') && !argument.contains(' '))
+        );
+
+        let mut invalid = command.clone();
+        invalid.array_device = "/dev/md/0".into();
+        assert!(invalid.validate().is_err());
+        invalid = command.clone();
+        invalid.members[1] = "/dev/sdb".into();
+        invalid.members.sort();
+        invalid.confirmation = "CREATE MD RAID1 /dev/md0 FROM /dev/sdb,/dev/sdb".into();
+        assert!(invalid.validate().is_err());
+        invalid = command.clone();
+        invalid.members.reverse();
+        assert!(invalid.validate().is_err());
+        invalid = command.clone();
+        invalid.confirmation.push('!');
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn md_raid_levels_enforce_member_counts_and_raid10_pairing() {
+        let cases = [
+            (MdRaidLevel::Raid0, 2, true),
+            (MdRaidLevel::Raid1, 2, true),
+            (MdRaidLevel::Raid5, 3, true),
+            (MdRaidLevel::Raid6, 4, true),
+            (MdRaidLevel::Raid10, 4, true),
+            (MdRaidLevel::Raid10, 3, false),
+        ];
+        for (level, count, valid) in cases {
+            let members = (0..count)
+                .map(|index| format!("/dev/sd{}", char::from(b'a' + index as u8)))
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
+            let mut command = MdRaidCreateCommand {
+                array_device: "/dev/md2".into(),
+                level,
+                members,
+                confirmation: String::new(),
+            };
+            command.confirmation = command.confirmation_phrase();
+            assert_eq!(
+                command.validate().is_ok(),
+                valid,
+                "{level:?} with {count} members"
+            );
+        }
+        let mut too_many = MdRaidCreateCommand {
+            array_device: "/dev/md2".into(),
+            level: MdRaidLevel::Raid0,
+            members: (0..9)
+                .map(|index| format!("/dev/sd{}", char::from(b'a' + index as u8)))
+                .map(PathBuf::from)
+                .collect(),
+            confirmation: String::new(),
+        };
+        too_many.confirmation = too_many.confirmation_phrase();
+        assert!(too_many.validate().is_err());
     }
 
     fn paths(label: &str) -> HelperPaths {

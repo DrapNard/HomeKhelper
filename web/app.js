@@ -11710,6 +11710,7 @@ async function pluginOperation(pluginId, operation, input, options = {}) {
     input.devices.length > 0;
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
+    (pluginId === 'storage.raid' && operation === 'create_array') ||
     (pluginId === 'storage.luks' && operation !== 'status') ||
     (pluginId === 'storage.apfs' && input?.id !== undefined) ||
     (pluginId === 'containers.apple' &&

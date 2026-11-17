@@ -1830,6 +1830,7 @@ dependencies = [
  "async-trait",
  "homekhelper-module-storage",
  "homekhelper-plugin-api",
+ "homekhelper-privileged",
  "serde",
  "serde_json",
  "tokio",
