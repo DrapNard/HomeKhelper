@@ -10,6 +10,12 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, RwLock};
 use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
+/// Wasmi compiles and interprets untrusted modules synchronously. Keep that work off the
+/// daemon's async reactor, and cap concurrent guest executions across all registered plugins.
+/// Tokio creates blocking workers only on demand; this semaphore prevents many enabled plugins
+/// from turning that facility into an effectively unbounded execution pool.
+static WASM_BLOCKING_INVOCATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// Version of the deliberately small guest-to-host contract for tier-2 plugins.
 ///
 /// This is separate from the generic plugin API version and the generation format. A guest can
@@ -549,11 +555,19 @@ impl WasmPlugin {
             if !input.is_null() && input != serde_json::json!({}) {
                 bail!("legacy WASM operation does not accept input")
             }
-            self.runtime.invoke_with_capabilities(
-                &self.module,
-                &self.export,
-                &self.capabilities,
-            )?;
+            let _permit = WASM_BLOCKING_INVOCATIONS
+                .acquire()
+                .await
+                .context("WASM invocation scheduler is closed")?;
+            let runtime = self.runtime;
+            let module = Arc::clone(&self.module);
+            let export = self.export.clone();
+            let capabilities = self.capabilities.clone();
+            tokio::task::spawn_blocking(move || {
+                runtime.invoke_with_capabilities(&module, &export, &capabilities)
+            })
+            .await
+            .context("WASM invocation worker failed")??;
             return Ok(serde_json::json!({"status":"completed"}));
         }
         let input = serde_json::to_vec(&input).context("serialize WASM operation input")?;
@@ -585,13 +599,19 @@ impl WasmPlugin {
             }
             return Ok(result);
         }
-        let output = self.runtime.invoke_json_with_state(
-            &self.module,
-            &self.export,
-            &input,
-            &self.capabilities,
-            state,
-        )?;
+        let _permit = WASM_BLOCKING_INVOCATIONS
+            .acquire()
+            .await
+            .context("WASM invocation scheduler is closed")?;
+        let runtime = self.runtime;
+        let module = Arc::clone(&self.module);
+        let export = self.export.clone();
+        let capabilities = self.capabilities.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            runtime.invoke_json_with_state(&module, &export, &input, &capabilities, state)
+        })
+        .await
+        .context("WASM invocation worker failed")??;
         serde_json::from_slice(&output).context("WASM operation returned invalid JSON")
     }
 }

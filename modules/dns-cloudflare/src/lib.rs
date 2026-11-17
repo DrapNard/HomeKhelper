@@ -183,6 +183,31 @@ fn validate_owned_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate the protected local ownership index before making any provider requests. A corrupt
+/// index that maps multiple desired records to one remote record could otherwise update or delete
+/// that record according to whichever stale entry happens to be processed last.
+fn validate_owned_inventory(entries: &[(String, String)]) -> Result<()> {
+    if entries.len() > MAX_RECORDS {
+        bail!("Cloudflare DNS ownership inventory exceeds 256 records")
+    }
+    let mut remote_ids = std::collections::HashSet::with_capacity(entries.len());
+    for (record_id, remote_id) in entries {
+        if record_id.is_empty()
+            || record_id.len() > 96
+            || !record_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("Cloudflare DNS ownership inventory has an invalid record key")
+        }
+        validate_owned_id(remote_id)?;
+        if !remote_ids.insert(remote_id) {
+            bail!("Cloudflare DNS ownership inventory contains duplicate remote IDs")
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl CloudflareApi for HttpCloudflareApi {
     async fn create(
@@ -403,13 +428,10 @@ impl CloudflareDnsPlugin {
             .into_iter()
             .map(|(key, value)| {
                 let remote_id: String = serde_json::from_str(&value)?;
-                validate_owned_id(&remote_id)?;
                 Ok((key, remote_id))
             })
             .collect::<Result<_>>()?;
-        if existing.len() > MAX_RECORDS {
-            bail!("Cloudflare DNS ownership inventory exceeds 256 records")
-        }
+        validate_owned_inventory(&existing)?;
         let mut applied = 0;
         for record in &records {
             let comment = owner_comment(record);
@@ -542,6 +564,21 @@ mod tests {
     use homekhelper_secrets::SecretBackendKind;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn cloudflare_ownership_inventory_rejects_duplicate_remote_ids_before_sync() {
+        let duplicate_remote = format!("{:032x}", 1);
+        let entries = vec![
+            ("photos".to_owned(), duplicate_remote.clone()),
+            ("files".to_owned(), duplicate_remote),
+        ];
+        assert!(validate_owned_inventory(&entries).is_err());
+        assert!(
+            validate_owned_inventory(&[("invalid/key".into(), format!("{:032x}", 2))]).is_err()
+        );
+        assert!(validate_owned_inventory(&[("photos".into(), "../unexpected".into())]).is_err());
+        assert!(validate_owned_inventory(&[("photos".into(), format!("{:032x}", 3))]).is_ok());
+    }
 
     #[derive(Default)]
     struct FakeApi {

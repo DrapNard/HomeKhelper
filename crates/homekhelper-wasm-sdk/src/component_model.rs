@@ -176,6 +176,7 @@ pub fn state_get(key: &str) -> Result<Option<String>, HostStateError> {
     if !valid_state_key(key) {
         return Err(HostStateError::Invalid);
     }
+    ensure_plugin_state_grant()?;
     wit_host::state_get(key)
 }
 
@@ -184,6 +185,7 @@ pub fn state_set(key: &str, value: &str) -> Result<(), HostStateError> {
     if !valid_state_key(key) || value.len() > crate::MAX_PLUGIN_STATE_VALUE_BYTES {
         return Err(HostStateError::Invalid);
     }
+    ensure_plugin_state_grant()?;
     wit_host::state_set(key, value)
 }
 
@@ -192,7 +194,33 @@ pub fn state_delete(key: &str) -> Result<(), HostStateError> {
     if !valid_state_key(key) {
         return Err(HostStateError::Invalid);
     }
+    ensure_plugin_state_grant()?;
     wit_host::state_delete(key)
+}
+
+fn ensure_plugin_state_grant() -> Result<(), HostStateError> {
+    match plugin_state_grant_error(
+        wit_host::host_api_version(),
+        wit_host::capability_granted(crate::Capability::PluginState as i32),
+        crate::GUEST_API_VERSION,
+    ) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn plugin_state_grant_error(
+    host_version: i32,
+    grant_response: i32,
+    required_version: i32,
+) -> Option<HostStateError> {
+    if host_version != required_version {
+        Some(HostStateError::Unavailable)
+    } else if grant_response != 1 {
+        Some(HostStateError::Denied)
+    } else {
+        None
+    }
 }
 
 fn valid_state_key(key: &str) -> bool {
@@ -205,7 +233,7 @@ fn valid_state_key(key: &str) -> bool {
 
 #[cfg(test)]
 mod plugin_state_tests {
-    use super::{HostStateError, state_delete, state_get, state_set};
+    use super::{HostStateError, plugin_state_grant_error, state_delete, state_get, state_set};
 
     #[test]
     fn component_state_sdk_rejects_invalid_and_overlong_values_before_host_calls() {
@@ -220,6 +248,26 @@ mod plugin_state_tests {
                 &"x".repeat(crate::MAX_PLUGIN_STATE_VALUE_BYTES + 1)
             ),
             Err(HostStateError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn component_state_grant_precheck_fails_closed() {
+        assert!(
+            plugin_state_grant_error(crate::GUEST_API_VERSION, 1, crate::GUEST_API_VERSION)
+                .is_none()
+        );
+        assert!(matches!(
+            plugin_state_grant_error(crate::GUEST_API_VERSION, 0, crate::GUEST_API_VERSION),
+            Some(HostStateError::Denied)
+        ));
+        assert!(matches!(
+            plugin_state_grant_error(crate::GUEST_API_VERSION + 1, 1, crate::GUEST_API_VERSION),
+            Some(HostStateError::Unavailable)
+        ));
+        assert!(matches!(
+            plugin_state_grant_error(crate::GUEST_API_VERSION, -1, crate::GUEST_API_VERSION),
+            Some(HostStateError::Denied)
         ));
     }
 }

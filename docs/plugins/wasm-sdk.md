@@ -59,7 +59,9 @@ calls when the signed manifest grants `plugin.state`. The SDK's `component_model
 matching Rust helpers and typed errors, including `state_get_json`/`state_set_json` for bounded
 serde records, plus `log` through the generated host binding when `logging` is granted. The
 component SDK's `has_capability` helper fails closed on incompatible host versions and malformed
-grant results. Capability discovery is informational; the worker checks each service call again.
+grant results. Component state helpers also validate key/value bounds and fail early when the
+host version or `plugin-state` grant is unavailable. Capability discovery remains informational;
+the worker independently checks each service call and the daemon evaluates the operation ACL.
 State is scoped to the plugin ID, operation ID, and
 authenticated user. Each operation's state read/write/delete ACL (`plugin.state.read`,
 `plugin.state.write`, `plugin.state.delete`) is evaluated by the daemon before dispatch. The worker

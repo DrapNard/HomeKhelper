@@ -38,6 +38,7 @@ const ENDPOINT_AFFINITY_NAMESPACE: &str = "nodes.endpoint-affinity";
 const ENDPOINT_CONFLICTS_NAMESPACE: &str = "nodes.endpoint-conflicts";
 const ENDPOINT_QUARANTINE_CONTROL_NAMESPACE: &str = "nodes.endpoint-quarantine-control";
 const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
+const POLICY_SNAPSHOT_STATE_NAMESPACE: &str = "nodes.policy-snapshot-state";
 const POLICY_EXPORT_SEQUENCE_NAMESPACE: &str = "nodes.policy-export-sequences";
 const POLICY_REPLICATION_ACK_NAMESPACE: &str = "nodes.policy-replication-ack";
 const POLICY_REPLICATION_ACK_KEY: &str = "last-acked-revision";
@@ -326,6 +327,40 @@ pub struct NodePolicySnapshot {
     pub signature: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct PendingPolicySnapshot {
+    sequence: u64,
+    digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct AcceptedPolicySnapshot {
+    sequence: u64,
+    digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct PolicySnapshotQuarantine {
+    sequence: u64,
+    accepted_digest: String,
+    conflicting_digest: String,
+    detected_at_unix_seconds: u64,
+    reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicySnapshotPrepare {
+    Apply,
+    Duplicate,
+    Stale,
+    Quarantined,
+    UnverifiableReplay,
+}
+
+fn policy_snapshot_state_key(authority_node_id: &str, kind: &str) -> String {
+    format!("{authority_node_id}:{kind}")
+}
+
 /// Operator-approved failover request passed to a future cluster fencing provider. The cluster
 /// identifier must be provisioned identically on every member; it is intentionally not inferred
 /// from node names or local SQLite state.
@@ -607,7 +642,7 @@ pub trait PrimaryQuorumLeaseProvider: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PrimaryAuthorityReadiness {
     pub fencing_provider_id: Option<String>,
     pub quorum_provider_id: Option<String>,
@@ -617,6 +652,21 @@ pub struct PrimaryAuthorityReadiness {
     pub transfer_supported: bool,
     pub transfer_state: String,
     pub reason: String,
+}
+
+/// Read-only operator guidance for recovering primary-secondary authority. This deliberately
+/// never authorizes a local promotion: restoring the old primary or completing a previously
+/// committed graceful handover are the only safe actions until durable quorum and fencing are
+/// configured cluster-wide.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrimaryRecoveryStatus {
+    pub mode: Option<NodeMode>,
+    pub local_node_id: Option<String>,
+    pub configured_primary_id: Option<String>,
+    pub graceful_handover_state: String,
+    pub crash_failover_available: bool,
+    pub authority: PrimaryAuthorityReadiness,
+    pub safe_next_actions: Vec<String>,
 }
 
 /// Injectable registry shared by nodes.core, nodes.primary-secondary, and the central
@@ -1692,6 +1742,7 @@ pub struct NodesPlugin {
     authority_registry: Arc<PrimaryAuthorityRegistry>,
     probe_semaphore: Arc<tokio::sync::Semaphore>,
     handover_lock: tokio::sync::Mutex<()>,
+    policy_snapshot_lock: Mutex<()>,
     sync_worker_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -1705,6 +1756,7 @@ impl Default for NodesPlugin {
             authority_registry: Arc::new(PrimaryAuthorityRegistry::default()),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
             handover_lock: tokio::sync::Mutex::new(()),
+            policy_snapshot_lock: Mutex::new(()),
             sync_worker_shutdown: Mutex::new(None),
         }
     }
@@ -1756,6 +1808,69 @@ impl NodesPlugin {
 
     fn configuration(&self) -> Result<Option<NodeConfiguration>> {
         configured_mode(&self.store()?)
+    }
+
+    fn primary_recovery_status(&self) -> Result<PrimaryRecoveryStatus> {
+        let configuration = self.configuration()?;
+        let handover_state = match self.store()?.get("nodes.primary-handover", "pending")? {
+            None => "none",
+            Some(serialized) => match serde_json::from_str::<serde_json::Value>(&serialized) {
+                Ok(journal)
+                    if journal
+                        .get("commit")
+                        .is_some_and(|commit| !commit.is_null()) =>
+                {
+                    "committed"
+                }
+                Ok(journal) if journal.get("commit").is_some() => "prepared",
+                _ => "corrupt",
+            },
+        };
+        let authority = self.authority_registry.readiness()?;
+        let (mode, local_node_id, configured_primary_id) = match configuration {
+            Some(configuration) => {
+                let primary = match &configuration.mode {
+                    NodeMode::Mesh => None,
+                    NodeMode::MasterSlave => configuration.master_node_id.clone(),
+                };
+                (
+                    Some(configuration.mode),
+                    Some(configuration.local_node_id),
+                    primary,
+                )
+            }
+            None => (None, None, None),
+        };
+
+        let safe_next_actions = if mode.is_none() {
+            vec!["No node cluster is configured. Configure nodes.core first.".to_owned()]
+        } else if mode == Some(NodeMode::Mesh) {
+            vec!["Mesh mode has no primary. Restore or re-enroll individual members.".to_owned()]
+        } else if handover_state == "committed" {
+            vec![
+                "A handover certificate is retained. Run repair_graceful_handover from a member holding it.".to_owned(),
+            ]
+        } else if handover_state == "prepared" {
+            vec!["The handover is prepared but uncommitted. Restore the old primary's durable state and finish or abort the handover there.".to_owned()]
+        } else if handover_state == "corrupt" {
+            vec!["The handover journal is corrupt. Restore a verified Nodes database backup; do not promote a secondary.".to_owned()]
+        } else if local_node_id.as_deref() == configured_primary_id.as_deref() {
+            vec![
+                "This node is the configured primary. Restore or re-enroll unavailable secondaries.".to_owned(),
+            ]
+        } else {
+            vec!["The configured primary is unavailable. Restore it or its verified durable state; do not promote a secondary.".to_owned()]
+        };
+
+        Ok(PrimaryRecoveryStatus {
+            mode,
+            local_node_id,
+            configured_primary_id,
+            graceful_handover_state: handover_state.to_owned(),
+            crash_failover_available: authority.transfer_supported,
+            authority,
+            safe_next_actions,
+        })
     }
 
     fn peers(&self) -> Result<Vec<NodePeer>> {
@@ -3239,21 +3354,294 @@ impl NodesPlugin {
     /// Remove ACL rules and the sequence checkpoint copied from a no-longer-trusted primary.
     /// The policy engine keeps this ACL replacement atomic and emits its normal revision event.
     fn clear_replicated_policy(&self, authority_node_id: &str) -> Result<()> {
-        PolicyEngine::new(self.store()?).replace_rules_with_id_prefix("node-policy.", &[])?;
-        self.store()?
-            .delete(POLICY_SYNC_NAMESPACE, authority_node_id)?;
-        Ok(())
+        PolicyEngine::new(self.store()?)
+            .remove_replicated_policy_authority(authority_node_id, false)
     }
 
-    fn clear_policy_for_removed_authority(&self, node_id: &str) -> Result<()> {
+    fn policy_snapshot_quarantine(&self) -> Result<serde_json::Value> {
+        let Some(configuration) = self.configuration()? else {
+            return Ok(serde_json::Value::Null);
+        };
+        if configuration.mode != NodeMode::MasterSlave
+            || configuration.master_node_id.as_deref() == Some(&configuration.local_node_id)
+        {
+            return Ok(serde_json::Value::Null);
+        }
+        let Some(authority_node_id) = configuration.master_node_id else {
+            return Ok(serde_json::Value::Null);
+        };
+        self.store()?
+            .get(
+                POLICY_SNAPSHOT_STATE_NAMESPACE,
+                &policy_snapshot_state_key(&authority_node_id, "quarantine"),
+            )?
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+            .map(|value| value.unwrap_or(serde_json::Value::Null))
+    }
+
+    fn recover_pending_policy_snapshot(&self, authority_node_id: &str) -> Result<()> {
+        let state = self.store()?;
+        let pending_key = policy_snapshot_state_key(authority_node_id, "pending");
+        let digest_key = policy_snapshot_state_key(authority_node_id, "digest");
+        let quarantine_key = policy_snapshot_state_key(authority_node_id, "quarantine");
+        let now = now_unix_seconds()?;
+        state.transaction(|transaction| {
+            let pending_value: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (POLICY_SNAPSHOT_STATE_NAMESPACE, &pending_key),
+                |row| row.get(0),
+            )?;
+            if pending_value.is_empty() {
+                return Ok(());
+            }
+            let pending: PendingPolicySnapshot = serde_json::from_str(&pending_value)
+                .context("pending policy snapshot checkpoint is corrupt")?;
+            let current_sequence: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                (POLICY_SYNC_NAMESPACE, authority_node_id),
+                |row| row.get(0),
+            )?;
+            let current_sequence = current_sequence
+                .parse::<u64>()
+                .context("stored policy snapshot sequence is invalid")?;
+            if current_sequence == pending.sequence {
+                let accepted_value: String = transaction.query_row(
+                    "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                    (POLICY_SNAPSHOT_STATE_NAMESPACE, &digest_key),
+                    |row| row.get(0),
+                )?;
+                let accepted = if accepted_value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        serde_json::from_str::<AcceptedPolicySnapshot>(&accepted_value)
+                            .context("accepted policy snapshot digest checkpoint is corrupt")?,
+                    )
+                };
+                if accepted
+                    .as_ref()
+                    .is_none_or(|accepted| accepted.sequence < pending.sequence)
+                {
+                    let accepted = AcceptedPolicySnapshot {
+                        sequence: pending.sequence,
+                        digest: pending.digest.clone(),
+                    };
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        (
+                            POLICY_SNAPSHOT_STATE_NAMESPACE,
+                            &digest_key,
+                            serde_json::to_string(&accepted)?,
+                        ),
+                    )?;
+                } else if accepted.as_ref().is_some_and(|accepted| {
+                    accepted.sequence == pending.sequence && accepted.digest != pending.digest
+                }) {
+                    let marker_exists: i64 = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                        (POLICY_SNAPSHOT_STATE_NAMESPACE, &quarantine_key),
+                        |row| row.get(0),
+                    )?;
+                    if marker_exists == 0 {
+                        let marker = PolicySnapshotQuarantine {
+                            sequence: pending.sequence,
+                            accepted_digest: accepted.expect("same-sequence accepted digest").digest,
+                            conflicting_digest: pending.digest,
+                            detected_at_unix_seconds: now,
+                            reason: "recovered pending snapshot disagrees with accepted digest"
+                                .into(),
+                        };
+                        transaction.execute(
+                            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                            (
+                                POLICY_SNAPSHOT_STATE_NAMESPACE,
+                                &quarantine_key,
+                                serde_json::to_string(&marker)?,
+                            ),
+                        )?;
+                    }
+                } else if accepted
+                    .as_ref()
+                    .is_some_and(|accepted| accepted.sequence > pending.sequence)
+                {
+                    bail!("accepted policy snapshot sequence exceeds the committed sequence")
+                }
+            }
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (POLICY_SNAPSHOT_STATE_NAMESPACE, &pending_key),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn prepare_policy_snapshot_apply(
+        &self,
+        snapshot: &NodePolicySnapshot,
+        digest: &str,
+        now: u64,
+    ) -> Result<PolicySnapshotPrepare> {
+        let authority = &snapshot.authority_node_id;
+        let state = self.store()?;
+        let digest_key = policy_snapshot_state_key(authority, "digest");
+        let pending_key = policy_snapshot_state_key(authority, "pending");
+        let quarantine_key = policy_snapshot_state_key(authority, "quarantine");
+        state.transaction(|transaction| {
+            let quarantine_exists: i64 = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                (POLICY_SNAPSHOT_STATE_NAMESPACE, &quarantine_key),
+                |row| row.get(0),
+            )?;
+            if quarantine_exists != 0 {
+                return Ok(PolicySnapshotPrepare::Quarantined);
+            }
+            let current_sequence: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                (POLICY_SYNC_NAMESPACE, authority),
+                |row| row.get(0),
+            )?;
+            let current_sequence = current_sequence
+                .parse::<u64>()
+                .context("stored policy snapshot sequence is invalid")?;
+            if snapshot.sequence < current_sequence {
+                return Ok(PolicySnapshotPrepare::Stale);
+            }
+            let accepted_value: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (POLICY_SNAPSHOT_STATE_NAMESPACE, &digest_key),
+                |row| row.get(0),
+            )?;
+            let accepted = if accepted_value.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::from_str::<AcceptedPolicySnapshot>(&accepted_value)
+                        .context("accepted policy snapshot digest checkpoint is corrupt")?,
+                )
+            };
+            if accepted
+                .as_ref()
+                .is_some_and(|accepted| accepted.sequence > current_sequence)
+            {
+                bail!("accepted policy snapshot sequence exceeds the applied revision")
+            }
+            if snapshot.sequence == current_sequence {
+                if accepted.as_ref().is_some_and(|accepted| {
+                    accepted.sequence == snapshot.sequence && accepted.digest == digest
+                }) {
+                    return Ok(PolicySnapshotPrepare::Duplicate);
+                }
+                if accepted
+                    .as_ref()
+                    .is_some_and(|accepted| accepted.sequence > snapshot.sequence)
+                {
+                    bail!("accepted policy snapshot sequence exceeds the applied revision")
+                }
+                if let Some(accepted) = accepted
+                    .filter(|accepted| accepted.sequence == snapshot.sequence)
+                {
+                    let marker = PolicySnapshotQuarantine {
+                        sequence: snapshot.sequence,
+                        accepted_digest: accepted.digest,
+                        conflicting_digest: digest.to_owned(),
+                        detected_at_unix_seconds: now,
+                        reason: "same signed authority sequence has different snapshot content"
+                            .into(),
+                    };
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
+                        (
+                            POLICY_SNAPSHOT_STATE_NAMESPACE,
+                            &quarantine_key,
+                            serde_json::to_string(&marker)?,
+                        ),
+                    )?;
+                    return Ok(PolicySnapshotPrepare::Quarantined);
+                }
+                // A snapshot applied by an older HomeKhelper version has no content digest. It is
+                // unsafe to infer that an equal-sequence replay is identical; require a newer
+                // signed sequence instead of overwriting the accepted ACL.
+                return Ok(PolicySnapshotPrepare::UnverifiableReplay);
+            }
+            let pending = PendingPolicySnapshot {
+                sequence: snapshot.sequence,
+                digest: digest.to_owned(),
+            };
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (
+                    POLICY_SNAPSHOT_STATE_NAMESPACE,
+                    &pending_key,
+                    serde_json::to_string(&pending)?,
+                ),
+            )?;
+            Ok(PolicySnapshotPrepare::Apply)
+        })
+    }
+
+    fn commit_policy_snapshot_digest(
+        &self,
+        snapshot: &NodePolicySnapshot,
+        digest: &str,
+    ) -> Result<()> {
+        let authority = &snapshot.authority_node_id;
+        let state = self.store()?;
+        let pending_key = policy_snapshot_state_key(authority, "pending");
+        let digest_key = policy_snapshot_state_key(authority, "digest");
+        state.transaction(|transaction| {
+            let applied_sequence: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                (POLICY_SYNC_NAMESPACE, authority),
+                |row| row.get(0),
+            )?;
+            let applied_sequence = applied_sequence
+                .parse::<u64>()
+                .context("stored policy snapshot sequence is invalid")?;
+            if applied_sequence != snapshot.sequence {
+                bail!("applied policy snapshot sequence changed before digest commit")
+            }
+            let pending_value: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (POLICY_SNAPSHOT_STATE_NAMESPACE, &pending_key),
+                |row| row.get(0),
+            )?;
+            let pending: PendingPolicySnapshot = serde_json::from_str(&pending_value)
+                .context("pending policy snapshot checkpoint is missing or corrupt")?;
+            if pending.sequence != snapshot.sequence || pending.digest != digest {
+                bail!("pending policy snapshot checkpoint does not match the applied snapshot")
+            }
+            let accepted = AcceptedPolicySnapshot {
+                sequence: snapshot.sequence,
+                digest: digest.to_owned(),
+            };
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (
+                    POLICY_SNAPSHOT_STATE_NAMESPACE,
+                    &digest_key,
+                    serde_json::to_string(&accepted)?,
+                ),
+            )?;
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (POLICY_SNAPSHOT_STATE_NAMESPACE, &pending_key),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn clear_policy_for_removed_authority(&self, node_id: &str, remove_peer: bool) -> Result<bool> {
         if self.configuration()?.is_some_and(|configuration| {
             configuration.mode == NodeMode::MasterSlave
                 && configuration.master_node_id.as_deref() == Some(node_id)
                 && configuration.local_node_id != node_id
         }) {
-            self.clear_replicated_policy(node_id)?;
+            PolicyEngine::new(self.store()?)
+                .remove_replicated_policy_authority(node_id, remove_peer)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn remove_peer_state(&self, node_id: &str) -> Result<()> {
@@ -3305,6 +3693,15 @@ impl NodesPlugin {
                 "DELETE FROM kv WHERE namespace=?1 AND key=?2",
                 (POLICY_SYNC_NAMESPACE, node_id),
             )?;
+            for suffix in ["digest", "pending", "quarantine"] {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (
+                        POLICY_SNAPSHOT_STATE_NAMESPACE,
+                        policy_snapshot_state_key(node_id, suffix),
+                    ),
+                )?;
+            }
             transaction.execute(
                 "DELETE FROM kv WHERE namespace=?1 AND substr(key,1,length(?2))=?2",
                 (REMOTE_USER_MAPPING_NAMESPACE, format!("{node_id}:")),
@@ -3528,7 +3925,11 @@ impl NodesPlugin {
         }))
     }
 
-    fn apply_policy_snapshot(&self, snapshot: NodePolicySnapshot, now: u64) -> Result<()> {
+    fn apply_policy_snapshot(&self, snapshot: NodePolicySnapshot, now: u64) -> Result<bool> {
+        let _snapshot_guard = self
+            .policy_snapshot_lock
+            .lock()
+            .map_err(|_| anyhow!("policy snapshot apply lock is poisoned"))?;
         let configuration = self
             .configuration()?
             .context("nodes.core must be configured before synchronizing policy")?;
@@ -3543,6 +3944,9 @@ impl NodesPlugin {
         }
         let peer = self.peer(&snapshot.authority_node_id)?;
         validate_policy_snapshot(&snapshot, &peer, now)?;
+        self.recover_pending_policy_snapshot(&snapshot.authority_node_id)?;
+        let snapshot_digest =
+            hex_encode(&Sha256::digest(policy_snapshot_signing_bytes(&snapshot)?));
 
         // Validate the complete replacement set off-line before changing the active policy.
         // A malformed rule must never leave a half-imported remote policy behind.
@@ -3558,6 +3962,22 @@ impl NodesPlugin {
             imported_rules.push(imported);
         }
 
+        match self.prepare_policy_snapshot_apply(&snapshot, &snapshot_digest, now)? {
+            PolicySnapshotPrepare::Apply => {}
+            PolicySnapshotPrepare::Duplicate => return Ok(false),
+            PolicySnapshotPrepare::Stale => {
+                bail!("policy snapshot sequence is older than the applied revision")
+            }
+            PolicySnapshotPrepare::Quarantined => {
+                bail!("policy authority is quarantined after a conflicting snapshot revision")
+            }
+            PolicySnapshotPrepare::UnverifiableReplay => {
+                bail!(
+                    "equal-sequence policy snapshot cannot be verified against the legacy checkpoint; a newer sequence is required"
+                )
+            }
+        }
+
         let store = self.store()?;
         // Only one primary authority is active at a time. Replace the entire provider-owned ACL
         // namespace and advance its sequence in one SQLite transaction. This removes stale rules
@@ -3565,7 +3985,7 @@ impl NodesPlugin {
         // snapshot delivery so an older revision cannot overwrite a newer one.
         let policy = PolicyEngine::new(store.clone());
         self.authority_registry.install_policy_guard(&policy)?;
-        policy.replace_rules_with_id_prefix_at_revision_from_authority(
+        if let Err(error) = policy.replace_rules_with_id_prefix_at_revision_from_authority(
             "node-policy.",
             &imported_rules,
             POLICY_SYNC_NAMESPACE,
@@ -3575,8 +3995,12 @@ impl NodesPlugin {
                 authority_node_id: &snapshot.authority_node_id,
                 lease: snapshot.authority_lease.as_ref(),
             },
-        )?;
-        Ok(())
+        ) {
+            self.recover_pending_policy_snapshot(&snapshot.authority_node_id)?;
+            return Err(error);
+        }
+        self.commit_policy_snapshot_digest(&snapshot, &snapshot_digest)?;
+        Ok(true)
     }
 
     async fn identity_signing_key(&self) -> Result<ed25519_dalek::SigningKey> {
@@ -5585,6 +6009,7 @@ impl Plugin for NodesPlugin {
             authority_registry: Arc::clone(&self.authority_registry),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
             handover_lock: tokio::sync::Mutex::new(()),
+            policy_snapshot_lock: Mutex::new(()),
             sync_worker_shutdown: Mutex::new(None),
         };
         tokio::spawn(worker.automatic_policy_sync_loop(event_bus.subscribe(), shutdown_receiver));
@@ -5616,7 +6041,16 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "status".into(),
                 title: "Read node configuration".into(),
-                description: "List configured node membership and revocation state without network activity."
+                description: "List configured node membership and revocation state without network activity. Includes safe primary-recovery guidance; it never promotes a node."
+                    .into(),
+                kind: OperationKind::Query,
+                capability: "nodes.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "primary_recovery_status".into(),
+                title: "Check primary recovery readiness".into(),
+                description: "Read authority-provider readiness and the safe next action for a primary outage or interrupted graceful handover. This operation cannot promote a node or change policy authority."
                     .into(),
                 kind: OperationKind::Query,
                 capability: "nodes.view".into(),
@@ -5913,9 +6347,11 @@ impl Plugin for NodesPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "status" | "configure" | "create_enrollment_request" | "probe" => {
-                Ok("plugin:nodes.core".into())
-            }
+            "status"
+            | "primary_recovery_status"
+            | "configure"
+            | "create_enrollment_request"
+            | "probe" => Ok("plugin:nodes.core".into()),
             "start_graceful_handover"
             | "prepare_graceful_handover"
             | "commit_graceful_handover"
@@ -6212,13 +6648,28 @@ impl Plugin for NodesPlugin {
                 }
                 Ok(serde_json::json!({"reachable": true}))
             }
-            "status" => Ok(serde_json::json!({
-                "configuration": self.configuration()?,
-                "peers": self.peers()?,
-                "transports": self.transport_status()?,
-                "remote_power_supported": self.transport.is_some(),
-                "remote_power_identity_mapping_required": true,
-            })),
+            "status" => {
+                let policy_snapshot_quarantine = self.policy_snapshot_quarantine()?;
+                let policy_snapshot_quarantine_active = !policy_snapshot_quarantine.is_null();
+                Ok(serde_json::json!({
+                    "configuration": self.configuration()?,
+                    "peers": self.peers()?,
+                    "transports": self.transport_status()?,
+                    "primary_recovery": self.primary_recovery_status()?,
+                    "policy_snapshot_quarantine": policy_snapshot_quarantine,
+                    "policy_snapshot_quarantine_recovery": policy_snapshot_quarantine_active.then_some(
+                        "verify one primary writer, remove the primary peer, then explicitly re-enroll it; this clears replicated ACLs"
+                    ),
+                    "remote_power_supported": self.transport.is_some(),
+                    "remote_power_identity_mapping_required": true,
+                }))
+            }
+            "primary_recovery_status" => {
+                if input != serde_json::json!({}) {
+                    bail!("primary_recovery_status accepts no input")
+                }
+                Ok(serde_json::to_value(self.primary_recovery_status()?)?)
+            }
             "list_remote_user_mappings" => {
                 if input != serde_json::json!({}) {
                     bail!("list_remote_user_mappings accepts no input")
@@ -6307,10 +6758,13 @@ impl Plugin for NodesPlugin {
                     .get(PEERS_NAMESPACE, id)?
                     .ok_or_else(|| anyhow!("node peer does not exist"))
                     .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
-                self.clear_policy_for_removed_authority(id)?;
-                peer.revoked = true;
-                self.store()?
-                    .put(PEERS_NAMESPACE, id, &serde_json::to_string(&peer)?)?;
+                if self.clear_policy_for_removed_authority(id, false)? {
+                    peer = self.peer(id)?;
+                } else {
+                    peer.revoked = true;
+                    self.store()?
+                        .put(PEERS_NAMESPACE, id, &serde_json::to_string(&peer)?)?;
+                }
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
             }
@@ -6320,7 +6774,7 @@ impl Plugin for NodesPlugin {
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("node_id is required"))?;
                 validate_node_id(id)?;
-                self.clear_policy_for_removed_authority(id)?;
+                self.clear_policy_for_removed_authority(id, true)?;
                 self.remove_peer_state(id)?;
                 self.publish_nodes_changed();
                 Ok(serde_json::json!({"removed": id}))
@@ -6446,11 +6900,13 @@ impl Plugin for NodesPlugin {
             }
             "apply_policy_snapshot" => {
                 let snapshot: NodePolicySnapshot = serde_json::from_value(input)?;
-                self.apply_policy_snapshot(snapshot.clone(), now_unix_seconds()?)?;
+                let applied = self.apply_policy_snapshot(snapshot.clone(), now_unix_seconds()?)?;
                 Ok(serde_json::json!({
                     "authority_node_id": snapshot.authority_node_id,
                     "sequence": snapshot.sequence,
                     "applied_rules": snapshot.rules.len(),
+                    "applied": applied,
+                    "duplicate": !applied,
                 }))
             }
             "create_policy_snapshot" => {
@@ -8547,6 +9003,12 @@ mod tests {
         let plugin = NodesPlugin::default();
         assert_eq!(
             plugin
+                .operation_resource("primary_recovery_status", &serde_json::json!({}))
+                .unwrap(),
+            "plugin:nodes.core"
+        );
+        assert_eq!(
+            plugin
                 .operation_resource(
                     "discover_endpoints",
                     &serde_json::json!({"resource":"app:photos"}),
@@ -8662,6 +9124,155 @@ mod tests {
         assert_eq!(
             status["peers"][0]["identity_public_key"],
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            status["primary_recovery"]["crash_failover_available"],
+            false
+        );
+        assert_eq!(
+            status["primary_recovery"]["safe_next_actions"][0],
+            "This node is the configured primary. Restore or re-enroll unavailable secondaries."
+        );
+    }
+
+    #[tokio::test]
+    async fn primary_recovery_status_is_read_only_and_gives_mode_specific_guidance() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        let unconfigured = plugin
+            .invoke("primary_recovery_status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(unconfigured["crash_failover_available"], false);
+        assert_eq!(
+            unconfigured["safe_next_actions"][0],
+            "No node cluster is configured. Configure nodes.core first."
+        );
+
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"secondary",
+                    "master_node_id":"primary"
+                }),
+            )
+            .await
+            .unwrap();
+        state
+            .put(
+                "nodes.primary-handover",
+                "pending",
+                r#"{"prepare":{},"local_ack":{},"commit":null}"#,
+            )
+            .unwrap();
+        let prepared = plugin
+            .invoke("primary_recovery_status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(prepared["graceful_handover_state"], "prepared");
+        assert_eq!(prepared["configured_primary_id"], "primary");
+        assert_eq!(prepared["crash_failover_available"], false);
+        assert_eq!(
+            prepared["safe_next_actions"][0],
+            "The handover is prepared but uncommitted. Restore the old primary's durable state and finish or abort the handover there."
+        );
+        assert!(state.get("nodes.authority", "lease").unwrap().is_none());
+
+        let mesh_state = StateStore::open(":memory:").unwrap();
+        let mesh_plugin = NodesPlugin::default();
+        mesh_plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: mesh_state,
+            })
+            .await
+            .unwrap();
+        mesh_plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"mesh",
+                    "local_node_id":"mesh-a",
+                    "master_node_id":null
+                }),
+            )
+            .await
+            .unwrap();
+        let mesh = mesh_plugin
+            .invoke("primary_recovery_status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(mesh["mode"], "mesh");
+        assert_eq!(mesh["configured_primary_id"], serde_json::Value::Null);
+        assert_eq!(
+            mesh["safe_next_actions"][0],
+            "Mesh mode has no primary. Restore or re-enroll individual members."
+        );
+        assert_eq!(mesh["crash_failover_available"], false);
+    }
+
+    #[tokio::test]
+    async fn primary_recovery_status_routes_committed_and_corrupt_handover_journals_safely() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"secondary",
+                    "master_node_id":"primary"
+                }),
+            )
+            .await
+            .unwrap();
+
+        state
+            .put(
+                "nodes.primary-handover",
+                "pending",
+                r#"{"prepare":{},"local_ack":{},"commit":{"certificate":"signed"}}"#,
+            )
+            .unwrap();
+        let committed = plugin
+            .invoke("primary_recovery_status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(committed["graceful_handover_state"], "committed");
+        assert_eq!(
+            committed["safe_next_actions"][0],
+            "A handover certificate is retained. Run repair_graceful_handover from a member holding it."
+        );
+
+        state
+            .put("nodes.primary-handover", "pending", "not-json")
+            .unwrap();
+        let corrupt = plugin
+            .invoke("primary_recovery_status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(corrupt["graceful_handover_state"], "corrupt");
+        assert_eq!(corrupt["crash_failover_available"], false);
+        assert_eq!(
+            corrupt["safe_next_actions"][0],
+            "The handover journal is corrupt. Restore a verified Nodes database backup; do not promote a secondary."
         );
     }
 
@@ -11202,6 +11813,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replicated_policy_authority_cleanup_rejects_wrong_peer_and_local_primary() {
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let primary_key = SigningKey::from_bytes(&[133; 32]);
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"primary",
+                    "identity_public_key":hex_encode(&primary_key.verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        let policy = PolicyEngine::new(state.clone());
+        policy
+            .upsert_rule(&AclRule {
+                id: "node-policy.existing".into(),
+                priority: 10,
+                subject: AclSubject::Everyone,
+                resource: "app:test".into(),
+                action: "app.open".into(),
+                effect: AclEffect::Deny,
+            })
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"secondary",
+                    "master_node_id":"primary"
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            policy
+                .remove_replicated_policy_authority("other-primary", true)
+                .is_err()
+        );
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .any(|rule| rule.id == "node-policy.existing")
+        );
+        assert!(!plugin.peer("primary").unwrap().revoked);
+
+        state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&NodeConfiguration {
+                    mode: NodeMode::MasterSlave,
+                    local_node_id: "primary".into(),
+                    master_node_id: Some("primary".into()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            policy
+                .remove_replicated_policy_authority("primary", true)
+                .is_err()
+        );
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .any(|rule| rule.id == "node-policy.existing")
+        );
+        assert!(!plugin.peer("primary").unwrap().revoked);
+    }
+
+    #[tokio::test]
     async fn secondary_imports_only_new_signed_primary_policy_without_deleting_local_rules() {
         let now = now_unix_seconds().unwrap();
         let primary_key = SigningKey::from_bytes(&[21; 32]);
@@ -11263,15 +11961,15 @@ mod tests {
                 .iter()
                 .any(|rule| rule.id == replicated_rule_id("primary", "family-files"))
         );
-        assert!(
-            plugin
-                .invoke(
-                    "apply_policy_snapshot",
-                    serde_json::to_value(snapshot).unwrap()
-                )
-                .await
-                .is_err()
-        );
+        let replay = plugin
+            .invoke(
+                "apply_policy_snapshot",
+                serde_json::to_value(snapshot).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay["applied"], false);
+        assert_eq!(replay["duplicate"], true);
 
         let next = policy_snapshot(&primary_key, "primary", 2, now, vec![]);
         plugin
@@ -11415,6 +12113,269 @@ mod tests {
                 .iter()
                 .all(|rule| !rule.id.starts_with("node-policy."))
         );
+    }
+
+    #[tokio::test]
+    async fn conflicting_signed_policy_at_same_sequence_quarantines_authority() {
+        let now = now_unix_seconds().unwrap();
+        let primary_key = SigningKey::from_bytes(&[131; 32]);
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"primary",
+                    "identity_public_key":hex_encode(&primary_key.verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"secondary",
+                    "master_node_id":"primary"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let accepted_rule = AclRule {
+            id: "family-files".into(),
+            priority: 10,
+            subject: AclSubject::Group("family".into()),
+            resource: "file:photos/*".into(),
+            action: "file.read".into(),
+            effect: AclEffect::Allow,
+        };
+        let accepted =
+            policy_snapshot(&primary_key, "primary", 1, now, vec![accepted_rule.clone()]);
+        let initial = plugin
+            .invoke(
+                "apply_policy_snapshot",
+                serde_json::to_value(accepted.clone()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial["applied"], true);
+
+        let replay = plugin
+            .invoke(
+                "apply_policy_snapshot",
+                serde_json::to_value(accepted).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay["duplicate"], true);
+
+        let mut conflicting_rule = accepted_rule;
+        conflicting_rule.effect = AclEffect::Deny;
+        let conflicting = policy_snapshot(&primary_key, "primary", 1, now, vec![conflicting_rule]);
+        assert!(
+            plugin
+                .invoke(
+                    "apply_policy_snapshot",
+                    serde_json::to_value(conflicting).unwrap(),
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("quarantined")
+        );
+
+        let policy = PolicyEngine::new(state.clone());
+        let rules = policy.rules().unwrap();
+        let replicated_id = replicated_rule_id("primary", "family-files");
+        assert!(
+            rules
+                .iter()
+                .any(|rule| { rule.id == replicated_id && rule.effect == AclEffect::Allow })
+        );
+        assert!(
+            state
+                .get(
+                    POLICY_SNAPSHOT_STATE_NAMESPACE,
+                    &policy_snapshot_state_key("primary", "quarantine"),
+                )
+                .unwrap()
+                .is_some()
+        );
+        let status = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["policy_snapshot_quarantine"]["sequence"], 1);
+
+        let newer = policy_snapshot(&primary_key, "primary", 2, now, vec![]);
+        assert!(
+            plugin
+                .invoke(
+                    "apply_policy_snapshot",
+                    serde_json::to_value(newer).unwrap(),
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("quarantined")
+        );
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .any(|rule| { rule.id == replicated_id && rule.effect == AclEffect::Allow })
+        );
+        plugin
+            .invoke("remove_peer", serde_json::json!({"node_id":"primary"}))
+            .await
+            .unwrap();
+        let status_after_reset = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            status_after_reset["policy_snapshot_quarantine"],
+            serde_json::Value::Null
+        );
+        assert!(
+            policy
+                .rules()
+                .unwrap()
+                .iter()
+                .all(|rule| !rule.id.starts_with("node-policy."))
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_after_snapshot_commit_preserves_accepted_digest() {
+        let now = now_unix_seconds().unwrap();
+        let primary_key = SigningKey::from_bytes(&[132; 32]);
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = NodesPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"primary",
+                    "identity_public_key":hex_encode(&primary_key.verifying_key().to_bytes()),
+                    "revoked":false
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"secondary",
+                    "master_node_id":"primary"
+                }),
+            )
+            .await
+            .unwrap();
+        let snapshot = policy_snapshot(
+            &primary_key,
+            "primary",
+            1,
+            now,
+            vec![AclRule {
+                id: "family-files".into(),
+                priority: 10,
+                subject: AclSubject::Group("family".into()),
+                resource: "file:photos/*".into(),
+                action: "file.read".into(),
+                effect: AclEffect::Allow,
+            }],
+        );
+        let digest = hex_encode(&Sha256::digest(
+            policy_snapshot_signing_bytes(&snapshot).unwrap(),
+        ));
+        assert_eq!(
+            plugin
+                .prepare_policy_snapshot_apply(&snapshot, &digest, now)
+                .unwrap(),
+            PolicySnapshotPrepare::Apply
+        );
+
+        // Simulate a process crash after the ACL + sequence transaction committed but before the
+        // separate content-digest checkpoint could replace the pending record.
+        let imported_rules: Vec<_> = snapshot
+            .rules
+            .iter()
+            .cloned()
+            .map(|mut rule| {
+                rule.id = replicated_rule_id("primary", &rule.id);
+                rule
+            })
+            .collect();
+        let policy = PolicyEngine::new(state.clone());
+        plugin
+            .authority_registry
+            .install_policy_guard(&policy)
+            .unwrap();
+        policy
+            .replace_rules_with_id_prefix_at_revision_from_authority(
+                "node-policy.",
+                &imported_rules,
+                POLICY_SYNC_NAMESPACE,
+                "primary",
+                snapshot.sequence,
+                PolicyReplicaAuthority {
+                    authority_node_id: "primary",
+                    lease: None,
+                },
+            )
+            .unwrap();
+        plugin.recover_pending_policy_snapshot("primary").unwrap();
+
+        let stored_digest: AcceptedPolicySnapshot = serde_json::from_str(
+            &state
+                .get(
+                    POLICY_SNAPSHOT_STATE_NAMESPACE,
+                    &policy_snapshot_state_key("primary", "digest"),
+                )
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored_digest.sequence, 1);
+        assert_eq!(stored_digest.digest, digest);
+        assert!(
+            state
+                .get(
+                    POLICY_SNAPSHOT_STATE_NAMESPACE,
+                    &policy_snapshot_state_key("primary", "quarantine"),
+                )
+                .unwrap()
+                .is_none()
+        );
+        let replay = plugin
+            .invoke(
+                "apply_policy_snapshot",
+                serde_json::to_value(snapshot).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay["duplicate"], true);
     }
 
     #[tokio::test]

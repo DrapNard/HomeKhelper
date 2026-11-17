@@ -26,6 +26,8 @@ const ACL_REVISION_KEY: &str = "revision";
 // policy mode by avoiding the Nodes operation API.
 const NODE_CONFIGURATION_NAMESPACE: &str = "nodes.config";
 const NODE_CONFIGURATION_KEY: &str = "current";
+const NODE_POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
+const NODE_POLICY_SNAPSHOT_STATE_NAMESPACE: &str = "nodes.policy-snapshot-state";
 pub const NODE_AUTHORITY_STATE_NAMESPACE: &str = "nodes.authority";
 pub const NODE_AUTHORITY_STATE_KEY: &str = "current";
 const NODE_PRIMARY_HANDOVER_NAMESPACE: &str = "nodes.primary-handover";
@@ -968,6 +970,132 @@ impl PolicyEngine {
             Ok(Some(revision))
         })?;
         if let Some(revision) = revision {
+            self.publish_policy_changed(revision);
+        }
+        Ok(())
+    }
+
+    /// Revoke or remove the configured primary as a trusted policy authority on a secondary.
+    /// This narrow recovery action can only delete the fixed `node-policy.` rule namespace and
+    /// authority checkpoints; it cannot insert or modify rules. Peer state and replicated policy
+    /// are changed in the same SQLite transaction so revocation cannot leave stale ACL grants.
+    pub fn remove_replicated_policy_authority(
+        &self,
+        authority_node_id: &str,
+        remove_peer: bool,
+    ) -> Result<()> {
+        validate_node_policy_authority_id(authority_node_id)?;
+        let changed_revision = self.state.transaction(|transaction| {
+            let configuration: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (NODE_CONFIGURATION_NAMESPACE, NODE_CONFIGURATION_KEY),
+                    |row| row.get(0),
+                )
+                .context("Nodes configuration is required to remove a policy authority")?;
+            let configuration: serde_json::Value = serde_json::from_str(&configuration)
+                .context("stored Nodes configuration is invalid")?;
+            let mode = configuration
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .context("stored Nodes mode is invalid")?;
+            let local_node_id = configuration
+                .get("local_node_id")
+                .and_then(serde_json::Value::as_str)
+                .context("stored local node identity is invalid")?;
+            let primary_node_id = configuration
+                .get("master_node_id")
+                .and_then(serde_json::Value::as_str)
+                .context("stored primary node identity is invalid")?;
+            if mode != "master_slave"
+                || local_node_id == authority_node_id
+                || primary_node_id != authority_node_id
+            {
+                bail!("requested node is not the configured remote policy authority")
+            }
+
+            let peer_value: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace='nodes.peers' AND key=?1",
+                    [authority_node_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if remove_peer {
+                if peer_value.is_some() {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace='nodes.peers' AND key=?1",
+                        [authority_node_id],
+                    )?;
+                }
+            } else {
+                let peer_value = peer_value
+                    .context("configured policy authority peer is missing")?;
+                let mut peer: serde_json::Value = serde_json::from_str(&peer_value)
+                    .context("stored policy authority peer is invalid")?;
+                if peer.get("node_id").and_then(serde_json::Value::as_str)
+                    != Some(authority_node_id)
+                {
+                    bail!("stored peer identity does not match the policy authority")
+                }
+                let revoked = peer
+                    .get("revoked")
+                    .and_then(serde_json::Value::as_bool)
+                    .context("stored peer revocation state is invalid")?;
+                if revoked {
+                    // Already revoked; this remains an idempotent cleanup operation.
+                } else {
+                    peer.as_object_mut()
+                        .context("stored peer record is invalid")?
+                        .insert("revoked".into(), serde_json::Value::Bool(true));
+                    transaction.execute(
+                        "UPDATE kv SET value=?1 WHERE namespace='nodes.peers' AND key=?2",
+                        (serde_json::to_string(&peer)?, authority_node_id),
+                    )?;
+                }
+            };
+
+            let removed_rules = transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND substr(key,1,12)='node-policy.'",
+                [ACL_NAMESPACE],
+            )?;
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (NODE_POLICY_SYNC_NAMESPACE, authority_node_id),
+            )?;
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+            )?;
+            for suffix in ["digest", "pending", "quarantine"] {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (
+                        NODE_POLICY_SNAPSHOT_STATE_NAMESPACE,
+                        format!("{authority_node_id}:{suffix}"),
+                    ),
+                )?;
+            }
+            if removed_rules == 0 {
+                return Ok(None);
+            }
+            let previous = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '0')",
+                (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY),
+                |row| row.get::<_, String>(0),
+            )?;
+            let revision = previous
+                .parse::<u64>()
+                .context("stored ACL policy revision is invalid")?
+                .checked_add(1)
+                .context("ACL policy revision is exhausted")?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (ACL_REVISION_NAMESPACE, ACL_REVISION_KEY, revision.to_string()),
+            )?;
+            Ok(Some(revision))
+        })?;
+        if let Some(revision) = changed_revision {
             self.publish_policy_changed(revision);
         }
         Ok(())

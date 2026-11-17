@@ -1253,7 +1253,7 @@ impl UnixSocketGenerationJobController {
     async fn start_generation_job(&self, id: uuid::Uuid) -> Result<GenerationJobStatus> {
         let job = self.read_job(id)?;
         let current_status = self.status(id, &job);
-        if matches!(current_status.state.as_str(), "completed" | "installing") {
+        if current_status.state == "completed" {
             return Ok(current_status);
         }
         if !self
@@ -3353,32 +3353,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_generation_start_does_not_restart_an_active_job() {
+    async fn retrying_interrupted_generation_restarts_same_job_id() {
         let root = temporary_root();
         fs::create_dir_all(&root).unwrap();
-        let controller = UnixSocketGenerationJobController::new(
-            &root.join("homekhelper.db"),
-            root.join("missing-privileged.sock"),
-        );
+        let socket = root.join("privileged.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let controller =
+            UnixSocketGenerationJobController::new(&root.join("homekhelper.db"), socket);
         fs::create_dir_all(&controller.inbox).unwrap();
         let id = uuid::Uuid::new_v4();
+        let generation_id = uuid::Uuid::new_v4();
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate: true,
-            plugin_operation: Some("remove".into()),
-            plugin_id: Some("example.notify".into()),
+            plugin_operation: None,
+            plugin_id: None,
             version_requirement: None,
             builder_base_generation_id: None,
             builder_base_generation_pinned: false,
             state: Some("installing".into()),
-            generation_id: Some(uuid::Uuid::new_v4()),
+            generation_id: Some(generation_id),
             message: None,
         };
         controller.persist_job(id, &job).unwrap();
+        let staged_directory = controller.inbox.join(id.to_string()).join("generation");
+        fs::create_dir_all(&staged_directory).unwrap();
+        fs::write(
+            staged_directory.join("generation.json"),
+            serde_json::to_vec(&serde_json::json!({ "id": generation_id })).unwrap(),
+        )
+        .unwrap();
+
+        let worker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request, PrivilegedRequest::RunGenerationJob { job_id: id });
+            let response =
+                serde_json::to_vec(&PrivilegedResponse::GenerationJobStarted { job_id: id })
+                    .unwrap();
+            stream.write_all(&response).await.unwrap();
+        });
 
         let status = controller.start_generation_job(id).await.unwrap();
         assert_eq!(status.state, "installing");
-        assert!(!controller.inbox.join(id.to_string()).exists());
+        worker.await.unwrap();
+        assert!(controller.job_path(id).is_file());
+        assert_eq!(
+            controller.list().unwrap().len(),
+            1,
+            "retry must reuse the existing job"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

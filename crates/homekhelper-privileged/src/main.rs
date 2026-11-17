@@ -8776,6 +8776,7 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
     with_container_volume_registry_lock(|| {
         let source_root = managed_volume_root(Some(&retirement.source_root))?;
         let target_root = managed_volume_root(Some(&retirement.target_root))?;
+        validate_distinct_managed_volume_roots(&source_root, &target_root)?;
         if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
             bail!("managed volume retirement requires Btrfs source and target roots")
         }
@@ -8844,6 +8845,7 @@ fn recover_managed_volume_copies(recovery: &ManagedVolumeCopyRecovery) -> Result
     with_container_volume_registry_lock(|| {
         let source_root = managed_volume_root(Some(&recovery.source_root))?;
         let target_root = managed_volume_root(Some(&recovery.target_root))?;
+        validate_distinct_managed_volume_roots(&source_root, &target_root)?;
         if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
             bail!("managed volume recovery requires Btrfs source and destination roots")
         }

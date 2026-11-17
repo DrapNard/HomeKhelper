@@ -1620,6 +1620,19 @@ async fn start_openvscode(
             if let Err(error) =
                 record_operation_outcome(&state, &subject, "openvscode", "openvscode.start", true)
             {
+                // Starting OpenVSCode creates an isolated container and a one-time browser
+                // ticket. If we cannot persist the outcome audit, compensate by stopping that
+                // session so a failed API response does not leave an untracked editor running.
+                if controller
+                    .stop(&session.id, &subject.username)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!(
+                        outcome = "audit_compensation_failed",
+                        "OpenVSCode session could not be stopped after audit failure"
+                    );
+                }
                 return error.into_response();
             }
             Json(session).into_response()
@@ -2355,6 +2368,27 @@ async fn begin_browser_recovery(
             .into_response();
     }
 
+    // Record the security boundary before claiming the one-time recovery code. If the audit
+    // store is unavailable, leave the code untouched so the operator can retry later.
+    if state
+        .core
+        .audit
+        .record(
+            "anonymous",
+            "auth",
+            "auth.recovery.challenge.request",
+            true,
+            "same-origin HTTPS browser recovery challenge requested",
+        )
+        .is_err()
+    {
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "browser recovery is temporarily unavailable",
+        )
+        .into_response();
+    }
+
     match state
         .core
         .auth
@@ -2474,6 +2508,28 @@ async fn recover_password(
         }
     };
 
+    // Fail closed before the password, recovery code, sessions, API tokens, and elevation
+    // credentials are mutated. A post-commit audit failure must not make the browser report that
+    // the reset failed when the new password is already active.
+    if state
+        .core
+        .audit
+        .record(
+            "anonymous",
+            "auth",
+            "auth.recovery.password_reset.request",
+            true,
+            "HTTPS, same-origin, recovery cookie and CSRF checks passed",
+        )
+        .is_err()
+    {
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "browser recovery is temporarily unavailable",
+        )
+        .into_response();
+    }
+
     match state.core.auth.recover_password_with_browser_session(
         &request.username,
         &request.recovery_code,
@@ -2483,24 +2539,13 @@ async fn recover_password(
     ) {
         Ok(user) => {
             state.login_throttle.clear(&request.username);
-            if state
-                .core
-                .audit
-                .record(
-                    &user.username,
-                    "auth",
-                    "auth.recovery",
-                    true,
-                    "root-issued one-time browser recovery code consumed; credentials revoked",
-                )
-                .is_err()
-            {
-                return ApiErrorResponse::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "password was reset but the audit event could not be recorded",
-                )
-                .into_response();
-            }
+            let _ = state.core.audit.record(
+                &user.username,
+                "auth",
+                "auth.recovery",
+                true,
+                "root-issued one-time browser recovery code consumed; credentials revoked",
+            );
             let clear_cookie = "homekhelper_recovery=; HttpOnly; SameSite=Strict; Path=/api/v1/auth/recovery; Max-Age=0; Secure";
             (
                 [(axum::http::header::SET_COOKIE, clear_cookie)],
@@ -8488,6 +8533,8 @@ mod tests {
     struct AppOpenTestPlugin;
     struct NodeRoutingTestPlugin;
     struct OpenVsCodeControllerTestDouble {
+        starts: AtomicUsize,
+        stops: AtomicUsize,
         commits: AtomicUsize,
         outcome: Mutex<OpenVsCodeCommitOutcome>,
     }
@@ -8501,11 +8548,19 @@ mod tests {
             _authorizer: Arc<dyn InvocationAuthorizer>,
             _context: TrustedPolicyContext,
         ) -> anyhow::Result<OpenVsCodeApiSession> {
-            anyhow::bail!("not used by this test")
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(OpenVsCodeApiSession {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                origin: "https://editor.example.test".into(),
+                launch_url: "https://editor.example.test/launch/once".into(),
+                launch_token: "one-time-token".into(),
+                expires_in_seconds: 60,
+            })
         }
 
         async fn stop(&self, _id: &str, _subject: &str) -> anyhow::Result<bool> {
-            Ok(false)
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
         }
 
         async fn commit(
@@ -9245,6 +9300,8 @@ mod tests {
             })
             .unwrap();
         let controller = Arc::new(OpenVsCodeControllerTestDouble {
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
             commits: AtomicUsize::new(0),
             outcome: Mutex::new(OpenVsCodeCommitOutcome::Conflict),
         });
@@ -9276,6 +9333,76 @@ mod tests {
         assert_eq!(body["conflict"], true);
         assert_eq!(controller.commits.load(Ordering::SeqCst), 1);
         let _ = user;
+    }
+
+    #[tokio::test]
+    async fn openvscode_start_stops_session_when_outcome_audit_fails() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .create_user(
+                "editor-start-user",
+                "Editor Start User",
+                "editor-start-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("editor-start-user", "editor-start-password-long-enough")
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "editor-start-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("editor-start-user".into()),
+                resource: "openvscode".into(),
+                action: "openvscode.start".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let controller = Arc::new(OpenVsCodeControllerTestDouble {
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            commits: AtomicUsize::new(0),
+            outcome: Mutex::new(OpenVsCodeCommitOutcome::Saved),
+        });
+        let state = State(ApiState::new(core, false, false).with_openvscode(controller.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("homekhelper_session={}", session.token)
+                .parse()
+                .unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        store
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_openvscode_outcome BEFORE INSERT ON kv \
+                     WHEN NEW.namespace = 'audit.records' AND \
+                          (SELECT COUNT(*) FROM kv WHERE namespace = 'audit.records') >= 1 \
+                     BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let response = start_openvscode(
+            state,
+            headers,
+            Json(OpenVsCodeStartRequest {
+                selected_file: "notes/example.txt".into(),
+            }),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(controller.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(controller.stops.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -9313,6 +9440,8 @@ mod tests {
         assert_eq!(value["reason"], "not_configured");
 
         let controller = Arc::new(OpenVsCodeControllerTestDouble {
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
             commits: AtomicUsize::new(0),
             outcome: Mutex::new(OpenVsCodeCommitOutcome::Saved),
         });
@@ -10700,6 +10829,111 @@ mod tests {
         )
         .await;
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn browser_recovery_fails_closed_when_intent_audit_is_unavailable() {
+        let store = StateStore::open(":memory:").unwrap();
+        let core = Arc::new(Core::new(store.clone()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
+        let state = ApiState::new(core.clone(), false, true);
+        let headers = browser_recovery_headers();
+
+        store
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_recovery_audit BEFORE INSERT ON kv \
+                     WHEN NEW.namespace = 'audit.records' \
+                     BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let failed_challenge = begin_browser_recovery(
+            State(state.clone()),
+            headers.clone(),
+            Json(BrowserRecoveryChallengeRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(failed_challenge.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+        assert_eq!(
+            core.state
+                .list("auth.browser-recovery-sessions")
+                .unwrap()
+                .len(),
+            0
+        );
+
+        store
+            .transaction(|transaction| {
+                transaction.execute_batch("DROP TRIGGER reject_recovery_audit;")?;
+                Ok(())
+            })
+            .unwrap();
+        let (recovery_headers, challenge_status) =
+            begin_browser_recovery_for_test(state.clone(), headers, "admin", &recovery_code).await;
+        assert_eq!(challenge_status, StatusCode::OK);
+
+        store
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_recovery_audit BEFORE INSERT ON kv \
+                     WHEN NEW.namespace = 'audit.records' \
+                     BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let failed_reset = recover_password(
+            State(state.clone()),
+            recovery_headers.clone(),
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(failed_reset.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok()
+        );
+
+        store
+            .transaction(|transaction| {
+                transaction.execute_batch("DROP TRIGGER reject_recovery_audit;")?;
+                Ok(())
+            })
+            .unwrap();
+        let recovered = recover_password(
+            State(state),
+            recovery_headers,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code,
+                new_password: "replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "replacement password long enough")
+                .is_ok()
+        );
     }
 
     #[tokio::test]
