@@ -296,7 +296,21 @@ fi
 
 command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required to restore captured service state'
 for ((index = ${#service_names[@]} - 1; index >= 0; index--)); do
-    systemctl stop "${service_names[$index]}" >/dev/null 2>&1 || true
+    unit=${service_names[$index]}
+    load_state=$(systemctl show --property=LoadState --value "$unit") \
+        || fail "cannot inspect $unit before restoring interrupted install files; snapshot preserved"
+    case "$load_state" in
+        not-found)
+            continue
+            ;;
+        loaded|merged|masked|stub)
+            ;;
+        *)
+            fail "cannot determine whether $unit is safe to stop; snapshot preserved"
+            ;;
+    esac
+    systemctl stop "$unit" >/dev/null 2>&1 \
+        || fail "cannot stop $unit before restoring interrupted install files; snapshot preserved"
 done
 
 migration_marker="$root_directory/var/lib/homekhelper-privileged/container-root-migration-v1.pending"

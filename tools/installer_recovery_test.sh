@@ -13,7 +13,14 @@ cat > "$stubs/systemctl" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_SYSTEMCTL_LOG"
 case "${1:-}" in
-    is-active) [[ ${TEST_SERVICE_ACTIVE:-yes} == yes ]] ;;
+    is-active)
+        if [[ ${TEST_SERVICE_ACTIVE:-yes} == yes ]]; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    show) printf '%s\n' "${TEST_SYSTEMCTL_LOAD_STATE:-loaded}" ;;
+    stop) [[ ${TEST_SYSTEMCTL_STOP_FAILURE:-no} != yes ]] ;;
     *) exit 0 ;;
 esac
 STUB
@@ -122,6 +129,27 @@ grep -Fxq 'stop homekhelper-privileged.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq -- "-f -- $success_root/usr/bin/homekhelperd" "$TEST_SYNC_LOG"
 grep -Fxq -- "-f -- $success_root/etc/systemd/system" "$TEST_SYNC_LOG"
 grep -Fxq -- "-f -- $success_root/var/tmp" "$TEST_SYNC_LOG"
+
+# If systemd cannot stop the running daemon, recovery must not replace its executable or discard
+# the journal. The operator can retry once the stop failure is resolved.
+readonly stop_failure_root="$temporary_root/stop-failure-root"
+readonly stop_failure_transaction='homekhelper-installer-rollback.stop-failure'
+mkdir -p -- "$stop_failure_root"
+make_fixture "$stop_failure_root" "$stop_failure_transaction"
+: > "$TEST_SYSTEMCTL_LOG"
+if TEST_SYSTEMCTL_STOP_FAILURE=yes "$recovery_helper" --recover --root "$stop_failure_root" \
+    > "$temporary_root/stop-failure.out" 2>&1; then
+    printf '%s\n' 'recovery replaced files after systemd failed to stop the running daemon' >&2
+    exit 1
+fi
+grep -Fq 'cannot stop homekhelperd.service before restoring interrupted install files' \
+    "$temporary_root/stop-failure.out"
+grep -Fxq 'new daemon' "$stop_failure_root/usr/bin/homekhelperd"
+[[ -d $stop_failure_root/var/tmp/$stop_failure_transaction ]]
+if grep -Fxq 'daemon-reload' "$TEST_SYSTEMCTL_LOG"; then
+    printf '%s\n' 'recovery reloaded systemd despite the failed service stop' >&2
+    exit 1
+fi
 
 # A daemon can take several seconds to bind its health endpoint after systemd reports it started.
 readonly delayed_root="$temporary_root/delayed-root"
