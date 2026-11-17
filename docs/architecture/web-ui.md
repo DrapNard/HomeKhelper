@@ -118,10 +118,12 @@ The host still controls rendering and styling.
 
 ### Level 3 — Custom WASM UI
 
-A standalone custom WASM UI module is planned, but is not implemented. Today, complex plugin
-operations may return a bounded JSON component tree built with the guest SDK. The shell validates
-it against a fixed component allowlist and renders it with HomeKhelper components. Plugins cannot
-provide browser JavaScript, HTML, CSS, URLs, or DOM access.
+A separately installed arbitrary custom UI module is not implemented. WASM package manifests can
+declare bounded pages, workspace pages, and widgets; ABI v3 operations can return a typed component
+tree built with the guest SDK. The shell validates the tree against a fixed component allowlist
+and renders it with HomeKhelper components. Contributions follow the plugin's install/enable/
+disable/remove lifecycle. Plugins cannot provide browser JavaScript, HTML, CSS, external URLs, or
+DOM access.
 
 ## Central design system
 

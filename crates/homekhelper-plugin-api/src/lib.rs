@@ -1892,6 +1892,7 @@ fn validate_input_value(
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum UiContribution {
     Page {
         route: String,

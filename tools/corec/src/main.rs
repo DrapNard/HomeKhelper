@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use homekhelper_plugin_api::validate_plugin_package_version;
+use homekhelper_plugin_api::{UiContribution, validate_plugin_package_version};
 use homekhelper_snapshotfs::{BtrfsSnapshotFs, Snapshot, SnapshotFs};
 use homekhelper_state::StateStore;
 use rusqlite::OptionalExtension;
@@ -383,6 +383,9 @@ struct ExternalPluginSource {
     /// Required plugin package versions, keyed by plugin id and expressed as SemVer ranges.
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
+    /// Signed, data-only UI contributions installed and activated with this package.
+    #[serde(default)]
+    ui: Vec<UiContribution>,
 }
 
 const fn default_external_plugin_api_version() -> u32 {
@@ -1320,6 +1323,7 @@ fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
     if source.dependencies.len() > MAX_REGISTRY_PACKAGES {
         bail!("external plugin declares too many dependencies")
     }
+    validate_package_ui(source)?;
     for (dependency, requirement) in &source.dependencies {
         validate_plugin_id(dependency)?;
         if dependency == &source.id {
@@ -1367,6 +1371,65 @@ fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn validate_package_ui(source: &ExternalPluginSource) -> Result<()> {
+    if source.ui.len() > 32 || serde_json::to_vec(&source.ui)?.len() > 64 * 1024 {
+        bail!("external plugin UI metadata exceeds its package limits")
+    }
+    if !source.ui.is_empty() && source.kind != ExternalPluginKind::Wasm {
+        bail!("package-declared UI contributions currently require a WASM plugin")
+    }
+    for item in &source.ui {
+        match item {
+            UiContribution::Page { route, title, icon }
+                if !valid_ui_text(route, 256)
+                    || !route.starts_with('/')
+                    || route.starts_with("//")
+                    || !valid_ui_text(title, 128)
+                    || !valid_ui_text(icon, 64) =>
+            {
+                bail!("plugin page contribution is invalid")
+            }
+            UiContribution::WorkspacePage {
+                workspace_id,
+                workspace_title,
+                workspace_icon,
+                route,
+                title,
+                icon,
+            } if !portable_ui_id(workspace_id)
+                || !valid_ui_text(workspace_title, 96)
+                || !valid_ui_text(workspace_icon, 64)
+                || !valid_ui_text(route, 256)
+                || !route.starts_with('/')
+                || route.starts_with("//")
+                || !valid_ui_text(title, 128)
+                || !valid_ui_text(icon, 64) =>
+            {
+                bail!("plugin workspace contribution is invalid")
+            }
+            UiContribution::Widget { id, title, kind }
+                if !portable_ui_id(id) || !valid_ui_text(title, 128) || !portable_ui_id(kind) =>
+            {
+                bail!("plugin widget contribution is invalid")
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn valid_ui_text(value: &str, max_bytes: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+fn portable_ui_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn validate_wasm_payload_abi(source: &ExternalPluginSource, payload: &Path) -> Result<()> {
@@ -3735,6 +3798,7 @@ mod tests {
                 .iter()
                 .map(|(id, requirement)| ((*id).into(), (*requirement).into()))
                 .collect(),
+            ui: Vec::new(),
         }
     }
 
@@ -3817,6 +3881,44 @@ mod tests {
         assert!(validate_publish_source(&manifest).is_err());
         manifest.kind = ExternalPluginKind::Native;
         manifest.invocation_abi_version = None;
+        assert!(validate_publish_source(&manifest).is_err());
+    }
+
+    #[test]
+    fn package_ui_is_bounded_data_and_rejects_unsafe_routes() {
+        assert!(
+            serde_json::from_value::<UiContribution>(serde_json::json!({
+                "type": "page",
+                "route": "/plugins/demo",
+                "title": "Demo",
+                "icon": "plug",
+                "html": "<script>bad()</script>"
+            }))
+            .is_err()
+        );
+
+        let mut manifest = plugin_source("demo.plugin", "1.2.3", &[]);
+        manifest.ui.push(UiContribution::WorkspacePage {
+            workspace_id: "connectivity".into(),
+            workspace_title: "Connectivity".into(),
+            workspace_icon: "network".into(),
+            route: "/plugins/demo.plugin".into(),
+            title: "Demo panel".into(),
+            icon: "plug".into(),
+        });
+        assert!(validate_publish_source(&manifest).is_ok());
+
+        if let UiContribution::WorkspacePage { route, .. } = &mut manifest.ui[0] {
+            *route = "//example.invalid/script".into();
+        }
+        assert!(validate_publish_source(&manifest).is_err());
+
+        manifest.ui.clear();
+        manifest.ui.resize_with(33, || UiContribution::Widget {
+            id: "small".into(),
+            title: "Small".into(),
+            kind: "status".into(),
+        });
         assert!(validate_publish_source(&manifest).is_err());
     }
 
@@ -5100,6 +5202,14 @@ mod tests {
                 fuel: Some(123),
                 max_memory_bytes: Some(65_536),
                 dependencies: BTreeMap::new(),
+                ui: vec![UiContribution::WorkspacePage {
+                    workspace_id: "connectivity".into(),
+                    workspace_title: "Connectivity".into(),
+                    workspace_icon: "network".into(),
+                    route: "/plugins/example.wasm".into(),
+                    title: "Example panel".into(),
+                    icon: "plug".into(),
+                }],
             })
             .unwrap(),
         )
@@ -5121,6 +5231,11 @@ mod tests {
             bundled.input_schema.as_ref().unwrap()["properties"]["enabled"]["type"],
             "boolean"
         );
+        assert_eq!(bundled.ui.len(), 1);
+        assert!(matches!(
+            &bundled.ui[0],
+            UiContribution::WorkspacePage { title, .. } if title == "Example panel"
+        ));
         assert_eq!(
             bundled.payload,
             PathBuf::from("plugins/payloads/example.wasm.wasm")
@@ -5143,6 +5258,7 @@ mod tests {
                 fuel: None,
                 max_memory_bytes: None,
                 dependencies: BTreeMap::new(),
+                ui: Vec::new(),
             })
             .unwrap(),
         )

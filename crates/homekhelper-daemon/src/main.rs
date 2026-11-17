@@ -108,7 +108,7 @@ use homekhelper_module_wireguard::{UnixSocketWireGuardApplier, WireGuardPlugin};
 use homekhelper_module_zfs::ZfsPlugin;
 use homekhelper_oidc::{OidcService, ReqwestOidcHttpClient};
 use homekhelper_oidc_provider::OidcProviderService;
-use homekhelper_plugin_api::{Plugin, validate_plugin_package_version};
+use homekhelper_plugin_api::{Plugin, UiContribution, validate_plugin_package_version};
 use homekhelper_plugin_runtime::{
     NativePluginAdapter, NativePluginLoader, NativePluginOperationContract, TrustedDigestVerifier,
 };
@@ -271,6 +271,24 @@ struct ExternalPluginManifest {
     /// a V4 native callback with the bounded decision table.
     #[serde(default)]
     operations: Vec<NativePluginOperationContract>,
+    /// Optional data-only workspace/page/widget declarations. These are part of the signed
+    /// package manifest and are registered only while the package itself is enabled.
+    #[serde(default)]
+    ui: Vec<UiContribution>,
+}
+
+const MAX_EXTERNAL_PLUGIN_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+fn read_external_plugin_manifest(path: &Path) -> Result<ExternalPluginManifest> {
+    let metadata = fs::symlink_metadata(path).context("inspect external plugin manifest")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > MAX_EXTERNAL_PLUGIN_MANIFEST_BYTES
+    {
+        anyhow::bail!("external plugin manifest is not a bounded regular file")
+    }
+    let bytes = fs::read(path).context("read external plugin manifest")?;
+    serde_json::from_slice(&bytes).context("parse external plugin manifest")
 }
 
 const fn default_external_plugin_api_version() -> u32 {
@@ -401,8 +419,7 @@ fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Result<V
         .collect::<Vec<_>>();
     let mut manifests = BTreeMap::<String, (String, ExternalPluginManifest)>::new();
     for path in paths {
-        let manifest: ExternalPluginManifest =
-            serde_json::from_slice(&fs::read(generation.directory.join(&path))?)?;
+        let manifest = read_external_plugin_manifest(&generation.directory.join(&path))?;
         validate_generation_plugin_manifest(generation, &manifest)?;
         let id = manifest.id.clone();
         if manifests.insert(id.clone(), (path, manifest)).is_some() {
@@ -465,8 +482,7 @@ fn validate_plugin_removal_generation(
 ) -> Result<()> {
     let mut removed_paths = BTreeSet::new();
     for manifest_path in generation_plugin_manifest_paths(base)? {
-        let manifest: ExternalPluginManifest =
-            serde_json::from_slice(&fs::read(base.directory.join(&manifest_path))?)?;
+        let manifest = read_external_plugin_manifest(&base.directory.join(&manifest_path))?;
         if manifest.id == plugin_id {
             removed_paths.insert(manifest_path);
             removed_paths.insert(manifest.payload.to_string_lossy().into_owned());
@@ -574,8 +590,7 @@ fn validate_plugin_install_generation(
     let mut candidate_ids = BTreeSet::new();
     let mut selected_version = None;
     for path in &candidate_paths {
-        let plugin: ExternalPluginManifest =
-            serde_json::from_slice(&fs::read(candidate.directory.join(path))?)?;
+        let plugin = read_external_plugin_manifest(&candidate.directory.join(path))?;
         if plugin.id == plugin_id {
             selected_version = Some(
                 semver::Version::parse(&plugin.version)
@@ -594,8 +609,7 @@ fn validate_plugin_install_generation(
 
     if let Some(base) = base {
         for path in generation_plugin_manifest_paths(base)? {
-            let plugin: ExternalPluginManifest =
-                serde_json::from_slice(&fs::read(base.directory.join(path))?)?;
+            let plugin = read_external_plugin_manifest(&base.directory.join(path))?;
             if plugin.id != plugin_id && !candidate_ids.contains(&plugin.id) {
                 anyhow::bail!(
                     "builder generation omitted active plugin {} while installing {plugin_id}",
@@ -636,7 +650,73 @@ fn validate_external_plugin_metadata(manifest: &ExternalPluginManifest) -> Resul
     }
     validate_plugin_package_version(&manifest.version)
         .context("external plugin package version is invalid")?;
+    validate_packaged_plugin_ui(manifest)?;
     Ok(())
+}
+
+fn validate_packaged_plugin_ui(manifest: &ExternalPluginManifest) -> Result<()> {
+    const MAX_UI_CONTRIBUTIONS: usize = 32;
+    const MAX_UI_METADATA_BYTES: usize = 64 * 1024;
+    if manifest.ui.len() > MAX_UI_CONTRIBUTIONS
+        || serde_json::to_vec(&manifest.ui)?.len() > MAX_UI_METADATA_BYTES
+    {
+        anyhow::bail!("external plugin UI metadata exceeds its package limits")
+    }
+    if !manifest.ui.is_empty() && !matches!(&manifest.kind, ExternalPluginKind::Wasm) {
+        anyhow::bail!("package-declared UI contributions currently require a WASM plugin")
+    }
+    for contribution in &manifest.ui {
+        match contribution {
+            UiContribution::Page { route, title, icon }
+                if !valid_plugin_ui_text(route, 256)
+                    || !valid_plugin_ui_text(title, 128)
+                    || !valid_plugin_ui_text(icon, 64)
+                    || !route.starts_with('/')
+                    || route.starts_with("//") =>
+            {
+                anyhow::bail!("external plugin page contribution is invalid")
+            }
+            UiContribution::WorkspacePage {
+                workspace_id,
+                workspace_title,
+                workspace_icon,
+                route,
+                title,
+                icon,
+            } if !portable_plugin_ui_id(workspace_id)
+                || !valid_plugin_ui_text(workspace_title, 96)
+                || !valid_plugin_ui_text(workspace_icon, 64)
+                || !valid_plugin_ui_text(route, 256)
+                || !route.starts_with('/')
+                || route.starts_with("//")
+                || !valid_plugin_ui_text(title, 128)
+                || !valid_plugin_ui_text(icon, 64) =>
+            {
+                anyhow::bail!("external plugin workspace contribution is invalid")
+            }
+            UiContribution::Widget { id, title, kind }
+                if !portable_plugin_ui_id(id)
+                    || !valid_plugin_ui_text(title, 128)
+                    || !portable_plugin_ui_id(kind) =>
+            {
+                anyhow::bail!("external plugin widget contribution is invalid")
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn valid_plugin_ui_text(value: &str, max_bytes: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+fn portable_plugin_ui_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn validate_generation_plugin_manifest(
@@ -661,6 +741,7 @@ fn validate_generation_plugin_manifest(
                 || !manifest.capabilities.is_empty()
                 || manifest.fuel.is_some()
                 || manifest.max_memory_bytes.is_some()
+                || !manifest.ui.is_empty()
             {
                 anyhow::bail!("native plugin manifest contains WASM-only fields")
             }
@@ -717,8 +798,7 @@ async fn register_generation_plugin(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let manifest: ExternalPluginManifest =
-        serde_json::from_slice(&fs::read(generation.directory.join(manifest_path))?)?;
+    let manifest = read_external_plugin_manifest(&generation.directory.join(manifest_path))?;
     validate_generation_plugin_manifest(generation, &manifest)?;
     let payload = generation.directory.join(&manifest.payload);
     let id = manifest.id.clone();
@@ -774,6 +854,7 @@ async fn register_generation_plugin(
                     options,
                 )?,
             };
+            let plugin = plugin.with_ui_contributions(manifest.ui)?;
             core.plugins.register(Arc::new(plugin)).await?;
         }
     }
@@ -786,8 +867,7 @@ async fn register_generation_plugins(
 ) -> Result<()> {
     let mut loaded = std::collections::BTreeSet::new();
     for manifest_path in generation_plugin_manifest_paths(generation)? {
-        let manifest: ExternalPluginManifest =
-            serde_json::from_slice(&fs::read(generation.directory.join(&manifest_path))?)?;
+        let manifest = read_external_plugin_manifest(&generation.directory.join(&manifest_path))?;
         validate_generation_plugin_manifest(generation, &manifest)?;
         if external_plugin_is_enabled(core, &manifest.id)? {
             let unavailable = manifest
@@ -829,8 +909,7 @@ impl GenerationPluginController {
     fn new(core: Arc<Core>, generation: Arc<VerifiedGeneration>) -> Result<Self> {
         let mut manifests = BTreeMap::new();
         for path in generation_plugin_manifest_paths(&generation)? {
-            let manifest: ExternalPluginManifest =
-                serde_json::from_slice(&fs::read(generation.directory.join(&path))?)?;
+            let manifest = read_external_plugin_manifest(&generation.directory.join(&path))?;
             validate_generation_plugin_manifest(&generation, &manifest)?;
             let kind = match manifest.kind {
                 ExternalPluginKind::Native => "native",
@@ -872,8 +951,8 @@ impl GenerationPluginController {
         };
         for path in paths {
             let result = async {
-                let manifest: ExternalPluginManifest =
-                    serde_json::from_slice(&fs::read(self.generation.directory.join(&path))?)?;
+                let manifest =
+                    read_external_plugin_manifest(&self.generation.directory.join(&path))?;
                 if self.core.plugins.get(&manifest.id).is_some()
                     || !external_plugin_is_enabled(&self.core, &manifest.id)?
                     || manifest
@@ -3493,6 +3572,15 @@ mod tests {
                 "invocation_abi_version": 2,
                 "capabilities": [],
                 "dependencies": {"provider.wasm": "^1.0.0"},
+                "ui": [{
+                    "type": "workspace_page",
+                    "workspace_id": "connectivity",
+                    "workspace_title": "Connectivity",
+                    "workspace_icon": "network",
+                    "route": "/plugins/example.wasm",
+                    "title": "Example panel",
+                    "icon": "plug"
+                }],
             })
             .to_string(),
         )
@@ -3569,6 +3657,10 @@ mod tests {
         assert_eq!(core.plugins.list().len(), 2);
         assert!(core.plugins.get("provider.wasm").is_some());
         assert!(core.plugins.get("example.wasm").is_some());
+        assert!(core.plugins.ui_contributions().iter().any(|(plugin, item)| {
+            plugin == "example.wasm"
+                && matches!(item, UiContribution::WorkspacePage { title, .. } if title == "Example panel")
+        }));
         let plugin = core.plugins.get("example.wasm").unwrap();
         let input = serde_json::json!({"payload":"round trip through signed generation"});
         assert_eq!(plugin.invoke("run", input.clone()).await.unwrap(), input);
@@ -3595,6 +3687,12 @@ mod tests {
         );
         controller.set_enabled("example.wasm", false).await.unwrap();
         assert!(core.plugins.get("example.wasm").is_none());
+        assert!(
+            core.plugins
+                .ui_contributions()
+                .iter()
+                .all(|(plugin, _)| plugin != "example.wasm")
+        );
         assert!(core.plugins.get("provider.wasm").is_some());
         core.plugins.unregister("provider.wasm").await.unwrap();
         register_generation_plugins(&core, &controller.generation)
@@ -3611,6 +3709,10 @@ mod tests {
         );
         controller.set_enabled("example.wasm", true).await.unwrap();
         assert!(core.plugins.get("example.wasm").is_some());
+        assert!(core.plugins.ui_contributions().iter().any(|(plugin, item)| {
+            plugin == "example.wasm"
+                && matches!(item, UiContribution::WorkspacePage { title, .. } if title == "Example panel")
+        }));
         assert!(controller.list().unwrap()[0].loaded);
         core.state
             .put(

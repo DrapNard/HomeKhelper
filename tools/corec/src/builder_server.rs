@@ -1708,6 +1708,7 @@ mod tests {
             fuel: None,
             max_memory_bytes: None,
             dependencies: BTreeMap::new(),
+            ui: Vec::new(),
         };
         let original_manifest = serde_json::to_vec(&source).unwrap();
         fs::write(base.join("plugins/example.keep.json"), &original_manifest).unwrap();

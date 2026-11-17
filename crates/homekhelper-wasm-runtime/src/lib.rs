@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use homekhelper_plugin_api::{OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier};
+use homekhelper_plugin_api::{
+    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+};
 use homekhelper_state::StateStore;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, RwLock};
@@ -50,6 +52,10 @@ pub const WASM_MAX_INVOCATION_BYTES: usize = 64 * 1024;
 pub const WASM_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 /// Absolute ceiling for module/component payloads accepted from a signed generation.
 pub const WASM_MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum package-declared UI contributions retained by one WASM plugin.
+pub const WASM_MAX_UI_CONTRIBUTIONS: usize = 32;
+/// Maximum serialized package-declared UI metadata retained by one WASM plugin.
+pub const WASM_MAX_UI_METADATA_BYTES: usize = 64 * 1024;
 
 /// Capability identifiers exposed to a WASM guest. Grants are checked again at every host call;
 /// they never grant ambient filesystem, network, subprocess, or secret access. Unknown numeric
@@ -174,6 +180,7 @@ pub struct WasmPlugin {
     invocation_abi_version: u32,
     component_model: bool,
     input_schema: Option<serde_json::Value>,
+    ui_contributions: Vec<UiContribution>,
     runtime: WasmRuntime,
     state_store: Arc<RwLock<Option<StateStore>>>,
     state_mutation_lock: Arc<Mutex<()>>,
@@ -285,6 +292,7 @@ impl WasmPlugin {
             invocation_abi_version,
             component_model,
             input_schema: None,
+            ui_contributions: Vec::new(),
             runtime: WasmRuntime::new(limits)?,
             state_store: Arc::new(RwLock::new(None)),
             state_mutation_lock: Arc::new(Mutex::new(())),
@@ -310,6 +318,22 @@ impl WasmPlugin {
         plugin.input_schema = Some(input_schema);
         Ok(plugin)
     }
+
+    /// Attach bounded declarative UI metadata from a signed package manifest. The UI remains
+    /// data-only; core registration performs operation and resource-scope validation before the
+    /// contribution becomes visible.
+    pub fn with_ui_contributions(mut self, contributions: Vec<UiContribution>) -> Result<Self> {
+        if contributions.len() > WASM_MAX_UI_CONTRIBUTIONS {
+            bail!("WASM plugin declares too many UI contributions")
+        }
+        let encoded =
+            serde_json::to_vec(&contributions).context("serialize WASM plugin UI metadata")?;
+        if encoded.len() > WASM_MAX_UI_METADATA_BYTES {
+            bail!("WASM plugin UI metadata exceeds its size limit")
+        }
+        self.ui_contributions = contributions;
+        Ok(self)
+    }
 }
 
 #[async_trait]
@@ -331,6 +355,10 @@ impl Plugin for WasmPlugin {
                 serde_json::Value::Null
             },
         }]
+    }
+
+    fn ui(&self) -> Vec<UiContribution> {
+        self.ui_contributions.clone()
     }
 
     async fn init(&self, context: homekhelper_plugin_api::PluginContext) -> Result<()> {

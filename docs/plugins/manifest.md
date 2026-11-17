@@ -152,6 +152,34 @@ authenticated user; component-model and legacy ABI v1 packages that request it a
 `logging` only enables bounded diagnostic messages. These grants do not enable WASI, raw filesystem,
 network, process, clock, or secret access.
 
+A WASM package may declare a bounded `ui` array in its signed `plugin.json`. The currently
+supported declarations are `page`, `workspace_page`, and `widget`; routes are local paths, and
+labels, identifiers, and the serialized metadata have strict size limits. The daemon discovers
+these declarations with the generation manifest and validates them before registration. They are
+visible only while the package is enabled; disabling unregisters its pages/widgets, re-enabling
+registers them again, and package removal removes the declaration with the package manifest. UI
+remains data-only: component output uses the fixed HomeKhelper component allowlist and packages
+cannot provide JavaScript, HTML, CSS, URLs, or DOM access. Native packages cannot declare package
+UI through this interface.
+
+Example:
+
+```json
+{
+  "ui": [
+    {
+      "type": "workspace_page",
+      "workspace_id": "connectivity",
+      "workspace_title": "Connectivity",
+      "workspace_icon": "network",
+      "route": "/plugins/example.notify",
+      "title": "Notifications",
+      "icon": "bell"
+    }
+  ]
+}
+```
+
 `invocation_abi_version` is optional and defaults to legacy ABI `1`, which calls a no-argument
 export and returns a generic completion status. Version `2` enables bounded JSON operation input
 and output through guest memory; it requires the `memory`, `alloc(i32) -> i32`, and selected
