@@ -316,6 +316,8 @@ struct ComposeServiceInput {
     #[serde(default)]
     ports: Vec<String>,
     #[serde(default)]
+    expose: Vec<String>,
+    #[serde(default)]
     volumes: Vec<String>,
     #[serde(default, rename = "x-homekhelper")]
     homekhelper: Option<ComposeServiceOptions>,
@@ -407,9 +409,12 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         {
             return Err(anyhow!("Compose service network assignment is invalid"));
         }
-        let mut ports = Vec::with_capacity(service.ports.len());
+        let mut ports = Vec::with_capacity(service.ports.len() + service.expose.len());
         for port in service.ports {
-            ports.push(parse_compose_port(&port)?);
+            ports.push(parse_compose_port(&port, false)?);
+        }
+        for port in service.expose {
+            ports.push(parse_compose_port(&port, true)?);
         }
         if ports.len() > MAX_DEPLOYMENT_PORTS {
             return Err(anyhow!("Compose service has too many ports"));
@@ -503,29 +508,42 @@ fn compose_network_declaration_is_empty(configuration: &serde_json::Value) -> bo
             .is_some_and(serde_json::Map::is_empty)
 }
 
-fn parse_compose_port(value: &str) -> Result<PublishedPort> {
-    let (host_port, container_port) = value
-        .split_once(':')
-        .ok_or_else(|| anyhow!("Compose port must use host:container numeric syntax"))?;
-    if host_port.contains(':') || container_port.contains('/') {
-        return Err(anyhow!(
-            "Compose ports support numeric TCP host:container only"
-        ));
+fn parse_compose_port(value: &str, allow_private: bool) -> Result<PublishedPort> {
+    let (mapping, protocol) = match value.rsplit_once('/') {
+        Some((mapping, "tcp")) => (mapping, TransportProtocol::Tcp),
+        Some((mapping, "udp")) => (mapping, TransportProtocol::Udp),
+        Some(_) => bail!("Compose port protocol must be tcp or udp"),
+        None => (value, TransportProtocol::Tcp),
+    };
+    if mapping.contains('/') {
+        bail!("Compose port mapping is invalid")
     }
-    let host_port = host_port
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| anyhow!("Compose host port is invalid"))?;
+    let (host_port, container_port) = match mapping.split_once(':') {
+        Some((host_port, container_port)) => {
+            if allow_private || host_port.contains(':') {
+                bail!("Compose ports support numeric host:container mappings only")
+            }
+            let host_port = host_port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| anyhow!("Compose host port is invalid"))?;
+            (Some(host_port), container_port)
+        }
+        None if allow_private => (None, mapping),
+        None => bail!(
+            "Compose published ports must use host:container syntax; use expose for private ports"
+        ),
+    };
     let container_port = container_port
         .parse::<u16>()
         .ok()
         .filter(|port| *port != 0)
         .ok_or_else(|| anyhow!("Compose container port is invalid"))?;
     Ok(PublishedPort {
-        host_port: Some(host_port),
+        host_port,
         container_port,
-        protocol: TransportProtocol::Tcp,
+        protocol,
     })
 }
 
@@ -732,6 +750,80 @@ impl AppsPlugin {
             }
         }
         Ok(())
+    }
+
+    /// Return volume IDs whose storage policy is new or changed in this catalog definition.
+    /// These declarations determine which managed root/subvolume will receive workload data,
+    /// so catalog authorization alone must not let a caller redirect or reconfigure it.
+    fn changed_managed_volume_storage_policies(
+        &self,
+        next: &AppCatalogEntry,
+    ) -> Result<Vec<String>> {
+        let previous = self
+            .catalog()?
+            .into_iter()
+            .find(|entry| entry.id == next.id);
+        let previous_volumes: BTreeMap<_, _> = previous
+            .as_ref()
+            .and_then(|entry| entry.package.as_ref())
+            .and_then(|package| package.deployment.as_ref())
+            .map(|deployment| {
+                deployment
+                    .volumes
+                    .iter()
+                    .map(|volume| (volume.name.as_str(), volume))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_volumes = next
+            .package
+            .as_ref()
+            .and_then(|package| package.deployment.as_ref())
+            .map(|deployment| deployment.volumes.as_slice())
+            .unwrap_or_default();
+
+        Ok(next_volumes
+            .iter()
+            .filter(|volume| {
+                previous_volumes
+                    .get(volume.name.as_str())
+                    .is_none_or(|previous| {
+                        previous.storage_root.as_deref().unwrap_or("default")
+                            != volume.storage_root.as_deref().unwrap_or("default")
+                            || previous.btrfs_compression != volume.btrfs_compression
+                    })
+            })
+            .map(|volume| volume.name.clone())
+            .collect())
+    }
+
+    async fn authorize_managed_volume_storage_changes(
+        &self,
+        next: &AppCatalogEntry,
+        context: &InvocationContext,
+    ) -> Result<()> {
+        for volume in self.changed_managed_volume_storage_policies(next)? {
+            let resource = format!("storage:workload-volume/{}/{}", next.id, volume);
+            if !context.can(&resource, "storage.manage").await? {
+                bail!(
+                    "storage.manage denied for managed workload volume {}/{}",
+                    next.id,
+                    volume
+                )
+            }
+        }
+        Ok(())
+    }
+
+    fn upsert_catalog_entry(&self, entry: AppCatalogEntry) -> Result<serde_json::Value> {
+        Self::validate_catalog(&entry)?;
+        self.ensure_installed_volume_declarations_preserved(&entry)?;
+        self.store()?.put(
+            CATALOG_NAMESPACE,
+            &entry.id,
+            &serde_json::to_string(&entry)?,
+        )?;
+        Ok(serde_json::to_value(entry)?)
     }
 
     /// Persist an imported Compose project as one all-or-nothing catalog transition.
@@ -1444,6 +1536,19 @@ impl Plugin for AppsPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "upsert_catalog" {
+            let entry: AppCatalogEntry = serde_json::from_value(input)?;
+            self.authorize_managed_volume_storage_changes(&entry, &context)
+                .await?;
+            return self.upsert_catalog_entry(entry);
+        } else if operation == "import_catalog" {
+            let bundle: CatalogImport = serde_json::from_value(input)?;
+            for entry in &bundle.entries {
+                self.authorize_managed_volume_storage_changes(entry, &context)
+                    .await?;
+            }
+            return Ok(serde_json::to_value(self.import_catalog(bundle)?)?);
+        }
         if operation == "resolve_open" {
             let id = input
                 .get("id")
@@ -1515,17 +1620,28 @@ impl Plugin for AppsPlugin {
             "list_catalog" => Ok(serde_json::to_value(self.catalog()?)?),
             "upsert_catalog" => {
                 let entry: AppCatalogEntry = serde_json::from_value(input)?;
-                Self::validate_catalog(&entry)?;
-                self.ensure_installed_volume_declarations_preserved(&entry)?;
-                self.store()?.put(
-                    CATALOG_NAMESPACE,
-                    &entry.id,
-                    &serde_json::to_string(&entry)?,
-                )?;
-                Ok(serde_json::to_value(entry)?)
+                if !self
+                    .changed_managed_volume_storage_policies(&entry)?
+                    .is_empty()
+                {
+                    bail!(
+                        "managed volume storage policy changes require an authorized invocation context"
+                    )
+                }
+                self.upsert_catalog_entry(entry)
             }
             "import_catalog" => {
                 let bundle: CatalogImport = serde_json::from_value(input)?;
+                for entry in &bundle.entries {
+                    if !self
+                        .changed_managed_volume_storage_policies(entry)?
+                        .is_empty()
+                    {
+                        bail!(
+                            "managed volume storage policy changes require an authorized invocation context"
+                        )
+                    }
+                }
                 Ok(serde_json::to_value(self.import_catalog(bundle)?)?)
             }
             "remove_catalog" => {
@@ -1613,6 +1729,9 @@ impl Plugin for AppsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_auth::Subject;
+    use homekhelper_plugin_api::InvocationAuthorizer;
+    use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
 
     fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
@@ -1633,6 +1752,48 @@ mod tests {
             icon: None,
             enabled: true,
         }
+    }
+
+    struct VolumeStorageAuthorizer(bool);
+
+    #[async_trait]
+    impl InvocationAuthorizer for VolumeStorageAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(self.0
+                && resource == "storage:workload-volume/jellyfin/config"
+                && action == "storage.manage")
+        }
+    }
+
+    fn catalog_entry_with_volumes(volumes: Vec<ManagedVolume>) -> AppCatalogEntry {
+        AppCatalogEntry {
+            manifest_version: APP_MANIFEST_VERSION,
+            id: "jellyfin".into(),
+            name: "Jellyfin".into(),
+            runtime: "docker".into(),
+            description: "Media server".into(),
+            package: Some(AppPackage {
+                format_version: APP_PACKAGE_FORMAT_VERSION,
+                image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
+                deployment: Some(ContainerDeployment {
+                    ports: Vec::new(),
+                    volumes,
+                    networks: Vec::new(),
+                    secret_environment: Vec::new(),
+                    requested_capabilities: Vec::new(),
+                    privileged_access: Vec::new(),
+                    devices: Vec::new(),
+                    launcher: None,
+                }),
+            }),
+        }
+    }
+
+    fn volume_storage_context(allow: bool) -> InvocationContext {
+        InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(VolumeStorageAuthorizer(allow)),
+        )
     }
 
     #[test]
@@ -1925,6 +2086,72 @@ mod tests {
                 .ensure_installed_volume_declarations_preserved(&changed_mount)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn catalog_volume_creation_and_storage_policy_changes_require_per_volume_storage_acl() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let initial = catalog_entry_with_volumes(vec![ManagedVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            read_only: false,
+            storage_root: None,
+            btrfs_compression: None,
+            apfs: None,
+        }]);
+        let initial_json = serde_json::to_value(&initial).unwrap();
+        let denied_creation = ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            initial_json.clone(),
+            volume_storage_context(false),
+        ))
+        .unwrap_err();
+        assert!(
+            denied_creation
+                .to_string()
+                .contains("storage.manage denied")
+        );
+        assert!(store.get(CATALOG_NAMESPACE, "jellyfin").unwrap().is_none());
+        ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            initial_json,
+            volume_storage_context(true),
+        ))
+        .unwrap();
+
+        let initial_volume = initial
+            .package
+            .as_ref()
+            .unwrap()
+            .deployment
+            .as_ref()
+            .unwrap()
+            .volumes[0]
+            .clone();
+        let updated = catalog_entry_with_volumes(vec![ManagedVolume {
+            storage_root: Some("archive-ssd".into()),
+            btrfs_compression: Some(BtrfsCompression::Zstd),
+            ..initial_volume
+        }]);
+        let updated_json = serde_json::to_value(&updated).unwrap();
+        let denied_update = ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            updated_json.clone(),
+            volume_storage_context(false),
+        ))
+        .unwrap_err();
+        assert!(denied_update.to_string().contains("storage.manage denied"));
+        assert_eq!(plugin.catalog().unwrap(), vec![initial]);
+        ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            updated_json,
+            volume_storage_context(true),
+        ))
+        .unwrap();
+        assert_eq!(plugin.catalog().unwrap(), vec![updated]);
     }
 
     #[test]
@@ -2315,6 +2542,50 @@ mod tests {
         let custom_driver = valid.replace("private: {}", "private: { driver: bridge }");
         assert!(parse_compose_subset(&custom_driver).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_ports_preserve_private_ports_and_udp_protocol() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let document = format!(
+            "services:\n  dns:\n    image: {image}\n    ports: [\"8053:53/udp\", \"8080:80\"]\n    expose: [\"53/udp\", \"8053\"]\n"
+        );
+        let import = parse_compose_subset(&document).unwrap();
+        assert_eq!(
+            import.services[0].ports,
+            vec![
+                PublishedPort {
+                    host_port: Some(8053),
+                    container_port: 53,
+                    protocol: TransportProtocol::Udp,
+                },
+                PublishedPort {
+                    host_port: Some(8080),
+                    container_port: 80,
+                    protocol: TransportProtocol::Tcp,
+                },
+                PublishedPort {
+                    host_port: None,
+                    container_port: 53,
+                    protocol: TransportProtocol::Udp,
+                },
+                PublishedPort {
+                    host_port: None,
+                    container_port: 8053,
+                    protocol: TransportProtocol::Tcp,
+                },
+            ]
+        );
+
+        for unsupported in ["80/sctp", "127.0.0.1:8080:80", "80", "0:80", "8080:0"] {
+            let invalid =
+                format!("services:\n  web:\n    image: {image}\n    ports: [\"{unsupported}\"]\n");
+            assert!(
+                parse_compose_subset(&invalid).is_err(),
+                "accepted {unsupported}"
+            );
+        }
+        assert!(parse_compose_port("53:53/udp", true).is_err());
     }
 
     #[test]

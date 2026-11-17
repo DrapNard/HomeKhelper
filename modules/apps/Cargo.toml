@@ -16,3 +16,6 @@ homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
 
 homekhelper-state = { path = "../../crates/homekhelper-state" }
 rusqlite.workspace = true
+
+[dev-dependencies]
+homekhelper-auth = { path = "../../crates/homekhelper-auth" }

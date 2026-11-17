@@ -213,6 +213,57 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
         .ok_or_else(|| anyhow!("container id is required"))
 }
 
+fn managed_volume_resources(operation: &str, input: &serde_json::Value) -> Result<Vec<String>> {
+    if !matches!(
+        operation,
+        "create"
+            | "preflight_create"
+            | "purge_managed_volumes"
+            | "set_managed_volume_compression"
+            | "recompress_managed_volume"
+    ) {
+        return Ok(Vec::new());
+    }
+    let volumes: Vec<ContainerVolume> = input
+        .get("volumes")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    if volumes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id = container_id(input)?;
+    volumes
+        .into_iter()
+        .map(|volume| {
+            if volume.name.is_empty()
+                || volume.name.len() > 128
+                || !volume
+                    .name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
+                bail!("managed volume identifier is invalid")
+            }
+            Ok(format!("storage:workload-volume/{id}/{}", volume.name))
+        })
+        .collect()
+}
+
+async fn authorize_managed_volume_resources(
+    operation: &str,
+    input: &serde_json::Value,
+    context: &InvocationContext,
+) -> Result<()> {
+    for resource in managed_volume_resources(operation, input)? {
+        if !context.can(&resource, "storage.manage").await? {
+            bail!("storage.manage denied for managed workload volume")
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Plugin for DockerPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -426,6 +477,9 @@ impl Plugin for DockerPlugin {
         }
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        if !managed_volume_resources(operation, &input)?.is_empty() {
+            bail!("managed volume operations require an authorized invocation context")
+        }
         let references = parse_secret_environment(&input)?;
         if !references.is_empty() {
             bail!("container secret references require an authorized invocation context")
@@ -440,6 +494,7 @@ impl Plugin for DockerPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        authorize_managed_volume_resources(operation, &input, &context).await?;
         let references = parse_secret_environment(&input)?;
         if references.is_empty() {
             return self
@@ -886,19 +941,22 @@ mod tests {
         }
     }
 
-    struct AllowSecretUse(bool);
+    struct TestAuthorizer(bool);
 
     #[async_trait]
-    impl homekhelper_plugin_api::InvocationAuthorizer for AllowSecretUse {
+    impl homekhelper_plugin_api::InvocationAuthorizer for TestAuthorizer {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
-            Ok(self.0 && resource == "secret:apps/database-password" && action == "secret.use")
+            Ok(self.0
+                && ((resource == "secret:apps/database-password" && action == "secret.use")
+                    || (resource.starts_with("storage:workload-volume/")
+                        && action == "storage.manage")))
         }
     }
 
     fn invocation_context(allow: bool) -> InvocationContext {
         InvocationContext::new(
             homekhelper_auth::Subject::bootstrap_admin(),
-            Arc::new(AllowSecretUse(allow)),
+            Arc::new(TestAuthorizer(allow)),
         )
     }
 
@@ -994,15 +1052,28 @@ mod tests {
         });
 
         let plugin = DockerPlugin::new(&socket);
-        plugin
-            .invoke(
+        let input = serde_json::json!({
+            "id":"media-app",
+            "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
+            "confirmation":"PURGE MANAGED VOLUMES media-app"
+        });
+        let denied = plugin
+            .invoke_with_context(
                 "purge_managed_volumes",
-                serde_json::json!({
-                    "id":"media-app",
-                    "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
-                    "confirmation":"PURGE MANAGED VOLUMES media-app"
-                }),
+                input.clone(),
+                invocation_context(false),
             )
+            .await
+            .unwrap_err();
+        assert!(denied.to_string().contains("storage.manage denied"));
+        assert!(
+            plugin
+                .invoke("purge_managed_volumes", input.clone())
+                .await
+                .is_err()
+        );
+        plugin
+            .invoke_with_context("purge_managed_volumes", input, invocation_context(true))
             .await
             .unwrap();
         helper.await.unwrap();
