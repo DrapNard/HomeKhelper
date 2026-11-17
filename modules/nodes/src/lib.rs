@@ -645,11 +645,11 @@ impl PrimaryAuthorityRegistry {
         })
     }
 
-    /// Coordinate a transfer only when independently implemented quorum and persistent-fencing
-    /// adapters are installed. `member_keys` must come from the caller's enrolled-node registry,
-    /// never from the request or acknowledgement payload. This returns a committed lease, but
-    /// does not mutate local role/configuration; cluster-wide activation and lease distribution
-    /// remain intentionally disabled until that protocol is implemented.
+    /// Transfer coordination is intentionally blocked until readiness can prove durable
+    /// cluster-wide activation and member rollout. Provider traits alone are insufficient: a
+    /// quorum decision and fence without persistent propagation could strand or split the cluster.
+    /// `member_keys` must come from the caller's enrolled-node registry, never from the request or
+    /// acknowledgement payload.
     pub async fn coordinate_primary_transfer(
         &self,
         request: &PrimaryTransferFenceRequest,
@@ -657,6 +657,14 @@ impl PrimaryAuthorityRegistry {
         member_keys: &BTreeMap<String, String>,
         current_lease: &PolicyAuthorityState,
     ) -> Result<PrimaryTransferOutcome> {
+        let readiness = self.readiness()?;
+        if !readiness.transfer_supported {
+            bail!(
+                "primary crash failover is disabled ({}): {}",
+                readiness.transfer_state,
+                readiness.reason
+            )
+        }
         request.validate()?;
         validate_authority_lease(current_lease)?;
         if current_lease.cluster_id != request.cluster_id
@@ -960,6 +968,10 @@ mod primary_transfer_contract_tests {
         available: bool,
     }
 
+    struct TransferAttemptQuorumProvider {
+        authorization_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
     #[async_trait]
     impl PrimaryQuorumLeaseProvider for TestQuorumProvider {
         fn provider_id(&self) -> &str {
@@ -984,6 +996,43 @@ mod primary_transfer_contract_tests {
 
         fn quorum_available(&self, _cluster_id: &str) -> Result<bool> {
             Ok(self.available)
+        }
+    }
+
+    #[async_trait]
+    impl PrimaryQuorumLeaseProvider for TransferAttemptQuorumProvider {
+        fn provider_id(&self) -> &str {
+            "quorum.test"
+        }
+
+        fn verify_lease(&self, lease: &PolicyAuthorityState) -> Result<()> {
+            if lease.provider_id != self.provider_id()
+                || lease.provider_proof != "test-quorum-proof"
+            {
+                bail!("invalid test quorum proof")
+            }
+            Ok(())
+        }
+
+        fn ensure_current_quorum_lease(&self, lease: &PolicyAuthorityState) -> Result<()> {
+            if lease.authority_epoch != 7 {
+                bail!("stale test authority epoch")
+            }
+            Ok(())
+        }
+
+        fn quorum_available(&self, _cluster_id: &str) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn authorize_primary_transfer(
+            &self,
+            _request: &PrimaryTransferFenceRequest,
+            _acknowledgements: &[PrimaryTransferMemberAcknowledgement],
+        ) -> Result<PrimaryTransferQuorumReceipt> {
+            self.authorization_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            bail!("test transfer quorum must not be reached while activation is disabled")
         }
     }
 
@@ -1134,6 +1183,82 @@ mod primary_transfer_contract_tests {
                 .is_err()
         );
         assert!(!partial.readiness().unwrap().transfer_supported);
+    }
+
+    #[tokio::test]
+    async fn transfer_coordinator_never_contacts_providers_while_activation_is_disabled() {
+        use ed25519_dalek::Signer;
+
+        let authorization_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .register_quorum_provider(Arc::new(TransferAttemptQuorumProvider {
+                authorization_attempts: Arc::clone(&authorization_attempts),
+            }))
+            .unwrap();
+        registry
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        let request = PrimaryTransferFenceRequest {
+            version: 1,
+            cluster_id: "family-home".into(),
+            current_primary_id: "node-a".into(),
+            replacement_primary_id: "node-b".into(),
+            next_authority_epoch: 8,
+            operation_id: "transfer-8-disabled".into(),
+        };
+        let keys = [
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+        ];
+        let issued_at = now_unix_seconds().unwrap();
+        let acknowledgements: Vec<_> = ["node-a", "node-b"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| {
+                let mut acknowledgement = PrimaryTransferMemberAcknowledgement {
+                    version: 1,
+                    node_id: node_id.into(),
+                    cluster_id: request.cluster_id.clone(),
+                    current_primary_id: request.current_primary_id.clone(),
+                    replacement_primary_id: request.replacement_primary_id.clone(),
+                    authority_epoch: request.next_authority_epoch,
+                    operation_id: request.operation_id.clone(),
+                    issued_at_unix_seconds: issued_at,
+                    signature: String::new(),
+                };
+                acknowledgement.signature =
+                    hex_encode(&key.sign(&acknowledgement.signing_bytes()).to_bytes());
+                acknowledgement
+            })
+            .collect();
+        let member_keys = BTreeMap::from([
+            (
+                "node-a".into(),
+                hex_encode(&keys[0].verifying_key().to_bytes()),
+            ),
+            (
+                "node-b".into(),
+                hex_encode(&keys[1].verifying_key().to_bytes()),
+            ),
+        ]);
+        let current_lease = policy_context(Some(7)).lease.unwrap();
+
+        let error = registry
+            .coordinate_primary_transfer(&request, &acknowledgements, &member_keys, &current_lease)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("blocked_cluster_activation_missing")
+        );
+        assert_eq!(
+            authorization_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(!registry.readiness().unwrap().transfer_supported);
     }
 
     #[tokio::test]
