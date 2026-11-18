@@ -628,36 +628,54 @@ pub fn record_transport_delivery(
             bail!("VPN DNS assignment does not match the applied tunnel binding")
         }
     }
-    let applied: Vec<_> = state
-        .list(APPLIED_NAMESPACE)?
-        .into_iter()
-        .map(|(id, raw)| {
-            let value: AppliedTransportAssignment = serde_json::from_str(&raw)?;
-            Ok((id, value))
-        })
-        .collect::<Result<_>>()?;
-    for assignment in assignments {
-        state.put(
-            APPLIED_NAMESPACE,
-            &assignment.id,
-            &serde_json::to_string(&AppliedTransportAssignment {
+    let mut current_ids = BTreeSet::new();
+    let records = assignments
+        .iter()
+        .map(|assignment| {
+            if !current_ids.insert(assignment.id.clone()) {
+                bail!("VPN DNS apply contains duplicate assignment identifiers")
+            }
+            let record = AppliedTransportAssignment {
                 transport: transport.clone(),
                 interface_id: interface_id.to_owned(),
                 assignment: assignment.clone(),
                 delivery_state: AppliedDeliveryState::Applied,
-            })?,
-        )?;
-    }
-    let current_ids: BTreeSet<_> = assignments.iter().map(|item| item.id.as_str()).collect();
-    for (id, previous) in applied {
-        if previous.transport == transport
-            && previous.interface_id == interface_id
-            && !current_ids.contains(id.as_str())
-        {
-            state.delete(APPLIED_NAMESPACE, &id)?;
+            };
+            Ok((assignment.id.clone(), serde_json::to_string(&record)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // The markers describe one completed provider operation. Persist replacements and stale
+    // marker removal together so an SQLite error cannot report a partial set as applied.
+    state.transaction(|transaction| {
+        let existing = {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([APPLIED_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (id, raw) in existing {
+            let previous: AppliedTransportAssignment = serde_json::from_str(&raw)?;
+            if previous.transport == transport
+                && previous.interface_id == interface_id
+                && !current_ids.contains(&id)
+            {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (APPLIED_NAMESPACE, id),
+                )?;
+            }
         }
-    }
-    Ok(())
+        for (id, raw) in &records {
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (APPLIED_NAMESPACE, id, raw),
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Forget the last-applied marker only after the corresponding managed tunnel has been removed.
@@ -675,20 +693,26 @@ pub fn clear_transport_delivery(
     {
         bail!("VPN DNS delivery binding is invalid")
     }
-    let applied: Vec<_> = state
-        .list(APPLIED_NAMESPACE)?
-        .into_iter()
-        .map(|(id, raw)| {
-            let value: AppliedTransportAssignment = serde_json::from_str(&raw)?;
-            Ok((id, value))
-        })
-        .collect::<Result<_>>()?;
-    for (id, value) in applied {
-        if value.transport == transport && value.interface_id == interface_id {
-            state.delete(APPLIED_NAMESPACE, &id)?;
+    state.transaction(|transaction| {
+        let existing = {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([APPLIED_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (id, raw) in existing {
+            let record: AppliedTransportAssignment = serde_json::from_str(&raw)?;
+            if record.transport == transport && record.interface_id == interface_id {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (APPLIED_NAMESPACE, id),
+                )?;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[derive(Default)]
@@ -1593,6 +1617,74 @@ mod tests {
             transport: VpnDnsTransport::Tailnet,
             interface_id: None,
         }
+    }
+
+    fn wireguard_assignment(id: &str) -> VpnDnsAssignment {
+        VpnDnsAssignment {
+            id: id.into(),
+            domain: format!("{id}.example.test"),
+            resolvers: vec!["10.0.0.53".parse().unwrap()],
+            transport: VpnDnsTransport::Wireguard,
+            interface_id: Some("wg-home".into()),
+        }
+    }
+
+    #[test]
+    fn transport_delivery_replacement_is_atomic_when_sqlite_fails() {
+        let state = StateStore::open(":memory:").unwrap();
+        let previous = wireguard_assignment("previous");
+        record_transport_delivery(
+            &state,
+            VpnDnsTransport::Wireguard,
+            "wg-home",
+            std::slice::from_ref(&previous),
+        )
+        .unwrap();
+
+        state
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    r#"CREATE TRIGGER fail_new_vpn_dns_marker
+                    BEFORE INSERT ON kv
+                    WHEN NEW.namespace='vpn.dns.applied-assignments' AND NEW.key='next'
+                    BEGIN SELECT RAISE(ABORT, 'injected marker write failure'); END;"#,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let next = wireguard_assignment("next");
+        assert!(
+            record_transport_delivery(
+                &state,
+                VpnDnsTransport::Wireguard,
+                "wg-home",
+                std::slice::from_ref(&next),
+            )
+            .is_err()
+        );
+
+        let retained: AppliedTransportAssignment =
+            serde_json::from_str(&state.get(APPLIED_NAMESPACE, "previous").unwrap().unwrap())
+                .unwrap();
+        assert_eq!(retained.assignment, previous);
+        assert!(state.get(APPLIED_NAMESPACE, "next").unwrap().is_none());
+    }
+
+    #[test]
+    fn transport_delivery_rejects_duplicate_ids_before_writing_markers() {
+        let state = StateStore::open(":memory:").unwrap();
+        let duplicate = wireguard_assignment("duplicate");
+        assert!(
+            record_transport_delivery(
+                &state,
+                VpnDnsTransport::Wireguard,
+                "wg-home",
+                &[duplicate.clone(), duplicate],
+            )
+            .is_err()
+        );
+        assert!(state.list(APPLIED_NAMESPACE).unwrap().is_empty());
     }
 
     #[derive(Default)]
