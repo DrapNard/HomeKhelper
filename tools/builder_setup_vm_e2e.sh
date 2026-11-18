@@ -163,8 +163,18 @@ grep --fixed-strings --quiet 'injected builder activation failure' "$root/rollba
 ! systemctl is-enabled --quiet homekhelper-builder.service
 [[ ! -e $builder_state && ! -L $builder_state ]] \
   || { echo 'failed builder bootstrap left the systemd-created StateDirectory behind' >&2; exit 1; }
-[[ ! -d $builder_cache/bases || -z $(find "$builder_cache/bases" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]] \
-  || { echo 'failed builder bootstrap retained an imported base' >&2; exit 1; }
+if [[ -d $builder_cache/bases ]]; then
+  mapfile -t base_cache_entries < <(find "$builder_cache/bases" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+  if [[ -e $builder_cache/bases/.homekhelper-base-import.lock ]]; then
+    [[ ${#base_cache_entries[@]} == 1 && ${base_cache_entries[0]} == .homekhelper-base-import.lock ]] \
+      || { echo 'failed builder bootstrap retained an imported base alongside its persistent lock' >&2; exit 1; }
+    [[ $(stat --format='%U:%G:%a' "$builder_cache/bases/.homekhelper-base-import.lock") == homekhelper-builder:homekhelper-builder:600 ]] \
+      || { echo 'failed builder bootstrap left an unsafe persistent import lock' >&2; exit 1; }
+  else
+    [[ ${#base_cache_entries[@]} == 0 ]] \
+      || { echo 'failed builder bootstrap retained an imported base' >&2; exit 1; }
+  fi
+fi
 
 "$setup" server --registry-url "$registry_url" --registry-key "$registry_public" \
   --generation-key "$generation_key" --base-generation "$base_generation" \

@@ -62,6 +62,58 @@ validate_token_file() {
     token=${token%$'\n'}
     [[ $token =~ ^[A-Za-z0-9_-]{43}$ ]] || fail 'token must be a 43-character base64url credential'
 }
+remove_imported_builder_base_while_locked() {
+    python3 - "$1" "$2" <<'PY'
+import fcntl
+import os
+import pwd
+import shutil
+import stat
+import sys
+import uuid
+
+cache_path, generation_text = sys.argv[1:]
+try:
+    generation_id = str(uuid.UUID(generation_text))
+except ValueError:
+    raise SystemExit("refusing cleanup: imported generation ID is invalid")
+
+cache_metadata = os.lstat(cache_path)
+builder = pwd.getpwnam("homekhelper-builder")
+if not stat.S_ISDIR(cache_metadata.st_mode) or stat.S_ISLNK(cache_metadata.st_mode):
+    raise SystemExit("refusing cleanup: builder cache is not a real directory")
+if cache_metadata.st_uid != builder.pw_uid or cache_metadata.st_mode & 0o077:
+    raise SystemExit("refusing cleanup: builder cache ownership or permissions changed")
+
+lock_path = os.path.join(cache_path, ".homekhelper-base-import.lock")
+lock_fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+lock_metadata = os.fstat(lock_fd)
+if (
+    not stat.S_ISREG(lock_metadata.st_mode)
+    or lock_metadata.st_uid != builder.pw_uid
+    or lock_metadata.st_gid != builder.pw_gid
+    or stat.S_IMODE(lock_metadata.st_mode) != 0o600
+):
+    raise SystemExit("refusing cleanup: base import lock ownership or permissions changed")
+
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    raise SystemExit("builder base cache is busy; preserving the imported generation")
+
+directory_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+target = os.path.join(cache_path, generation_id)
+try:
+    target_metadata = os.lstat(target)
+except FileNotFoundError:
+    pass
+else:
+    if not stat.S_ISDIR(target_metadata.st_mode) or stat.S_ISLNK(target_metadata.st_mode):
+        raise SystemExit("refusing cleanup: imported generation path is not a real directory")
+    shutil.rmtree(target)
+    os.fsync(directory_fd)
+PY
+}
 atomic_write() {
     local destination=$1 mode=$2 owner=$3 group=$4
     local temporary="${destination}.tmp.$$"
@@ -155,8 +207,11 @@ case "$mode" in
                 fi
                 if [[ $cleanup_safe == 1 ]]; then
                     if [[ -n ${imported_base_id:-} ]]; then
-                        rm -rf -- "/var/cache/homekhelper-builder/bases/$imported_base_id" \
-                            || printf 'HomeKhelper builder setup: could not remove imported base %s\n' "$imported_base_id" >&2
+                        if ! remove_imported_builder_base_while_locked \
+                            /var/cache/homekhelper-builder/bases "$imported_base_id"; then
+                            printf 'HomeKhelper builder setup: preserving imported base %s because its cache lock could not be acquired safely\n' \
+                                "$imported_base_id" >&2
+                        fi
                     fi
                     if [[ ${builder_directory_created:-0} == 1 ]]; then
                         rm -rf -- "$builder_directory" \
@@ -168,10 +223,18 @@ case "$mode" in
                             || printf 'HomeKhelper builder setup: could not remove state directory %s\n' "$builder_state_directory" >&2
                     fi
                     if [[ ${builder_base_cache_created:-0} == 1 ]]; then
-                        rmdir /var/cache/homekhelper-builder/bases 2>/dev/null || true
+                        if [[ -e /var/cache/homekhelper-builder/bases/.homekhelper-base-import.lock \
+                            || -L /var/cache/homekhelper-builder/bases/.homekhelper-base-import.lock ]]; then
+                            printf '%s\n' 'HomeKhelper builder setup: retaining the persistent import lock and its cache directory for safe future imports' >&2
+                        else
+                            rmdir /var/cache/homekhelper-builder/bases 2>/dev/null || true
+                        fi
                     fi
                     if [[ ${builder_cache_root_created:-0} == 1 ]]; then
-                        rmdir /var/cache/homekhelper-builder 2>/dev/null || true
+                        if [[ ! -e /var/cache/homekhelper-builder/bases \
+                            && ! -L /var/cache/homekhelper-builder/bases ]]; then
+                            rmdir /var/cache/homekhelper-builder 2>/dev/null || true
+                        fi
                     fi
                 fi
             fi

@@ -157,7 +157,25 @@ def check_optional_builder_deployment() -> None:
         "PrivateDevices": "yes",
         "ProtectSystem": "strict",
         "ProtectHome": "yes",
+        "ProtectKernelLogs": "yes",
+        "ProtectKernelModules": "yes",
+        "ProtectKernelTunables": "yes",
+        "ProtectControlGroups": "yes",
+        "ProtectClock": "yes",
+        "ProtectHostname": "yes",
+        "ProtectProc": "invisible",
+        "RestrictSUIDSGID": "yes",
         "RestrictNamespaces": "yes",
+        "RestrictRealtime": "yes",
+        "RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6",
+        "SystemCallArchitectures": "native",
+        "LockPersonality": "yes",
+        "SystemCallFilter": "~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap",
+        "StateDirectory": "homekhelper-builder",
+        "StateDirectoryMode": "0700",
+        "CacheDirectory": "homekhelper-builder/bases",
+        "CacheDirectoryMode": "0700",
+        "ReadWritePaths": "/var/lib/homekhelper-builder /var/cache/homekhelper-builder",
         "MemoryDenyWriteExecute": "yes",
         "CPUQuota": "100%",
         "MemoryMax": "4G",
@@ -169,6 +187,25 @@ def check_optional_builder_deployment() -> None:
             raise RuntimeError(f"remote builder service must set {key}={value}")
     if "--bind" in builder.get("ExecStart", ""):
         raise RuntimeError("builder service must not override its loopback-only default bind")
+    builder_unit = (ROOT / "packaging/systemd/homekhelper-builder.service").read_text()
+    for expected in (
+        "Environment=HOMEKHELPER_BUILDER_BASE_CACHE=/var/cache/homekhelper-builder/bases",
+        "Environment=HOMEKHELPER_BUILDER_STATE_DIRECTORY=/var/lib/homekhelper-builder",
+        "Environment=HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=/etc/homekhelper-builder/auth.token",
+        "EnvironmentFile=-/etc/homekhelper-builder/builder.env",
+    ):
+        if expected not in builder_unit:
+            raise RuntimeError(f"remote builder service path is missing: {expected}")
+
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    for required in (
+        "groupadd --system homekhelper-builder",
+        "useradd --system --gid homekhelper-builder --home-dir /nonexistent",
+        "--shell /usr/sbin/nologin homekhelper-builder",
+        '"$unit_directory/homekhelper-builder.service"',
+    ):
+        if required not in installer:
+            raise RuntimeError(f"Linux installer does not provision the builder identity/unit: {required}")
 
     daemon = configparser.ConfigParser(interpolation=None, strict=False)
     daemon.optionxform = str
@@ -177,7 +214,6 @@ def check_optional_builder_deployment() -> None:
     if "-/etc/homekhelper/builder-client.env" not in environment_files:
         raise RuntimeError("remote builder client configuration must be optional and absent by default")
 
-    installer = (ROOT / "packaging/install-debian.sh").read_text()
     if "systemctl enable homekhelper-builder.service" in installer or "enable --now homekhelper-builder.service" in installer:
         raise RuntimeError("default installation must leave the optional builder disabled")
     setup = (ROOT / "packaging/homekhelper-builder-setup.sh").read_text()
@@ -193,6 +229,14 @@ def check_optional_builder_deployment() -> None:
         "builder_state_directory_initially_absent=1",
         "builder state directory already exists; preserve it",
         "rm -rf -- \"$builder_state_directory\"",
+        "remove_imported_builder_base_while_locked()",
+        "fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+        "builder base cache is busy; preserving the imported generation",
+        "preserving imported base %s because its cache lock could not be acquired safely",
+        "retaining the persistent import lock and its cache directory for safe future imports",
+        "os.open(lock_path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)",
+        "shutil.rmtree(target)",
+        "os.fsync(directory_fd)",
         "--registry-ca-certificate",
         "HOMEKHELPER_BUILDER_REGISTRY_CA_CERTIFICATE",
         "root-owned and not group/world-writable",
@@ -214,6 +258,13 @@ def check_optional_builder_deployment() -> None:
     ):
         if required not in setup:
             raise RuntimeError(f"explicit builder deployment flow is missing {required}")
+    builder_base_cleanup = setup.split("remove_imported_builder_base_while_locked()", 1)[1].split("\n}", 1)[0]
+    if builder_base_cleanup.index("fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)") > builder_base_cleanup.index("shutil.rmtree(target)"):
+        raise RuntimeError("builder rollback must acquire the stable cache lock before deleting its imported base")
+    if 'rm -rf -- "/var/cache/homekhelper-builder/bases/$imported_base_id"' in setup:
+        raise RuntimeError("builder rollback must not delete a base without owning the stable cache lock")
+    if "rm -f -- \"$lock_path\"" in setup or "rm -f -- \"$lock_file\"" in setup:
+        raise RuntimeError("builder rollback must preserve the persistent cache lock inode")
     if (
         "if systemctl is-active --quiet homekhelper-builder.service \\\n                        || systemctl is-enabled --quiet homekhelper-builder.service;"
         not in setup
@@ -243,6 +294,9 @@ def check_optional_builder_deployment() -> None:
         "injected builder activation failure",
         "127.0.0.1:9444/healthz",
         "builder setup rollback",
+        ".homekhelper-base-import.lock",
+        "failed builder bootstrap retained an imported base alongside its persistent lock",
+        "homekhelper-builder:homekhelper-builder:600",
     ):
         if required not in setup_gate:
             raise RuntimeError(f"optional builder VM gate is missing {required}")
