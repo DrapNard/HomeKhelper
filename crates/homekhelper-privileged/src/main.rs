@@ -2700,18 +2700,129 @@ fn samba_account_exists_in_listing(
 /// Check every backing Unix identity before changing any Samba passdb entry. The privileged
 /// protocol accepts bounded batches, so discovering a missing later user must not leave earlier
 /// accounts half-provisioned.
-fn apply_samba_accounts_with_preflight(
+/// Apply a privileged Samba account batch as one recoverable passdb operation. Unix identities
+/// and existing passdb state are read before the first mutation; if a later account fails, every
+/// already-applied account is compensated in reverse order. The current account's callback is
+/// responsible for compensating its own partial apply.
+fn apply_samba_accounts_transactionally(
     accounts: &[SambaAccountApply],
     mut unix_user_exists: impl FnMut(&str) -> Result<bool>,
-    mut apply_account: impl FnMut(&SambaAccountApply) -> Result<()>,
+    mut account_exists: impl FnMut(&str) -> Result<bool>,
+    mut apply_account: impl FnMut(&SambaAccountApply, bool) -> Result<()>,
+    mut rollback_account: impl FnMut(&SambaAccountApply, bool) -> Result<()>,
 ) -> Result<()> {
     for account in accounts {
         if !unix_user_exists(&account.username)? {
             bail!("local account {} does not exist", account.username)
         }
     }
-    for account in accounts {
-        apply_account(account)?;
+    let existed = accounts
+        .iter()
+        .map(|account| account_exists(&account.username))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut applied = Vec::with_capacity(accounts.len());
+    for (account, existed) in accounts.iter().zip(existed) {
+        if let Err(apply_error) = apply_account(account, existed) {
+            let mut rollback_errors = Vec::new();
+            for (previous, previous_existed) in applied.into_iter().rev() {
+                if let Err(error) = rollback_account(previous, previous_existed) {
+                    rollback_errors.push(format!("{}: {error:#}", previous.username));
+                }
+            }
+            if rollback_errors.is_empty() {
+                return Err(apply_error)
+                    .context("Samba account batch failed; prior passdb changes were restored");
+            }
+            bail!(
+                "Samba account batch failed ({apply_error:#}); rollback also failed: {}",
+                rollback_errors.join("; ")
+            )
+        }
+        applied.push((account, existed));
+    }
+    Ok(())
+}
+
+fn set_samba_password(username: &str, password: &str, is_new: bool) -> Result<()> {
+    let mut command = system_command("/usr/bin/smbpasswd");
+    if is_new {
+        command.args(["-a", "-s", username]);
+    } else {
+        command.args(["-s", username]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start Samba account password update")?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = wait_for_child_with_timeout(
+            &mut child,
+            Duration::ZERO,
+            "clean up Samba password update without input",
+        );
+        bail!("open Samba password input")
+    };
+    let password_write = stdin
+        .write_all(password.as_bytes())
+        .and_then(|()| stdin.write_all(b"\n"))
+        .and_then(|()| stdin.write_all(password.as_bytes()))
+        .and_then(|()| stdin.write_all(b"\n"));
+    drop(stdin);
+    if let Err(error) = password_write {
+        let _ = wait_for_child_with_timeout(
+            &mut child,
+            Duration::ZERO,
+            "clean up Samba password update after input failure",
+        );
+        return Err(error).context("write Samba password input");
+    }
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+        "Samba account password update",
+    )?;
+    if !status.success() {
+        bail!("Samba account password update failed")
+    }
+    Ok(())
+}
+
+fn set_samba_enabled_state(username: &str, enabled: bool) -> Result<()> {
+    let action = if enabled { "-e" } else { "-d" };
+    let mut child = system_command("/usr/bin/smbpasswd")
+        .args([action, username])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start Samba account state update")?;
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+        "Samba account state update",
+    )?;
+    if !status.success() {
+        bail!("Samba account enabled state update failed")
+    }
+    Ok(())
+}
+
+fn remove_samba_passdb_entry(username: &str) -> Result<()> {
+    let mut child = system_command("/usr/bin/pdbedit")
+        .args(["-x", username])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start Samba passdb account removal")?;
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        SAMBA_ACCOUNT_COMMAND_TIMEOUT,
+        "Samba passdb account removal",
+    )?;
+    if !status.success() {
+        bail!("remove Samba passdb account failed")
     }
     Ok(())
 }
@@ -2870,12 +2981,9 @@ impl SystemActions for LinuxActions {
     }
 
     fn apply_samba_accounts(&self, accounts: &[SambaAccountApply]) -> Result<()> {
-        apply_samba_accounts_with_preflight(
+        apply_samba_accounts_transactionally(
             accounts,
             |username| {
-                // `smbpasswd -a` requires a pre-existing Unix account. Check every requested
-                // account before the first passdb mutation so a later missing user cannot make
-                // this batch partially provisioned.
                 let mut lookup = system_command("/usr/bin/getent")
                     .args(["passwd", username])
                     .stdout(Stdio::null())
@@ -2889,85 +2997,55 @@ impl SystemActions for LinuxActions {
                 )?;
                 Ok(status.success())
             },
-            |account| {
-                let existed = self.samba_account_exists(&account.username)?;
+            |username| self.samba_account_exists(username),
+            |account, existed| {
                 apply_samba_account_with_compensation(
                     account,
                     existed,
-                    |password, is_new| {
-                        let mut command = system_command("/usr/bin/smbpasswd");
-                        if is_new {
-                            command.args(["-a", "-s", &account.username]);
-                        } else {
-                            // `-a` is only valid for first-time provisioning. Existing passdb
-                            // identities use the administrator password-reset form for rotation.
-                            command.args(["-s", &account.username]);
-                        }
-                        let mut child = command
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                            .context("start Samba account password update")?;
-                        let Some(mut stdin) = child.stdin.take() else {
-                            let _ = wait_for_child_with_timeout(
-                                &mut child,
-                                Duration::ZERO,
-                                "clean up Samba password update without input",
-                            );
-                            bail!("open Samba password input")
-                        };
-                        let password_write = stdin
-                            .write_all(password.as_bytes())
-                            .and_then(|()| stdin.write_all(b"\n"))
-                            .and_then(|()| stdin.write_all(password.as_bytes()))
-                            .and_then(|()| stdin.write_all(b"\n"));
-                        drop(stdin);
-                        if let Err(error) = password_write {
-                            let _ = wait_for_child_with_timeout(
-                                &mut child,
-                                Duration::ZERO,
-                                "clean up Samba password update after input failure",
-                            );
-                            return Err(error).context("write Samba password input");
-                        }
-                        let status = wait_for_child_with_timeout(
-                            &mut child,
-                            SAMBA_ACCOUNT_COMMAND_TIMEOUT,
-                            "Samba account password update",
-                        )?;
-                        if !status.success() {
-                            bail!("Samba account password update failed")
-                        }
-                        Ok(())
-                    },
-                    |enabled| {
-                        let action = if enabled { "-e" } else { "-d" };
-                        let status = system_command("/usr/bin/smbpasswd")
-                            .args([action, &account.username])
-                            .status()?;
-                        if !status.success() {
-                            bail!("Samba account enabled state update failed")
-                        }
-                        Ok(())
-                    },
+                    |password, is_new| set_samba_password(&account.username, password, is_new),
+                    |enabled| set_samba_enabled_state(&account.username, enabled),
                     || self.reload_samba(),
                     || {
                         remove_new_samba_account_if_present(
                             &account.username,
                             |username| self.samba_account_exists(username),
-                            |username| {
-                                let status = system_command("/usr/bin/pdbedit")
-                                    .args(["-x", username])
-                                    .status()?;
-                                if !status.success() {
-                                    bail!("remove partially created Samba account failed")
-                                }
-                                Ok(())
-                            },
+                            |username| remove_samba_passdb_entry(username),
                         )
                     },
                 )
+            },
+            |account, existed| {
+                if existed {
+                    let previous_password = account
+                        .previous_password
+                        .as_ref()
+                        .context("Samba batch rollback lacks the previous password")?;
+                    let previous_enabled = account
+                        .previous_enabled
+                        .context("Samba batch rollback lacks the previous enabled state")?;
+                    let rollback = SambaAccountApply {
+                        username: account.username.clone(),
+                        password: previous_password.clone(),
+                        previous_password: Some(account.password.clone()),
+                        enabled: previous_enabled,
+                        previous_enabled: Some(account.enabled),
+                    };
+                    apply_samba_account_with_compensation(
+                        &rollback,
+                        true,
+                        |password, is_new| set_samba_password(&rollback.username, password, is_new),
+                        |enabled| set_samba_enabled_state(&rollback.username, enabled),
+                        || self.reload_samba(),
+                        || Ok(false),
+                    )
+                } else {
+                    let removed = remove_new_samba_account_if_present(
+                        &account.username,
+                        |username| self.samba_account_exists(username),
+                        remove_samba_passdb_entry,
+                    )?;
+                    if removed { self.reload_samba() } else { Ok(()) }
+                }
             },
         )
     }
@@ -9274,7 +9352,18 @@ fn preflight_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
             } else if !receipt.published {
                 bail!("pending managed-volume copy source root is unavailable")
             }
-            inspect_managed_volume_copy_receipt(&target_root, &receipt_key, receipt)?;
+            let action = inspect_managed_volume_copy_receipt(&target_root, &receipt_key, receipt)?;
+            let target_container = managed_container_root(&target_root, &receipt.container, false)?;
+            let path = match action {
+                ManagedVolumeCopyRetryAction::PublishStaged => {
+                    target_container.join(format!("homekhelper-copy-{}", receipt.token))
+                }
+                ManagedVolumeCopyRetryAction::CommitPublished
+                | ManagedVolumeCopyRetryAction::ReturnCommitted => {
+                    target_container.join(&receipt.volume)
+                }
+            };
+            verify_managed_volume_copy_compression(&path, copy.compression.as_ref())?;
             return Ok(());
         }
         let source_root = managed_volume_root(Some(&copy.source_root))?;
@@ -9358,7 +9447,12 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
         let mut receipt_ledger = read_managed_volume_copy_receipts()?;
         if let Some(receipt) = receipt_ledger.receipts.get(&receipt_key) {
             let target_root = managed_volume_root(Some(&copy.target_root))?;
-            return resume_managed_volume_copy_receipt(&target_root, &receipt_key, receipt);
+            return resume_managed_volume_copy_receipt(
+                &target_root,
+                &receipt_key,
+                receipt,
+                copy.compression.as_ref(),
+            );
         }
         let source_root = managed_volume_root(Some(&copy.source_root))?;
         let target_root = managed_volume_root(Some(&copy.target_root))?;
@@ -9479,7 +9573,12 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
         // Once this intent is durable, failures deliberately leave the token-bound stage or
         // destination in place. Repeating the same request can finish publication and recover
         // the exact UUID instead of mistaking the published destination for unrelated data.
-        resume_managed_volume_copy_receipt(&target_root, &receipt_key, &receipt)
+        resume_managed_volume_copy_receipt(
+            &target_root,
+            &receipt_key,
+            &receipt,
+            copy.compression.as_ref(),
+        )
     })
 }
 
@@ -9717,6 +9816,7 @@ fn resume_managed_volume_copy_receipt(
     target_root: &Path,
     receipt_key: &str,
     receipt: &ManagedVolumeCopyReceipt,
+    requested_compression: Option<&ContainerVolumeBtrfsCompression>,
 ) -> Result<String> {
     validate_managed_volume_copy_receipt(receipt)?;
     if receipt_key
@@ -9733,6 +9833,12 @@ fn resume_managed_volume_copy_receipt(
     let target = target_container.join(&receipt.volume);
     let staged = target_container.join(format!("homekhelper-copy-{}", receipt.token));
     let action = inspect_managed_volume_copy_receipt(target_root, receipt_key, receipt)?;
+    let compression_path = match action {
+        ManagedVolumeCopyRetryAction::PublishStaged => &staged,
+        ManagedVolumeCopyRetryAction::CommitPublished
+        | ManagedVolumeCopyRetryAction::ReturnCommitted => &target,
+    };
+    verify_managed_volume_copy_compression(compression_path, requested_compression)?;
 
     let mut committed_receipt = receipt.clone();
     match action {
@@ -11073,6 +11179,39 @@ fn verify_btrfs_compression(output: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
+fn requested_btrfs_compression_name(
+    compression: Option<&ContainerVolumeBtrfsCompression>,
+) -> &'static str {
+    match compression {
+        Some(ContainerVolumeBtrfsCompression::Zstd) => "zstd",
+        Some(ContainerVolumeBtrfsCompression::Lzo) => "lzo",
+        Some(ContainerVolumeBtrfsCompression::Zlib) => "zlib",
+        None => "",
+    }
+}
+
+/// Verify the stored policy on a receipt's staged or published subvolume before returning a
+/// successful retry. The request key intentionally identifies the volume location; without this
+/// check, a retry with a changed compression choice could receive success for an older policy.
+fn verify_managed_volume_copy_compression(
+    path: &Path,
+    requested: Option<&ContainerVolumeBtrfsCompression>,
+) -> Result<()> {
+    let output = system_command("/usr/bin/btrfs")
+        .args(["property", "get"])
+        .arg(path)
+        .arg("compression")
+        .output()
+        .context("read managed-volume copy compression policy")?;
+    if !output.status.success() {
+        bail!("managed-volume copy compression policy could not be read")
+    }
+    let stdout = std::str::from_utf8(&output.stdout)
+        .context("managed-volume copy compression policy is not UTF-8")?;
+    verify_btrfs_compression(stdout, requested_btrfs_compression_name(requested))
+        .context("managed-volume copy compression does not match the retry request")
+}
+
 fn verified_device_path(path: &Path) -> Result<PathBuf> {
     let resolved = fs::canonicalize(path).context("resolve requested container device")?;
     if !resolved.starts_with("/dev/") {
@@ -12046,16 +12185,18 @@ mod tests {
         let mut checked = Vec::new();
         let mut applied = Vec::new();
 
-        let result = apply_samba_accounts_with_preflight(
+        let result = apply_samba_accounts_transactionally(
             &accounts,
             |username| {
                 checked.push(username.to_owned());
                 Ok(username == "family")
             },
-            |account| {
+            |_| panic!("passdb must not be inspected after Unix preflight failed"),
+            |account, _| {
                 applied.push(account.username.clone());
                 Ok(())
             },
+            |_, _| Ok(()),
         );
 
         assert!(result.is_err());
@@ -12084,21 +12225,187 @@ mod tests {
         let mut checked = Vec::new();
         let mut applied = Vec::new();
 
-        apply_samba_accounts_with_preflight(
+        apply_samba_accounts_transactionally(
             &accounts,
             |username| {
                 checked.push(username.to_owned());
                 Ok(true)
             },
-            |account| {
+            |_| Ok(false),
+            |account, existed| {
+                assert!(!existed);
                 applied.push(account.username.clone());
                 Ok(())
             },
+            |_, _| Ok(()),
         )
         .unwrap();
 
         assert_eq!(checked, ["family", "guest"]);
         assert_eq!(applied, ["family", "guest"]);
+    }
+
+    #[test]
+    fn samba_batch_restores_prior_new_accounts_when_a_later_apply_fails() {
+        let accounts = vec![
+            SambaAccountApply {
+                username: "family".into(),
+                password: "one-secret".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
+            },
+            SambaAccountApply {
+                username: "guest".into(),
+                password: "another-secret".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
+            },
+        ];
+        let passdb = std::cell::RefCell::new(std::collections::BTreeMap::<String, String>::new());
+        let mut rollback_order = Vec::new();
+
+        let result = apply_samba_accounts_transactionally(
+            &accounts,
+            |_| Ok(true),
+            |username| Ok(passdb.borrow().contains_key(username)),
+            |account, existed| {
+                assert!(!existed);
+                if account.username == "guest" {
+                    bail!("injected failure while applying second account")
+                }
+                passdb
+                    .borrow_mut()
+                    .insert(account.username.clone(), account.password.clone());
+                Ok(())
+            },
+            |account, existed| {
+                assert!(!existed);
+                rollback_order.push(account.username.clone());
+                passdb.borrow_mut().remove(&account.username);
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(rollback_order, ["family"]);
+        assert!(passdb.borrow().is_empty());
+    }
+
+    #[test]
+    fn samba_batch_preflights_passdb_and_rolls_back_in_reverse_order() {
+        let accounts = vec![
+            SambaAccountApply {
+                username: "first".into(),
+                password: "next-first".into(),
+                previous_password: Some("old-first".into()),
+                enabled: true,
+                previous_enabled: Some(true),
+            },
+            SambaAccountApply {
+                username: "second".into(),
+                password: "next-second".into(),
+                previous_password: Some("old-second".into()),
+                enabled: false,
+                previous_enabled: Some(true),
+            },
+            SambaAccountApply {
+                username: "third".into(),
+                password: "next-third".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
+            },
+        ];
+        let passdb = std::cell::RefCell::new(std::collections::BTreeMap::from([
+            ("first".to_owned(), "old-first".to_owned()),
+            ("second".to_owned(), "old-second".to_owned()),
+        ]));
+        let mut checked_users = Vec::new();
+        let mut checked_passdb = Vec::new();
+        let mut rollback_order = Vec::new();
+
+        let result = apply_samba_accounts_transactionally(
+            &accounts,
+            |username| {
+                checked_users.push(username.to_owned());
+                Ok(true)
+            },
+            |username| {
+                checked_passdb.push(username.to_owned());
+                Ok(passdb.borrow().contains_key(username))
+            },
+            |account, existed| {
+                assert_eq!(existed, account.previous_password.is_some());
+                if account.username == "third" {
+                    bail!("injected later apply failure")
+                }
+                passdb
+                    .borrow_mut()
+                    .insert(account.username.clone(), account.password.clone());
+                Ok(())
+            },
+            |account, existed| {
+                rollback_order.push(account.username.clone());
+                if existed {
+                    passdb.borrow_mut().insert(
+                        account.username.clone(),
+                        account.previous_password.clone().unwrap(),
+                    );
+                } else {
+                    passdb.borrow_mut().remove(&account.username);
+                }
+                Ok(())
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(checked_users, ["first", "second", "third"]);
+        assert_eq!(checked_passdb, ["first", "second", "third"]);
+        assert_eq!(rollback_order, ["second", "first"]);
+        assert_eq!(passdb.borrow()["first"], "old-first");
+        assert_eq!(passdb.borrow()["second"], "old-second");
+    }
+
+    #[test]
+    fn samba_batch_reports_rollback_failure_without_exposing_passwords() {
+        let accounts = vec![
+            SambaAccountApply {
+                username: "first".into(),
+                password: "new-secret-first".into(),
+                previous_password: Some("old-secret-first".into()),
+                enabled: true,
+                previous_enabled: Some(true),
+            },
+            SambaAccountApply {
+                username: "second".into(),
+                password: "new-secret-second".into(),
+                previous_password: None,
+                enabled: true,
+                previous_enabled: None,
+            },
+        ];
+
+        let error = apply_samba_accounts_transactionally(
+            &accounts,
+            |_| Ok(true),
+            |username| Ok(username == "first"),
+            |account, _| {
+                if account.username == "second" {
+                    bail!("injected apply failure")
+                }
+                Ok(())
+            },
+            |_, _| bail!("injected restore failure"),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("rollback also failed"));
+        assert!(error.contains("first: injected restore failure"));
+        assert!(!error.contains("new-secret"));
+        assert!(!error.contains("old-secret"));
     }
 
     #[test]
@@ -13501,6 +13808,28 @@ mod tests {
         assert!(verify_btrfs_compression("compression=zstd\ncompression=lzo\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression=\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression property unavailable\n", "zstd").is_err());
+    }
+
+    #[test]
+    fn managed_volume_copy_retry_binds_compression_policy() {
+        assert_eq!(requested_btrfs_compression_name(None), "");
+        assert_eq!(
+            requested_btrfs_compression_name(Some(&ContainerVolumeBtrfsCompression::Zstd)),
+            "zstd"
+        );
+        assert_eq!(
+            requested_btrfs_compression_name(Some(&ContainerVolumeBtrfsCompression::Lzo)),
+            "lzo"
+        );
+        assert_eq!(
+            requested_btrfs_compression_name(Some(&ContainerVolumeBtrfsCompression::Zlib)),
+            "zlib"
+        );
+
+        assert!(verify_btrfs_compression("compression=zstd\n", "zstd").is_ok());
+        assert!(verify_btrfs_compression("compression=zstd\n", "lzo").is_err());
+        assert!(verify_btrfs_compression("", "").is_ok());
+        assert!(verify_btrfs_compression("compression=zstd\n", "").is_err());
     }
 
     #[test]
