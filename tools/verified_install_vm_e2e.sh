@@ -66,7 +66,7 @@ while IFS= read -r member; do
     [[ $member =~ ^[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*$ ]] \
         || fail 'candidate archive contains an unsafe path'
     case "$member" in
-        LICENSE|packaging|packaging/*|target|target/debug|target/debug/*|target/release|target/release/homekhelperd) ;;
+        LICENSE|packaging|packaging/*|target|target/debug|target/debug/*|target/release|target/release/homekhelperd|web|web/*) ;;
         *) fail "candidate archive contains an unexpected path: $member" ;;
     esac
     IFS=/ read -r -a member_components <<< "$member"
