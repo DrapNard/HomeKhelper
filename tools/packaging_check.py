@@ -258,6 +258,22 @@ def check_optional_builder_deployment() -> None:
     ):
         if required not in setup:
             raise RuntimeError(f"explicit builder deployment flow is missing {required}")
+    for required in (
+        "server-enable)",
+        "server-disable)",
+        "validate_builder_server_configuration()",
+        "builder_service_health_check()",
+        "Builder service: disabled and stopped; signing keys, state, and base cache were preserved.",
+        "Builder service: active and healthy (loopback 127.0.0.1:9444).",
+    ):
+        if required not in setup:
+            raise RuntimeError(f"optional builder service lifecycle is incomplete: {required}")
+    server_disable_flow = setup.split("    server-disable)", 1)[1].split("    server)", 1)[0]
+    if "validate_builder_server_configuration" in server_disable_flow:
+        raise RuntimeError("builder server-disable must still stop a service with damaged credentials")
+    if "systemctl is-active --quiet homekhelper-builder.service" not in server_disable_flow or \
+        "systemctl is-enabled --quiet homekhelper-builder.service" not in server_disable_flow:
+        raise RuntimeError("builder server-disable must verify the service is stopped and disabled")
     builder_base_cleanup = setup.split("remove_imported_builder_base_while_locked()", 1)[1].split("\n}", 1)[0]
     if builder_base_cleanup.index("fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)") > builder_base_cleanup.index("shutil.rmtree(target)"):
         raise RuntimeError("builder rollback must acquire the stable cache lock before deleting its imported base")
@@ -272,7 +288,10 @@ def check_optional_builder_deployment() -> None:
         raise RuntimeError("builder setup rollback must preserve configuration for an active or enabled unit")
     if setup.index("imported_base_id=$base_id") < setup.index("corec builder-import-base"):
         raise RuntimeError("builder bootstrap must track the base only after a successful import")
-    if setup.index("builder_service_activation_attempted=1") > setup.index("systemctl enable --now homekhelper-builder.service"):
+    server_setup_flow = setup.split("    server)\n", 1)[1].split("    client)\n", 1)[0]
+    if server_setup_flow.index("builder_service_activation_attempted=1") > server_setup_flow.index(
+        "systemctl enable --now homekhelper-builder.service"
+    ):
         raise RuntimeError("builder bootstrap must arm rollback before enabling the service")
     client_setup_flow = setup.split("    client)", 1)[1].split("    client-remove)", 1)[0]
     if client_setup_flow.index("client_setup_restart_attempted=1") > client_setup_flow.rindex("systemctl restart homekhelperd.service"):
@@ -297,6 +316,12 @@ def check_optional_builder_deployment() -> None:
         ".homekhelper-base-import.lock",
         "failed builder bootstrap retained an imported base alongside its persistent lock",
         "homekhelper-builder:homekhelper-builder:600",
+        '"$setup" server-disable',
+        '"$setup" server-enable',
+        "builder server-enable accepted an unsafe signing-key mode",
+        "injected failure after builder service partially activated",
+        '"$root/partial-enable.log"',
+        "builder server disable/re-enable preserves state and rejects unsafe credentials.",
     ):
         if required not in setup_gate:
             raise RuntimeError(f"optional builder VM gate is missing {required}")
@@ -330,7 +355,10 @@ def check_optional_builder_deployment() -> None:
         if required not in client:
             raise RuntimeError(f"remote builder client is missing transport/integrity enforcement: {required}")
     server = (ROOT / "tools/corec/src/builder_server.rs").read_text()
-    if "if !config.bind.ip().is_loopback()" not in server or "has_valid_bearer_token" not in server:
+    if "fn validate_builder_bind(bind: SocketAddr) -> Result<()>" not in server \
+        or "if !bind.ip().is_loopback()" not in server \
+        or "validate_builder_bind(config.bind)?;" not in server \
+        or "has_valid_bearer_token" not in server:
         raise RuntimeError("builder must enforce loopback binding and bearer authentication")
     for required in (
         '.route("/healthz", get(builder_health))',

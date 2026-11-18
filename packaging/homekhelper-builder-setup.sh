@@ -10,6 +10,8 @@ Usage:
   sudo packaging/homekhelper-builder-setup.sh server \
     --registry-url HTTPS_URL --registry-key PUBLIC_KEY [--registry-key PUBLIC_KEY ...] \
     --generation-key PRIVATE_KEY --base-generation DIRECTORY [--registry-ca-certificate PEM]
+  sudo packaging/homekhelper-builder-setup.sh server-enable
+  sudo packaging/homekhelper-builder-setup.sh server-disable
   sudo packaging/homekhelper-builder-setup.sh client \
     --endpoint HTTPS_URL --token-file PRIVATE_TOKEN --response-public-key PUBLIC_KEY \
     [--ca-certificate PEM]
@@ -61,6 +63,120 @@ validate_token_file() {
     token=$(<"$1")
     token=${token%$'\n'}
     [[ $token =~ ^[A-Za-z0-9_-]{43}$ ]] || fail 'token must be a 43-character base64url credential'
+}
+validate_builder_server_configuration() {
+    local directory=/etc/homekhelper-builder path name
+    [[ -d $directory && ! -L $directory ]] \
+        || fail 'builder server configuration directory is missing or is not a real directory'
+    [[ $(stat --format='%U:%G:%a' -- "$directory") == root:homekhelper-builder:750 ]] \
+        || fail 'builder server configuration directory ownership or permissions are unsafe'
+    for name in builder.env generation.key response.key auth.token generation.pub response.pub; do
+        path="$directory/$name"
+        [[ -f $path && ! -L $path ]] \
+            || fail "managed builder configuration file is missing or unsafe: $name"
+        case "$name" in
+            generation.key|response.key|auth.token)
+                [[ $(stat --format='%U:%G:%a' -- "$path") == homekhelper-builder:homekhelper-builder:600 ]] \
+                    || fail "builder private file ownership or permissions are unsafe: $name"
+                ;;
+            builder.env)
+                [[ $(stat --format='%U:%G:%a' -- "$path") == root:root:600 ]] \
+                    || fail 'builder environment ownership or permissions are unsafe'
+                ;;
+            *)
+                [[ $(stat --format='%U:%G:%a' -- "$path") == root:root:644 ]] \
+                    || fail "builder public key ownership or permissions are unsafe: $name"
+                ;;
+        esac
+    done
+    local registry_key_count=0
+    shopt -s nullglob
+    local registry_keys=("$directory"/registry-*.pub)
+    shopt -u nullglob
+    for path in "${registry_keys[@]}"; do
+        name=${path##*/}
+        [[ $name =~ ^registry-[1-9][0-9]*\.pub$ && -f $path && ! -L $path ]] \
+            || fail "unexpected registry trust key entry: $name"
+        [[ $(stat --format='%U:%G:%a' -- "$path") == homekhelper-builder:homekhelper-builder:400 ]] \
+            || fail "registry trust key ownership or permissions are unsafe: $name"
+        ((registry_key_count += 1))
+    done
+    ((registry_key_count > 0)) || fail 'builder server has no managed registry trust keys'
+    path="$directory/registry-ca.pem"
+    if [[ -e $path || -L $path ]]; then
+        [[ -f $path && ! -L $path \
+            && $(stat --format='%U:%G:%a' -- "$path") == root:homekhelper-builder:640 ]] \
+            || fail 'builder registry CA ownership or permissions are unsafe'
+    fi
+    while IFS= read -r -d '' path; do
+        name=${path##*/}
+        case "$name" in
+            builder.env|generation.key|response.key|auth.token|generation.pub|response.pub|registry-ca.pem|registry-[1-9]*.pub) ;;
+            *) fail "refusing to manage unknown builder configuration entry: $name" ;;
+        esac
+        [[ -f $path && ! -L $path ]] \
+            || fail "refusing non-regular builder configuration entry: $name"
+    done < <(find "$directory" -mindepth 1 -maxdepth 1 -print0)
+}
+builder_service_health_check() {
+    local attempt health_file
+    command -v curl >/dev/null || return 1
+    health_file=$(mktemp) || return 1
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if curl --fail --silent --show-error --max-time 2 \
+            http://127.0.0.1:9444/healthz > "$health_file" 2>/dev/null \
+            && python3 - "$health_file" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as health_file:
+        health = json.load(health_file)
+except (OSError, ValueError):
+    raise SystemExit(1)
+raise SystemExit(0 if health.get("status") == "ready" else 1)
+PY
+        then
+            rm -f -- "$health_file"
+            return 0
+        fi
+        sleep 1
+    done
+    rm -f -- "$health_file"
+    return 1
+}
+restore_builder_service_state() {
+    local current_active=0 current_enabled=0 failed=0
+    systemctl is-active --quiet homekhelper-builder.service && current_active=1 || true
+    systemctl is-enabled --quiet homekhelper-builder.service && current_enabled=1 || true
+    if ((current_active != was_active)); then
+        if ((was_active == 1)); then
+            systemctl start homekhelper-builder.service || failed=1
+        else
+            systemctl stop homekhelper-builder.service || failed=1
+        fi
+    fi
+    if ((current_enabled != was_enabled)); then
+        if ((was_enabled == 1)); then
+            systemctl enable homekhelper-builder.service || failed=1
+        else
+            systemctl disable homekhelper-builder.service || failed=1
+        fi
+    fi
+    current_active=0
+    current_enabled=0
+    systemctl is-active --quiet homekhelper-builder.service && current_active=1 || true
+    systemctl is-enabled --quiet homekhelper-builder.service && current_enabled=1 || true
+    ((current_active == was_active && current_enabled == was_enabled)) || failed=1
+    return "$failed"
+}
+builder_enable_failure() {
+    local message=$1
+    if restore_builder_service_state; then
+        fail "$message; previous enable/active state was restored"
+    else
+        fail "$message; could not restore the previous state; inspect homekhelper-builder.service"
+    fi
 }
 remove_imported_builder_base_while_locked() {
     python3 - "$1" "$2" <<'PY'
@@ -130,6 +246,39 @@ atomic_write() {
 mode=$1
 shift
 case "$mode" in
+    server-enable)
+        need_root
+        validate_builder_server_configuration
+        command -v systemctl >/dev/null || fail 'systemd is required'
+        [[ -x /usr/bin/corec ]] || fail '/usr/bin/corec is not installed'
+        was_active=0
+        was_enabled=0
+        if systemctl is-active --quiet homekhelper-builder.service; then was_active=1; fi
+        if systemctl is-enabled --quiet homekhelper-builder.service; then was_enabled=1; fi
+        if ! systemctl enable --now homekhelper-builder.service; then
+            builder_enable_failure 'systemctl enable --now failed'
+        fi
+        if ! systemctl is-enabled --quiet homekhelper-builder.service; then
+            builder_enable_failure 'builder service did not become enabled'
+        fi
+        if ! systemctl is-active --quiet homekhelper-builder.service; then
+            builder_enable_failure 'builder service did not become active'
+        fi
+        if ! builder_service_health_check; then
+            builder_enable_failure 'builder service did not return a ready loopback health response'
+        fi
+        printf '%s\n' 'Builder service: active and healthy (loopback 127.0.0.1:9444).'
+        ;;
+    server-disable)
+        need_root
+        command -v systemctl >/dev/null || fail 'systemd is required'
+        systemctl disable --now homekhelper-builder.service
+        systemctl is-active --quiet homekhelper-builder.service \
+            && fail 'builder service remains active; configuration was preserved'
+        systemctl is-enabled --quiet homekhelper-builder.service \
+            && fail 'builder service remains enabled; configuration was preserved'
+        printf '%s\n' 'Builder service: disabled and stopped; signing keys, state, and base cache were preserved.'
+        ;;
     server)
         need_root
         registry_url=''

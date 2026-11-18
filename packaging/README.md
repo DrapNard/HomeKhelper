@@ -139,6 +139,20 @@ token path to transfer securely to client hosts. The generation private key, res
 key, and auth token are never put in command arguments or returned by diagnostics. Preserve them
 for service recovery; use an operator-managed key rotation before replacing any of them.
 
+Pause or resume the optional builder service without discarding its credentials, request cache or
+imported base generations:
+
+```bash
+sudo packaging/homekhelper-builder-setup.sh server-disable
+sudo packaging/homekhelper-builder-setup.sh server-enable
+```
+
+`server-disable` stops and disables the service while preserving its configuration and state.
+`server-enable` validates the managed key ownership/modes, starts the service, and requires its
+loopback health endpoint to report `ready`. It refuses unsafe credentials before activating the
+unit. Debian package upgrades preserve the builder state and restart the unit only when it was
+active before the upgrade. Keep the optional service disabled when the host is not serving builds.
+
 The builder process itself is plain HTTP on loopback only. For remote access, configure the
 operator's HTTPS reverse proxy with a valid certificate, exact client address allowlist, request
 rate limit and a strict route to `/api/v1/plugins/build`. A hardened Nginx example is included at

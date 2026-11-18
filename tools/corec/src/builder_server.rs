@@ -594,10 +594,15 @@ fn publish_directory_no_replace(_: &Path, _: &Path) -> Result<()> {
     bail!("atomic builder base publication is unsupported on this platform")
 }
 
-pub(super) fn serve(config: BuilderConfig) -> Result<()> {
-    if !config.bind.ip().is_loopback() {
+fn validate_builder_bind(bind: SocketAddr) -> Result<()> {
+    if !bind.ip().is_loopback() {
         bail!("corec builder service may bind only to a loopback address")
     }
+    Ok(())
+}
+
+pub(super) fn serve(config: BuilderConfig) -> Result<()> {
+    validate_builder_bind(config.bind)?;
     if !config.base_cache.is_absolute()
         || !config.state_directory.is_absolute()
         || !config.auth_token_file.is_absolute()
@@ -1677,6 +1682,23 @@ fn persist_idempotent_response(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn builder_service_bind_is_loopback_only() {
+        for address in ["127.0.0.1:9444", "127.42.0.7:9444", "[::1]:9444"] {
+            validate_builder_bind(address.parse().unwrap()).unwrap();
+        }
+
+        for address in [
+            "0.0.0.0:9444",
+            "192.0.2.10:9444",
+            "[::]:9444",
+            "[2001:db8::10]:9444",
+        ] {
+            let error = validate_builder_bind(address.parse().unwrap()).unwrap_err();
+            assert!(error.to_string().contains("loopback address"));
+        }
+    }
 
     #[test]
     fn builder_work_cleanup_removes_read_only_registry_payloads() {

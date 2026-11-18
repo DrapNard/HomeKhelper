@@ -203,6 +203,47 @@ ss -ltn | grep --fixed-strings --quiet '127.0.0.1:9444'
 ! ss -ltn | grep --extended-regexp --quiet '0\.0\.0\.0:9444|\*:9444'
 printf '%s\n' 'builder setup rollback, enabled service, loopback bind, and health passed.'
 
+"$setup" server-disable > "$root/disable.log"
+! systemctl is-active --quiet homekhelper-builder.service
+! systemctl is-enabled --quiet homekhelper-builder.service
+test -f "$builder_configuration/generation.key"
+test -d "$builder_cache/bases"
+test -d "$builder_state"
+cat > "$shim" <<'SHIM'
+#!/usr/bin/env bash
+if [[ $1 == enable && $2 == --now && $3 == homekhelper-builder.service ]]; then
+  /usr/bin/systemctl "$@"
+  status=$?
+  if (( status == 0 )); then
+    printf '%s\n' 'injected failure after builder service partially activated' >&2
+    exit 73
+  fi
+  exit "$status"
+fi
+exec /usr/bin/systemctl "$@"
+SHIM
+chmod 0755 "$shim"
+if PATH="$shim_directory:$PATH" "$setup" server-enable > "$root/partial-enable.log" 2>&1; then
+  echo 'builder server-enable ignored a partial systemctl activation failure' >&2
+  exit 1
+fi
+grep --fixed-strings --quiet 'injected failure after builder service partially activated' "$root/partial-enable.log"
+! systemctl is-active --quiet homekhelper-builder.service
+! systemctl is-enabled --quiet homekhelper-builder.service
+chmod 0644 "$builder_configuration/generation.key"
+if "$setup" server-enable > "$root/rejected-enable.log" 2>&1; then
+  echo 'builder server-enable accepted an unsafe signing-key mode' >&2
+  exit 1
+fi
+! systemctl is-active --quiet homekhelper-builder.service
+! systemctl is-enabled --quiet homekhelper-builder.service
+chmod 0600 "$builder_configuration/generation.key"
+"$setup" server-enable > "$root/re-enable.log"
+systemctl is-active --quiet homekhelper-builder.service
+systemctl is-enabled --quiet homekhelper-builder.service
+"$setup" server-disable > "$root/final-disable.log"
+printf '%s\n' 'builder server disable/re-enable preserves state and rejects unsafe credentials.'
+
 systemctl disable --now homekhelper-builder.service
 rm -rf -- "$builder_configuration" "$builder_cache" "$builder_state"
 systemctl daemon-reload
