@@ -1903,6 +1903,29 @@ def main() -> None:
                         && rule.action === 'app.view' && rule.subject?.user === 'browser-e2e-user')
                       && rules.some(rule => rule.resource === 'plugin:apps.core'
                         && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user');
+                    const adminFlowDiagnostic = {
+                      appsSettingsLoaded,
+                      networkSettingsLoaded,
+                      resetPasswordStatus: resetPasswordResult.status,
+                      rolePromotionSaved,
+                      roleDemotionSaved,
+                      finalAdminProtection,
+                      membershipSaved,
+                      groupCreateResponseRecovery,
+                      userCreateResponseRecovery,
+                      accessAppSavedStatus: accessAppSaved.status,
+                      accessUserAppSavedStatus: accessUserAppSaved.status,
+                      groupAppViewRule: rules.some(rule => rule.resource === 'app:browser-e2e-access'
+                        && rule.action === 'app.view' && rule.subject?.group === 'browser-e2e-group'),
+                      groupAppOpenRule: rules.some(rule => rule.resource === 'app:browser-e2e-access'
+                        && rule.action === 'app.open' && rule.subject?.group === 'browser-e2e-group'),
+                      groupWorkspaceRule: rules.some(rule => rule.resource === 'plugin:apps.core'
+                        && rule.action === 'plugin.view' && rule.subject?.group === 'browser-e2e-group'),
+                      userAppViewRule: rules.some(rule => rule.resource === 'app:browser-e2e-user-access'
+                        && rule.action === 'app.view' && rule.subject?.user === 'browser-e2e-user'),
+                      userWorkspaceRule: rules.some(rule => rule.resource === 'plugin:apps.core'
+                        && rule.action === 'plugin.view' && rule.subject?.user === 'browser-e2e-user'),
+                    };
                     settings.close();
                     document.querySelector('[data-action="add-app"]').click();
                     const form = document.querySelector('#add-app-form');
@@ -1994,7 +2017,7 @@ def main() -> None:
                     const catalogRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
                     });
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, groupCreateResponseRecovery, userCreateResponseRecovery, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackManagementRendered, stackRemoved: stackRemoved.status});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, ...(!adminFlow ? {adminFlowDiagnostic} : {}), groupCreateResponseRecovery, userCreateResponseRecovery, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackManagementRendered, stackRemoved: stackRemoved.status});
                 })()""".replace("__OFFICE_FIXTURE_BASE64__", office_docx_fixture_base64()),
             )
         )
