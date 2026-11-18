@@ -53,6 +53,10 @@ const composeWorkloadHelpers = source.slice(
   source.indexOf('async function createCatalogWorkload('),
   source.indexOf('function composeReconciliationEntry('),
 );
+const composeDependencyOrder = source.slice(
+  source.indexOf('function orderComposeItemsByDependencies('),
+  source.indexOf('function stackWorkloadRuntimeStatus('),
+);
 const download = source.slice(
   source.indexOf('async function downloadManagedFile('),
   source.indexOf('function uploadManagedFiles('),
@@ -2634,7 +2638,7 @@ assert.ok(
 
 const composePlanContext = vm.createContext({});
 vm.runInContext(
-  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
+  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${composeDependencyOrder}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
   composePlanContext,
 );
 composePlanContext.visiblePluginIds = new Set([
@@ -3498,7 +3502,7 @@ const externalContext = vm.createContext({
   pluginOperation: externalOperation,
 });
 vm.runInContext(
-  `${catalogPublishedPortsSource}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${composeReconciliation}`,
+  `${catalogPublishedPortsSource}\n${composeDependencyOrder}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${composeReconciliation}`,
   externalContext,
 );
 const externalEntry = {
