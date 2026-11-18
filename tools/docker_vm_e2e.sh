@@ -13,6 +13,8 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 readonly test_image="${HOMEKHELPER_VM_TEST_IMAGE:-docker.io/library/busybox:1.36.1}"
 readonly test_image_base64=$(printf '%s' "$test_image" | base64 | tr -d '\n')
+readonly btrfs_vm_device="${HOMEKHELPER_BTRFS_VM_DEVICE:-}"
+readonly btrfs_vm_device_base64=$(printf '%s' "$btrfs_vm_device" | base64 | tr -d '\n')
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
 [[ $skip_apt_update == 0 || $skip_apt_update == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_VM_SKIP_APT_UPDATE must be 0 or 1' >&2
@@ -26,7 +28,7 @@ readonly admin_password_sha256=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | 
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' HOMEKHELPER_E2E_PASSWORD_SHA256='$admin_password_sha256' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' bash -s" <<'REMOTE'
+    "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' HOMEKHELPER_E2E_PASSWORD_SHA256='$admin_password_sha256' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64='$btrfs_vm_device_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' bash -s" <<'REMOTE'
 set -euo pipefail
 
 readonly admin_password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
@@ -52,6 +54,7 @@ readonly workload_storage_root_image='/var/lib/homekhelper/docker-e2e-workload-r
 readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
 readonly btrfs_image='/var/lib/homekhelper/docker-e2e-btrfs.img'
 readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
+readonly btrfs_vm_device=$(printf '%s' "${HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64:-}" | base64 --decode)
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
 readonly cookie_jar=$(mktemp)
 csrf=''
@@ -61,8 +64,15 @@ workload_storage_root_register_attempted=false
 workload_storage_root_state_verified=false
 workload_storage_mount_owned=false
 managed_volume_mount_owned=false
+managed_volume_mount_temporarily_removed=false
 
 cleanup() {
+  if [ "$managed_volume_mount_temporarily_removed" = true ]; then
+    mount -t btrfs -o nosuid,nodev "$btrfs_vm_device" "$managed_volume_root" || true
+    if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
+      managed_volume_mount_temporarily_removed=false
+    fi
+  fi
   if [ "$workload_storage_root_register_attempted" = true ]; then
     local roots
     if roots=$(curl --silent --show-error --fail-with-body --cookie "$cookie_jar" \
@@ -457,6 +467,39 @@ volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/a
 btrfs subvolume show "$volume_path" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
 docker inspect --format '{{json .Mounts}}' "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
+if [ -n "$btrfs_vm_device" ]; then
+  # Exercise a live start/restart against the real guest QCOW2 Btrfs device. The volume path
+  # remains a Btrfs subvolume and the marker remains visible after the runtime reattaches it.
+  invoke start "{\"id\":\"$volume_container_name\"}" >/dev/null
+  test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+  docker exec "$volume_container_name" sh -c 'printf %s btrfs-live-mount > /var/lib/app/live-mount-marker'
+  live_marker_sha256=$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')
+  invoke restart "{\"id\":\"$volume_container_name\"}" >/dev/null
+  test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+  test "$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')" = "$live_marker_sha256"
+
+  # Simulate a missing managed mount while the stopped container still declares this bind.
+  # The privileged start path must reject the operation before Docker can create the source
+  # directory under the underlying root filesystem.
+  invoke stop "{\"id\":\"$volume_container_name\"}" >/dev/null
+  test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
+  mount_source=$(findmnt --mountpoint "$managed_volume_root" --noheadings --output SOURCE)
+  test "${mount_source%%[*}" = "$btrfs_vm_device"
+  umount "$managed_volume_root"
+  managed_volume_mount_temporarily_removed=true
+  test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
+  if invoke start "{\"id\":\"$volume_container_name\"}" >/dev/null 2>&1; then
+    printf '%s\n' 'Docker start unexpectedly succeeded without its managed Btrfs mount' >&2
+    exit 1
+  fi
+  test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = false
+  test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
+  mount -t btrfs -o nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+  managed_volume_mount_temporarily_removed=false
+  test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
+  btrfs subvolume show "$volume_path" >/dev/null
+  test "$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')" = "$live_marker_sha256"
+fi
 dd if=/dev/zero of="$volume_path/recompress-fixture" bs=1M count=2 status=none
 fixture_sha256=$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')
 # Even a stopped-but-existing container must be removed before its volume can be recompressed.

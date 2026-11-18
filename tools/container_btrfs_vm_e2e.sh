@@ -15,6 +15,8 @@ readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly btrfs_device="$HOMEKHELPER_BTRFS_VM_DEVICE"
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
+readonly test_image="${HOMEKHELPER_VM_TEST_IMAGE:-docker.io/library/busybox:1.36.1}"
+readonly test_image_base64=$(printf '%s' "$test_image" | base64 | tr -d '\n')
 readonly registered_root_mount='/mnt/homekhelper-storage-root-e2e'
 readonly registered_root_subvolume='homekhelper-storage-root-e2e'
 
@@ -118,6 +120,32 @@ trap cleanup EXIT
 
 ensure_integration_admin
 
+# The guest network is deliberately isolated. Do not let a missing runtime package or image
+# trigger an apt/registry request, and run Podman only when its binary and image are already
+# available inside this disposable guest.
+runtime_preflight=$(ssh_vm "HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' bash -s" <<'REMOTE'
+set -euo pipefail
+image=$(printf '%s' "$HOMEKHELPER_E2E_TEST_IMAGE_BASE64" | base64 --decode)
+command -v docker >/dev/null 2>&1 || { echo 'Docker is not installed in the guest' >&2; exit 1; }
+command -v btrfs >/dev/null 2>&1 || { echo 'btrfs-progs is not installed in the guest' >&2; exit 1; }
+command -v mkfs.btrfs >/dev/null 2>&1 || { echo 'mkfs.btrfs is not installed in the guest' >&2; exit 1; }
+docker image inspect "$image" >/dev/null 2>&1 || {
+  echo "Docker test image is not cached in the guest: $image" >&2
+  exit 1
+}
+printf '%s\n' 'docker-ready'
+if command -v podman >/dev/null 2>&1 && podman image inspect "$image" >/dev/null 2>&1; then
+  printf '%s\n' 'podman-ready'
+else
+  printf '%s\n' 'podman-skipped'
+fi
+REMOTE
+)
+[[ $runtime_preflight == *docker-ready* ]] || {
+  printf '%s\n' 'Container Btrfs VM E2E preflight did not confirm cached Docker image' >&2
+  exit 1
+}
+
 ssh_vm "HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' bash -s -- '$btrfs_device' '$registered_root_mount' '$registered_root_subvolume'" <<'REMOTE'
 set -euo pipefail
 device=$1
@@ -165,6 +193,10 @@ mount -t btrfs -o "nosuid,nodev,subvol=$registered_subvolume" "$device" "$regist
 test "$(findmnt --mountpoint "$registered_mount" --noheadings --output FSTYPE)" = btrfs
 REMOTE
 
-tools/docker_vm_e2e.sh
-tools/podman_vm_e2e.sh
-printf '%s\n' 'Container Btrfs lifecycle VM integration test passed.'
+HOMEKHELPER_BTRFS_VM_DEVICE="$btrfs_device" tools/docker_vm_e2e.sh
+if [[ $runtime_preflight == *podman-ready* ]]; then
+  HOMEKHELPER_BTRFS_VM_DEVICE="$btrfs_device" tools/podman_vm_e2e.sh
+else
+  printf '%s\n' 'Podman Btrfs lifecycle skipped: Podman or the test image is not cached in the guest.'
+fi
+printf '%s\n' 'Container Btrfs real-device lifecycle gate passed for available runtimes.'
