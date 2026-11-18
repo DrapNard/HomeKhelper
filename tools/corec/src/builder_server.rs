@@ -23,6 +23,8 @@ const REQUEST_LIMIT: usize = 16 * 1024;
 const RESPONSE_LIMIT: usize = 90 * 1024 * 1024;
 const FILE_LIMIT: usize = 4096;
 const DECODED_LIMIT: usize = 64 * 1024 * 1024;
+const BASE_IMPORT_STAGING_PREFIX: &str = ".homekhelper-base-import-";
+const MAX_INTERRUPTED_BASE_IMPORTS: usize = 32;
 const CACHE_ENTRY_LIMIT: i64 = 4096;
 const CACHE_BYTE_LIMIT: i64 = 2 * 1024 * 1024 * 1024;
 const INSTALL_PROTOCOL_VERSION: u32 = 3;
@@ -298,29 +300,76 @@ pub(super) fn import_base(
     }
     #[cfg(unix)]
     fs::set_permissions(cache, fs::Permissions::from_mode(0o700))?;
+    validate_private_base_cache(cache)?;
+    let _cache_lock = acquire_base_cache_lock(cache)?;
+    recover_interrupted_base_imports(cache)?;
     let manifest = verify_generation(source, trusted)?;
     if manifest.unsigned.id != id {
         bail!("base generation ID changed while importing")
     }
     let destination = cache.join(id.to_string());
-    if fs::symlink_metadata(&destination).is_ok() {
-        bail!("base generation is already present in the cache")
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                bail!("existing builder base cache entry is not a real generation directory")
+            }
+            let cached = verify_generation(&destination, trusted)
+                .context("verify existing builder base generation")?;
+            if cached.unsigned.id != id
+                || serde_json::to_vec(&cached.unsigned)? != serde_json::to_vec(&manifest.unsigned)?
+                || cached.signature != manifest.signature
+            {
+                bail!("a different signed base generation already uses this cache ID")
+            }
+            // A retry after a lost response or a directory-sync error is safe only when the
+            // existing generation has the exact same verified signed manifest.
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect builder base cache destination"),
     }
-    let result = copy_directory_without_links(source, &destination)
-        .and_then(|()| harden_generation_payload(&destination));
+    let staging = cache.join(format!(
+        "{BASE_IMPORT_STAGING_PREFIX}{id}-{}",
+        Uuid::new_v4()
+    ));
+    let mut staging_created = false;
+    let result = (|| -> Result<()> {
+        fs::create_dir(&staging).context("create private builder base import staging directory")?;
+        staging_created = true;
+        #[cfg(unix)]
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+        sync_directory(cache).context("sync builder base cache after staging creation")?;
+        validate_private_base_cache(&staging)?;
+        copy_directory_contents_without_links(source, &staging)?;
+        harden_generation_payload(&staging).context("harden staged builder base generation")?;
+        let staged_manifest = verify_generation(&staging, trusted)
+            .context("re-verify staged builder base generation")?;
+        if staged_manifest.unsigned.id != id {
+            bail!("staged base generation identity changed during import")
+        }
+        publish_directory_no_replace(&staging, &destination)
+            .context("atomically publish imported builder base generation")?;
+        sync_directory(cache).context("sync builder base cache after publication")?;
+        Ok(())
+    })();
     if let Err(error) = result {
-        let _ = fs::remove_dir_all(&destination);
-        return Err(error).context("harden imported builder base generation");
+        // Before publication this is only our UUID-named private staging tree. Never remove or
+        // replace the final generation path: it may have been created by another trusted import.
+        if staging_created && fs::symlink_metadata(&staging).is_ok() {
+            remove_interrupted_base_import(&staging)
+                .context("clean failed builder base import staging directory")?;
+            sync_directory(cache).context("sync builder base cache after failed import cleanup")?;
+        }
+        return Err(error);
     }
     Ok(())
 }
 
-fn copy_directory_without_links(source: &Path, destination: &Path) -> Result<()> {
+fn copy_directory_contents_without_links(source: &Path, destination: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         bail!("base generation source must be a real directory")
     }
-    fs::create_dir(destination)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let input = entry.path();
@@ -330,14 +379,207 @@ fn copy_directory_without_links(source: &Path, destination: &Path) -> Result<()>
             bail!("base generation contains a symbolic link")
         }
         if metadata.is_dir() {
-            copy_directory_without_links(&input, &output)?;
+            fs::create_dir(&output)?;
+            #[cfg(unix)]
+            fs::set_permissions(&output, fs::Permissions::from_mode(0o700))?;
+            copy_directory_contents_without_links(&input, &output)?;
         } else if metadata.is_file() {
-            fs::copy(input, output)?;
+            let mut input_file = fs::File::open(input)?;
+            let mut output_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)?;
+            std::io::copy(&mut input_file, &mut output_file)?;
+            output_file.set_permissions(metadata.permissions())?;
+            output_file.sync_all()?;
         } else {
             bail!("base generation contains an unsupported filesystem object")
         }
     }
+    sync_directory(destination)?;
     Ok(())
+}
+
+fn recover_interrupted_base_imports(cache: &Path) -> Result<()> {
+    let mut interrupted = Vec::new();
+    for entry in fs::read_dir(cache).context("scan builder base cache for interrupted imports")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(BASE_IMPORT_STAGING_PREFIX) else {
+            continue;
+        };
+        if suffix.len() != 73 || suffix.as_bytes().get(36) != Some(&b'-') {
+            continue;
+        }
+        let (generation_id, import_id_with_separator) = suffix.split_at(36);
+        let import_id = &import_id_with_separator[1..];
+        if Uuid::parse_str(generation_id).is_err() || Uuid::parse_str(import_id).is_err() {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("recognized interrupted base import is not a real directory")
+        }
+        validate_interrupted_base_import(&entry.path(), &metadata)?;
+        interrupted.push(entry.path());
+        if interrupted.len() > MAX_INTERRUPTED_BASE_IMPORTS {
+            bail!("builder cache has too many interrupted base imports; manual review is required")
+        }
+    }
+    for staging in interrupted {
+        remove_interrupted_base_import(&staging)
+            .context("remove interrupted HomeKhelper base import")?;
+    }
+    sync_directory(cache).context("sync builder base cache after interrupted-import recovery")?;
+    Ok(())
+}
+
+fn remove_interrupted_base_import(path: &Path) -> Result<()> {
+    fn make_removable(path: &Path) -> Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            bail!("interrupted base import contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                make_removable(&entry?.path())?;
+            }
+            #[cfg(unix)]
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        } else if metadata.is_file() {
+            #[cfg(unix)]
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        } else {
+            bail!("interrupted base import contains an unsupported filesystem object")
+        }
+        Ok(())
+    }
+
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("interrupted base import must be a real directory")
+    }
+    make_removable(path)?;
+    fs::remove_dir_all(path).context("remove incomplete builder base import")
+}
+
+#[cfg(unix)]
+fn validate_interrupted_base_import(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no pointer arguments or memory-safety preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        bail!(
+            "recognized interrupted base import {} has unsafe ownership or permissions",
+            path.display()
+        )
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_interrupted_base_import(_: &Path, _: &fs::Metadata) -> Result<()> {
+    Ok(())
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_private_base_cache(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no pointer arguments or memory-safety preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("builder base cache staging must be a service-owned private directory")
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_base_cache(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("builder base cache staging must be a real directory")
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn acquire_base_cache_lock(cache: &Path) -> Result<fs::File> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(cache.join(".homekhelper-base-import.lock"))?;
+    let metadata = lock.metadata()?;
+    // SAFETY: geteuid has no pointer arguments or memory-safety preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        bail!("builder base import lock must be a private service-owned regular file")
+    }
+    // SAFETY: the live File owns the descriptor while flock holds the cache import lock.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock builder base cache import");
+    }
+    Ok(lock)
+}
+
+#[cfg(not(unix))]
+fn acquire_base_cache_lock(_: &Path) -> Result<fs::File> {
+    bail!("builder base cache recovery requires Unix process locking")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_directory_no_replace(source: &Path, destination: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: both paths are NUL-terminated and live for the syscall. RENAME_NOREPLACE prevents
+    // replacing a pre-existing cache entry, including one created concurrently.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: both paths are NUL-terminated and live for the syscall. RENAME_EXCL prevents
+    // replacing a pre-existing cache entry, including one created concurrently.
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("publish builder base generation");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn publish_directory_no_replace(_: &Path, _: &Path) -> Result<()> {
+    bail!("atomic builder base publication is unsupported on this platform")
 }
 
 pub(super) fn serve(config: BuilderConfig) -> Result<()> {
@@ -1419,6 +1661,89 @@ mod tests {
         }
     }
 
+    #[test]
+    fn base_import_recovers_only_known_staging_and_never_replaces_a_final_path() {
+        let root =
+            std::env::temp_dir().join(format!("corec-builder-base-import-{}", Uuid::new_v4()));
+        let source = root.join("signed-base");
+        let cache = root.join("cache");
+        fs::create_dir_all(source.join("bin")).unwrap();
+        fs::create_dir(&cache).unwrap();
+        fs::write(source.join("bin/homekhelperd"), b"signed daemon payload").unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[31; 32]);
+        let generation_id = build(&source, &signing_key, false).unwrap();
+        let interrupted = cache.join(format!(
+            "{BASE_IMPORT_STAGING_PREFIX}{generation_id}-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir(&interrupted).unwrap();
+        fs::write(interrupted.join("partial"), b"incomplete copy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&interrupted, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(
+                interrupted.join("partial"),
+                fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+        }
+        let unrelated = cache.join(format!("{BASE_IMPORT_STAGING_PREFIX}not-a-uuid"));
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(unrelated.join("keep"), b"not ours to remove").unwrap();
+
+        import_base(&source, &cache, generation_id, &signing_key.verifying_key()).unwrap();
+
+        assert!(!interrupted.exists());
+        assert_eq!(
+            fs::read(unrelated.join("keep")).unwrap(),
+            b"not ours to remove"
+        );
+        let destination = cache.join(generation_id.to_string());
+        assert_eq!(
+            fs::read(destination.join("bin/homekhelperd")).unwrap(),
+            b"signed daemon payload"
+        );
+        assert_eq!(
+            verify_generation(&destination, &signing_key.verifying_key())
+                .unwrap()
+                .unsigned
+                .id,
+            generation_id
+        );
+        import_base(&source, &cache, generation_id, &signing_key.verifying_key()).unwrap();
+
+        let excessive_staging = (0..=MAX_INTERRUPTED_BASE_IMPORTS)
+            .map(|_| {
+                cache.join(format!(
+                    "{BASE_IMPORT_STAGING_PREFIX}{generation_id}-{}",
+                    Uuid::new_v4()
+                ))
+            })
+            .collect::<Vec<_>>();
+        for staging in &excessive_staging {
+            fs::create_dir(staging).unwrap();
+        }
+        assert!(import_base(&source, &cache, generation_id, &signing_key.verifying_key()).is_err());
+        assert!(excessive_staging.iter().all(|staging| staging.exists()));
+        for staging in excessive_staging {
+            fs::remove_dir(staging).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(destination.join("operator-marker"), b"preserve final path").unwrap();
+        assert!(import_base(&source, &cache, generation_id, &signing_key.verifying_key()).is_err());
+        assert_eq!(
+            fs::read(destination.join("operator-marker")).unwrap(),
+            b"preserve final path"
+        );
+    }
+
     #[tokio::test]
     async fn signed_registry_install_builds_verified_generation_with_dependency_closure() {
         let root = std::env::temp_dir().join(format!("corec-builder-install-{}", Uuid::new_v4()));
@@ -1465,7 +1790,7 @@ mod tests {
         )
         .unwrap();
         let base_id = build(&base, &generation_key, false).unwrap();
-        fs::rename(&base, base_cache.join(base_id.to_string())).unwrap();
+        import_base(&base, &base_cache, base_id, &generation_key.verifying_key()).unwrap();
 
         let sources = root.join("sources");
         fs::create_dir_all(sources.join("demo")).unwrap();
@@ -2019,7 +2344,8 @@ mod tests {
         };
         let original_manifest = serde_json::to_vec(&source).unwrap();
         fs::write(base.join("plugins/example.keep.json"), &original_manifest).unwrap();
-        copy_directory_without_links(&base, &output).unwrap();
+        fs::create_dir(&output).unwrap();
+        copy_directory_contents_without_links(&base, &output).unwrap();
         fs::write(output.join("generation.json"), b"new manifest").unwrap();
         fs::write(output.join("bin/homekhelperd"), b"wrong daemon bytes").unwrap();
         fs::write(output.join("web/index.html"), b"wrong web bytes").unwrap();
