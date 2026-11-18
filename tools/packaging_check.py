@@ -47,8 +47,14 @@ def check_systemd() -> None:
         raise RuntimeError("systemd daemon must not run as root")
     if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in service.get("Environment", ""):
         raise RuntimeError("systemd unit must not enable development bootstrap authentication")
-    if service.get("ExecStartPre") != "+/usr/bin/corec recover-systemd-activation":
-        raise RuntimeError("systemd unit must recover interrupted generation activation before resolving the daemon")
+    daemon_unit = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
+    startup_steps = [
+        "ExecStartPre=+/usr/bin/corec recover-systemd-activation",
+        "ExecStartPre=+/usr/bin/homekhelper-generation-resolver",
+    ]
+    startup_positions = [daemon_unit.find(step) for step in startup_steps]
+    if any(position < 0 for position in startup_positions) or startup_positions != sorted(startup_positions):
+        raise RuntimeError("systemd must recover activation before creating the root-resolved runtime daemon link")
     if service.get("ExecStart") != "/usr/bin/homekhelper-generation-resolver --execute":
         raise RuntimeError("systemd unit must use the fixed generation resolver executable")
 
@@ -557,8 +563,8 @@ def check_privileged_state_boundary() -> None:
     for expected in (
         "container-root-migration-v1.pending",
         "homekhelper-container-root-migration-v1",
-        "legacy_container=\"$root_directory/var/lib/homekhelper/privileged-containers\"",
-        "new_container=\"$root_directory/var/lib/homekhelper-privileged/containers\"",
+        "legacy_container=$(rooted_path var/lib/homekhelper/privileged-containers)",
+        "new_container=$(rooted_path var/lib/homekhelper-privileged/containers)",
         "homekhelper-installer-recovery-v1",
         "homekhelper-installer-recovery-v2",
         "etc/systemd/system/homekhelper-luks-boot@.service",
