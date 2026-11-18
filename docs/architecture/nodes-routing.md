@@ -187,7 +187,11 @@ cannot provision and wire the quorum and fence through the central policy path, 
 manual: restore the configured primary or have an administrator establish that it is stopped and
 isolated before reconfiguring authority. No production quorum provider or universal side-effect
 gate exists in the current Linux implementation, so the API keeps crash failover disabled instead
-of inferring safety from the existing node mesh or ACL transaction guard.
+of inferring safety from the existing node mesh or ACL transaction guard. Docker and Podman
+container commands now revalidate their container, managed-volume, and referenced-secret policy
+immediately before privileged-helper dispatch, including after asynchronous SecretStore reads.
+That narrows a revocation race for those providers only; it does not fence a running workload or
+cover other host mutations, and cannot be used as a cluster-wide failover gate.
 
 ## Same-origin HTTP and WebSocket application proxy
 

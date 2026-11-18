@@ -561,6 +561,46 @@ async fn authorize_managed_volume_resources(
     Ok(())
 }
 
+async fn revalidate_container_side_effect(
+    plugin: &PodmanPlugin,
+    operation: &str,
+    input: &serde_json::Value,
+    context: &InvocationContext,
+) -> Result<()> {
+    let Some(declaration) = plugin
+        .operations()
+        .into_iter()
+        .find(|declaration| declaration.id == operation)
+    else {
+        bail!("container operation is not declared")
+    };
+    if !matches!(declaration.kind, OperationKind::Command) {
+        return Ok(());
+    }
+    let resource = plugin.operation_resource(operation, input)?;
+    if !context
+        .revalidate(&resource, &declaration.capability)
+        .await?
+    {
+        bail!("container operation authorization was revoked before helper dispatch")
+    }
+    for volume_resource in managed_volume_resources(operation, input)? {
+        if !context
+            .revalidate(&volume_resource, "storage.manage")
+            .await?
+        {
+            bail!("managed volume authorization was revoked before helper dispatch")
+        }
+    }
+    for reference in parse_secret_environment(input)? {
+        let secret_resource = format!("secret:apps/{}", reference.secret_ref);
+        if !context.revalidate(&secret_resource, "secret.use").await? {
+            bail!("container secret authorization was revoked before helper dispatch")
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Plugin for PodmanPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -827,6 +867,9 @@ impl Plugin for PodmanPlugin {
         authorize_managed_volume_resources(operation, &input, &context).await?;
         let references = parse_secret_environment(&input)?;
         if references.is_empty() {
+            // Even without secret reads, the preflight decision may be stale by the time
+            // this plugin reaches the privileged helper.
+            revalidate_container_side_effect(self, operation, &input, &context).await?;
             return self
                 .invoke_with_environment(operation, input, Vec::new())
                 .await;
@@ -858,6 +901,9 @@ impl Plugin for PodmanPlugin {
                 value,
             });
         }
+        // SecretStore and policy lookups above may await. Re-evaluate every permission after
+        // those awaits so a revoked lease or ACL cannot authorize a later helper mutation.
+        revalidate_container_side_effect(self, operation, &input, &context).await?;
         self.invoke_with_environment(operation, input, environment)
             .await
     }
@@ -1302,9 +1348,19 @@ mod tests {
     impl homekhelper_plugin_api::InvocationAuthorizer for TestAuthorizer {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
             Ok(self.0
-                && ((resource == "secret:apps/database-password" && action == "secret.use")
+                && ((resource.starts_with("container:") && action == "containers.manage")
+                    || (resource == "secret:apps/database-password" && action == "secret.use")
                     || (resource.starts_with("storage:workload-volume/")
                         && action == "storage.manage")))
+        }
+    }
+
+    struct AllowContainerDenyStorageAuthorizer;
+
+    #[async_trait]
+    impl homekhelper_plugin_api::InvocationAuthorizer for AllowContainerDenyStorageAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(resource.starts_with("container:") && action == "containers.manage")
         }
     }
 
@@ -1313,6 +1369,19 @@ mod tests {
             homekhelper_auth::Subject::bootstrap_admin(),
             Arc::new(TestAuthorizer(allow)),
         )
+    }
+
+    fn revoked_after_preflight_context(resource: &str, action: &str) -> InvocationContext {
+        InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(TestAuthorizer(false)),
+        )
+        .with_authorized_decisions([homekhelper_plugin_api::InvocationAuthorizationDecision {
+            resource: resource.into(),
+            action: action.into(),
+            allowed: true,
+        }])
+        .unwrap()
     }
 
     #[test]
@@ -1352,6 +1421,59 @@ mod tests {
             plugin
                 .operation_resource("start", &serde_json::json!({"id": "bad; id"}))
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_authority_after_preflight_blocks_podman_helper_dispatch() {
+        let plugin = PodmanPlugin::new("/path/that/must/not/be/contacted");
+        let error = plugin
+            .invoke_with_context(
+                "restart",
+                serde_json::json!({"id":"media-app"}),
+                revoked_after_preflight_context("container:media-app", "containers.manage"),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("authorization was revoked before helper dispatch")
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_volume_authority_after_preflight_blocks_podman_helper_dispatch() {
+        let plugin = PodmanPlugin::new("/path/that/must/not/be/contacted");
+        let context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(AllowContainerDenyStorageAuthorizer),
+        )
+        .with_authorized_decisions([
+            homekhelper_plugin_api::InvocationAuthorizationDecision {
+                resource: "container:media-app".into(),
+                action: "containers.manage".into(),
+                allowed: true,
+            },
+            homekhelper_plugin_api::InvocationAuthorizationDecision {
+                resource: "storage:workload-volume/media-app/config".into(),
+                action: "storage.manage".into(),
+                allowed: true,
+            },
+        ])
+        .unwrap();
+        let error = plugin
+            .invoke_with_context(
+                "create",
+                serde_json::json!({"id":"media-app","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}]}),
+                context,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("managed volume authorization was revoked")
         );
     }
 
