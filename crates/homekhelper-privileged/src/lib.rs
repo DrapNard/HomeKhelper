@@ -8115,27 +8115,31 @@ mod tests {
 
     #[test]
     fn container_inspection_is_a_read_only_typed_id_only_operation() {
-        assert!(validate_container_request(
-            &ContainerAction::Inspect,
-            Some("media-db"),
-            None,
-            &[],
-            &[],
-            &[],
-            None,
-        )
-        .is_ok());
-        for invalid_id in ["../etc", "media;shutdown"] {
-            assert!(validate_container_request(
+        assert!(
+            validate_container_request(
                 &ContainerAction::Inspect,
-                Some(invalid_id),
+                Some("media-db"),
                 None,
                 &[],
                 &[],
                 &[],
                 None,
             )
-            .is_err());
+            .is_ok()
+        );
+        for invalid_id in ["../etc", "media;shutdown"] {
+            assert!(
+                validate_container_request(
+                    &ContainerAction::Inspect,
+                    Some(invalid_id),
+                    None,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .is_err()
+            );
         }
     }
 

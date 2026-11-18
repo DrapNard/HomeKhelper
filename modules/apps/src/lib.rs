@@ -289,18 +289,13 @@ pub struct ComposeService {
     pub secret_environment: Vec<SecretEnvironment>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DependencyCondition {
+    #[default]
     ServiceStarted,
     ServiceHealthy,
     ServiceCompletedSuccessfully,
-}
-
-impl Default for DependencyCondition {
-    fn default() -> Self {
-        Self::ServiceStarted
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -2286,7 +2281,9 @@ mod tests {
         deployment.dependency_conditions[0].service = "other".into();
         assert!(validate_container_deployment(&deployment).is_err());
         deployment.dependency_conditions[0].service = "database".into();
-        deployment.dependency_conditions.push(deployment.dependency_conditions[0].clone());
+        deployment
+            .dependency_conditions
+            .push(deployment.dependency_conditions[0].clone());
         assert!(validate_container_deployment(&deployment).is_err());
     }
 
@@ -2986,12 +2983,12 @@ mod tests {
             );
             let import = parse_compose_subset(&conditional).unwrap();
             assert_eq!(import.services[1].depends_on, vec!["db"]);
-            assert_eq!(import.services[1].dependency_conditions[0].condition, expected);
+            assert_eq!(
+                import.services[1].dependency_conditions[0].condition,
+                expected
+            );
         }
-        let missing_condition = dependent.replace(
-            "depends_on: [db]",
-            "depends_on:\n      db: {}",
-        );
+        let missing_condition = dependent.replace("depends_on: [db]", "depends_on:\n      db: {}");
         assert!(parse_compose_subset(&missing_condition).is_err());
         assert!(parse_compose_subset(&dependent.replace("[db]", "[missing]")).is_err());
         assert!(
