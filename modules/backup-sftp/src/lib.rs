@@ -541,11 +541,21 @@ impl OpenSshSftpAdapter {
         let staged_manifest = sftp_quote(&version.stage.join(MANIFEST_FILENAME))?;
         let published = sftp_quote(&version.published)?;
 
-        // The stage and final name are siblings on the same remote filesystem. OpenSSH's
-        // recursive put places the local basename inside an existing remote directory. The
-        // payload and signed manifest are moved together when the complete stage is renamed.
+        // OpenSSH's SFTP `lumask` controls the mode sent with mkdir. Keep creation separate so
+        // a collision cannot be followed by chmod, upload, or cleanup against an unowned path.
+        let create_stage = format!("lumask 077\nmkdir {stage}\n");
+        self.run_sftp_batch(
+            &request.endpoint,
+            &workspace,
+            &create_stage,
+            "SFTP private staging creation",
+            None,
+            None,
+        )?;
+        // OpenSSH's recursive put places the local basename inside an existing remote directory.
+        // The payload and signed manifest are moved together when the complete stage is renamed.
         let commands = format!(
-            "mkdir {stage}\nput -r -- {local} {stage}\nrename {staged_source} {staged_payload}\nput {local_manifest} {staged_manifest}\nrename {stage} {published}\n"
+            "put -r -- {local} {stage}\nrename {staged_source} {staged_payload}\nput {local_manifest} {staged_manifest}\nrename {stage} {published}\n"
         );
         let transfer = self.run_sftp_batch(
             &request.endpoint,
@@ -558,24 +568,37 @@ impl OpenSshSftpAdapter {
         if let Err(error) = transfer {
             let publication =
                 self.remote_manifest_matches(&request.endpoint, &workspace, &version, &manifest);
-            // Remove only entries from this attempt's private snapshot and only beneath its
-            // unpredictable staging directory. SFTP has no portable recursive delete command,
-            // so issue bounded file removals followed by deepest-first directory removals.
-            let cleanup = staging_cleanup_commands(&version.stage, &snapshot);
-            let cleanup = cleanup.unwrap_or_else(|_| format!("-rmdir {stage}\n"));
-            let _ = self.run_sftp_batch(
-                &request.endpoint,
-                &workspace,
-                &cleanup,
-                "SFTP empty staging cleanup",
-                None,
-                None,
-            );
+            // A failed transfer may have committed the final rename. Cleanup is attempted only
+            // when the exact stage still resolves to its own path; a symlink, missing path, or
+            // failed inspection never receives rm/rmdir commands.
+            let cleanup =
+                match remote_stage_exists(self, &request.endpoint, &workspace, &version.stage) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => {
+                        staging_cleanup_commands(&version.stage, &snapshot).and_then(|commands| {
+                            self.run_sftp_batch(
+                                &request.endpoint,
+                                &workspace,
+                                &commands,
+                                "SFTP owned staging cleanup",
+                                None,
+                                None,
+                            )
+                            .map(|_| ())
+                        })
+                    }
+                    Err(error) => Err(error).context("verify SFTP stage ownership before cleanup"),
+                };
             match publication {
                 Ok(true) => {
                     // The remote rename may have committed before the server or connection
                     // dropped its response. An exact copy of this attempt's signed manifest at
                     // the final path proves the staged directory was atomically published.
+                    if let Err(cleanup_error) = cleanup {
+                        return Err(error).context(format!(
+                            "SFTP publication was verified, but owned staging cleanup remains unresolved: {cleanup_error:#}"
+                        ));
+                    }
                     return Ok(SftpTransferReport {
                         files: snapshot_stats.files,
                         bytes: snapshot_stats.bytes,
@@ -583,14 +606,26 @@ impl OpenSshSftpAdapter {
                     });
                 }
                 Ok(false) => {
-                    return Err(error).context(format!(
-                        "SFTP publication was not confirmed; incomplete staging may remain at {}",
-                        version.stage.display()
-                    ));
+                    return match cleanup {
+                        Ok(()) => Err(error).context(format!(
+                            "SFTP publication was not confirmed; incomplete staging may remain at {}",
+                            version.stage.display()
+                        )),
+                        Err(cleanup_error) => Err(error).context(format!(
+                            "SFTP publication was not confirmed and owned staging cleanup failed ({cleanup_error:#}); staging may remain at {}",
+                            version.stage.display()
+                        )),
+                    };
                 }
                 Err(recovery_error) => {
+                    let cleanup_detail = cleanup
+                        .err()
+                        .map(|cleanup_error| {
+                            format!("; owned staging cleanup failed ({cleanup_error:#})")
+                        })
+                        .unwrap_or_default();
                     return Err(error).context(format!(
-                        "SFTP publication state could not be confirmed ({recovery_error:#}); incomplete staging may remain at {} and the final version may have committed",
+                        "SFTP publication state could not be confirmed ({recovery_error:#}){cleanup_detail}; staging may remain at {} and the final version may have committed",
                         version.stage.display()
                     ));
                 }
@@ -3652,7 +3687,7 @@ mod tests {
         write_executable(
             &sftp,
             &format!(
-                "#!/bin/sh\nidentity=''\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -i) identity=$2; shift 2 ;;\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ntest \"$(cat \"$identity\")\" = test-private-key\nif grep -F -- 'put -r --' \"$batch\" >/dev/null; then\n  cp -- \"$batch\" '{}'\n  printf uploaded > '{}'\nelse\n  grep -F -- 'rmdir ' \"$batch\" >/dev/null\nfi\n",
+                "#!/bin/sh\nidentity=''\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -i) identity=$2; shift 2 ;;\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ntest \"$(cat \"$identity\")\" = test-private-key\nif grep -F -- 'mkdir ' \"$batch\" >/dev/null; then\n  grep -F -- 'lumask 077' \"$batch\" >/dev/null\nelif grep -F -- 'put -r --' \"$batch\" >/dev/null; then\n  cp -- \"$batch\" '{}'\n  printf uploaded > '{}'\nelse\n  grep -F -- 'rmdir ' \"$batch\" >/dev/null\nfi\n",
                 last_batch.display(),
                 marker.display()
             ),
@@ -3698,15 +3733,14 @@ mod tests {
         assert!(report.remote_path.starts_with("/backups/home/version-"));
         let batch_commands = fs::read_to_string(last_batch).unwrap();
         let commands = batch_commands.lines().collect::<Vec<_>>();
-        assert_eq!(commands.len(), 5);
-        assert!(commands[0].starts_with("mkdir \"/backups/home/.homekhelper-staging-"));
-        assert!(commands[1].starts_with("put -r -- \""));
-        assert!(commands[2].contains("/source\" \"/backups/home/.homekhelper-staging-"));
-        assert!(commands[2].ends_with("/payload\""));
-        assert!(commands[3].starts_with("put \""));
-        assert!(commands[3].ends_with(".homekhelper-manifest.json\""));
-        assert!(commands[4].starts_with("rename \"/backups/home/.homekhelper-staging-"));
-        assert!(commands[4].ends_with(&format!(" \"{}\"", report.remote_path)));
+        assert_eq!(commands.len(), 4);
+        assert!(commands[0].starts_with("put -r -- \""));
+        assert!(commands[1].contains("/source\" \"/backups/home/.homekhelper-staging-"));
+        assert!(commands[1].ends_with("/payload\""));
+        assert!(commands[2].starts_with("put \""));
+        assert!(commands[2].ends_with(".homekhelper-manifest.json\""));
+        assert!(commands[3].starts_with("rename \"/backups/home/.homekhelper-staging-"));
+        assert!(commands[3].ends_with(&format!(" \"{}\"", report.remote_path)));
         assert_eq!(fs::read_to_string(marker).unwrap(), "uploaded");
         fs::remove_dir_all(root).unwrap();
 
@@ -3714,6 +3748,88 @@ mod tests {
             fs::write(path, contents).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_collision_never_sends_cleanup_to_an_unowned_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-sftp-stage-collision-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let sftp = root.join("sftp");
+        let call_log = root.join("sftp-calls");
+        let attempted_batch = root.join("attempted-batch");
+        fs::write(
+            &sftp,
+            format!(
+                "#!/bin/sh\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf 'called\\n' >> '{}'\ncp -- \"$batch\" '{}'\nif grep -F -- 'mkdir ' \"$batch\" >/dev/null; then\n  echo 'File exists' >&2\n  exit 1\nfi\nif grep -E -- '(^| )(-rm|rmdir|put -r)' \"$batch\" >/dev/null; then\n  echo 'unsafe command after stage collision' >> '{}'\nfi\nexit 9\n",
+                call_log.display(),
+                attempted_batch.display(),
+                call_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&sftp, fs::Permissions::from_mode(0o700)).unwrap();
+        let source_root = root.join("managed");
+        let source = source_root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("keep.txt"), b"content").unwrap();
+
+        let adapter = OpenSshSftpAdapter {
+            ssh_keyscan: root.join("unused-keyscan"),
+            ssh_keygen: root.join("unused-keygen"),
+            sftp,
+            verified_host_keys: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let endpoint = SftpEndpoint {
+            host: "backup.example.test".into(),
+            port: 22,
+            username: "backup".into(),
+            remote_path: "/backups/home".into(),
+            host_fingerprint: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        };
+        let verified_host = VerifiedSftpHost::from_verified_key(
+            &endpoint,
+            "backup.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\n".into(),
+        )
+        .unwrap();
+
+        let error = adapter
+            .upload(SftpTransferRequest {
+                endpoint,
+                verified_host,
+                plan_id: "offsite".into(),
+                version_id: "version-1730000000-500fb9fe-f70a-4f1c-955b-af4539adaf6b".into(),
+                staging_entries: staging_ownership_entries(&source).unwrap(),
+                source,
+                source_root,
+                files: 1,
+                bytes: 7,
+                max_bytes: 1024,
+                manifest_signing_key: Zeroizing::new(vec![42; 32]),
+                credential: Zeroizing::new(b"test-private-key".to_vec()),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("SFTP private staging creation"),
+            "unexpected collision error: {error:#}"
+        );
+        assert_eq!(fs::read_to_string(call_log).unwrap(), "called\n");
+        let create_batch = fs::read_to_string(attempted_batch).unwrap();
+        assert!(
+            create_batch.starts_with("lumask 077\nmkdir \"/backups/home/.homekhelper-staging-")
+        );
+        assert!(!create_batch.contains("chmod 700"));
+        assert!(!create_batch.contains("put -r"));
+        assert!(!create_batch.contains("-rm"));
+        assert!(!create_batch.contains("rmdir"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
@@ -3743,7 +3859,7 @@ mod tests {
         write_executable(
             &sftp,
             &format!(
-                "#!/bin/sh\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif grep -F -- 'put -r --' \"$batch\" >/dev/null; then\n  manifest=$(awk '/^put / && $0 ~ /\\.homekhelper-manifest\\.json/ {{gsub(/\"/, \"\", $2); print $2; exit}}' \"$batch\")\n  cp -- \"$manifest\" '{}'\n  printf 'transfer\\n' >> '{}'\n  echo 'connection lost after server committed final rename' >&2\n  exit 1\nelif grep -F -- 'get ' \"$batch\" >/dev/null; then\n  destination=$(awk '/^get / {{gsub(/\"/, \"\", $3); print $3; exit}}' \"$batch\")\n  cp -- '{}' \"$destination\"\n  cp -- \"$destination\" '{}'\n  printf 'reconcile\\n' >> '{}'\n  exit 0\nelif grep -F -- 'rmdir ' \"$batch\" >/dev/null; then\n  printf 'cleanup\\n' >> '{}'\n  exit 0\nfi\nexit 9\n",
+                "#!/bin/sh\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif grep -F -- 'mkdir ' \"$batch\" >/dev/null; then\n  exit 0\nelif grep -F -- 'put -r --' \"$batch\" >/dev/null; then\n  manifest=$(awk '/^put / && $0 ~ /\\.homekhelper-manifest\\.json/ {{gsub(/\"/, \"\", $2); print $2; exit}}' \"$batch\")\n  cp -- \"$manifest\" '{}'\n  printf 'transfer\\n' >> '{}'\n  echo 'connection lost after server committed final rename' >&2\n  exit 1\nelif grep -F -- 'get ' \"$batch\" >/dev/null; then\n  destination=$(awk '/^get / {{gsub(/\"/, \"\", $3); print $3; exit}}' \"$batch\")\n  cp -- '{}' \"$destination\"\n  cp -- \"$destination\" '{}'\n  printf 'reconcile\\n' >> '{}'\n  exit 0\nelif grep -F -- 'cd ' \"$batch\" >/dev/null; then\n  echo 'No such file or directory' >&2\n  exit 1\nelif grep -F -- 'rmdir ' \"$batch\" >/dev/null; then\n  printf 'cleanup\\n' >> '{}'\n  exit 0\nfi\nexit 9\n",
                 remote_manifest.display(),
                 call_log.display(),
                 remote_manifest.display(),
@@ -3802,7 +3918,7 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(call_log).unwrap(),
-            "transfer\nreconcile\ncleanup\n"
+            "transfer\nreconcile\n"
         );
         assert_eq!(
             fs::read(reconciliation_destination).unwrap(),
@@ -3844,7 +3960,7 @@ mod tests {
         write_executable(
             &sftp,
             &format!(
-                "#!/bin/sh\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif grep -F -- 'put -r --' \"$batch\" >/dev/null; then\n  printf 'transfer\\n' >> '{}'\n  echo 'simulated interrupted upload' >&2\n  exit 1\nelif grep -F -- 'get ' \"$batch\" >/dev/null; then\n  printf 'reconcile\\n' >> '{}'\n  echo 'simulated absent published version' >&2\n  exit 1\nelif grep -F -- '-rm -f ' \"$batch\" >/dev/null; then\n  printf 'cleanup\\n' >> '{}'\n  cp -- \"$batch\" '{}'\n  exit 0\nfi\nexit 9\n",
+                "#!/bin/sh\nbatch=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -b) batch=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif grep -F -- 'mkdir ' \"$batch\" >/dev/null; then\n  exit 0\nelif grep -F -- 'put -r --' \"$batch\" >/dev/null; then\n  printf 'transfer\\n' >> '{}'\n  echo 'simulated interrupted upload' >&2\n  exit 1\nelif grep -F -- 'get ' \"$batch\" >/dev/null; then\n  printf 'reconcile\\n' >> '{}'\n  echo 'simulated absent published version' >&2\n  exit 1\nelif grep -F -- 'cd ' \"$batch\" >/dev/null; then\n  stage=$(sed -n 's/^cd \"\\(.*\\)\"$/\\1/p' \"$batch\")\n  printf 'Remote working directory: %s\\n' \"$stage\"\n  exit 0\nelif grep -F -- '-rm -f ' \"$batch\" >/dev/null; then\n  printf 'cleanup\\n' >> '{}'\n  cp -- \"$batch\" '{}'\n  exit 0\nfi\nexit 9\n",
                 call_log.display(),
                 call_log.display(),
                 call_log.display(),
