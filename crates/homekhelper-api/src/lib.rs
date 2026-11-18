@@ -5532,6 +5532,12 @@ async fn plugin_invoke(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let mut final_authorization_checks = vec![(resource.clone(), operation.capability.clone())];
+    let mut decisions = vec![InvocationAuthorizationDecision {
+        resource: resource.clone(),
+        action: operation.capability.clone(),
+        allowed: true,
+    }];
     if plugin_id == "nodes.core" && operation_id == "map_remote_user" {
         let target_user_id = input
             .get("target_user_id")
@@ -5631,6 +5637,7 @@ async fn plugin_invoke(
             if let Err(error) = authorize(&state, &headers, &file_resource, action).await {
                 return error.into_response();
             }
+            final_authorization_checks.push((file_resource.clone(), (*action).to_owned()));
         }
     }
     let host_opener_requires_elevation = host_file_opener_access.is_some();
@@ -5643,6 +5650,7 @@ async fn plugin_invoke(
             if let Err(error) = authorize(&state, &headers, &file_resource, action).await {
                 return error.into_response();
             }
+            final_authorization_checks.push((file_resource.clone(), (*action).to_owned()));
         }
     }
     if operation_requires_administrator_elevation(&plugin_id, &operation_id, &input)
@@ -5715,11 +5723,6 @@ async fn plugin_invoke(
             .into_response();
         }
     };
-    let mut decisions = vec![InvocationAuthorizationDecision {
-        resource: resource.clone(),
-        action: operation.capability.clone(),
-        allowed: true,
-    }];
     match evaluate_plugin_authorization_requirements(&context, requirements).await {
         Ok(nested_decisions) => decisions.extend(nested_decisions),
         Err(PluginAuthorizationPreflightError::Invalid(error)) => {
@@ -5765,6 +5768,35 @@ async fn plugin_invoke(
         }
     };
     let audit_plugin_operation = matches!(operation.kind, OperationKind::Command);
+    if audit_plugin_operation {
+        let checks: std::collections::BTreeSet<_> = context
+            .authorized_decisions()
+            .into_iter()
+            .map(|decision| (decision.resource, decision.action))
+            .chain(final_authorization_checks)
+            .collect();
+        for (resource, action) in checks {
+            match context.revalidate(&resource, &action).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = record_operation_outcome(&state, &subject, &resource, &action, false);
+                    return ApiErrorResponse::new(
+                        StatusCode::FORBIDDEN,
+                        "authorization changed before the operation could run",
+                    )
+                    .into_response();
+                }
+                Err(error) => {
+                    tracing::error!(plugin = %plugin_id, operation = %operation_id, resource = %resource, action = %action, error = %error, "final operation authorization check failed");
+                    return ApiErrorResponse::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "current operation authority could not be verified",
+                    )
+                    .into_response();
+                }
+            }
+        }
+    }
     match plugin
         .invoke_with_context(&operation_id, input, context)
         .await
@@ -7800,6 +7832,7 @@ mod tests {
     use axum::body::to_bytes;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::SigningKey;
+    use homekhelper_core::{PolicyEvaluationAuthorityContext, PolicyEvaluationAuthorityGuard};
     use homekhelper_oidc::ReqwestOidcHttpClient;
     use homekhelper_plugin_api::{
         MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES, OperationKind, Plugin, PluginMetadata,
@@ -8873,6 +8906,12 @@ mod tests {
     }
 
     struct TestManagedFileOpener(Arc<AtomicBool>);
+    struct RevokingCommandPlugin {
+        core: Arc<Core>,
+        invoked: Arc<AtomicBool>,
+        revoke_authorization: bool,
+    }
+    struct AuthorityExpiryGuard(Arc<AtomicUsize>);
 
     struct NestedContextCheckPlugin;
     struct SchemaGuardTestPlugin(Arc<AtomicBool>);
@@ -9500,6 +9539,67 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl Plugin for RevokingCommandPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "test.revoking-command".into(),
+                name: "Revoking command fixture".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "commit".into(),
+                title: "Commit effect".into(),
+                description: "Test command whose permission is revoked during preflight".into(),
+                kind: OperationKind::Command,
+                capability: "test.effect.commit".into(),
+                input_example: serde_json::json!({}),
+            }]
+        }
+
+        async fn authorization_requirements(
+            &self,
+            _operation: &str,
+            _input: &serde_json::Value,
+        ) -> anyhow::Result<Vec<InvocationAuthorizationRequest>> {
+            if self.revoke_authorization {
+                self.core.policy.remove_rule("test-effect-allow")?;
+            }
+            Ok(Vec::new())
+        }
+
+        async fn invoke(
+            &self,
+            _operation: &str,
+            _input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.invoked.store(true, Ordering::SeqCst);
+            Ok(serde_json::json!({"committed":true}))
+        }
+    }
+
+    impl PolicyEvaluationAuthorityGuard for AuthorityExpiryGuard {
+        fn id(&self) -> &str {
+            "test.authority-expiry"
+        }
+
+        fn check_policy_evaluation(
+            &self,
+            _context: &PolicyEvaluationAuthorityContext,
+        ) -> anyhow::Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) >= 2 {
+                anyhow::bail!("test quorum lease expired before effect dispatch")
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn managed_file_openers_require_a_confined_path_and_derive_the_file_acl_resource() {
         let legacy_contribution: UiContribution = serde_json::from_value(serde_json::json!({
@@ -9786,6 +9886,113 @@ mod tests {
         let allowed = invoke().await;
         assert_eq!(allowed.status(), StatusCode::OK);
         assert!(invoked.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn command_revalidates_authority_and_all_acl_decisions_after_async_preflight() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "commit-user",
+                "Commit User",
+                "commit-user-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "test-effect-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("commit-user".into()),
+                resource: "plugin:test.revoking-command".into(),
+                action: "test.effect.commit".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let invoked = Arc::new(AtomicBool::new(false));
+        core.plugins
+            .register(Arc::new(RevokingCommandPlugin {
+                core: Arc::clone(&core),
+                invoked: Arc::clone(&invoked),
+                revoke_authorization: true,
+            }))
+            .await
+            .unwrap();
+        let response = plugin_invoke(
+            State(ApiState::new(Arc::clone(&core), false, false)),
+            headers,
+            Path(("test.revoking-command".into(), "commit".into())),
+            Json(serde_json::json!({})),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!invoked.load(Ordering::SeqCst));
+        core.plugins.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn command_rechecks_quorum_and_fence_guard_before_plugin_effect_dispatch() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "authority-user",
+                "Authority User",
+                "authority-user-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let token = core.auth.issue_api_token(user.id).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token.token).parse().unwrap(),
+        );
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "test-effect-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("authority-user".into()),
+                resource: "plugin:test.revoking-command".into(),
+                action: "test.effect.commit".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        core.policy
+            .register_evaluation_authority_guard(Arc::new(AuthorityExpiryGuard(Arc::clone(
+                &checks,
+            ))))
+            .unwrap();
+        let invoked = Arc::new(AtomicBool::new(false));
+        core.plugins
+            .register(Arc::new(RevokingCommandPlugin {
+                core: Arc::clone(&core),
+                invoked: Arc::clone(&invoked),
+                revoke_authorization: false,
+            }))
+            .await
+            .unwrap();
+        let response = plugin_invoke(
+            State(ApiState::new(Arc::clone(&core), false, false)),
+            headers,
+            Path(("test.revoking-command".into(), "commit".into())),
+            Json(serde_json::json!({})),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert!(!invoked.load(Ordering::SeqCst));
+        core.plugins.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -119,14 +119,18 @@ clients. Promoting based on a timeout or local majority view could therefore cre
 authorities. A usable crash-failover provider must supply both (1) durable quorum-backed monotonic
 epoch/lease decisions and a recovery/activation protocol that survives a crash between fencing and
 replication. A quorum lease can reject stale control-plane writes only when every relevant operation
-checks the current epoch at its commit point. That is not the current coverage: `PolicyMutationAuthorityGuard`
-runs for ACL rule writes and replicated ACL snapshot replacement, and the new evaluation guard gates
-decisions returned by the central policy engine. The evaluation guard does not keep an atomic lease
-through an unrelated operation's later commit. Plugin calls, host-service mutations, app/container
-side effects, and already-running local applications are not universally wrapped in an epoch-aware
-commit gate. An isolated former primary can therefore continue serving local applications and
-performing effects outside the central policy decision path. This guard is a useful fail-closed
-improvement for the PEP, not proof of cluster-wide fencing or failover safety.
+checks the current epoch at its commit point. `PolicyMutationAuthorityGuard` runs for ACL rule writes
+and replicated ACL snapshot replacement, while the evaluation guard checks quorum and fencing at
+the central policy decision point. For generic plugin commands, the API now re-evaluates the command
+permission and every declared nested/file permission after asynchronous preflight, immediately
+before dispatching `invoke_with_context`; a refusal prevents plugin invocation. This narrows the
+authorization race and has a regression for a lease/fence guard that expires after preflight. It is
+not an atomic epoch token held through a plugin's actual effect: a plugin may await, perform several
+mutations, or call the privileged helper after that final dispatch check. The helper does not yet
+validate a quorum epoch on ordinary mutating requests. Host-service mutations and already-running
+local applications are also not universally guarded. A former primary could therefore act after a
+dispatch check or continue serving local applications. This is a fail-closed improvement at the API
+command boundary, not proof of cluster-wide fencing or failover safety.
 
 `modules/nodes/src/consul_quorum.rs` now contains a bounded, HTTPS-only Consul KV client that reads
 signed authority records consistently, advances epochs with `ModifyIndex` CAS, and stores transfer

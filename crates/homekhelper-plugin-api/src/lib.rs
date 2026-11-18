@@ -2451,6 +2451,20 @@ impl InvocationContext {
             .await
     }
 
+    /// Re-evaluate a permission against current policy and authority state, bypassing the
+    /// invocation's cached preflight decisions. Command plugins should call this immediately
+    /// before committing a side effect that may occur after an await or other lengthy work.
+    pub async fn revalidate(&self, resource: &str, action: &str) -> Result<bool> {
+        let request = InvocationAuthorizationRequest {
+            resource: resource.to_owned(),
+            action: action.to_owned(),
+        };
+        request.validate()?;
+        self.authorizer
+            .can_with_context(resource, action, &self.trusted_policy_context)
+            .await
+    }
+
     /// Request a one-shot scheduled operation through the central host authorizer. The returned
     /// identifier can be retained by the plugin for later cancellation by the same user.
     pub async fn schedule_plugin_operation(
