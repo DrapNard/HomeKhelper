@@ -22,10 +22,15 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+use uuid::Uuid;
 
 const BACKUP_JOBS_NAMESPACE: &str = "backup.jobs";
 const BACKUP_MANIFEST: &str = ".homekhelper-manifest.json";
 const BACKUP_MANIFEST_VERSION: u32 = 1;
+const RESTORE_STAGING_RECEIPT_PREFIX: &str = ".homekhelper-restore-";
+const RESTORE_STAGING_RECEIPT_SUFFIX: &str = ".owner.json";
+const RESTORE_STAGING_SCHEMA: u32 = 1;
+const MAX_RESTORE_STAGING_RECEIPT_BYTES: u64 = 16 * 1024;
 
 fn manifest_path_string(path: &Path) -> Result<String> {
     path.components()
@@ -112,6 +117,38 @@ struct StagingBackupRecovery {
     version: String,
     action: String,
     confirmation: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct RestoreStagingReceipt {
+    schema_version: u32,
+    restore_id: String,
+    job_id: String,
+    version: String,
+    destination: String,
+    staging_name: String,
+    manifest_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreStagingRecovery {
+    id: String,
+    restore_id: String,
+    destination: String,
+    confirmation: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct RestoreStagingSummary {
+    restore_id: String,
+    version: String,
+    destination: String,
+    staging_present: bool,
+    staging_verified: bool,
+    destination_present: bool,
+    destination_verified: bool,
 }
 
 impl BackupPlugin {
@@ -505,6 +542,21 @@ fn restore_target_with_files(
     files_root: Option<&Path>,
     relative: &str,
 ) -> Result<PathBuf> {
+    let (parent, name) = restore_destination_parent_with_files(data_root, files_root, relative)?;
+    let target = parent.join(name);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => bail!("restore destination already exists; restore never overwrites source data"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect restore destination"),
+    }
+    Ok(target)
+}
+
+fn restore_destination_parent_with_files(
+    data_root: &Path,
+    files_root: Option<&Path>,
+    relative: &str,
+) -> Result<(PathBuf, PathBuf)> {
     validate_relative_path(relative, "restore destination")?;
     if relative == "files" {
         bail!("a restore destination below files/ is required")
@@ -518,12 +570,8 @@ fn restore_target_with_files(
         (data_root, relative)
     };
     let root = fs::canonicalize(root).context("resolve managed restore root")?;
+    let relative = Path::new(relative);
     let target = root.join(relative);
-    match fs::symlink_metadata(&target) {
-        Ok(_) => bail!("restore destination already exists; restore never overwrites source data"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("inspect restore destination"),
-    }
     let parent = target
         .parent()
         .context("restore destination has no parent")?;
@@ -532,7 +580,302 @@ fn restore_target_with_files(
     if !canonical_parent.starts_with(&root) {
         bail!("restore destination escapes its managed source root")
     }
-    Ok(target)
+    let name = target
+        .file_name()
+        .context("restore destination has no filename")?;
+    Ok((canonical_parent, PathBuf::from(name)))
+}
+
+fn restore_manifest_digest(manifest: &BackupManifest) -> Result<String> {
+    let encoded = serde_json::to_vec(manifest).context("encode restore staging manifest")?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
+fn valid_restore_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn restore_receipt_path(parent: &Path, restore_id: &str) -> Result<PathBuf> {
+    if !valid_restore_id(restore_id) {
+        bail!("restore staging id is invalid")
+    }
+    Ok(parent.join(format!(
+        "{RESTORE_STAGING_RECEIPT_PREFIX}{restore_id}{RESTORE_STAGING_RECEIPT_SUFFIX}"
+    )))
+}
+
+fn restore_staging_name(restore_id: &str) -> Result<String> {
+    if !valid_restore_id(restore_id) {
+        bail!("restore staging id is invalid")
+    }
+    Ok(format!(
+        "{RESTORE_STAGING_RECEIPT_PREFIX}{restore_id}.staging"
+    ))
+}
+
+fn restore_staging_acl_resources(destination: &str, restore_id: &str) -> Result<Vec<String>> {
+    if !valid_restore_id(restore_id) {
+        bail!("restore staging id is invalid")
+    }
+    let relative_destination = destination.strip_prefix("files/").unwrap_or(destination);
+    validate_acl_relative_path(relative_destination, "restore destination")?;
+    let parent = Path::new(relative_destination)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let stage = PathBuf::from(restore_staging_name(restore_id)?);
+    let receipt = PathBuf::from(format!(
+        "{RESTORE_STAGING_RECEIPT_PREFIX}{restore_id}{RESTORE_STAGING_RECEIPT_SUFFIX}"
+    ));
+    let stage = parent.map_or(stage.clone(), |parent| parent.join(&stage));
+    let receipt = parent.map_or(receipt.clone(), |parent| parent.join(&receipt));
+    Ok(vec![
+        format!("file:/{relative_destination}"),
+        format!("file:/{}", manifest_path_string(&stage)?),
+        format!("file:/{}", manifest_path_string(&receipt)?),
+    ])
+}
+
+fn create_restore_staging_receipt(
+    parent: &Path,
+    receipt: &RestoreStagingReceipt,
+) -> Result<PathBuf> {
+    if receipt.schema_version != RESTORE_STAGING_SCHEMA
+        || !valid_restore_id(&receipt.restore_id)
+        || receipt.staging_name != restore_staging_name(&receipt.restore_id)?
+    {
+        bail!("restore staging ownership receipt is invalid")
+    }
+    let path = restore_receipt_path(parent, &receipt.restore_id)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = options
+        .open(&path)
+        .context("create private restore staging ownership receipt")?;
+    serde_json::to_writer(&mut file, receipt).context("write restore staging ownership receipt")?;
+    file.sync_all()
+        .context("synchronize restore staging ownership receipt")?;
+    sync_directory(parent).context("synchronize restore staging receipt directory")?;
+    Ok(path)
+}
+
+fn read_restore_staging_receipt(parent: &Path, restore_id: &str) -> Result<RestoreStagingReceipt> {
+    let path = restore_receipt_path(parent, restore_id)?;
+    let metadata = fs::symlink_metadata(&path).context("inspect restore ownership receipt")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_RESTORE_STAGING_RECEIPT_BYTES
+    {
+        bail!("restore ownership receipt is not a bounded regular file")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!("restore ownership receipt permissions are not private")
+        }
+    }
+    let canonical_parent = fs::canonicalize(parent).context("resolve restore receipt parent")?;
+    let canonical_receipt = fs::canonicalize(&path).context("resolve restore ownership receipt")?;
+    if canonical_receipt.parent() != Some(canonical_parent.as_path()) {
+        bail!("restore ownership receipt escaped its managed directory")
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options
+        .open(&path)
+        .context("open restore ownership receipt")?;
+    let opened = file.metadata().context("inspect opened restore receipt")?;
+    if !opened.is_file() || opened.len() != metadata.len() {
+        bail!("restore ownership receipt changed while opening")
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    file.take(MAX_RESTORE_STAGING_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("read restore ownership receipt")?;
+    if bytes.len() as u64 > MAX_RESTORE_STAGING_RECEIPT_BYTES {
+        bail!("restore ownership receipt exceeds its size limit")
+    }
+    let receipt: RestoreStagingReceipt =
+        serde_json::from_slice(&bytes).context("decode restore ownership receipt")?;
+    if receipt.schema_version != RESTORE_STAGING_SCHEMA
+        || receipt.restore_id != restore_id
+        || receipt.staging_name != restore_staging_name(restore_id)?
+        || !is_backup_version_name(&receipt.version)
+        || receipt.manifest_sha256.len() != 64
+        || !receipt
+            .manifest_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("restore ownership receipt contents are invalid")
+    }
+    Ok(receipt)
+}
+
+fn remove_restore_staging_receipt(parent: &Path, restore_id: &str) -> Result<()> {
+    let path = restore_receipt_path(parent, restore_id)?;
+    let metadata = fs::symlink_metadata(&path).context("inspect restore receipt before removal")?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("restore ownership receipt changed to a non-file")
+    }
+    let canonical_parent = fs::canonicalize(parent).context("resolve restore receipt directory")?;
+    let canonical_receipt = fs::canonicalize(&path).context("resolve receipt before removal")?;
+    if canonical_receipt.parent() != Some(canonical_parent.as_path()) {
+        bail!("restore ownership receipt moved outside its managed directory")
+    }
+    fs::remove_file(canonical_receipt).context("remove restore ownership receipt")?;
+    sync_directory(&canonical_parent).context("synchronize restore receipt removal")
+}
+
+fn list_restore_staging(
+    source_root: &Path,
+    files_root: Option<&Path>,
+    backup_root: &Path,
+    job: &BackupJob,
+    destination: &str,
+) -> Result<Vec<RestoreStagingSummary>> {
+    let (parent, target_name) =
+        restore_destination_parent_with_files(source_root, files_root, destination)?;
+    let mut summaries = Vec::new();
+    for entry in fs::read_dir(&parent).context("list restore ownership receipts")? {
+        let entry = entry.context("read restore ownership receipt entry")?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(restore_id) = name
+            .strip_prefix(RESTORE_STAGING_RECEIPT_PREFIX)
+            .and_then(|name| name.strip_suffix(RESTORE_STAGING_RECEIPT_SUFFIX))
+        else {
+            continue;
+        };
+        let receipt = read_restore_staging_receipt(&parent, restore_id)?;
+        if receipt.job_id != job.id || receipt.destination != destination {
+            continue;
+        }
+        let staging = parent.join(&receipt.staging_name);
+        let staging_present = match fs::symlink_metadata(&staging) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    bail!("marked restore staging path is not a real directory")
+                }
+                let canonical = fs::canonicalize(&staging)
+                    .context("resolve marked restore staging directory")?;
+                if canonical.parent() != Some(parent.as_path()) {
+                    bail!("marked restore staging directory escaped its destination")
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("inspect marked restore staging directory"),
+        };
+        let backup_manifest = backup_version_directory(backup_root, job, &receipt.version)
+            .and_then(|path| verify_backup(&path));
+        let manifest_matches = backup_manifest.as_ref().is_ok_and(|manifest| {
+            restore_manifest_digest(manifest).is_ok_and(|digest| digest == receipt.manifest_sha256)
+        });
+        let staging_verified = staging_present
+            && manifest_matches
+            && backup_manifest
+                .as_ref()
+                .is_ok_and(|manifest| verify_payload(&staging, manifest).is_ok());
+        let target = parent.join(&target_name);
+        let destination_present = match fs::symlink_metadata(&target) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("inspect restore destination state"),
+        };
+        let destination_verified = destination_present
+            && !staging_present
+            && manifest_matches
+            && backup_manifest
+                .as_ref()
+                .is_ok_and(|manifest| verify_payload(&target, manifest).is_ok());
+        summaries.push(RestoreStagingSummary {
+            restore_id: receipt.restore_id,
+            version: receipt.version,
+            destination: receipt.destination,
+            staging_present,
+            staging_verified,
+            destination_present,
+            destination_verified,
+        });
+    }
+    summaries.sort_by(|left, right| left.restore_id.cmp(&right.restore_id));
+    Ok(summaries)
+}
+
+fn recover_restore_staging(
+    source_root: &Path,
+    files_root: Option<&Path>,
+    job: &BackupJob,
+    recovery: &RestoreStagingRecovery,
+) -> Result<serde_json::Value> {
+    if recovery.id != job.id || !valid_restore_id(&recovery.restore_id) {
+        bail!("restore staging recovery identity is invalid")
+    }
+    let expected_confirmation = format!(
+        "DISCARD BACKUP RESTORE {} {} {}",
+        job.id, recovery.restore_id, recovery.destination
+    );
+    if recovery.confirmation != expected_confirmation {
+        bail!("restore staging recovery confirmation does not match the request")
+    }
+    let (parent, target_name) =
+        restore_destination_parent_with_files(source_root, files_root, &recovery.destination)?;
+    let receipt_path = restore_receipt_path(&parent, &recovery.restore_id)?;
+    match fs::symlink_metadata(&receipt_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({
+                "restore_id": recovery.restore_id,
+                "already_clean": true,
+                "destination_touched": false,
+            }));
+        }
+        Err(error) => return Err(error).context("inspect restore ownership receipt"),
+    }
+    let receipt = read_restore_staging_receipt(&parent, &recovery.restore_id)?;
+    if receipt.job_id != job.id || receipt.destination != recovery.destination {
+        bail!("restore staging ownership receipt does not match the requested job and destination")
+    }
+    let staging = parent.join(&receipt.staging_name);
+    let staging_present = match fs::symlink_metadata(&staging) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                bail!("marked restore staging path is not a real directory")
+            }
+            let canonical =
+                fs::canonicalize(&staging).context("resolve marked restore staging directory")?;
+            if canonical.parent() != Some(parent.as_path()) {
+                bail!("marked restore staging directory escaped its destination")
+            }
+            cleanup_backup_staging(&parent, &canonical)?;
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("inspect marked restore staging path"),
+    };
+    let destination_present = match fs::symlink_metadata(parent.join(&target_name)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("inspect restore destination after recovery"),
+    };
+    remove_restore_staging_receipt(&parent, &recovery.restore_id)?;
+    Ok(serde_json::json!({
+        "restore_id": recovery.restore_id,
+        "staging_removed": staging_present,
+        "destination_present": destination_present,
+        "destination_touched": false,
+    }))
 }
 
 fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Result<Vec<String>> {
@@ -1024,51 +1367,86 @@ fn restore_local_backup_with_authorized_resources(
     let parent = target
         .parent()
         .context("restore destination has no parent")?;
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("restore destination must have a valid filename")?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before Unix epoch")?
-        .as_nanos();
-    let staging = parent.join(format!(".{name}.homekhelper-restore-{nonce}.staging"));
+    let restore_id = Uuid::new_v4().simple().to_string();
+    let staging_name = restore_staging_name(&restore_id)?;
+    let staging = parent.join(&staging_name);
     match fs::symlink_metadata(&staging) {
         Ok(_) => bail!("restore staging collision"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("inspect restore staging path"),
     }
-    create_private_directory(&staging).context("create private restore staging directory")?;
-    let mut ignored_manifest = Vec::new();
-    let files = match copy_tree(
-        &backup,
-        &staging,
-        Path::new(""),
-        &mut ignored_manifest,
-        true,
-    ) {
+    let receipt = RestoreStagingReceipt {
+        schema_version: RESTORE_STAGING_SCHEMA,
+        restore_id: restore_id.clone(),
+        job_id: job.id.clone(),
+        version: version.to_owned(),
+        destination: destination.to_owned(),
+        staging_name,
+        manifest_sha256: restore_manifest_digest(&manifest)?,
+    };
+    create_restore_staging_receipt(parent, &receipt)
+        .with_context(|| format!("record recoverable restore attempt {restore_id}"))?;
+    if let Err(error) = create_private_directory(&staging) {
+        let _ = remove_restore_staging_receipt(parent, &restore_id);
+        return Err(error).context("create private restore staging directory");
+    }
+    let staged_files = (|| -> Result<u64> {
+        let mut ignored_manifest = Vec::new();
+        let files = copy_tree(
+            &backup,
+            &staging,
+            Path::new(""),
+            &mut ignored_manifest,
+            true,
+        )?;
+        verify_payload(&staging, &manifest).context("verify staged restore before publish")?;
+        sync_and_publish_restore(&staging, &target)
+            .context("synchronize and publish restored backup without replacement")?;
+        Ok(files)
+    })();
+    let files = match staged_files {
         Ok(files) => files,
         Err(error) => {
-            let _ = cleanup_backup_staging(parent, &staging);
-            return Err(error).context("stage backup restore");
+            let staging_exists = match fs::symlink_metadata(&staging) {
+                Ok(_) => true,
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
+                    false
+                }
+                Err(metadata_error) => {
+                    return Err(error.context(format!(
+                        "inspect restore state after failure; ownership receipt {restore_id} retained: {metadata_error}"
+                    )));
+                }
+            };
+            if staging_exists {
+                cleanup_backup_staging(parent, &staging).context(format!(
+                    "restore failed; ownership receipt {restore_id} retained because staging cleanup failed"
+                ))?;
+                remove_restore_staging_receipt(parent, &restore_id).context(format!(
+                    "restore staging was removed but ownership receipt {restore_id} could not be cleared"
+                ))?;
+                return Err(error);
+            }
+            let destination_present = fs::symlink_metadata(&target).is_ok();
+            if destination_present {
+                return Err(error.context(format!(
+                    "restore destination may already be published; ownership receipt {restore_id} retained for recovery"
+                )));
+            }
+            return Err(error.context(format!(
+                "restore staging disappeared before publication; ownership receipt {restore_id} retained for inspection"
+            )));
         }
     };
-    if let Err(error) = verify_payload(&staging, &manifest) {
-        let _ = cleanup_backup_staging(parent, &staging);
-        return Err(error).context("verify staged restore before publish");
-    }
-    if let Err(error) = sync_and_publish_restore(&staging, &target) {
-        let _ = cleanup_backup_staging(parent, &staging);
-        return Err(error).context("synchronize and publish restored backup without replacement");
-    }
-    sync_directory(parent).context(
-        "restored backup was published, but its parent directory could not be synchronized",
-    )?;
+    remove_restore_staging_receipt(parent, &restore_id).context(format!(
+        "restore was published, but ownership receipt {restore_id} could not be cleared"
+    ))?;
     Ok(serde_json::json!({
         "job_id": job.id,
         "version": version,
         "destination": destination,
         "files": files,
+        "restore_id": restore_id,
     }))
 }
 
@@ -1190,14 +1568,38 @@ impl Plugin for BackupPlugin {
                 capability: "backup.restore".into(),
                 input_example: serde_json::json!({"id":"documents","version":"00000000000000000001","destination":"files/restored-documents"}),
             },
+            PluginOperation {
+                id: "list_restore_staging".into(),
+                title: "Inspect interrupted restores".into(),
+                description: "List only restore attempts with a private HomeKhelper ownership receipt in this managed destination. Staging without a valid receipt is never listed or removed.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"id":"documents","destination":"files/restored-documents"}),
+            },
+            PluginOperation {
+                id: "recover_restore_staging".into(),
+                title: "Clean up an interrupted restore".into(),
+                description: "After explicit confirmation, remove only the staging directory named by a valid HomeKhelper ownership receipt. It never deletes or changes the final destination; if publication already happened, only the stale receipt is removed.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"id":"documents","destination":"files/restored-documents","restore_id":"0123456789abcdef0123456789abcdef","confirmation":"DISCARD BACKUP RESTORE documents 0123456789abcdef0123456789abcdef files/restored-documents"}),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:backup.core".into()),
-            "upsert" | "remove" | "run" | "list_versions" | "list_staging" | "recover_staging"
-            | "verify" | "restore" => {
+            "upsert"
+            | "remove"
+            | "run"
+            | "list_versions"
+            | "list_staging"
+            | "recover_staging"
+            | "verify"
+            | "restore"
+            | "list_restore_staging"
+            | "recover_restore_staging" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -1351,6 +1753,9 @@ impl Plugin for BackupPlugin {
                 .map_err(|_| anyhow!("backup verification worker terminated unexpectedly"))?
             }
             "restore" => bail!("backup restore requires an invocation authorization context"),
+            "list_restore_staging" | "recover_restore_staging" => {
+                bail!("restore staging recovery requires an invocation authorization context")
+            }
             _ => bail!("unknown operation {operation}"),
         }
     }
@@ -1361,18 +1766,25 @@ impl Plugin for BackupPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
-        if operation != "restore" {
+        if !matches!(
+            operation,
+            "restore" | "list_restore_staging" | "recover_restore_staging"
+        ) {
             return self.invoke(operation, input).await;
         }
         let id = input
             .get("id")
             .and_then(serde_json::Value::as_str)
             .context("backup job id is required")?;
-        let version = input
-            .get("version")
-            .and_then(serde_json::Value::as_str)
-            .context("backup version is required")?
-            .to_owned();
+        let version = if operation == "restore" {
+            input
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .context("backup version is required")?
+                .to_owned()
+        } else {
+            String::new()
+        };
         let destination = input
             .get("destination")
             .and_then(serde_json::Value::as_str)
@@ -1383,6 +1795,70 @@ impl Plugin for BackupPlugin {
         let source_root = self.source_root.clone();
         let files_root = self.files_root.clone();
         let backup_root = self.backup_root.clone();
+        if operation == "list_restore_staging" {
+            let parent_resource = restore_acl_resources(&destination, &[])?;
+            if !context.can(&parent_resource[0], "file.read").await? {
+                bail!("restore staging inventory is not authorized for this destination")
+            }
+            let inventory_destination = destination.clone();
+            let inventory = tokio::task::spawn_blocking(move || {
+                list_restore_staging(
+                    &source_root,
+                    files_root.as_deref(),
+                    &backup_root,
+                    &job,
+                    &inventory_destination,
+                )
+                .and_then(|staging| Ok(serde_json::to_value(staging)?))
+            })
+            .await
+            .map_err(|_| anyhow!("restore staging inventory worker terminated unexpectedly"))??;
+            if let Some(entries) = inventory.as_array() {
+                for entry in entries {
+                    let restore_id = entry
+                        .get("restore_id")
+                        .and_then(serde_json::Value::as_str)
+                        .context("restore inventory entry has no id")?;
+                    for resource in restore_staging_acl_resources(&destination, restore_id)?
+                        .into_iter()
+                        .skip(1)
+                    {
+                        if !context.can(&resource, "file.read").await? {
+                            bail!("restore staging inventory is not authorized for this entry")
+                        }
+                    }
+                }
+            }
+            return Ok(inventory);
+        }
+        if operation == "recover_restore_staging" {
+            let restore_id = input
+                .get("restore_id")
+                .and_then(serde_json::Value::as_str)
+                .context("restore staging id is required")?
+                .to_owned();
+            let confirmation = input
+                .get("confirmation")
+                .and_then(serde_json::Value::as_str)
+                .context("restore staging confirmation is required")?
+                .to_owned();
+            for resource in restore_staging_acl_resources(&destination, &restore_id)? {
+                if !context.can(&resource, "file.write").await? {
+                    bail!("restore staging cleanup is not authorized for this destination")
+                }
+            }
+            let recovery = RestoreStagingRecovery {
+                id: id.to_owned(),
+                restore_id,
+                destination,
+                confirmation,
+            };
+            return tokio::task::spawn_blocking(move || {
+                recover_restore_staging(&source_root, files_root.as_deref(), &job, &recovery)
+            })
+            .await
+            .map_err(|_| anyhow!("restore staging recovery worker terminated unexpectedly"))?;
+        }
         let preflight_root = backup_root.clone();
         let preflight_source = source_root.clone();
         let preflight_files = files_root.clone();
@@ -1602,12 +2078,143 @@ mod tests {
             )
             .await?;
         assert_eq!(restored["files"], 1);
+        let restore_id = restored["restore_id"].as_str().unwrap();
+        assert!(!restore_receipt_path(&files_root, restore_id)?.exists());
         assert_eq!(
             fs::read(files_root.join("restored/nested/note.txt"))?,
             b"safe"
         );
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn restore_receipts_allow_explicit_cleanup_without_touching_unmarked_or_final_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-restore-recovery-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(source_root.join("documents/nested")).unwrap();
+        fs::write(
+            source_root.join("documents/nested/note.txt"),
+            b"restore receipt",
+        )
+        .unwrap();
+        let created = run_local_backup(source_root.clone(), backup_root.clone(), job()).unwrap();
+        let version = created["version"].as_str().unwrap();
+        let backup = backup_version_directory(&backup_root, &job(), version).unwrap();
+        let manifest = verify_backup(&backup).unwrap();
+
+        let restore_id = "0123456789abcdef0123456789abcdef";
+        let stage_name = restore_staging_name(restore_id).unwrap();
+        let stage = source_root.join(&stage_name);
+        create_private_directory(&stage).unwrap();
+        copy_tree(&backup, &stage, Path::new(""), &mut Vec::new(), true).unwrap();
+        let receipt = RestoreStagingReceipt {
+            schema_version: RESTORE_STAGING_SCHEMA,
+            restore_id: restore_id.into(),
+            job_id: job().id,
+            version: version.into(),
+            destination: "restored".into(),
+            staging_name: stage_name,
+            manifest_sha256: restore_manifest_digest(&manifest).unwrap(),
+        };
+        create_restore_staging_receipt(&source_root, &receipt).unwrap();
+        let unmarked = source_root.join(".homekhelper-restore-unmarked.staging");
+        fs::create_dir(&unmarked).unwrap();
+        fs::write(unmarked.join("keep.txt"), b"never delete unmarked staging").unwrap();
+
+        let inventory =
+            list_restore_staging(&source_root, None, &backup_root, &job(), "restored").unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].restore_id, restore_id);
+        assert!(inventory[0].staging_present);
+        assert!(inventory[0].staging_verified);
+        assert!(!inventory[0].destination_present);
+
+        let recovery = RestoreStagingRecovery {
+            id: "documents".into(),
+            restore_id: restore_id.into(),
+            destination: "restored".into(),
+            confirmation: format!("DISCARD BACKUP RESTORE documents {restore_id} restored"),
+        };
+        let result = recover_restore_staging(&source_root, None, &job(), &recovery).unwrap();
+        assert_eq!(result["staging_removed"], true);
+        assert_eq!(result["destination_touched"], false);
+        assert!(!stage.exists());
+        assert!(
+            !restore_receipt_path(&source_root, restore_id)
+                .unwrap()
+                .exists()
+        );
+        assert!(!source_root.join("restored").exists());
+        assert!(unmarked.join("keep.txt").is_file());
+        assert_eq!(
+            recover_restore_staging(&source_root, None, &job(), &recovery).unwrap()["already_clean"],
+            true
+        );
+        assert!(unmarked.join("keep.txt").is_file());
+
+        // Simulate a SIGKILL after atomic publication but before receipt removal. Recovery may
+        // remove only the stale receipt; the final destination remains untouched.
+        let published_id = "fedcba9876543210fedcba9876543210";
+        let published_stage_name = restore_staging_name(published_id).unwrap();
+        let published_receipt = RestoreStagingReceipt {
+            schema_version: RESTORE_STAGING_SCHEMA,
+            restore_id: published_id.into(),
+            job_id: "documents".into(),
+            version: version.into(),
+            destination: "restored-published".into(),
+            staging_name: published_stage_name,
+            manifest_sha256: restore_manifest_digest(&manifest).unwrap(),
+        };
+        fs::create_dir(source_root.join("restored-published")).unwrap();
+        copy_tree(
+            &backup,
+            &source_root.join("restored-published"),
+            Path::new(""),
+            &mut Vec::new(),
+            true,
+        )
+        .unwrap();
+        create_restore_staging_receipt(&source_root, &published_receipt).unwrap();
+        let published_inventory = list_restore_staging(
+            &source_root,
+            None,
+            &backup_root,
+            &job(),
+            "restored-published",
+        )
+        .unwrap();
+        assert_eq!(published_inventory.len(), 1);
+        assert!(!published_inventory[0].staging_present);
+        assert!(published_inventory[0].destination_verified);
+        let published_recovery = RestoreStagingRecovery {
+            id: "documents".into(),
+            restore_id: published_id.into(),
+            destination: "restored-published".into(),
+            confirmation: format!(
+                "DISCARD BACKUP RESTORE documents {published_id} restored-published"
+            ),
+        };
+        let published_result =
+            recover_restore_staging(&source_root, None, &job(), &published_recovery).unwrap();
+        assert_eq!(published_result["staging_removed"], false);
+        assert_eq!(published_result["destination_present"], true);
+        assert!(
+            source_root
+                .join("restored-published/nested/note.txt")
+                .is_file()
+        );
+        assert!(
+            !restore_receipt_path(&source_root, published_id)
+                .unwrap()
+                .exists()
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
