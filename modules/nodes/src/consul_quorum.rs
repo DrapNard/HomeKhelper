@@ -314,7 +314,93 @@ pub struct ConsulMembershipRevision {
     pub revision: u64,
     pub members: Vec<ConsulMembershipMember>,
     pub membership_digest: String,
+    /// Cross-signed primary key rollover. The ordinary revision signature uses the new key;
+    /// this certificate proves that both the old and new keys approved this exact successor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_key_transition: Option<ConsulPrimaryKeyTransition>,
     pub signature: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsulPrimaryKeyTransition {
+    pub version: u32,
+    pub previous_primary_public_key: String,
+    pub previous_revision: u64,
+    pub previous_membership_digest: String,
+    pub next_primary_public_key: String,
+    pub next_revision: u64,
+    pub next_membership_digest: String,
+    pub previous_primary_signature: String,
+    pub next_primary_signature: String,
+}
+
+impl ConsulPrimaryKeyTransition {
+    fn signing_bytes(&self, cluster_id: &str, authority_node_id: &str) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Unsigned<'a> {
+            domain: &'static str,
+            cluster_id: &'a str,
+            authority_node_id: &'a str,
+            version: u32,
+            previous_primary_public_key: &'a str,
+            previous_revision: u64,
+            previous_membership_digest: &'a str,
+            next_primary_public_key: &'a str,
+            next_revision: u64,
+            next_membership_digest: &'a str,
+        }
+        Ok(serde_json::to_vec(&Unsigned {
+            domain: "homekhelper/nodes/primary-key-transition/v1",
+            cluster_id,
+            authority_node_id,
+            version: self.version,
+            previous_primary_public_key: &self.previous_primary_public_key,
+            previous_revision: self.previous_revision,
+            previous_membership_digest: &self.previous_membership_digest,
+            next_primary_public_key: &self.next_primary_public_key,
+            next_revision: self.next_revision,
+            next_membership_digest: &self.next_membership_digest,
+        })?)
+    }
+
+    fn verify(&self, revision: &ConsulMembershipRevision) -> Result<()> {
+        if self.version != 1
+            || self.previous_revision == 0
+            || self.previous_revision.checked_add(1) != Some(self.next_revision)
+            || self.next_revision != revision.revision
+            || self.next_membership_digest != revision.membership_digest
+            || self.next_primary_public_key != revision.primary_public_key()?
+            || self.previous_primary_public_key == self.next_primary_public_key
+            || self.previous_membership_digest.len() != 64
+            || !self
+                .previous_membership_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("primary key transition does not bind the immediate membership successor")
+        }
+        let bytes = self.signing_bytes(&revision.cluster_id, &revision.authority_node_id)?;
+        for (key, signature, label) in [
+            (
+                &self.previous_primary_public_key,
+                &self.previous_primary_signature,
+                "previous primary",
+            ),
+            (
+                &self.next_primary_public_key,
+                &self.next_primary_signature,
+                "next primary",
+            ),
+        ] {
+            let key = VerifyingKey::from_bytes(&decode_hex::<32>(key, label)?)
+                .map_err(|_| anyhow!("{label} public key is invalid"))?;
+            let signature = Signature::from_bytes(&decode_hex::<64>(signature, label)?);
+            key.verify(&bytes, &signature)
+                .map_err(|_| anyhow!("{label} key transition signature is invalid"))?;
+        }
+        Ok(())
+    }
 }
 
 impl ConsulMembershipRevision {
@@ -336,6 +422,7 @@ impl ConsulMembershipRevision {
             revision,
             membership_digest: String::new(),
             members,
+            primary_key_transition: None,
             signature: String::new(),
         };
         manifest.membership_digest = manifest.compute_membership_digest()?;
@@ -345,6 +432,53 @@ impl ConsulMembershipRevision {
         }
         manifest.signature = encode_hex(&signing_key.sign(&manifest.signing_bytes()?).to_bytes());
         Ok(manifest)
+    }
+
+    /// Build the immediate membership successor for a deliberate primary identity rollover.
+    /// The previous key approves the successor tuple and the new key co-signs it, so a reader
+    /// anchored to the old key can validate the transition without trusting Consul as a root.
+    pub fn sign_primary_key_transition(
+        previous: &Self,
+        members: Vec<ConsulMembershipMember>,
+        previous_key: &SigningKey,
+        next_key: &SigningKey,
+    ) -> Result<Self> {
+        let previous_primary_public_key = encode_hex(&previous_key.verifying_key().to_bytes());
+        previous.verify(
+            &previous.cluster_id,
+            &previous.authority_node_id,
+            &previous_primary_public_key,
+        )?;
+        if previous.primary_public_key()? != previous_primary_public_key {
+            bail!("previous primary key does not match the anchored membership")
+        }
+        let next_revision = previous
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Consul membership revision overflow"))?;
+        let mut revision = Self::sign(
+            previous.cluster_id.clone(),
+            previous.authority_node_id.clone(),
+            next_revision,
+            members,
+            next_key,
+        )?;
+        let mut transition = ConsulPrimaryKeyTransition {
+            version: 1,
+            previous_primary_public_key,
+            previous_revision: previous.revision,
+            previous_membership_digest: previous.membership_digest.clone(),
+            next_primary_public_key: encode_hex(&next_key.verifying_key().to_bytes()),
+            next_revision,
+            next_membership_digest: revision.membership_digest.clone(),
+            previous_primary_signature: String::new(),
+            next_primary_signature: String::new(),
+        };
+        let bytes = transition.signing_bytes(&revision.cluster_id, &revision.authority_node_id)?;
+        transition.previous_primary_signature = encode_hex(&previous_key.sign(&bytes).to_bytes());
+        transition.next_primary_signature = encode_hex(&next_key.sign(&bytes).to_bytes());
+        revision.primary_key_transition = Some(transition);
+        Ok(revision)
     }
 
     /// `trusted_primary_public_key` must come from a separately administrator-approved node
@@ -358,11 +492,23 @@ impl ConsulMembershipRevision {
         self.validate_fields()?;
         if self.cluster_id != expected_cluster_id
             || self.authority_node_id != expected_authority_node_id
-            || self.primary_public_key()? != trusted_primary_public_key.to_ascii_lowercase()
         {
             bail!("Consul membership revision does not match its trusted primary anchor")
         }
-        let public_key = decode_hex::<32>(trusted_primary_public_key, "membership primary key")?;
+        let revision_primary_key = self.primary_public_key()?;
+        let trusted_primary_key = trusted_primary_public_key.to_ascii_lowercase();
+        if revision_primary_key != trusted_primary_key {
+            let transition = self.primary_key_transition.as_ref().ok_or_else(|| {
+                anyhow!("Consul membership revision does not match its trusted primary anchor")
+            })?;
+            if transition.previous_primary_public_key != trusted_primary_key {
+                bail!("primary key transition does not continue the trusted primary key")
+            }
+            transition.verify(self)?;
+        } else if let Some(transition) = self.primary_key_transition.as_ref() {
+            transition.verify(self)?;
+        }
+        let public_key = decode_hex::<32>(&revision_primary_key, "membership primary key")?;
         let key = VerifyingKey::from_bytes(&public_key)
             .map_err(|_| anyhow!("membership primary key is invalid"))?;
         let signature = decode_hex::<64>(&self.signature, "membership revision signature")?;
@@ -389,6 +535,14 @@ impl ConsulMembershipRevision {
             &previous.authority_node_id,
             trusted_primary_public_key,
         )?;
+        if let Some(transition) = self.primary_key_transition.as_ref()
+            && (transition.previous_primary_public_key
+                != trusted_primary_public_key.to_ascii_lowercase()
+                || transition.previous_revision != previous.revision
+                || transition.previous_membership_digest != previous.membership_digest)
+        {
+            bail!("primary key transition does not continue the previous membership revision")
+        }
         let expected_revision = previous
             .revision
             .checked_add(1)

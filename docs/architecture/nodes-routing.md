@@ -76,6 +76,14 @@ provider replacement writes are rejected on a secondary. A secondary also cannot
 its configured primary or switch itself into mesh/primary mode. The operator must restore the
 configured primary before changing cluster authority or delivering a newer policy snapshot.
 
+An anchored primary can rotate its Ed25519 identity only while the cluster has no active peers and
+no quorum, fencing, activation, or observer provider configured. The operation stages the new key
+in SecretStore, writes an immediate signed membership successor that is cross-signed by both the old
+and new keys, then updates the local trust anchor. If the daemon exits between the database commit
+and SecretStore promotion, the next identity use completes the promotion from the staged key. This
+does not rotate a multi-member cluster: those peers need a unanimous distributed rotation protocol
+before they can safely trust a replacement primary key. It also does not enable crash failover.
+
 Application endpoint failover is a separate mechanism: an unreachable advertised app endpoint can
 be withdrawn and another authorized route selected, but this does not transfer primary authority.
 If the primary is permanently lost, the cluster remains fail-closed for policy administration.

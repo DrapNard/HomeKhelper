@@ -61,6 +61,7 @@ const REMOTE_POWER_HANDOFF_NONCES_NAMESPACE: &str = "nodes.remote-power-handoff-
 const ENROLLMENT_REQUEST_NONCES_NAMESPACE: &str = "nodes.enrollment-request-nonces";
 const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
 const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
+const PENDING_IDENTITY_SECRET_KEY: &str = "identity-ed25519-pending";
 const CLUSTER_ANCHOR_NAMESPACE: &str = "nodes.cluster-anchor";
 const CLUSTER_ANCHOR_KEY: &str = "current";
 const MEMBERSHIP_REVISION_NAMESPACE: &str = "nodes.membership-revisions";
@@ -171,6 +172,13 @@ fn validate_cluster_anchor(anchor: &NodeClusterAnchor) -> Result<()> {
         bail!("Nodes cluster trust anchor fields are invalid")
     }
     Ok(())
+}
+
+fn signing_key_from_secret(bytes: &[u8], secret_name: &str) -> Result<ed25519_dalek::SigningKey> {
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow!("{secret_name} has an invalid length"))?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&bytes))
 }
 
 /// If a local primary anchor has been provisioned, commit the current peer membership and its
@@ -3206,6 +3214,7 @@ pub struct NodesPlugin {
     transport: Option<Arc<dyn NodeTransport>>,
     authority_registry: Arc<PrimaryAuthorityRegistry>,
     probe_semaphore: Arc<tokio::sync::Semaphore>,
+    identity_key_lock: tokio::sync::Mutex<()>,
     handover_lock: tokio::sync::Mutex<()>,
     policy_snapshot_lock: Mutex<()>,
     sync_worker: Mutex<Option<NodesSyncWorker>>,
@@ -3225,6 +3234,7 @@ impl Default for NodesPlugin {
             transport: None,
             authority_registry: Arc::new(PrimaryAuthorityRegistry::default()),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
+            identity_key_lock: tokio::sync::Mutex::new(()),
             handover_lock: tokio::sync::Mutex::new(()),
             policy_snapshot_lock: Mutex::new(()),
             sync_worker: Mutex::new(None),
@@ -3349,6 +3359,172 @@ impl NodesPlugin {
         })?;
         validate_cluster_anchor(&anchor)?;
         Ok(anchor)
+    }
+
+    /// Rotate the anchored primary identity only for an isolated single-member cluster. A
+    /// multi-member rotation needs a unanimous prepare/commit protocol; silently changing the
+    /// anchor here would strand peers that still trust the old key.
+    async fn rotate_isolated_primary_identity(&self) -> Result<NodeClusterAnchor> {
+        let _identity_lock = self.identity_key_lock.lock().await;
+        let secrets = self
+            .secrets
+            .as_ref()
+            .context("primary identity rotation requires a configured SecretStore")?;
+        let old_key = self.identity_signing_key_locked().await?;
+        let old_public_key = hex_encode(&old_key.verifying_key().to_bytes());
+        let anchor = self
+            .cluster_anchor()?
+            .context("provision a cluster trust anchor before rotating its primary identity")?;
+        if anchor.primary_public_key != old_public_key {
+            bail!("primary identity does not match the cluster trust anchor")
+        }
+        let configuration = self
+            .configuration()?
+            .context("configure nodes.core before rotating its primary identity")?;
+        if configuration.mode != NodeMode::MasterSlave
+            || configuration.local_node_id != anchor.primary_node_id
+            || configuration.master_node_id.as_deref() != Some(anchor.primary_node_id.as_str())
+        {
+            bail!("only the configured local primary may rotate its cluster identity")
+        }
+        let readiness = self.authority_registry.readiness()?;
+        if readiness.quorum_provider_id.is_some()
+            || readiness.quorum_observer_id.is_some()
+            || readiness.fencing_provider_id.is_some()
+            || readiness.activation_provider_id.is_some()
+            || self
+                .store()?
+                .get(NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY)?
+                .is_some()
+        {
+            bail!(
+                "primary identity rotation is unavailable while external authority providers are configured"
+            )
+        }
+
+        let mut next_bytes = [0_u8; 32];
+        getrandom::fill(&mut next_bytes)
+            .map_err(|error| anyhow!("generate replacement primary identity: {error}"))?;
+        let next_key = ed25519_dalek::SigningKey::from_bytes(&next_bytes);
+        let next_secret = next_key.to_bytes();
+        secrets
+            .put(
+                IDENTITY_SECRET_NAMESPACE,
+                PENDING_IDENTITY_SECRET_KEY,
+                &next_secret,
+            )
+            .await?;
+
+        let state = self.store()?;
+        let rotated = state.transaction(|transaction| {
+            let current_anchor_json: String = transaction.query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+                |row| row.get(0),
+            )?;
+            let current_anchor: NodeClusterAnchor = serde_json::from_str(&current_anchor_json)?;
+            validate_cluster_anchor(&current_anchor)?;
+            if current_anchor != anchor {
+                bail!("cluster trust anchor changed while primary identity rotation was prepared")
+            }
+            let current_config_json: String = transaction.query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (CONFIG_NAMESPACE, CONFIG_KEY),
+                |row| row.get(0),
+            )?;
+            let current_config: NodeConfiguration = serde_json::from_str(&current_config_json)?;
+            if current_config != configuration {
+                bail!("node authority changed while primary identity rotation was prepared")
+            }
+
+            let peer_values = {
+                let mut statement = transaction.prepare(
+                    "SELECT value FROM kv WHERE namespace=?1 ORDER BY key",
+                )?;
+                let rows = statement.query_map([PEERS_NAMESPACE], |row| row.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let mut members = vec![ConsulMembershipMember {
+                node_id: anchor.primary_node_id.clone(),
+                identity_public_key: hex_encode(&next_key.verifying_key().to_bytes()),
+            }];
+            for value in peer_values {
+                let peer: NodePeer = serde_json::from_str(&value)?;
+                if !peer.revoked {
+                    bail!("primary identity rotation requires every enrolled peer to be revoked or removed")
+                }
+            }
+
+            let current_revision_json: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY),
+                |row| row.get(0),
+            )?;
+            if anchor.membership_revision == 0 || current_revision_json.is_empty() {
+                bail!("primary identity rotation requires an established signed membership revision")
+            }
+            let previous: ConsulMembershipRevision = serde_json::from_str(&current_revision_json)?;
+            previous.verify(
+                &anchor.cluster_id,
+                &anchor.primary_node_id,
+                &old_public_key,
+            )?;
+            if previous.revision != anchor.membership_revision
+                || previous.membership_digest != anchor.membership_digest
+            {
+                bail!("membership revision does not match the cluster trust anchor")
+            }
+            let revision = ConsulMembershipRevision::sign_primary_key_transition(
+                &previous,
+                std::mem::take(&mut members),
+                &old_key,
+                &next_key,
+            )?;
+            revision.verify_successor(&previous, &old_public_key)?;
+
+            let mut next_anchor = anchor.clone();
+            next_anchor.primary_public_key =
+                hex_encode(&next_key.verifying_key().to_bytes());
+            next_anchor.membership_revision = revision.revision;
+            next_anchor.membership_digest = revision.membership_digest.clone();
+            validate_cluster_anchor(&next_anchor)?;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (
+                    MEMBERSHIP_REVISION_NAMESPACE,
+                    MEMBERSHIP_REVISION_KEY,
+                    serde_json::to_string(&revision)?,
+                ),
+            )?;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (
+                    CLUSTER_ANCHOR_NAMESPACE,
+                    CLUSTER_ANCHOR_KEY,
+                    serde_json::to_string(&next_anchor)?,
+                ),
+            )?;
+            Ok(next_anchor)
+        });
+
+        let next_anchor = match rotated {
+            Ok(anchor) => anchor,
+            Err(error) => {
+                let _ = secrets
+                    .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                    .await;
+                return Err(error);
+            }
+        };
+        // If this write fails or the daemon exits here, identity_signing_key_locked recognizes
+        // the pending secret by the newly committed anchor and finishes promotion on next use.
+        secrets
+            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &next_secret)
+            .await?;
+        secrets
+            .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+            .await?;
+        Ok(next_anchor)
     }
 
     fn primary_recovery_status(&self) -> Result<PrimaryRecoveryStatus> {
@@ -5589,19 +5765,70 @@ impl NodesPlugin {
     }
 
     async fn identity_signing_key(&self) -> Result<ed25519_dalek::SigningKey> {
+        let _identity_lock = self.identity_key_lock.lock().await;
+        self.identity_signing_key_locked().await
+    }
+
+    async fn identity_signing_key_locked(&self) -> Result<ed25519_dalek::SigningKey> {
         let secrets = self
             .secrets
             .as_ref()
             .context("nodes signing requires a configured SecretStore")?;
-        if let Some(bytes) = secrets
+        let active = secrets
             .get(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY)
-            .await?
-        {
-            let bytes: [u8; 32] = bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| anyhow!("nodes identity secret has an invalid length"))?;
-            return Ok(ed25519_dalek::SigningKey::from_bytes(&bytes));
+            .await?;
+        let pending = secrets
+            .get(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+            .await?;
+        let anchor = self.cluster_anchor()?;
+
+        if let Some(anchor) = anchor {
+            if let Some(active) = active {
+                let active_key = signing_key_from_secret(&active, "nodes identity secret")?;
+                if hex_encode(&active_key.verifying_key().to_bytes()) == anchor.primary_public_key {
+                    if pending.is_some() {
+                        // The database still trusts the active key, so an uncommitted staged
+                        // rollover can be safely discarded after a crash.
+                        secrets
+                            .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                            .await?;
+                    }
+                    return Ok(active_key);
+                }
+            }
+            if let Some(pending) = pending {
+                let pending_key =
+                    signing_key_from_secret(&pending, "pending Nodes identity secret")?;
+                if hex_encode(&pending_key.verifying_key().to_bytes()) == anchor.primary_public_key
+                {
+                    // The anchor transaction committed before the process stopped. Promote the
+                    // staged secret on demand so signing resumes with the key the anchor trusts.
+                    secrets
+                        .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &pending)
+                        .await?;
+                    secrets
+                        .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                        .await?;
+                    return Ok(pending_key);
+                }
+            }
+            bail!(
+                "Nodes identity key does not match its cluster anchor; manual recovery is required"
+            )
+        }
+
+        if let Some(active) = active {
+            if pending.is_some() {
+                secrets
+                    .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                    .await?;
+            }
+            return signing_key_from_secret(&active, "nodes identity secret");
+        }
+        if pending.is_some() {
+            secrets
+                .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                .await?;
         }
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(|error| anyhow!("generate node identity: {error}"))?;
@@ -7610,6 +7837,7 @@ impl Plugin for NodesPlugin {
             transport: self.transport.clone(),
             authority_registry: Arc::clone(&self.authority_registry),
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
+            identity_key_lock: tokio::sync::Mutex::new(()),
             handover_lock: tokio::sync::Mutex::new(()),
             policy_snapshot_lock: Mutex::new(()),
             sync_worker: Mutex::new(None),
@@ -7684,6 +7912,14 @@ impl Plugin for NodesPlugin {
                 kind: OperationKind::Command,
                 capability: "nodes.manage".into(),
                 input_example: serde_json::json!({"cluster_id":"home-cluster"}),
+            },
+            PluginOperation {
+                id: "rotate_isolated_primary_identity".into(),
+                title: "Rotate isolated primary identity".into(),
+                description: "Rotate the anchored primary signing key using a cross-signed membership successor. This is allowed only when no peer is active and no external quorum, fencing, activation, or observer provider is configured; multi-node key rotation still requires a unanimous distributed protocol.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({}),
             },
             PluginOperation {
                 id: "upsert_peer".into(),
@@ -7981,6 +8217,12 @@ impl Plugin for NodesPlugin {
                     bail!("provision_cluster_anchor accepts only cluster_id")
                 }
                 validate_node_id(cluster_id)?;
+                Ok("plugin:nodes.core".into())
+            }
+            "rotate_isolated_primary_identity" => {
+                if *input != serde_json::json!({}) {
+                    bail!("rotate_isolated_primary_identity accepts no input")
+                }
                 Ok("plugin:nodes.core".into())
             }
             "start_graceful_handover"
@@ -8319,6 +8561,23 @@ impl Plugin for NodesPlugin {
                 let anchor = self.provision_cluster_anchor(cluster_id).await?;
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(anchor)?)
+            }
+            "rotate_isolated_primary_identity" => {
+                if input != serde_json::json!({}) {
+                    bail!("rotate_isolated_primary_identity accepts no input")
+                }
+                let anchor = self.rotate_isolated_primary_identity().await?;
+                self.publish_nodes_changed();
+                Ok(serde_json::json!({
+                    "rotated": true,
+                    "cluster_id": anchor.cluster_id,
+                    "primary_node_id": anchor.primary_node_id,
+                    "primary_public_key": anchor.primary_public_key,
+                    "membership_revision": anchor.membership_revision,
+                    "membership_digest": anchor.membership_digest,
+                    "multi_member_rotation_supported": false,
+                    "crash_failover_enabled": false
+                }))
             }
             "configure" => {
                 let configuration: NodeConfiguration = serde_json::from_value(input)?;
@@ -11049,6 +11308,214 @@ mod tests {
         assert_eq!(
             enrolled_status["primary_recovery"]["crash_failover_available"],
             false
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_primary_identity_rotation_is_cross_signed_and_recovers_staged_secret() {
+        let secrets = Arc::new(TestSecrets::default());
+        let plugin = NodesPlugin::with_secret_store(secrets.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"rotate-a",
+                    "master_node_id":"rotate-a",
+                }),
+            )
+            .await
+            .unwrap();
+        let original_anchor = plugin
+            .invoke(
+                "provision_cluster_anchor",
+                serde_json::json!({"cluster_id":"rotate-cluster"}),
+            )
+            .await
+            .unwrap();
+        let previous_key = original_anchor["primary_public_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let old_secret = secrets
+            .get(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        let previous_revision: ConsulMembershipRevision = serde_json::from_str(
+            &plugin
+                .store()
+                .unwrap()
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let result = plugin
+            .invoke("rotate_isolated_primary_identity", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["rotated"], true);
+        assert_eq!(result["crash_failover_enabled"], false);
+        assert_eq!(result["multi_member_rotation_supported"], false);
+        let next_key = result["primary_public_key"].as_str().unwrap();
+        assert_ne!(next_key, previous_key);
+        let next_anchor: NodeClusterAnchor = serde_json::from_value(
+            plugin
+                .invoke("status", serde_json::json!({}))
+                .await
+                .unwrap()["cluster_anchor"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(next_anchor.primary_public_key, next_key);
+        assert_eq!(
+            next_anchor.membership_revision,
+            previous_revision.revision + 1
+        );
+
+        let next_revision: ConsulMembershipRevision = serde_json::from_str(
+            &plugin
+                .store()
+                .unwrap()
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        next_revision
+            .verify_successor(&previous_revision, &previous_key)
+            .unwrap();
+        next_revision
+            .verify(
+                "rotate-cluster",
+                "rotate-a",
+                &next_anchor.primary_public_key,
+            )
+            .unwrap();
+        let mut tampered = next_revision.clone();
+        tampered
+            .primary_key_transition
+            .as_mut()
+            .unwrap()
+            .previous_membership_digest = "00".repeat(32);
+        assert!(
+            tampered
+                .verify_successor(&previous_revision, &previous_key)
+                .is_err()
+        );
+
+        // Model a process exit after the anchor/revision transaction but before replacing the
+        // active SecretStore entry. The staged key is recognized only because its public key is
+        // now the committed anchor, then promoted over the stale active key on next use.
+        let active = secrets
+            .get(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY)
+            .await
+            .unwrap()
+            .unwrap();
+        secrets
+            .put(
+                IDENTITY_SECRET_NAMESPACE,
+                PENDING_IDENTITY_SECRET_KEY,
+                &active,
+            )
+            .await
+            .unwrap();
+        secrets
+            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &old_secret)
+            .await
+            .unwrap();
+        let recovered = plugin.identity_signing_key().await.unwrap();
+        assert_eq!(hex_encode(&recovered.verifying_key().to_bytes()), next_key);
+        assert!(
+            secrets
+                .get(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_primary_identity_rotation_refuses_active_peers_without_mutation() {
+        let secrets = Arc::new(TestSecrets::default());
+        let plugin = NodesPlugin::with_secret_store(secrets.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"rotate-a",
+                    "master_node_id":"rotate-a",
+                }),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "provision_cluster_anchor",
+                serde_json::json!({"cluster_id":"rotate-cluster"}),
+            )
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"rotate-b",
+                    "identity_public_key":hex_encode(
+                        &SigningKey::from_bytes(&[195; 32]).verifying_key().to_bytes()
+                    ),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+        let before_rotation = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap()["cluster_anchor"]
+            .clone();
+        assert!(
+            plugin
+                .invoke("rotate_isolated_primary_identity", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        let after = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap()["cluster_anchor"]
+            .clone();
+        assert_eq!(
+            after["primary_public_key"],
+            before_rotation["primary_public_key"]
+        );
+        assert_eq!(
+            after["membership_revision"],
+            before_rotation["membership_revision"]
+        );
+        assert!(
+            secrets
+                .get(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
