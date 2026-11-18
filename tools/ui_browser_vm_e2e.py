@@ -263,7 +263,7 @@ def compose_browser_expression(
       previewButton.click();
       const applyButton = await waitFor(() => {{
         const feedback = form.querySelector('.ui-alert--danger:not([hidden])');
-        if (feedback) throw new Error(feedback.textContent.trim());
+        if (feedback) throw new Error(`${{feedback.textContent.trim()}}; operation trace: ${{JSON.stringify(operationTrace)}}`);
         return [...form.querySelectorAll('button')]
           .find(button => button.textContent.trim() === 'Apply reconciliation' && !button.disabled);
       }}, 'Compose reconciliation preview');
@@ -293,12 +293,15 @@ def compose_browser_expression(
         const confirmation = form.querySelector('[name="removal-confirmation"]');
         if (!confirmation) throw new Error('Compose removal confirmation did not render');
         confirmation.value = `REMOVE COMPOSE WORKLOADS ${{test.prefix}}`;
-      }} else if (test.stage === 'deploy' || test.stage === 'remove') {{
+        confirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
+      }}
+      if (test.stage === 'deploy' || test.stage === 'remove') {{
         const launcher = form.querySelector(`[name="launcher-${{CSS.escape(appId)}}"]`);
         if (!launcher) throw new Error('Compose deployment launcher URL did not render');
         launcher.value = test.stage === 'deploy'
           ? 'https://compose-candidate-e2e.homekhelper.test/'
           : 'https://compose-replacement.invalid/';
+        launcher.dispatchEvent(new Event('input', {{bubbles: true}}));
       }}
       const runtimeResponse = await request(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`, {{
         method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
@@ -313,6 +316,13 @@ def compose_browser_expression(
       runtimeSnapshots.push({{point: 'before-apply', names: runtimeNames}});
       if (test.stage === 'update' && !runtimeNames.some(name => name.includes(appId))) {{
         throw new Error(`Compose update inventory lost ${{appId}} before Apply; runtime observations: ${{JSON.stringify(runtimeSnapshots)}}; operation trace: ${{JSON.stringify(operationTrace)}}`);
+      }}
+      const invalidControls = [...form.elements]
+        .filter(control => typeof control.checkValidity === 'function' && !control.checkValidity())
+        .map(control => ({{name: control.name || control.type, type: control.type,
+          required: control.required, message: control.validationMessage}}));
+      if (invalidControls.length) {{
+        throw new Error(`Compose ${{test.stage}} form is invalid before Apply: ${{JSON.stringify(invalidControls)}}`);
       }}
       applyButton.click();
       let finalState;
@@ -382,6 +392,7 @@ def cleanup_compose_browser_expression(prefix: str, runtime: str) -> str:
     parameters = json.dumps({"prefix": prefix, "runtime": runtime})
     return f"""(async () => {{
       const test = {parameters};
+      const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
       const csrf = sessionStorage.getItem('homekhelper.csrf');
       const request = (url, options = {{}}) => fetch(url, {{
         ...options, credentials: 'same-origin',
@@ -391,14 +402,33 @@ def cleanup_compose_browser_expression(prefix: str, runtime: str) -> str:
         `/api/v1/plugins/${{plugin}}/operations/${{operation}}`,
         {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(body)}}
       );
+      const readPost = async (plugin, operation, body = {{}}) => {{
+        let lastError = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {{
+          try {{
+            const response = await post(plugin, operation, body);
+            if (response.ok || response.status < 500) return response;
+            lastError = new Error(`HTTP ${{response.status}} from ${{plugin}}/${{operation}}`);
+          }} catch (error) {{
+            lastError = error;
+          }}
+          if (attempt < 2) await delay(100 * (attempt + 1));
+        }}
+        throw lastError || new Error(`Could not read ${{plugin}}/${{operation}}`);
+      }};
       const appIds = [`${{test.prefix}}-web`, `${{test.prefix}}-replacement`];
       const plugin = `containers.${{test.runtime}}`;
       const failures = [];
-      const [routeResponse, appResponse, catalogResponse, stackResponse, runtimeResponse] = await Promise.all([
-        post('vpn.reverse-proxy', 'list', {{}}), post('apps.core', 'list', {{}}),
-        post('apps.core', 'list_catalog', {{}}), post('apps.core', 'list_stacks', {{}}),
-        post(plugin, 'list', {{}})
-      ]);
+      let routeResponse, appResponse, catalogResponse, stackResponse, runtimeResponse;
+      try {{
+        [routeResponse, appResponse, catalogResponse, stackResponse, runtimeResponse] = await Promise.all([
+          readPost('vpn.reverse-proxy', 'list'), readPost('apps.core', 'list'),
+          readPost('apps.core', 'list_catalog'), readPost('apps.core', 'list_stacks'),
+          readPost(plugin, 'list')
+        ]);
+      }} catch (error) {{
+        return JSON.stringify({{clean: false, failures: [`could not inspect Compose fixtures: ${{String(error?.message || error)}}`]}});
+      }}
       if (!routeResponse.ok || !appResponse.ok || !catalogResponse.ok || !stackResponse.ok || !runtimeResponse.ok) {{
         return JSON.stringify({{clean: false, failures: ['could not inspect Compose fixtures']}});
       }}
@@ -433,7 +463,13 @@ def cleanup_compose_browser_expression(prefix: str, runtime: str) -> str:
       if (stacks.some(stack => stack.id === test.prefix)) {{
         if (!(await post('apps.core', 'remove_stack', {{id: test.prefix}})).ok) failures.push('remove stack');
       }}
-      const networksResponse = await post(plugin, 'list_networks', {{}});
+      let networksResponse;
+      try {{
+        networksResponse = await readPost(plugin, 'list_networks');
+      }} catch (error) {{
+        failures.push(`could not inspect managed networks: ${{String(error?.message || error)}}`);
+        return JSON.stringify({{clean: false, failures}});
+      }}
       if (!networksResponse.ok) failures.push('inspect networks');
       else {{
         const networkOutput = String((await networksResponse.json()).output || '');
@@ -446,6 +482,38 @@ def cleanup_compose_browser_expression(prefix: str, runtime: str) -> str:
       }}
       return JSON.stringify({{clean: failures.length === 0, failures}});
     }})()"""
+
+
+def compose_browser_network_events(devtools: DevTools) -> list[dict[str, object]]:
+    """Return sanitized CDP request lifecycle data for the Compose preview API calls."""
+    request_paths = {
+        str(event["request_id"]): str(event["path"])
+        for event in devtools.navigation_events
+        if event.get("event") == "Network.requestWillBeSent"
+        and isinstance(event.get("request_id"), str)
+        and isinstance(event.get("path"), str)
+    }
+    relevant: list[dict[str, object]] = []
+    for event in devtools.navigation_events:
+        path = event.get("path") or request_paths.get(str(event.get("request_id", "")))
+        if not isinstance(path, str) or not path.startswith("/api/v1/plugins/"):
+            continue
+        record = {
+            key: event[key]
+            for key in (
+                "event",
+                "request_id",
+                "http_method",
+                "status",
+                "errorText",
+                "blockedReason",
+                "corsErrorStatus",
+            )
+            if key in event
+        }
+        record["path"] = path
+        relevant.append(record)
+    return relevant
 
 
 def verify_compose_caddy_route(hostname: str, port: int) -> None:
@@ -1404,7 +1472,9 @@ def main() -> None:
             browser_stderr,
             "Chromium DevTools endpoint did not start",
         )
+        devtools.capture_navigation_network = True
         devtools.command("Page.enable")
+        devtools.command("Network.enable")
         devtools.command(
             "Page.setDownloadBehavior",
             behavior="allow",
@@ -2069,12 +2139,16 @@ def main() -> None:
                       .find(button => button.textContent.trim() === 'Embed');
                     if (!embed) throw new Error('Embedded application action did not render');
                     embed.click();
-                    await delay(100);
                     const embedDialog = document.querySelector('#embed-app-dialog');
-                    const embedded = embedDialog.open
-                      && document.querySelector('#embed-app-frame').src === 'https://example.invalid/embed';
-                    embedDialog.close();
                     const embeddedFrame = document.querySelector('#embed-app-frame');
+                    await waitFor(
+                      () => embedDialog.open
+                        && embeddedFrame.src === 'https://example.invalid/embed',
+                      'embedded application to open',
+                    );
+                    const embedded = embedDialog.open
+                      && embeddedFrame.src === 'https://example.invalid/embed';
+                    embedDialog.close();
                     let embedCleared = false;
                     for (let attempt = 0; attempt < 40; attempt += 1) {
                       embedCleared = embeddedFrame.getAttribute('src') === 'about:blank';
@@ -4276,19 +4350,36 @@ def main() -> None:
                     )
                 finally:
                     if compose_imported:
-                        cleanup = json.loads(
-                            evaluate(
-                                devtools,
-                                cleanup_compose_browser_expression(compose_prefix, CONTAINER_RUNTIME),
+                        primary_error = sys.exc_info()[1]
+                        if primary_error is not None:
+                            print(
+                                "Compose CDP network events: "
+                                + json.dumps(compose_browser_network_events(devtools), separators=(",", ":")),
+                                file=sys.stderr,
+                                flush=True,
                             )
-                        )
-                        if not cleanup["clean"]:
-                            raise RuntimeError(f"Compose browser fixture cleanup failed: {cleanup}")
-                        remaining_config = Path("/etc/caddy/Caddyfile.d/homekhelper.caddy").read_text(
-                            encoding="utf-8"
-                        )
-                        if compose_hostname in remaining_config:
-                            raise RuntimeError("Compose cleanup left its Caddy route installed")
+                        try:
+                            cleanup = json.loads(
+                                evaluate(
+                                    devtools,
+                                    cleanup_compose_browser_expression(compose_prefix, CONTAINER_RUNTIME),
+                                )
+                            )
+                            if not cleanup["clean"]:
+                                raise RuntimeError(f"Compose browser fixture cleanup failed: {cleanup}")
+                            remaining_config = Path("/etc/caddy/Caddyfile.d/homekhelper.caddy").read_text(
+                                encoding="utf-8"
+                            )
+                            if compose_hostname in remaining_config:
+                                raise RuntimeError("Compose cleanup left its Caddy route installed")
+                        except Exception as cleanup_error:
+                            if primary_error is None:
+                                raise
+                            print(
+                                f"Compose browser fixture cleanup also failed after the primary test error: {cleanup_error}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
         print("Browser UI VM integration test passed.")
     finally:
         if devtools is not None:
