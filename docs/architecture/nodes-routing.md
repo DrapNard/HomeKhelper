@@ -143,18 +143,23 @@ dispatch check or continue serving local applications. This is a fail-closed imp
 command boundary, not proof of cluster-wide fencing or failover safety.
 
 `modules/nodes/src/consul_quorum.rs` contains a bounded, HTTPS-only Consul KV client that reads
-signed authority records consistently, advances epochs with `ModifyIndex` CAS, and stores transfer
-receipts containing enrolled-member acknowledgements. An administrator may enable a read-only
-observer with the complete `HOMEKHELPER_NODES_CONSUL_*` environment settings. It requires an
+signed authority records consistently, renews the current epoch with `ModifyIndex` CAS, and stores
+transfer receipts containing enrolled-member acknowledgements. The enforcing provider can create
+and re-read a durable transfer-quorum receipt only when it has a fresh signed authority/membership
+view, the local node is the current primary, and enrolled members provide a signed strict majority.
+The operation ID is immutable in Consul; a retry may reuse the stored receipt only with the exact
+same acknowledgements. This does not commit a new epoch, prove a fence, or make policy activation
+rollback resistant. An administrator may enable a read-only observer with the complete
+`HOMEKHELPER_NODES_CONSUL_*` environment settings. It requires an
 owner-controlled JSON membership-anchor file (no symlinks, at most 64 KiB, not group/world
 writable), independently pinned membership and authority public keys, a nonzero initial authority
 epoch, and a SecretStore reference for the Consul bearer. The `refresh_quorum_observation` operation
 performs one explicit linearizable HTTPS read and reports the signed lease; it does not persist an
 ACL authority lease, renew or promote a primary, or register the provider for policy enforcement.
 The read-only instance contains no authority signing key. Restoring the Consul history and this
-node's SQLite high-water together is still not detected. The provider receipt is not yet convertible
-to the helper's root-trusted libvirt fencing grant. No cross-node Consul service or crash-failover
-path is enabled.
+node's SQLite high-water together is still not detected. The quorum transfer receipt is not yet
+bound to the helper's root-trusted libvirt fencing grant, and the daemon does not register an
+enforcing quorum provider. No cross-node Consul service or crash-failover path is enabled.
 
 The required settings are `HOMEKHELPER_NODES_CONSUL_API_ORIGIN` (bare HTTPS origin),
 `HOMEKHELPER_NODES_CONSUL_KEY_PREFIX`, `HOMEKHELPER_NODES_CONSUL_TOKEN_SECRET_KEY`,
