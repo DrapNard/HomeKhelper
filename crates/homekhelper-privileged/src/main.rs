@@ -3,6 +3,9 @@
 //! own narrow backend below.
 #![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
+#[cfg(target_os = "linux")]
+mod container_supervision;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 #[cfg(target_os = "linux")]
@@ -3589,7 +3592,11 @@ impl SystemActions for LinuxActions {
                         return Ok(String::new());
                     }
                     if exists {
-                        validate_container_managed_mounts_for_start(binary, id)?;
+                        let mount_units = managed_container_supervisor_mount_units(binary, id)?;
+                        if !mount_units.is_empty() {
+                            start_supervised_container(id, runtime, &mount_units)?;
+                            return Ok(String::new());
+                        }
                     }
                     command.args(["start", id]);
                 }
@@ -3602,6 +3609,14 @@ impl SystemActions for LinuxActions {
                         false
                     };
                     if container_action_already_satisfied(action, exists, running) {
+                        #[cfg(target_os = "linux")]
+                        if stop_supervised_container(id, runtime, running)? {
+                            return Ok(String::new());
+                        }
+                        return Ok(String::new());
+                    }
+                    #[cfg(target_os = "linux")]
+                    if stop_supervised_container(id, runtime, running)? {
                         return Ok(String::new());
                     }
                     command.args(["stop", "--time", "10", id]);
@@ -3609,12 +3624,20 @@ impl SystemActions for LinuxActions {
                 ContainerAction::Restart => {
                     let id = id.expect("validated container id");
                     if container_runtime_has_id(binary, id)? {
-                        validate_container_managed_mounts_for_start(binary, id)?;
+                        let mount_units = managed_container_supervisor_mount_units(binary, id)?;
+                        if !mount_units.is_empty() {
+                            start_supervised_container(id, runtime, &mount_units)?;
+                            return Ok(String::new());
+                        }
                     }
                     command.args(["restart", "--time", "10", id]);
                 }
                 ContainerAction::Remove => {
                     let id = id.expect("validated container id");
+                    #[cfg(target_os = "linux")]
+                    if remove_supervised_container(binary, id, runtime)? {
+                        return Ok(String::new());
+                    }
                     if container_action_already_satisfied(
                         action,
                         container_runtime_has_id(binary, id)?,
@@ -8060,12 +8083,479 @@ fn managed_container_mount_paths_for_start(
 /// Before starting a previously-created workload, revalidate every HomeKhelper managed bind
 /// mount against the live storage root. This prevents a stopped container from starting against
 /// an ordinary directory underneath an absent removable Btrfs mount after reboot or unplug.
-fn validate_container_managed_mounts_for_start(binary: &str, id: &str) -> Result<()> {
+fn managed_container_supervisor_mount_units(binary: &str, id: &str) -> Result<BTreeSet<String>> {
     let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
     let roots = configured_managed_volume_roots()?;
+    let mut used_roots = BTreeSet::new();
     managed_container_mount_paths_for_start(&output, &roots, |root_id, source| {
-        validate_live_managed_container_mount(root_id, source)
-    })
+        validate_live_managed_container_mount(root_id, source)?;
+        used_roots.insert(root_id.to_owned());
+        Ok(())
+    })?;
+    if used_roots.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let registry = read_storage_mount_registry()?;
+    let mut units = BTreeSet::new();
+    for root_id in used_roots {
+        let root = roots
+            .get(&root_id)
+            .context("managed container root disappeared from its registry")?;
+        let Some(mount_path) = registered_managed_root_mount_path(&root_id, root)? else {
+            continue;
+        };
+        let record = registry
+            .values()
+            .find(|record| record.mount_path == mount_path)
+            .context("managed volume root has no registered HomeKhelper mount")?;
+        if !verify_homekhelper_storage_mount(record)? {
+            bail!("managed workload storage mount is unavailable")
+        }
+        units.insert(storage_mount_unit(&record.mount_path)?);
+    }
+    Ok(units)
+}
+
+#[cfg(target_os = "linux")]
+const CONTAINER_SUPERVISION_UNIT_ROOT: &str = "/etc/systemd/system";
+
+#[cfg(target_os = "linux")]
+struct ContainerSupervisorFileStore;
+
+#[cfg(target_os = "linux")]
+impl container_supervision::FileStore for ContainerSupervisorFileStore {
+    fn read(&mut self, path: &Path) -> Result<Option<Vec<u8>>> {
+        validate_container_supervisor_path(path)?;
+        let parent = path.parent().context("container unit file has no parent")?;
+        match fs::symlink_metadata(parent) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("inspect container unit directory"),
+            Ok(metadata)
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_dir()
+                    || metadata.uid() != 0
+                    || metadata.mode() & 0o022 != 0 =>
+            {
+                bail!("container unit directory is not securely root-owned")
+            }
+            Ok(_) => {}
+        }
+        let metadata = match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("inspect container unit file"),
+            Ok(metadata) => metadata,
+        };
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.nlink() != 1
+            || metadata.len() > 16 * 1024
+        {
+            bail!("container unit file has unsafe owner, mode, type, link count, or size")
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .context("open container unit file without following symlinks")?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.read_to_end(&mut bytes)?;
+        if !bytes.starts_with(b"# Managed by HomeKhelper. Do not edit.\n") {
+            bail!("refusing to change a unit file not owned by HomeKhelper")
+        }
+        Ok(Some(bytes))
+    }
+
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        validate_container_supervisor_path(path)?;
+        if bytes.len() > 16 * 1024
+            || !bytes.starts_with(b"# Managed by HomeKhelper. Do not edit.\n")
+        {
+            bail!("container unit content is invalid")
+        }
+        let parent = path.parent().context("container unit file has no parent")?;
+        ensure_root_owned_directory(parent, 0o755)?;
+        write_root_owned_atomic(path, bytes, 0o600)
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        validate_container_supervisor_path(path)?;
+        if self.read(path)?.is_none() {
+            return Ok(());
+        }
+        fs::remove_file(path).context("remove HomeKhelper container unit file")?;
+        sync_directory(path.parent().context("container unit file has no parent")?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_container_supervisor_path(path: &Path) -> Result<()> {
+    let root = Path::new(CONTAINER_SUPERVISION_UNIT_ROOT);
+    if !path.is_absolute() || !path.starts_with(root) || path == root {
+        bail!("container supervision file is outside the system unit directory")
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir | Component::CurDir) {
+            bail!("container supervision file contains an unsafe path component")
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn container_supervisor_paths(
+    id: &str,
+    runtime: &ContainerRuntime,
+    active_mount_units: &BTreeSet<String>,
+) -> Result<(PathBuf, Vec<container_supervision::FileChange>)> {
+    if !valid_container_component(id) {
+        bail!("container supervision id is invalid")
+    }
+    let root = Path::new(CONTAINER_SUPERVISION_UNIT_ROOT);
+    let service_name = container_supervision::unit_name(id)?;
+    let service_path = root.join(&service_name);
+    let service_content = container_supervision::render_unit(id, runtime, active_mount_units)?;
+    let mut changes = vec![container_supervision::FileChange {
+        path: service_path.clone(),
+        content: Some(service_content.into_bytes()),
+    }];
+
+    let roots = configured_managed_volume_roots()?;
+    let dropin_name = container_supervision::mount_dropin_name(id)?;
+    for (root_id, directory) in roots {
+        let Some(mount_path) = registered_managed_root_mount_path(&root_id, &directory)? else {
+            continue;
+        };
+        let mount_unit = storage_mount_unit(&mount_path)?;
+        let path = root.join(format!("{mount_unit}.d")).join(&dropin_name);
+        let content = active_mount_units
+            .contains(&mount_unit)
+            .then(|| container_supervision::render_mount_wants(&service_name))
+            .transpose()?
+            .map(String::into_bytes);
+        changes.push(container_supervision::FileChange { path, content });
+    }
+    Ok((service_path, changes))
+}
+
+#[cfg(target_os = "linux")]
+fn container_supervisor_all_paths(id: &str) -> Result<Vec<PathBuf>> {
+    if !valid_container_component(id) {
+        bail!("container supervision id is invalid")
+    }
+    let root = Path::new(CONTAINER_SUPERVISION_UNIT_ROOT);
+    let service_name = container_supervision::unit_name(id)?;
+    let dropin_name = container_supervision::mount_dropin_name(id)?;
+    let mut paths = vec![root.join(service_name)];
+    for (root_id, directory) in configured_managed_volume_roots()? {
+        let Some(mount_path) = registered_managed_root_mount_path(&root_id, &directory)? else {
+            continue;
+        };
+        let mount_unit = storage_mount_unit(&mount_path)?;
+        paths.push(root.join(format!("{mount_unit}.d")).join(&dropin_name));
+    }
+    let service = paths.remove(0);
+    paths.sort();
+    paths.dedup();
+    let mut all = Vec::with_capacity(paths.len() + 1);
+    all.push(service);
+    all.extend(paths);
+    Ok(all)
+}
+
+#[cfg(target_os = "linux")]
+fn reload_systemd_units() -> Result<()> {
+    let status = system_command("/usr/bin/systemctl")
+        .arg("daemon-reload")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("reload HomeKhelper systemd workload dependencies")?;
+    if !status.success() {
+        bail!("systemd refused to reload HomeKhelper workload dependencies")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_container_action(action: &str, unit: &str) -> Result<()> {
+    if !matches!(action, "start" | "restart" | "stop")
+        || !unit.starts_with("homekhelper-container-")
+        || !unit.ends_with(".service")
+        || !unit
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        bail!("HomeKhelper systemd container action is invalid")
+    }
+    let status = system_command("/usr/bin/systemctl")
+        .args([action, unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .with_context(|| format!("{action} supervised HomeKhelper container"))?;
+    if !status.success() {
+        bail!("systemd refused to {action} the supervised HomeKhelper container")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_container_unit_is_active(unit: &str) -> Result<bool> {
+    if !unit.starts_with("homekhelper-container-")
+        || !unit.ends_with(".service")
+        || !unit
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        bail!("HomeKhelper systemd container unit name is invalid")
+    }
+    let output = system_command("/usr/bin/systemctl")
+        .args(["show", "--property=ActiveState", "--value", unit])
+        .output()
+        .context("inspect supervised HomeKhelper container state")?;
+    if !output.status.success() {
+        bail!("could not inspect supervised HomeKhelper container state")
+    }
+    match std::str::from_utf8(&output.stdout)
+        .context("systemd returned a non-UTF-8 container unit state")?
+        .trim()
+    {
+        "active" => Ok(true),
+        "inactive" => Ok(false),
+        state => bail!("supervised HomeKhelper container has unexpected systemd state {state:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stop_container_runtime(runtime: &ContainerRuntime, id: &str) -> Result<()> {
+    if !valid_container_component(id) {
+        bail!("container id is invalid")
+    }
+    let binary = match runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    };
+    let status = system_command(binary)
+        .args(["stop", "--time", "10", id])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("stop container outside an inactive systemd unit")?;
+    if !status.success() {
+        bail!("container runtime refused to stop the supervised workload")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn restore_container_supervisor_snapshot(
+    store: &mut ContainerSupervisorFileStore,
+    snapshot: &[container_supervision::FileChange],
+) -> Result<()> {
+    container_supervision::restore_file_changes(store, snapshot)?;
+    reload_systemd_units()
+}
+
+#[cfg(target_os = "linux")]
+fn start_supervised_container(
+    id: &str,
+    runtime: &ContainerRuntime,
+    mount_units: &BTreeSet<String>,
+) -> Result<()> {
+    let (unit_path, changes) = container_supervisor_paths(id, runtime, mount_units)?;
+    let mut store = ContainerSupervisorFileStore;
+    let snapshot = container_supervision::apply_file_changes(&mut store, &changes)?;
+    let unit = unit_path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("HomeKhelper workload unit name is not UTF-8")?;
+    if let Err(error) =
+        reload_systemd_units().and_then(|()| systemd_container_action("restart", unit))
+    {
+        return match restore_container_supervisor_snapshot(&mut store, &snapshot) {
+            Ok(()) => Err(error).context("supervised container start failed; prior unit state restored"),
+            Err(rollback_error) => Err(error).context(format!(
+                "supervised container start failed and unit rollback also failed: {rollback_error:#}"
+            )),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn stop_supervised_container(
+    id: &str,
+    runtime: &ContainerRuntime,
+    container_running: bool,
+) -> Result<bool> {
+    let paths = container_supervisor_all_paths(id)?;
+    let mut store = ContainerSupervisorFileStore;
+    let original = container_supervision::snapshot_files(&mut store, &paths)?;
+    if original.iter().all(|file| file.content.is_none()) {
+        return Ok(false);
+    }
+    let unit_exists = original.first().is_some_and(|file| file.content.is_some());
+    if let Some(content) = original.first().and_then(|file| file.content.as_deref()) {
+        validate_supervised_runtime_content(id, runtime, content)?;
+    }
+    let service_name = paths[0]
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("HomeKhelper workload unit name is not UTF-8")?;
+    let wants_changes = paths[1..]
+        .iter()
+        .cloned()
+        .map(|path| container_supervision::FileChange {
+            path,
+            content: None,
+        })
+        .collect::<Vec<_>>();
+    let snapshot = container_supervision::apply_file_changes(&mut store, &wants_changes)?;
+    let result = reload_systemd_units().and_then(|()| {
+        if !unit_exists {
+            return Ok(());
+        }
+        match container_supervision::choose_stop_action(
+            systemd_container_unit_is_active(service_name)?,
+            container_running,
+        ) {
+            container_supervision::StopAction::Systemd => {
+                systemd_container_action("stop", service_name)
+            }
+            container_supervision::StopAction::Runtime => stop_container_runtime(runtime, id),
+            container_supervision::StopAction::Noop => Ok(()),
+        }
+    });
+    if let Err(error) = result {
+        return match restore_container_supervisor_snapshot(&mut store, &original) {
+            Ok(()) => Err(error).context("container stop failed; mount restart links restored"),
+            Err(rollback_error) => Err(error).context(format!(
+                "container stop failed and mount-link rollback also failed: {rollback_error:#}"
+            )),
+        };
+    }
+    let _ = snapshot;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntime) -> Result<bool> {
+    let paths = container_supervisor_all_paths(id)?;
+    let mut store = ContainerSupervisorFileStore;
+    let original = container_supervision::snapshot_files(&mut store, &paths)?;
+    if original.iter().all(|file| file.content.is_none()) {
+        return Ok(false);
+    }
+    let unit_content = original.first().and_then(|unit| unit.content.as_deref());
+    let unit_exists = unit_content.is_some();
+    if let Some(content) = unit_content {
+        validate_supervised_runtime_content(id, runtime, content)?;
+    }
+    let service_name = paths[0]
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .context("HomeKhelper workload unit name is not UTF-8")?;
+    let wants_changes = paths[1..]
+        .iter()
+        .cloned()
+        .map(|path| container_supervision::FileChange {
+            path,
+            content: None,
+        })
+        .collect::<Vec<_>>();
+    container_supervision::apply_file_changes(&mut store, &wants_changes)?;
+    let stop_result = reload_systemd_units().and_then(|()| {
+        if unit_exists {
+            systemd_container_action("stop", service_name)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = stop_result {
+        return match restore_container_supervisor_snapshot(&mut store, &original) {
+            Ok(()) => Err(error).context("container removal stop failed; unit state restored"),
+            Err(rollback_error) => Err(error).context(format!(
+                "container removal stop failed and unit rollback also failed: {rollback_error:#}"
+            )),
+        };
+    }
+
+    let remove_changes = paths
+        .iter()
+        .cloned()
+        .map(|path| container_supervision::FileChange {
+            path,
+            content: None,
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = container_supervision::apply_file_changes(&mut store, &remove_changes)
+        .and_then(|_| reload_systemd_units())
+    {
+        return match restore_container_supervisor_snapshot(&mut store, &original) {
+            Ok(()) => Err(error).context("container unit cleanup failed; unit state restored"),
+            Err(rollback_error) => Err(error).context(format!(
+                "container unit cleanup failed and unit rollback also failed: {rollback_error:#}"
+            )),
+        };
+    }
+
+    let exists = match container_runtime_has_id(binary, id) {
+        Ok(exists) => exists,
+        Err(error) => {
+            return match restore_container_supervisor_snapshot(&mut store, &original) {
+                Ok(()) => Err(error).context("container lookup failed; prior unit state restored"),
+                Err(rollback_error) => Err(error).context(format!(
+                    "container lookup failed and unit rollback also failed: {rollback_error:#}"
+                )),
+            };
+        }
+    };
+    if exists {
+        let result = system_command(binary)
+            .args(["rm", "--force", id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("remove supervised container workload");
+        let error = match result {
+            Ok(status) if status.success() => None,
+            Ok(_) => Some(anyhow::anyhow!(
+                "container runtime refused to remove workload"
+            )),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
+            return match restore_container_supervisor_snapshot(&mut store, &original) {
+                Ok(()) => Err(error).context("container removal failed; prior unit state restored"),
+                Err(rollback_error) => Err(error).context(format!(
+                    "container removal failed and unit rollback also failed: {rollback_error:#}"
+                )),
+            };
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_supervised_runtime_content(
+    id: &str,
+    runtime: &ContainerRuntime,
+    content: &[u8],
+) -> Result<()> {
+    let binary = match runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    };
+    let content = std::str::from_utf8(content).context("container service unit is not UTF-8")?;
+    if !content.contains(&format!("ExecStart={binary} start {id}\n"))
+        || !content.contains(&format!("ExecStop={binary} stop --time 10 {id}\n"))
+    {
+        bail!("container service unit runtime does not match the requested workload")
+    }
+    Ok(())
 }
 
 fn validate_live_managed_container_mount(root_id: &str, source: &Path) -> Result<()> {
