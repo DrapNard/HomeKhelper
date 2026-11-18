@@ -1,0 +1,62 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "primary": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "tls": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "title": "tls-config",
+          "type": "object"
+        }
+      },
+      "required": [
+        "host"
+      ],
+      "title": "endpoint-config",
+      "type": "object"
+    },
+    "secondary": {
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "tls": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "title": "tls-config",
+          "type": "object"
+        }
+      },
+      "required": [
+        "host"
+      ],
+      "title": "endpoint-config",
+      "type": "object"
+    }
+  },
+  "required": [
+    "primary"
+  ],
+  "title": "operation-input",
+  "type": "object"
+}

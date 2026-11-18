@@ -237,4 +237,84 @@ assert.throws(
   /invalid array enum options/i,
 );
 
+const nestedSchema = JSON.parse(
+  readFileSync(new URL('../crates/homekhelper-wasm-sdk/src/nested-input.schema.json', import.meta.url), 'utf8'),
+);
+const nestedFields = context.pluginOperationSchemaFields(nestedSchema);
+assert.equal(nestedFields[0].type, 'object');
+assert.equal(nestedFields[0].required, true);
+assert.equal(nestedFields[0].children.find((field) => field.name === 'tls').required, false);
+const nestedOperation = {
+  id: 'configure_endpoint',
+  input_example: { primary: { host: 'node.local', tls: { enabled: true } } },
+  input_schema: nestedSchema,
+};
+const nestedEditor = new ElementFixture('section');
+const nestedFeedback = new ElementFixture('div');
+const nestedForm = new ElementFixture('form');
+context.renderSchemaOperationEditor(
+  'fixture.endpoint',
+  nestedOperation,
+  nestedEditor,
+  nestedFeedback,
+  nestedForm,
+  new ElementFixture('button'),
+);
+const findByTag = (node, tagName) => {
+  if (node.tagName === tagName) return node;
+  for (const child of node.children || []) {
+    const found = findByTag(child, tagName);
+    if (found) return found;
+  }
+  return null;
+};
+const groups = [];
+const collectGroups = (node) => {
+  if (node.className?.split(' ').includes('ui-object-group')) groups.push(node);
+  for (const child of node.children || []) collectGroups(child);
+};
+collectGroups(nestedForm);
+assert.equal(
+  groups.length,
+  4,
+  `required and optional nested WIT records render as grouped fields: editor=${nestedEditor.children.length}, form=${nestedForm.children.length}, alert=${nestedEditor.children[0]?.textContent}`,
+);
+const primaryGroup = groups.find((node) => node.children[0]?.textContent === 'Primary');
+const hostInput = primaryGroup.children.find((node) => node.tagName === 'LABEL').children.find((node) => node.tagName === 'INPUT');
+assert.equal(hostInput.value, 'node.local');
+const tlsGroup = primaryGroup.children.find((node) => node.className?.split(' ').includes('ui-object-group'));
+const tlsInclude = tlsGroup.children[1].children[0];
+assert.equal(tlsInclude.checked, true, 'a valid object example enables an optional nested object');
+const tlsEnabled = tlsGroup.children[2].children.find((node) => node.tagName === 'INPUT');
+assert.equal(tlsEnabled.checked, true);
+await nestedForm.onsubmit({ preventDefault() {} });
+assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
+  primary: { host: 'node.local', tls: { enabled: true } },
+});
+tlsInclude.checked = false;
+await nestedForm.onsubmit({ preventDefault() {} });
+assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
+  primary: { host: 'node.local' },
+});
+
+const objectAtDepth = (depth) =>
+  depth === 0
+    ? { type: 'string' }
+    : {
+        type: 'object',
+        additionalProperties: false,
+        required: ['value'],
+        properties: { value: objectAtDepth(depth - 1) },
+      };
+assert.throws(
+  () =>
+    context.pluginOperationSchemaFields({
+      type: 'object',
+      additionalProperties: false,
+      required: ['nested'],
+      properties: { nested: objectAtDepth(5) },
+    }),
+  /nesting limit/i,
+);
+
 console.log('Plugin component tree result, safety, and announcement checks passed');

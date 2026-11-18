@@ -1,0 +1,17 @@
+package homekhelper:guest@1.0.0;
+
+interface nested-plugin-operation {
+    record operation-input {
+        primary: endpoint-config,
+        secondary: option<endpoint-config>,
+    }
+
+    record endpoint-config {
+        host: string,
+        tls: option<tls-config>,
+    }
+
+    record tls-config {
+        enabled: bool,
+    }
+}

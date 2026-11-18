@@ -57,6 +57,10 @@ const composeDependencyOrder = source.slice(
   source.indexOf('function orderComposeItemsByDependencies('),
   source.indexOf('function stackWorkloadRuntimeStatus('),
 );
+const composeDependencyDefinitionsSource = source.slice(
+  source.indexOf('function composeDependencyDefinitions('),
+  source.indexOf('function parseRuntimeInspection('),
+);
 const download = source.slice(
   source.indexOf('async function downloadManagedFile('),
   source.indexOf('function uploadManagedFiles('),
@@ -2565,7 +2569,7 @@ function composeExternalRouteEditFixture() {
     errorMessage: (error, fallback) => error?.message || fallback,
     pluginOperation: operation,
   });
-  vm.runInContext(imageUpdate, context);
+  vm.runInContext(`${composeDependencyDefinitionsSource}\n${imageUpdate}`, context);
   const plan = {
     runtime: 'docker',
     prefix: 'demo',
@@ -2638,7 +2642,7 @@ assert.ok(
 
 const composePlanContext = vm.createContext({});
 vm.runInContext(
-  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${composeDependencyOrder}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
+  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
   composePlanContext,
 );
 composePlanContext.visiblePluginIds = new Set([
@@ -3502,7 +3506,7 @@ const externalContext = vm.createContext({
   pluginOperation: externalOperation,
 });
 vm.runInContext(
-  `${catalogPublishedPortsSource}\n${composeDependencyOrder}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${composeReconciliation}`,
+  `${catalogPublishedPortsSource}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${composeReconciliation}`,
   externalContext,
 );
 const externalEntry = {

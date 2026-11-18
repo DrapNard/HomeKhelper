@@ -16098,19 +16098,26 @@ function escapeHtml(value) {
 }
 
 function simpleOperationExample(value) {
-  const simpleValue = (item) =>
+  const simpleValue = (item, depth = 0) =>
     item === null ||
     ['string', 'number', 'boolean'].includes(typeof item) ||
     (Array.isArray(item) &&
       item.length <= 32 &&
       item.every(
         (entry) => entry === null || ['string', 'number', 'boolean'].includes(typeof entry),
-      ));
+      )) ||
+    (depth < 4 &&
+      item !== null &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      Object.keys(item).length <= 64 &&
+      Object.values(item).every((entry) => simpleValue(entry, depth + 1)));
   return (
     value !== null &&
     typeof value === 'object' &&
     !Array.isArray(value) &&
-    Object.values(value).every(simpleValue)
+    Object.keys(value).length <= 64 &&
+    Object.values(value).every((entry) => simpleValue(entry, 0))
   );
 }
 
@@ -16588,72 +16595,154 @@ function pluginOperationSchemaFields(schema) {
     typeof schema.properties !== 'object' ||
     Array.isArray(schema.properties) ||
     Object.keys(schema.properties).length > 64 ||
+    Object.keys(schema).some(
+      (key) =>
+        ![
+          'type',
+          'additionalProperties',
+          'properties',
+          'required',
+          'title',
+          'description',
+          '$id',
+          '$schema',
+        ].includes(key),
+    ) ||
     (schema.required !== undefined &&
       (!Array.isArray(schema.required) || schema.required.some((name) => typeof name !== 'string')))
   ) {
     throw new Error('This plugin declares an unsupported input schema.');
   }
-  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
-  if ([...required].some((name) => !Object.hasOwn(schema.properties, name))) {
-    throw new Error('This plugin declares a required field that does not exist.');
-  }
-  return Object.entries(schema.properties).map(([name, property]) => {
-    if (!/^[A-Za-z0-9._-]{1,128}$/.test(name) || !property || typeof property !== 'object') {
-      throw new Error('This plugin declares an invalid input field.');
+  let totalFields = 0;
+  const parseProperties = (objectSchema, objectDepth) => {
+    const properties = objectSchema.properties;
+    if (Object.keys(properties).length > 64) {
+      throw new Error('This plugin input object declares too many fields.');
     }
-    let type = property.type;
-    let itemType = null;
-    let itemOptions = null;
-    let options = null;
-    if (type === 'array') {
-      itemType = property.items?.type;
-      if (!['string', 'boolean', 'integer', 'number'].includes(itemType)) {
-        throw new Error('This plugin declares an unsupported array field.');
+    const required = new Set(Array.isArray(objectSchema.required) ? objectSchema.required : []);
+    if ([...required].some((name) => !Object.hasOwn(properties, name))) {
+      throw new Error('This plugin declares a required field that does not exist.');
+    }
+    totalFields += Object.keys(properties).length;
+    if (totalFields > 256) throw new Error('This plugin declares too many input fields.');
+    return Object.entries(properties).map(([name, property]) => {
+      if (
+        !/^[A-Za-z0-9._-]{1,128}$/.test(name) ||
+        !property ||
+        typeof property !== 'object' ||
+        Array.isArray(property)
+      ) {
+        throw new Error('This plugin declares an invalid input field.');
       }
-      if (Object.hasOwn(property, 'enum')) {
-        throw new Error('This plugin declares unsupported array enum values.');
+      const type = property.type;
+      const allowedKeys =
+        type === 'object'
+          ? ['type', 'title', 'description', 'additionalProperties', 'required', 'properties']
+          : type === 'array'
+            ? ['type', 'title', 'description', 'items']
+            : ['type', 'title', 'description', 'format', 'enum'];
+      if (Object.keys(property).some((key) => !allowedKeys.includes(key))) {
+        throw new Error('This plugin declares an unsupported input field keyword.');
       }
-      if (Object.hasOwn(property.items, 'enum')) {
-        itemOptions = property.items.enum;
+      let itemType = null;
+      let itemOptions = null;
+      let options = null;
+      let children = null;
+      if (type === 'object') {
         if (
-          itemType !== 'string' ||
-          !Array.isArray(itemOptions) ||
-          itemOptions.length < 1 ||
-          itemOptions.length > 32 ||
-          itemOptions.some(
+          objectDepth >= 4 ||
+          property.additionalProperties !== false ||
+          !property.properties ||
+          typeof property.properties !== 'object' ||
+          Array.isArray(property.properties) ||
+          Object.keys(property).some(
+            (key) =>
+              ![
+                'type',
+                'title',
+                'description',
+                'additionalProperties',
+                'required',
+                'properties',
+              ].includes(key),
+          )
+        ) {
+          throw new Error(
+            'This plugin declares an unsupported object field or exceeds the nesting limit.',
+          );
+        }
+        children = parseProperties(property, objectDepth + 1);
+      } else if (type === 'array') {
+        if (
+          !property.items ||
+          typeof property.items !== 'object' ||
+          Object.keys(property.items).some((key) => !['type', 'enum'].includes(key))
+        ) {
+          throw new Error('This plugin declares an unsupported array item schema.');
+        }
+        itemType = property.items?.type;
+        if (!['string', 'boolean', 'integer', 'number'].includes(itemType)) {
+          throw new Error('This plugin declares an unsupported array field.');
+        }
+        if (Object.hasOwn(property, 'enum')) {
+          throw new Error('This plugin declares unsupported array enum values.');
+        }
+        if (Object.hasOwn(property.items, 'enum')) {
+          itemOptions = property.items.enum;
+          if (
+            itemType !== 'string' ||
+            !Array.isArray(itemOptions) ||
+            itemOptions.length < 1 ||
+            itemOptions.length > 32 ||
+            itemOptions.some(
+              (value) => typeof value !== 'string' || value.length < 1 || value.length > 128,
+            ) ||
+            new Set(itemOptions).size !== itemOptions.length
+          ) {
+            throw new Error('This plugin declares invalid array enum options.');
+          }
+        }
+      } else if (type === 'string' && Object.hasOwn(property, 'enum')) {
+        options = property.enum;
+        if (
+          !Array.isArray(options) ||
+          options.length < 1 ||
+          options.length > 32 ||
+          options.some(
             (value) => typeof value !== 'string' || value.length < 1 || value.length > 128,
           ) ||
-          new Set(itemOptions).size !== itemOptions.length
+          new Set(options).size !== options.length
         ) {
-          throw new Error('This plugin declares invalid array enum options.');
+          throw new Error('This plugin declares invalid string enum options.');
         }
+      } else if (!['string', 'boolean', 'integer', 'number'].includes(type)) {
+        throw new Error('This plugin declares an unsupported input field type.');
       }
-    } else if (type === 'string' && Object.hasOwn(property, 'enum')) {
-      options = property.enum;
+      if (Object.hasOwn(property, 'enum') && type !== 'string') {
+        throw new Error('This plugin declares an enum for a non-string field.');
+      }
       if (
-        !Array.isArray(options) ||
-        options.length < 1 ||
-        options.length > 32 ||
-        options.some(
-          (value) => typeof value !== 'string' || value.length < 1 || value.length > 128,
-        ) ||
-        new Set(options).size !== options.length
+        Object.hasOwn(property, 'format') &&
+        (type !== 'integer' ||
+          !['int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64'].includes(
+            property.format,
+          ))
       ) {
-        throw new Error('This plugin declares invalid string enum options.');
+        throw new Error('This plugin declares an unsupported integer format.');
       }
-    } else if (!['string', 'boolean', 'integer', 'number'].includes(type)) {
-      throw new Error('This plugin declares an unsupported input field type.');
-    }
-    return {
-      name,
-      type,
-      itemType,
-      itemOptions,
-      options,
-      required: required.has(name),
-      description: typeof property.description === 'string' ? property.description : '',
-    };
-  });
+      return {
+        name,
+        type,
+        itemType,
+        itemOptions,
+        options,
+        children,
+        required: required.has(name),
+        description: typeof property.description === 'string' ? property.description : '',
+      };
+    });
+  };
+  return parseProperties(schema, 0);
 }
 
 function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form, submit) {
@@ -16670,132 +16759,183 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
   const examples = simpleOperationExample(operation.input_example ?? {})
     ? (operation.input_example ?? {})
     : {};
-  const fields = [];
-  for (const field of schemaFields) {
-    const example = examples[field.name];
-    const validExample = field.options
-      ? typeof example === 'string' && field.options.includes(example)
-      : field.type === 'string'
-        ? typeof example === 'string'
-        : field.type === 'boolean'
-          ? typeof example === 'boolean'
-          : field.type === 'integer'
-            ? Number.isSafeInteger(example)
-            : field.type === 'number'
-              ? typeof example === 'number' && Number.isFinite(example)
-              : Array.isArray(example) &&
-                example.every((item) =>
-                  field.itemOptions
-                    ? typeof item === 'string' && field.itemOptions.includes(item)
-                    : field.itemType === 'string'
-                      ? typeof item === 'string'
-                      : field.itemType === 'boolean'
-                        ? typeof item === 'boolean'
-                        : field.itemType === 'integer'
-                          ? Number.isSafeInteger(item)
-                          : typeof item === 'number' && Number.isFinite(item),
-                );
-    const initial = Object.hasOwn(examples, field.name) && validExample ? example : undefined;
-    let input;
-    let choiceInputs = null;
-    if (field.type === 'array' && field.itemOptions) {
-      input = document.createElement('fieldset');
-      input.className = 'ui-field ui-enum-array';
-      const legend = document.createElement('legend');
-      legend.textContent = humanizeField(field.name);
-      input.append(legend);
-      choiceInputs = field.itemOptions.map((value) => {
-        const label = document.createElement('label');
-        label.className = 'check-label';
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.name = field.name;
-        checkbox.value = value;
-        checkbox.checked = Array.isArray(initial) && initial.includes(value);
-        label.append(checkbox, document.createTextNode(value));
-        input.append(label);
-        return checkbox;
-      });
+  const renderFields = (descriptors, exampleObject, parent) => {
+    const fields = [];
+    for (const field of descriptors) {
+      const example = exampleObject[field.name];
+      if (field.type === 'object') {
+        const group = document.createElement('fieldset');
+        group.className = 'ui-field ui-object-group';
+        const legend = document.createElement('legend');
+        legend.textContent = humanizeField(field.name);
+        group.append(legend);
+        let includeInput = null;
+        if (!field.required) {
+          const includeLabel = document.createElement('label');
+          includeLabel.className = 'check-label';
+          includeInput = document.createElement('input');
+          includeInput.type = 'checkbox';
+          includeInput.checked = example !== undefined && example !== null;
+          includeLabel.append(includeInput, document.createTextNode('Include'));
+          group.append(includeLabel);
+        }
+        const nestedExample =
+          example && typeof example === 'object' && !Array.isArray(example) ? example : {};
+        const nestedFields = renderFields(field.children, nestedExample, group);
+        const toggleChildren = () => {
+          const setDisabled = (items, disabled) => {
+            for (const item of items) {
+              if (item.input) item.input.disabled = disabled;
+              if (item.choiceInputs)
+                item.choiceInputs.forEach((choice) => {
+                  choice.disabled = disabled;
+                });
+              if (item.includeInput) item.includeInput.disabled = disabled;
+              if (item.fields) setDisabled(item.fields, disabled);
+            }
+          };
+          setDisabled(nestedFields, !includeInput.checked);
+        };
+        if (includeInput) {
+          includeInput.onchange = toggleChildren;
+          toggleChildren();
+        }
+        parent.append(group);
+        fields.push({ ...field, fields: nestedFields, includeInput });
+        continue;
+      }
+      const validExample = field.options
+        ? typeof example === 'string' && field.options.includes(example)
+        : field.type === 'string'
+          ? typeof example === 'string'
+          : field.type === 'boolean'
+            ? typeof example === 'boolean'
+            : field.type === 'integer'
+              ? Number.isSafeInteger(example)
+              : field.type === 'number'
+                ? typeof example === 'number' && Number.isFinite(example)
+                : Array.isArray(example) &&
+                  example.every((item) =>
+                    field.itemOptions
+                      ? typeof item === 'string' && field.itemOptions.includes(item)
+                      : field.itemType === 'string'
+                        ? typeof item === 'string'
+                        : field.itemType === 'boolean'
+                          ? typeof item === 'boolean'
+                          : field.itemType === 'integer'
+                            ? Number.isSafeInteger(item)
+                            : typeof item === 'number' && Number.isFinite(item),
+                  );
+      const initial =
+        Object.hasOwn(exampleObject, field.name) && validExample ? example : undefined;
+      let input;
+      let choiceInputs = null;
+      if (field.type === 'array' && field.itemOptions) {
+        input = document.createElement('fieldset');
+        input.className = 'ui-field ui-enum-array';
+        const legend = document.createElement('legend');
+        legend.textContent = humanizeField(field.name);
+        input.append(legend);
+        choiceInputs = field.itemOptions.map((value) => {
+          const label = document.createElement('label');
+          label.className = 'check-label';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.name = field.name;
+          checkbox.value = value;
+          checkbox.checked = Array.isArray(initial) && initial.includes(value);
+          label.append(checkbox, document.createTextNode(value));
+          input.append(label);
+          return checkbox;
+        });
+        if (field.description) {
+          const hint = document.createElement('span');
+          hint.className = 'hint';
+          hint.textContent = field.description;
+          input.append(hint);
+        }
+        parent.append(input);
+        fields.push({ ...field, input, choiceInputs });
+        continue;
+      }
+      if (field.options) {
+        input = document.createElement('select');
+        if (!field.required) {
+          const option = document.createElement('option');
+          option.value = '';
+          option.textContent = 'Not set';
+          input.append(option);
+        }
+        for (const value of field.options) {
+          const option = document.createElement('option');
+          option.value = value;
+          option.textContent = value;
+          input.append(option);
+        }
+        input.value = typeof initial === 'string' ? initial : '';
+      } else if (field.type === 'boolean' && field.required) {
+        input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = typeof initial === 'boolean' ? initial : false;
+      } else if (field.type === 'boolean') {
+        input = document.createElement('select');
+        for (const [value, label] of [
+          ['', 'Not set'],
+          ['true', 'Enabled'],
+          ['false', 'Disabled'],
+        ]) {
+          const option = document.createElement('option');
+          option.value = value;
+          option.textContent = label;
+          input.append(option);
+        }
+        input.value = typeof initial === 'boolean' ? String(initial) : '';
+      } else if (field.type === 'array') {
+        input = document.createElement('textarea');
+        input.rows = 3;
+        input.value = initial === undefined ? '' : JSON.stringify(initial, null, 2);
+        input.placeholder = '["value"]';
+      } else {
+        input = document.createElement('input');
+        input.type =
+          field.type === 'string' && /(password|secret|token|api_?key)$/i.test(field.name)
+            ? 'password'
+            : field.type === 'string'
+              ? 'text'
+              : 'number';
+        input.step = field.type === 'integer' ? '1' : 'any';
+        input.value = initial === undefined ? '' : String(initial);
+      }
+      input.name = field.name;
+      input.className = 'ui-field-control';
+      input.required = field.required && field.type !== 'boolean';
+      const label = document.createElement('label');
+      label.className = 'ui-field';
+      label.append(document.createTextNode(humanizeField(field.name)));
+      label.append(input);
       if (field.description) {
         const hint = document.createElement('span');
         hint.className = 'hint';
         hint.textContent = field.description;
-        input.append(hint);
+        label.append(hint);
       }
-      form.append(input);
-      fields.push({ ...field, input, choiceInputs });
-      continue;
+      parent.append(label);
+      fields.push({ ...field, input });
     }
-    if (field.options) {
-      input = document.createElement('select');
-      if (!field.required) {
-        const option = document.createElement('option');
-        option.value = '';
-        option.textContent = 'Not set';
-        input.append(option);
-      }
-      for (const value of field.options) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = value;
-        input.append(option);
-      }
-      input.value = typeof initial === 'string' ? initial : '';
-    } else if (field.type === 'boolean' && field.required) {
-      input = document.createElement('input');
-      input.type = 'checkbox';
-      input.checked = typeof initial === 'boolean' ? initial : false;
-    } else if (field.type === 'boolean') {
-      input = document.createElement('select');
-      for (const [value, label] of [
-        ['', 'Not set'],
-        ['true', 'Enabled'],
-        ['false', 'Disabled'],
-      ]) {
-        const option = document.createElement('option');
-        option.value = value;
-        option.textContent = label;
-        input.append(option);
-      }
-      input.value = typeof initial === 'boolean' ? String(initial) : '';
-    } else if (field.type === 'array') {
-      input = document.createElement('textarea');
-      input.rows = 3;
-      input.value = initial === undefined ? '' : JSON.stringify(initial, null, 2);
-      input.placeholder = '["value"]';
-    } else {
-      input = document.createElement('input');
-      input.type =
-        field.type === 'string' && /(password|secret|token|api_?key)$/i.test(field.name)
-          ? 'password'
-          : field.type === 'string'
-            ? 'text'
-            : 'number';
-      input.step = field.type === 'integer' ? '1' : 'any';
-      input.value = initial === undefined ? '' : String(initial);
-    }
-    input.name = field.name;
-    input.className = 'ui-field-control';
-    input.required = field.required && field.type !== 'boolean';
-    const label = document.createElement('label');
-    label.className = 'ui-field';
-    label.append(document.createTextNode(humanizeField(field.name)));
-    label.append(input);
-    if (field.description) {
-      const hint = document.createElement('span');
-      hint.className = 'hint';
-      hint.textContent = field.description;
-      label.append(hint);
-    }
-    form.append(label);
-    fields.push({ ...field, input });
-  }
+    return fields;
+  };
+  const fields = renderFields(schemaFields, examples, form);
 
   form.onsubmit = async (event) => {
     event.preventDefault();
-    const input = {};
-    try {
-      for (const field of fields) {
+    const collectFields = (descriptors) => {
+      const values = {};
+      for (const field of descriptors) {
+        if (field.type === 'object') {
+          if (field.includeInput && !field.includeInput.checked) continue;
+          values[field.name] = collectFields(field.fields);
+          continue;
+        }
         if (field.type === 'array' && field.itemOptions) {
           const value = field.choiceInputs
             .filter((choice) => choice.checked)
@@ -16803,7 +16943,7 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
           if (!value.every((item) => field.itemOptions.includes(item))) {
             throw new Error(`${humanizeField(field.name)} contains an invalid listed option.`);
           }
-          if (field.required || value.length) input[field.name] = value;
+          if (field.required || value.length) values[field.name] = value;
           continue;
         }
         const raw = field.input.value;
@@ -16812,12 +16952,12 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
           if (!field.options.includes(raw)) {
             throw new Error(`${humanizeField(field.name)} must use one of its listed options.`);
           }
-          input[field.name] = raw;
+          values[field.name] = raw;
           continue;
         }
         if (field.type === 'boolean') {
-          if (field.required) input[field.name] = field.input.checked;
-          else if (raw !== '') input[field.name] = raw === 'true';
+          if (field.required) values[field.name] = field.input.checked;
+          else if (raw !== '') values[field.name] = raw === 'true';
           continue;
         }
         if (field.type === 'array') {
@@ -16838,7 +16978,7 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
               `${humanizeField(field.name)} contains an invalid ${field.itemType} value.`,
             );
           }
-          input[field.name] = value;
+          values[field.name] = value;
           continue;
         }
         if ((field.type === 'integer' || field.type === 'number') && raw.trim() === '') {
@@ -16846,7 +16986,7 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
           continue;
         }
         if (field.type === 'string' && raw === '' && !field.required) continue;
-        if (field.type === 'string') input[field.name] = raw;
+        if (field.type === 'string') values[field.name] = raw;
         else {
           const value = Number(raw);
           if (
@@ -16855,9 +16995,13 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
           ) {
             throw new Error(`${humanizeField(field.name)} must be a valid ${field.type}.`);
           }
-          input[field.name] = value;
+          values[field.name] = value;
         }
       }
+      return values;
+    };
+    try {
+      const input = collectFields(fields);
       const result = await pluginOperation(pluginId, operation.id, input);
       appendOperationResult(feedback, result, pluginId);
       toast('Changes saved');

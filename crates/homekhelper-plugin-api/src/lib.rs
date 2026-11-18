@@ -1806,7 +1806,7 @@ pub fn validate_operation_input_schema(schema: &serde_json::Value) -> Result<()>
         .get("properties")
         .and_then(serde_json::Value::as_object)
         .context("plugin input schema must declare properties")?;
-    if properties.len() > 256 {
+    if properties.len() > MAX_OPERATION_INPUT_OBJECT_PROPERTIES {
         return Err(anyhow!("plugin input schema has too many properties"));
     }
     if properties
@@ -1833,11 +1833,23 @@ pub fn validate_operation_input_schema(schema: &serde_json::Value) -> Result<()>
             ));
         }
     }
+    let mut total_fields = properties.len();
     for property in properties.values() {
-        validate_input_property_schema(property, 0)?;
+        validate_input_property_schema(property, 0, &mut total_fields)?;
+    }
+    if total_fields > MAX_OPERATION_INPUT_SCHEMA_FIELDS {
+        return Err(anyhow!("plugin input schema has too many total fields"));
     }
     Ok(())
 }
+
+/// Maximum number of nested closed object properties accepted by plugin operation schemas.
+/// The root input object is not counted; this bounds both generated forms and recursive checks.
+pub const MAX_OPERATION_INPUT_OBJECT_DEPTH: usize = 4;
+/// Maximum declared fields in any single input object.
+pub const MAX_OPERATION_INPUT_OBJECT_PROPERTIES: usize = 64;
+/// Maximum declared fields counted across the root and all nested objects.
+pub const MAX_OPERATION_INPUT_SCHEMA_FIELDS: usize = 256;
 
 /// Validate untrusted operation JSON against a previously validated schema. Bounds cap work and
 /// prevent deeply nested or oversized requests from turning validation into an unbounded walk.
@@ -1860,7 +1872,11 @@ fn ensure_schema_keys(
     Ok(())
 }
 
-fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> Result<()> {
+fn validate_input_property_schema(
+    schema: &serde_json::Value,
+    depth: usize,
+    total_fields: &mut usize,
+) -> Result<()> {
     if depth > 8 {
         return Err(anyhow!("plugin input schema exceeds the nesting limit"));
     }
@@ -1920,9 +1936,14 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
             if !matches!(item_type, Some("string" | "boolean" | "integer" | "number")) {
                 return Err(anyhow!("plugin input arrays must contain primitive values"));
             }
-            validate_input_property_schema(item, depth + 1)?;
+            validate_input_property_schema(item, depth + 1, total_fields)?;
         }
         Some("object") => {
+            if depth >= MAX_OPERATION_INPUT_OBJECT_DEPTH {
+                return Err(anyhow!(
+                    "plugin input schema exceeds the object nesting limit"
+                ));
+            }
             if object
                 .get("additionalProperties")
                 .and_then(serde_json::Value::as_bool)
@@ -1939,12 +1960,16 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
                 .get("properties")
                 .and_then(serde_json::Value::as_object)
                 .context("nested plugin input object must declare properties")?;
-            if properties.len() > 256
+            if properties.len() > MAX_OPERATION_INPUT_OBJECT_PROPERTIES
                 || properties
                     .keys()
                     .any(|name| name.is_empty() || name.len() > 128)
             {
                 return Err(anyhow!("nested plugin input object properties are invalid"));
+            }
+            *total_fields += properties.len();
+            if *total_fields > MAX_OPERATION_INPUT_SCHEMA_FIELDS {
+                return Err(anyhow!("plugin input schema has too many total fields"));
             }
             let required = match object.get("required") {
                 None => Vec::new(),
@@ -1967,7 +1992,7 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
                 ));
             }
             for property in properties.values() {
-                validate_input_property_schema(property, depth + 1)?;
+                validate_input_property_schema(property, depth + 1, total_fields)?;
             }
         }
         _ => return Err(anyhow!("plugin input schema declares an unsupported type")),
@@ -3257,6 +3282,46 @@ mod tests {
             }
         });
         assert!(validate_operation_input_schema(&open_nested_object).is_err());
+    }
+
+    #[test]
+    fn declared_operation_schema_enforces_shared_nested_object_limits() {
+        fn nested_schema(depth: usize) -> serde_json::Value {
+            if depth == 0 {
+                serde_json::json!({"type":"string"})
+            } else {
+                serde_json::json!({
+                    "type":"object",
+                    "additionalProperties":false,
+                    "required":["child"],
+                    "properties":{"child":nested_schema(depth - 1)}
+                })
+            }
+        }
+
+        let schema_at_depth = |depth| {
+            serde_json::json!({
+                "type":"object",
+                "additionalProperties":false,
+                "required":["nested"],
+                "properties":{"nested":nested_schema(depth)}
+            })
+        };
+        validate_operation_input_schema(&schema_at_depth(MAX_OPERATION_INPUT_OBJECT_DEPTH))
+            .unwrap();
+        assert!(
+            validate_operation_input_schema(&schema_at_depth(MAX_OPERATION_INPUT_OBJECT_DEPTH + 1))
+                .is_err()
+        );
+
+        let too_many_properties = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties": (0..=MAX_OPERATION_INPUT_OBJECT_PROPERTIES)
+                .map(|index| (format!("field_{index}"), serde_json::json!({"type":"string"})))
+                .collect::<serde_json::Map<_, _>>()
+        });
+        assert!(validate_operation_input_schema(&too_many_properties).is_err());
     }
 
     #[test]

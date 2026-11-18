@@ -74,7 +74,14 @@ pub fn generate_rust_value(schema: &Value) -> Result<String> {
         if !names.insert(field.clone()) {
             bail!("property names collide after Rust identifier normalization")
         }
-        let enum_name = rust_type_name(property)?;
+        let property_type_name = rust_type_name(property)?;
+        // Qualify top-level object types by the input record name. Nested object fields extend
+        // that path below, so repeated field names under different branches cannot collide.
+        let enum_name = if schema.get("type").and_then(Value::as_str) == Some("object") {
+            format!("{type_name}{property_type_name}")
+        } else {
+            property_type_name
+        };
         let field_type =
             schema_rust_type(schema, &enum_name, &mut definitions, &mut generated_types)?;
         let optional_type = if required.contains(property) {
