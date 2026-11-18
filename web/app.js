@@ -6996,9 +6996,21 @@ async function renderAppsManager(root) {
         lifecycle.type = 'button';
         lifecycle.className = 'ui-button ui-button--ghost';
         lifecycle.textContent = label;
-        lifecycle.disabled = !runtimeSupports(runtimeOperations, stack.runtime, action);
+        const stackHasDependencies = stack.app_ids.some((id) => {
+          const entry = catalog.find((candidate) => candidate.id === id);
+          return composeDependencyDefinitions(entry?.package?.deployment).length > 0;
+        });
+        lifecycle.disabled = !runtimeSupports(
+          runtimeOperations,
+          stack.runtime,
+          action,
+          'list',
+          ...(stackHasDependencies ? ['inspect'] : []),
+        );
         lifecycle.title = lifecycle.disabled
-          ? 'This lifecycle operation is unsupported by the installed runtime.'
+          ? stackHasDependencies
+            ? 'This runtime cannot inspect dependency readiness for the stack lifecycle operation.'
+            : 'This lifecycle operation requires runtime inventory and is unsupported by the installed provider.'
           : '';
         lifecycle.onclick = () => runStackLifecycle(root, stack, action, lifecycle);
         controls.append(lifecycle);
@@ -7116,18 +7128,108 @@ async function renderAppsManager(root) {
   root.append(shell);
 }
 
-async function runStackLifecycle(root, stack, action, trigger) {
+async function runStackLifecycle(
+  root,
+  stack,
+  action,
+  trigger,
+  invoke = pluginOperation,
+  waitForDependency = waitForComposeDependency,
+) {
   trigger.disabled = true;
   const runtimePlugin = runtimePluginId(stack.runtime);
+  const changed = new Set();
   try {
-    for (const id of stack.app_ids) {
-      await pluginOperation(runtimePlugin, action, { id });
+    if (!['start', 'stop', 'restart'].includes(action)) {
+      throw new Error('Unsupported stack lifecycle action.');
+    }
+    const [catalog, inventory, stacks] = await Promise.all([
+      invoke('apps.core', 'list_catalog', {}),
+      invoke(runtimePlugin, 'list', {}),
+      invoke('apps.core', 'list_stacks', {}),
+    ]);
+    if (!Array.isArray(catalog) || !Array.isArray(stacks)) {
+      throw new Error('Catalog or stack inventory is malformed.');
+    }
+    const currentStack = stacks.find((candidate) => candidate?.id === stack.id);
+    if (
+      !currentStack ||
+      currentStack.runtime !== stack.runtime ||
+      currentStack.network !== stack.network ||
+      JSON.stringify([...currentStack.app_ids].sort()) !== JSON.stringify([...stack.app_ids].sort())
+    ) {
+      throw new Error('Stack membership changed. Reopen the stack before changing its workloads.');
+    }
+    const stackIds = new Set(stack.app_ids);
+    const workloads = stack.app_ids.map((id) => {
+      const matches = catalog.filter((entry) => entry?.id === id);
+      if (
+        matches.length !== 1 ||
+        matches[0].runtime !== stack.runtime ||
+        !matches[0].package?.deployment
+      ) {
+        throw new Error(`Workload ${id} has no unique catalog deployment for this runtime.`);
+      }
+      const dependencies = composeDependencyDefinitions(matches[0].package.deployment);
+      const outsideStack = dependencies.find(({ service }) => !stackIds.has(service));
+      if (outsideStack) {
+        throw new Error(`${id} depends on ${outsideStack.service}, which is outside this stack.`);
+      }
+      return { id, dependencies, state: null };
+    });
+    const ordered = orderComposeItemsByDependencies(workloads, (item) =>
+      item.dependencies.map(({ service }) => service),
+    );
+    const inventoryNames = new Set(parseRuntimeContainerNames(inventory));
+    for (const workload of ordered) {
+      if (!inventoryNames.has(workload.id)) {
+        throw new Error(
+          `Workload ${workload.id} is missing from the runtime. Repair it from Compose before changing the stack.`,
+        );
+      }
+      workload.state = parseRuntimeContainerState(inventory, workload.id);
+    }
+
+    const startInDependencyOrder = async () => {
+      for (const workload of ordered) {
+        if (workload.state === 'running') continue;
+        for (const dependency of workload.dependencies) {
+          await waitForDependency(runtimePlugin, dependency.service, dependency.condition);
+        }
+        await invoke(runtimePlugin, 'start', { id: workload.id });
+        changed.add(workload.id);
+      }
+    };
+
+    if (action === 'stop') {
+      for (const workload of ordered.slice().reverse()) {
+        if (workload.state !== 'running') continue;
+        await invoke(runtimePlugin, 'stop', { id: workload.id });
+        changed.add(workload.id);
+      }
+    } else if (action === 'start') {
+      await startInDependencyOrder();
+    } else {
+      for (const workload of ordered.slice().reverse()) {
+        if (workload.state !== 'running') continue;
+        await invoke(runtimePlugin, 'stop', { id: workload.id });
+        changed.add(workload.id);
+      }
+      // The stop pass is complete before any service starts again, then readiness gates each
+      // dependent so a restart does not race a database/cache that is still recovering.
+      for (const workload of ordered) workload.state = 'stopped';
+      await startInDependencyOrder();
     }
     toast(
-      `${stack.name}: ${action} completed for ${stack.app_ids.length} workload${stack.app_ids.length === 1 ? '' : 's'}`,
+      changed.size
+        ? `${stack.name}: ${action} completed for ${changed.size} workload${changed.size === 1 ? '' : 's'}`
+        : `${stack.name}: all workloads were already ${action === 'stop' ? 'stopped' : 'running'}`,
     );
   } catch (error) {
-    toast(errorMessage(error, `${stack.name}: could not ${action} all workloads.`));
+    const progress = changed.size
+      ? ` Workloads changed before failure: ${[...changed].join(', ')}. Inspect the live stack state before retrying.`
+      : '';
+    toast(`${errorMessage(error, `${stack.name}: could not ${action} all workloads.`)}${progress}`);
   } finally {
     trigger.disabled = false;
   }

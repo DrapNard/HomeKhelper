@@ -16,6 +16,7 @@ check:
 	node --check web/app.js
 	python3 tools/browser_cdp_test.py
 	node tools/web_elevation_test.mjs
+	node tools/stack_lifecycle_dependency_ui_test.mjs
 	node tools/office_preview_ui_test.mjs
 	node tools/ui_accessibility_test.mjs
 	node tools/media_preview_accessibility_test.mjs
