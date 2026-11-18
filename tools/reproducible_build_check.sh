@@ -58,7 +58,11 @@ if [[ -n $remote_target ]]; then
     readonly source_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
     readonly local_rustc=$(cd -- "$source_a" && rustc --version)
     readonly local_cargo=$(cd -- "$source_a" && cargo --version)
-    readonly local_host=$(cd -- "$source_a" && rustc -vV | sed -n 's/^host: //p')
+    readonly local_cargo_verbose=$(cd -- "$source_a" && cargo --version --verbose)
+    readonly local_cargo_identity=$(sed -n -e '/^release:/p' -e '/^commit-hash:/p' \
+        -e '/^host:/p' <<<"$local_cargo_verbose")
+    readonly local_rustc_identity=$(cd -- "$source_a" && rustc -vV)
+    readonly local_host=$(sed -n 's/^host: //p' <<<"$local_rustc_identity")
     readonly pinned_channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
         "$source_a/rust-toolchain.toml" | head -n 1)
     readonly local_rustc_version=${local_rustc#rustc }
@@ -108,6 +112,20 @@ if [[ -n $remote_target ]]; then
     if [[ $remote_cargo != "$local_cargo" ]]; then
         printf 'remote cargo differs from the local pinned Cargo\n  local:  %s\n  remote: %s\n' \
             "$local_cargo" "$remote_cargo" >&2
+        exit 1
+    fi
+
+    remote_cargo_identity=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
+        "cargo --version --verbose | sed -n -e '/^release:/p' -e '/^commit-hash:/p' -e '/^host:/p'")
+    if [[ -z $local_cargo_identity || $remote_cargo_identity != "$local_cargo_identity" ]]; then
+        printf '%s\n' 'remote Cargo build identity differs from the local pinned toolchain (compare cargo --version --verbose)' >&2
+        exit 1
+    fi
+
+    remote_rustc_identity=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" \
+        'rustc -vV')
+    if [[ $remote_rustc_identity != "$local_rustc_identity" ]]; then
+        printf '%s\n' 'remote rustc build identity differs from the local pinned compiler (compare rustc -vV)' >&2
         exit 1
     fi
 

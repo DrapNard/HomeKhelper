@@ -188,7 +188,7 @@ HOMEKHELPER_PLUGIN_BUILDER_URL=https://builder.example
 HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub
 HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token
 EOF
-printf '%s\n' 'test-only builder token' > "$builder_directory/builder.token"
+printf '%s\n' 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq' > "$builder_directory/builder.token"
 printf '%s\n' 'test-only builder response key' > "$builder_directory/builder-response.pub"
 chmod 0600 "$builder_directory/builder-client.env" "$builder_directory/builder.token"
 chmod 0644 "$builder_directory/builder-response.pub"
@@ -196,6 +196,15 @@ HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-client.out"
 grep -Fxq 'optional remote builder client: configured (credential metadata verified)' \
     "$temporary_directory/builder-client.out"
+printf '%s\n' 'invalid-builder-token' > "$builder_directory/builder.token"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-invalid-token.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a builder token with an invalid format' >&2
+    exit 1
+fi
+grep -Fq 'remote builder token has an invalid format' \
+    "$temporary_directory/builder-invalid-token.out"
+printf '%s\n' 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq' > "$builder_directory/builder.token"
 mv -- "$builder_directory/builder.token" "$temporary_directory/builder.token"
 if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-missing-token.out" 2>&1; then

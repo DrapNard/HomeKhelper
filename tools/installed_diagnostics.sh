@@ -120,6 +120,17 @@ verify_builder_client_install() {
         || fail 'remote builder token is missing or unsafe'
     [[ $(stat --format '%u:%g:%a' "$token_file") == "$service_uid:$service_gid:600" ]] \
         || fail 'remote builder token must be owned by homekhelper mode 0600'
+    python3 - "$token_file" <<'PY' \
+        || fail 'remote builder token has an invalid format; reconfigure the builder client'
+from pathlib import Path
+import re
+import sys
+
+token = Path(sys.argv[1]).read_bytes()
+if token.endswith(b"\n"):
+    token = token[:-1]
+raise SystemExit(0 if re.fullmatch(rb"[A-Za-z0-9_-]{43}", token) else 1)
+PY
     [[ -f $response_key && ! -L $response_key ]] \
         || fail 'remote builder response key is missing or unsafe'
     [[ $(stat --format '%u:%g:%a' "$response_key") == 0:0:644 ]] \

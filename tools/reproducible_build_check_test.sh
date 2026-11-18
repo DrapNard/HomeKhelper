@@ -17,7 +17,8 @@ case "${1:-}" in
         printf '%s\n' 'rustc 1.97.1 (reproducible preflight test)'
         ;;
     -vV)
-        printf '%s\n' 'rustc 1.97.1' 'host: x86_64-unknown-linux-gnu'
+        printf '%s\n' 'rustc 1.97.1' 'binary: rustc' \
+            'commit-hash: pinned-test-commit' 'host: x86_64-unknown-linux-gnu'
         ;;
     *)
         printf 'unexpected rustc arguments: %s\n' "$*" >&2
@@ -29,7 +30,12 @@ FAKE_RUSTC
 cat >"$fake_bin/cargo" <<'FAKE_CARGO'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ ${1:-} == --version ]]; then
+if [[ ${1:-} == --version && ${2:-} == --verbose ]]; then
+    printf '%s\n' 'cargo 1.97.1 (reproducible preflight test)' \
+        'release: 1.97.1' 'commit-hash: pinned-cargo-test-commit' \
+        'host: x86_64-unknown-linux-gnu'
+    exit 0
+elif [[ ${1:-} == --version ]]; then
     printf '%s\n' 'cargo 1.97.1 (reproducible preflight test)'
     exit 0
 fi
@@ -61,6 +67,24 @@ case "$last_argument" in
             printf '%s' '__MISSING_CARGO__'
         else
             printf '%s\n' 'cargo 1.97.1 (reproducible preflight test)'
+        fi
+        ;;
+    *'cargo --version --verbose'*)
+        if [[ ${FAKE_MISMATCH_CARGO_IDENTITY:-0} == 1 ]]; then
+            printf '%s\n' 'release: 1.97.1' 'commit-hash: different-cargo-test-commit' \
+                'host: x86_64-unknown-linux-gnu'
+        else
+            printf '%s\n' 'release: 1.97.1' 'commit-hash: pinned-cargo-test-commit' \
+                'host: x86_64-unknown-linux-gnu'
+        fi
+        ;;
+    *'rustc -vV'*)
+        if [[ ${FAKE_MISMATCH_RUSTC_IDENTITY:-0} == 1 ]]; then
+            printf '%s\n' 'rustc 1.97.1' 'binary: rustc' \
+                'commit-hash: different-test-commit' 'host: x86_64-unknown-linux-gnu'
+        else
+            printf '%s\n' 'rustc 1.97.1' 'binary: rustc' \
+                'commit-hash: pinned-test-commit' 'host: x86_64-unknown-linux-gnu'
         fi
         ;;
     *)
@@ -95,4 +119,36 @@ for missing_tool in rustc cargo; do
     grep -Fq "remote builder mock-builder has no $missing_tool available" "$output"
     [[ ! -e $compile_marker ]]
 done
-printf '%s\n' 'reproducibility preflight rejects missing remote rustc or cargo before local compilation'
+
+compile_marker="$temporary_root/local-cargo-build-ran-rustc-identity"
+if PATH="$fake_bin:$PATH" \
+    HOMEKHELPER_REPRODUCIBLE_SSH_TARGET=mock-builder \
+    FAKE_REMOTE_MACHINE_ID="$fake_remote_machine_id" \
+    FAKE_MISSING_TOOL= \
+    FAKE_MISMATCH_RUSTC_IDENTITY=1 \
+    CARGO_BUILD_MARKER="$compile_marker" \
+    bash "$source_root/tools/reproducible_build_check.sh" >"$output" 2>&1; then
+    printf '%s\n' 'reproducibility checker unexpectedly accepted a different remote rustc build' >&2
+    cat -- "$output" >&2
+    exit 1
+fi
+
+grep -Fq 'remote rustc build identity differs' "$output"
+[[ ! -e $compile_marker ]]
+
+compile_marker="$temporary_root/local-cargo-build-ran-cargo-identity"
+if PATH="$fake_bin:$PATH" \
+    HOMEKHELPER_REPRODUCIBLE_SSH_TARGET=mock-builder \
+    FAKE_REMOTE_MACHINE_ID="$fake_remote_machine_id" \
+    FAKE_MISSING_TOOL= \
+    FAKE_MISMATCH_CARGO_IDENTITY=1 \
+    CARGO_BUILD_MARKER="$compile_marker" \
+    bash "$source_root/tools/reproducible_build_check.sh" >"$output" 2>&1; then
+    printf '%s\n' 'reproducibility checker unexpectedly accepted a different remote Cargo build' >&2
+    cat -- "$output" >&2
+    exit 1
+fi
+
+grep -Fq 'remote Cargo build identity differs' "$output"
+[[ ! -e $compile_marker ]]
+printf '%s\n' 'reproducibility preflight rejects missing remote tools and different Rust/Cargo builds before compilation'
