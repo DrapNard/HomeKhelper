@@ -727,6 +727,11 @@ impl NodesPlugin {
     }
 
     async fn start_graceful_handover_locked(&self, target: &str) -> Result<serde_json::Value> {
+        if self.cluster_anchor()?.is_some() {
+            bail!(
+                "graceful handover is unavailable while the primary-key anchor rotation protocol is not implemented"
+            )
+        }
         let prepare = self.make_prepare(target).await?;
         let mut acknowledgements = BTreeMap::new();
         let peers = self

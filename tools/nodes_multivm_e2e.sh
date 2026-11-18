@@ -13,8 +13,26 @@ set -euo pipefail
 
 readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly run_id="${HOMEKHELPER_NODES_MULTIVM_RUN_ID:-$$}"
-readonly vm_a_root="${HOMEKHELPER_NODES_MULTIVM_VM_A_ROOT:-/tmp/homekhelper-nodes-a-$run_id}"
-readonly vm_b_root="${HOMEKHELPER_NODES_MULTIVM_VM_B_ROOT:-/tmp/homekhelper-nodes-b-$run_id}"
+readonly vm_a_root_requested="${HOMEKHELPER_NODES_MULTIVM_VM_A_ROOT:-/tmp/homekhelper-nodes-a-$run_id}"
+readonly vm_b_root_requested="${HOMEKHELPER_NODES_MULTIVM_VM_B_ROOT:-/tmp/homekhelper-nodes-b-$run_id}"
+command -v realpath >/dev/null || {
+    printf '%s\n' 'realpath is required to validate disposable VM roots' >&2
+    exit 1
+}
+[[ $run_id =~ ^[A-Za-z0-9._-]{1,64}$ ]] || {
+    printf '%s\n' 'Nodes multi-VM run ID contains unsupported characters' >&2
+    exit 2
+}
+readonly vm_a_root=$(realpath --canonicalize-missing -- "$vm_a_root_requested")
+readonly vm_b_root=$(realpath --canonicalize-missing -- "$vm_b_root_requested")
+[[ $vm_a_root =~ ^/tmp/homekhelper-nodes-a-[A-Za-z0-9._-]+$ ]] || {
+    printf '%s\n' 'VM A root must be a direct, disposable /tmp/homekhelper-nodes-a-* directory' >&2
+    exit 2
+}
+[[ $vm_b_root =~ ^/tmp/homekhelper-nodes-b-[A-Za-z0-9._-]+$ ]] || {
+    printf '%s\n' 'VM B root must be a direct, disposable /tmp/homekhelper-nodes-b-* directory' >&2
+    exit 2
+}
 readonly vm_a_port="${HOMEKHELPER_NODES_MULTIVM_VM_A_SSH_PORT:-2241}"
 readonly vm_b_port="${HOMEKHELPER_NODES_MULTIVM_VM_B_SSH_PORT:-2242}"
 readonly lan_port="${HOMEKHELPER_NODES_MULTIVM_LAN_PORT:-25260}"
@@ -96,11 +114,19 @@ generate_certificates() {
 }
 
 configure_vm() {
-    local vm_root=$1 ssh_port=$2 node=$3 address=$4
+    local vm_root=$1 ssh_port=$2 node=$3 address=$4 power_mock=${5:-0}
+    [[ $power_mock == 0 || $power_mock == 1 ]] || {
+        printf '%s\n' 'power mock selector must be 0 or 1' >&2
+        exit 2
+    }
     copy_to_vm "$vm_root" "$ssh_port" "$certificate_directory/ca.pem" /etc/homekhelper-nodes-ca.pem
     copy_to_vm "$vm_root" "$ssh_port" "$certificate_directory/$node.pem" /etc/homekhelper-nodes.pem
     copy_to_vm "$vm_root" "$ssh_port" "$certificate_directory/$node.key" /etc/homekhelper-nodes.key
-    ssh_vm "$vm_root" "$ssh_port" "ADDRESS=$(printf '%q' "$address") PASSWORD=$(printf '%q' "$administrator_password") bash -s" <<'REMOTE'
+    if [[ $power_mock == 1 ]]; then
+        copy_to_vm "$vm_root" "$ssh_port" "$root_directory/tools/nodes_e2e_power_mock.py" \
+            /usr/local/libexec/homekhelper-nodes-e2e-power-mock.py
+    fi
+    ssh_vm "$vm_root" "$ssh_port" "ADDRESS=$(printf '%q' "$address") PASSWORD=$(printf '%q' "$administrator_password") POWER_MOCK=$(printf '%q' "$power_mock") bash -s" <<'REMOTE'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
@@ -110,7 +136,42 @@ cat > /etc/systemd/system/homekhelperd.service.d/nodes-multivm-e2e.conf <<'EOF'
 [Service]
 Environment=HOMEKHELPER_NODES_ENABLED=true
 Environment=HOMEKHELPER_NODES_TRANSPORT_CA_CERTIFICATE=/etc/homekhelper-nodes-ca.pem
+Environment=HOMEKHELPER_EXTERNAL_TLS=true
 EOF
+if [[ $POWER_MOCK == 1 ]]; then
+cat >> /etc/systemd/system/homekhelperd.service.d/nodes-multivm-e2e.conf <<'EOF'
+Environment=HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/nodes-e2e-power.sock
+Environment=HOMEKHELPER_POWER_RUNTIME=true
+EOF
+cat > /etc/systemd/system/homekhelper-nodes-e2e-power-mock.service <<'EOF'
+[Unit]
+Description=Non-destructive power provider fixture for disposable HomeKhelper Nodes VM test
+After=local-fs.target homekhelper-privileged.service
+Before=homekhelperd.service
+
+[Service]
+Type=simple
+User=root
+Group=homekhelper
+UMask=0007
+RuntimeDirectory=homekhelper
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/python3 /usr/local/libexec/homekhelper-nodes-e2e-power-mock.py
+Restart=on-failure
+RestartSec=1s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/homekhelper
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=~@reboot
+
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
 cat > /etc/nginx/sites-available/homekhelper-nodes-e2e <<EOF
 server {
     listen ${ADDRESS}:9443 ssl;
@@ -123,6 +184,14 @@ rm -f -- /etc/nginx/sites-enabled/default
 ln -s /etc/nginx/sites-available/homekhelper-nodes-e2e /etc/nginx/sites-enabled/homekhelper-nodes-e2e
 nginx -t
 systemctl daemon-reload
+if [[ $POWER_MOCK == 1 ]]; then
+    systemctl enable --now homekhelper-nodes-e2e-power-mock.service
+    for attempt in 1 2 3 4 5; do
+        [[ -S /run/homekhelper/nodes-e2e-power.sock ]] && break
+        [[ $attempt != 5 ]] || { echo 'mock power socket did not become ready' >&2; exit 1; }
+        sleep 1
+    done
+fi
 systemctl restart nginx.service homekhelperd.service
 for attempt in 1 2 3 4 5; do
     curl --silent --fail http://127.0.0.1:9080/api/v1/health >/dev/null && break
@@ -177,6 +246,82 @@ curl --fail --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf"
 REMOTE
 }
 
+create_power_test_user() {
+    local vm_root=$1 ssh_port=$2 admin_token=$3 username=$4 password=$5
+    ssh_vm "$vm_root" "$ssh_port" "TOKEN=$(printf '%q' "$admin_token") USERNAME=$(printf '%q' "$username") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
+set -euo pipefail
+curl --fail --silent --show-error --header "Authorization: Bearer $TOKEN" \
+  --header 'content-type: application/json' \
+  --data "$(python3 - "$USERNAME" "$PASSWORD" <<'PY'
+import json, sys
+print(json.dumps({'username': sys.argv[1], 'display_name': sys.argv[1], 'password': sys.argv[2], 'administrator': False}))
+PY
+)" http://127.0.0.1:9080/api/v1/users | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"], end="")'
+REMOTE
+}
+
+token_for_user_vm() {
+    local vm_root=$1 ssh_port=$2 username=$3 password=$4
+    ssh_vm "$vm_root" "$ssh_port" "USERNAME=$(printf '%q' "$username") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
+set -euo pipefail
+jar=$(mktemp)
+trap 'rm -f -- "$jar"' EXIT
+login=$(curl --fail --silent --show-error --cookie-jar "$jar" --header 'content-type: application/json' \
+  --data "$(python3 - "$USERNAME" "$PASSWORD" <<'PY'
+import json, sys
+print(json.dumps({'username': sys.argv[1], 'password': sys.argv[2]}))
+PY
+)" http://127.0.0.1:9080/api/v1/auth/login)
+csrf=$(printf '%s' "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
+curl --fail --silent --show-error --cookie "$jar" --header "x-csrf-token: $csrf" \
+  --request POST http://127.0.0.1:9080/api/v1/auth/tokens | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"], end="")'
+REMOTE
+}
+
+allow_power_acl_vm() {
+    local vm_root=$1 ssh_port=$2 admin_token=$3 rule_id=$4 username=$5 resource=$6
+    ssh_vm "$vm_root" "$ssh_port" "TOKEN=$(printf '%q' "$admin_token") RULE_ID=$(printf '%q' "$rule_id") USERNAME=$(printf '%q' "$username") RESOURCE=$(printf '%q' "$resource") bash -s" <<'REMOTE'
+set -euo pipefail
+curl --fail --silent --show-error --header "Authorization: Bearer $TOKEN" \
+  --header 'content-type: application/json' \
+  --data "$(python3 - "$RULE_ID" "$USERNAME" "$RESOURCE" <<'PY'
+import json, sys
+print(json.dumps({
+    'id': sys.argv[1], 'priority': 100,
+    'subject': {'user': sys.argv[2]}, 'resource': sys.argv[3],
+    'action': 'power.reboot', 'effect': 'allow',
+}))
+PY
+)" http://127.0.0.1:9080/api/v1/policy/rules >/dev/null
+REMOTE
+}
+
+remove_acl_rule_vm() {
+    local vm_root=$1 ssh_port=$2 admin_token=$3 rule_id=$4
+    ssh_vm "$vm_root" "$ssh_port" "TOKEN=$(printf '%q' "$admin_token") RULE_ID=$(printf '%q' "$rule_id") bash -s" <<'REMOTE'
+set -euo pipefail
+curl --fail --silent --show-error --header "Authorization: Bearer $TOKEN" \
+  --request DELETE "http://127.0.0.1:9080/api/v1/policy/rules/$RULE_ID" >/dev/null
+REMOTE
+}
+
+remote_reboot_vm() {
+    local vm_root=$1 ssh_port=$2 token=$3 request_id=$4
+    ssh_vm "$vm_root" "$ssh_port" "TOKEN=$(printf '%q' "$token") REQUEST_ID=$(printf '%q' "$request_id") bash -s" <<'REMOTE'
+set -euo pipefail
+curl --fail --silent --show-error --header "Authorization: Bearer $TOKEN" \
+  --header 'content-type: application/json' \
+  --data "$(python3 - "$REQUEST_ID" <<'PY'
+import json, sys
+print(json.dumps({
+    'node_id': 'node-b', 'request_id': sys.argv[1],
+    'confirmation': 'REBOOT NODE node-b',
+}))
+PY
+)" http://127.0.0.1:9080/api/v1/plugins/nodes.core/operations/remote_reboot
+REMOTE
+}
+
 put_transport_token() {
     local vm_root=$1 ssh_port=$2 secret_key=$3 token=$4
     printf '%s' "$token" | ssh_vm "$vm_root" "$ssh_port" \
@@ -190,7 +335,7 @@ install_vm "$vm_a_root" "$vm_a_port"
 install_vm "$vm_b_root" "$vm_b_port"
 generate_certificates
 configure_vm "$vm_a_root" "$vm_a_port" a 192.168.250.1
-configure_vm "$vm_b_root" "$vm_b_port" b 192.168.250.2
+configure_vm "$vm_b_root" "$vm_b_port" b 192.168.250.2 1
 
 # The private CA is trusted only by the two daemon transports; the HTTPS proxy itself is bound to
 # the QEMU-only guest addresses. Verify that each direction reaches the peer before using tokens.
@@ -215,6 +360,86 @@ put_transport_token "$vm_b_root" "$vm_b_port" node-a-api "$token_a"
 post_vm "$vm_a_root" "$vm_a_port" configure_transport '{"node_id":"node-b","endpoint":"https://192.168.250.2:9443/","credential_secret_key":"node-b-api"}' >/dev/null
 post_vm "$vm_b_root" "$vm_b_port" configure_transport '{"node_id":"node-a","endpoint":"https://192.168.250.1:9443/","credential_secret_key":"node-a-api"}' >/dev/null
 
+# The target VM's system.core power controller points at a dedicated in-guest fixture socket.
+# The fixture accepts only typed reboot/poweroff requests, logs them, and never invokes OS power.
+readonly power_operator_password=$(openssl rand -base64 24 | tr -d '\n')
+source_power_user_id=$(create_power_test_user "$vm_a_root" "$vm_a_port" "$token_a" \
+    nodes-power-operator "$power_operator_password")
+target_power_user_id=$(create_power_test_user "$vm_b_root" "$vm_b_port" "$token_b" \
+    nodes-power-operator "$power_operator_password")
+[[ -n $source_power_user_id && -n $target_power_user_id ]] || {
+    echo 'could not create the local non-admin power test accounts' >&2
+    exit 1
+}
+source_power_token=$(token_for_user_vm "$vm_a_root" "$vm_a_port" nodes-power-operator \
+    "$power_operator_password")
+[[ -n $source_power_token ]] || {
+    echo 'could not mint local power test credentials' >&2
+    exit 1
+}
+post_vm "$vm_b_root" "$vm_b_port" map_remote_user \
+    "$(python3 - "$source_power_user_id" "$target_power_user_id" <<'PY'
+import json, sys
+print(json.dumps({
+    'issuer_node_id': 'node-a',
+    'source_subject_id': sys.argv[1],
+    'target_user_id': sys.argv[2],
+}))
+PY
+)" >/dev/null
+allow_power_acl_vm "$vm_a_root" "$vm_a_port" "$token_a" nodes-e2e-source-node-power \
+    nodes-power-operator node:node-b
+allow_power_acl_vm "$vm_b_root" "$vm_b_port" "$token_b" nodes-e2e-target-node-power \
+    nodes-power-operator node:node-b
+allow_power_acl_vm "$vm_b_root" "$vm_b_port" "$token_b" nodes-e2e-target-host-power \
+    nodes-power-operator host:power
+
+power_request_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+remote_power_result=$(remote_reboot_vm "$vm_a_root" "$vm_a_port" "$source_power_token" \
+    "$power_request_id")
+printf '%s' "$remote_power_result" | grep --quiet '"scheduled":"reboot"'
+if remote_reboot_vm "$vm_a_root" "$vm_a_port" "$source_power_token" "$power_request_id" >/dev/null 2>&1; then
+    echo 'remote power handoff replay was unexpectedly accepted' >&2
+    exit 1
+fi
+
+denied_request_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+remove_acl_rule_vm "$vm_b_root" "$vm_b_port" "$token_b" nodes-e2e-target-node-power
+if remote_reboot_vm "$vm_a_root" "$vm_a_port" "$source_power_token" "$denied_request_id" >/dev/null 2>&1; then
+    echo 'target node ACL denial was unexpectedly bypassed' >&2
+    exit 1
+fi
+allow_power_acl_vm "$vm_b_root" "$vm_b_port" "$token_b" nodes-e2e-target-node-power \
+    nodes-power-operator node:node-b
+remove_acl_rule_vm "$vm_b_root" "$vm_b_port" "$token_b" nodes-e2e-target-host-power
+denied_request_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+if remote_reboot_vm "$vm_a_root" "$vm_a_port" "$source_power_token" "$denied_request_id" >/dev/null 2>&1; then
+    echo 'target host power ACL denial was unexpectedly bypassed' >&2
+    exit 1
+fi
+allow_power_acl_vm "$vm_b_root" "$vm_b_port" "$token_b" nodes-e2e-target-host-power \
+    nodes-power-operator host:power
+remove_acl_rule_vm "$vm_a_root" "$vm_a_port" "$token_a" nodes-e2e-source-node-power
+denied_request_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+if remote_reboot_vm "$vm_a_root" "$vm_a_port" "$source_power_token" "$denied_request_id" >/dev/null 2>&1; then
+    echo 'source node ACL denial was unexpectedly bypassed' >&2
+    exit 1
+fi
+mock_power_log=$(ssh_vm "$vm_b_root" "$vm_b_port" \
+    'cat /var/lib/homekhelper/nodes-e2e-power-mock.jsonl')
+printf '%s\n' "$mock_power_log" | python3 -c '
+import json, sys
+rows = [json.loads(line) for line in sys.stdin if line.strip()]
+assert len(rows) == 1, f"expected exactly one mock power invocation, got {len(rows)}"
+assert rows[0] == {
+    "action": "reboot",
+    "confirmation": "REBOOT THIS HOST",
+    "provider": "nodes-e2e-mock",
+}
+'
+ssh_vm "$vm_b_root" "$vm_b_port" \
+    'curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health >/dev/null'
+
 # This uses the actual HTTPS NodeTransport (rather than serializing an enrollment locally) and
 # proves bearer credentials, custom CA trust and receiving API authorization work together.
 post_vm "$vm_a_root" "$vm_a_port" send_enrollment '{"node_id":"node-b"}' | grep --quiet 'node-a'
@@ -236,4 +461,4 @@ post_vm "$vm_b_root" "$vm_b_port" report_endpoint_failure '{"node_id":"node-a","
     exit 1
 }
 
-printf '%s\n' 'Nodes two-VM HTTPS enrollment, policy sync, and endpoint failover test passed.'
+printf '%s\n' 'Nodes two-VM HTTPS enrollment, policy sync, endpoint failover, and mock-backed remote power handoff test passed.'

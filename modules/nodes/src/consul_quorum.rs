@@ -2,15 +2,23 @@
 //!
 //! This module deliberately does not implement or register [`super::PrimaryQuorumLeaseProvider`].
 //! A Consul CAS record can serialize durable epoch updates, but does not prove cluster activation,
-//! rollout, or that every policy writer honors lease expiry. Nodes currently have no authoritative,
-//! cluster-wide signed membership revision: the peer table is local SQLite, while the signed
-//! handover membership digest is scoped to one voluntary handover. The caller-provided enrolled-key
-//! map is therefore not a proof of current membership, and transfer readiness remains disabled.
+//! rollout, or that every policy writer honors lease expiry. Nodes persists a primary-signed
+//! membership revision and administrator-provisioned cluster/key anchor in local SQLite. Peer
+//! additions, enrollment acceptance, revocation, and removal update the peer row, signed revision,
+//! and local high-water mark in one SQLite transaction. This is local consistency only: restoring
+//! an older copy of the complete SQLite database can roll back both the revision and its
+//! high-water mark. The signed Consul transfer contract below is not yet wired to these revisions
+//! or registered as a `PrimaryQuorumLeaseProvider`, so it cannot establish distributed current
+//! membership or enable crash failover; transfer readiness remains disabled.
 //!
 //! Lease expiry is checked against a local wall clock with a five-second margin. The in-process
 //! guard detects clock steps relative to monotonic time, but the repository has no durable trusted
 //! time/anti-rollback source across daemon restart. A provider cannot claim crash-safe leases until
-//! that clock invariant and a signed durable membership revision are supplied.
+//! trusted time, external anti-rollback/fencing, and integration with the signed membership
+//! high-water mark are supplied.
+//! Consul CAS preserves revision order only within the retained KV history. This adapter does not
+//! yet compare Consul state with the local signed membership high-water mark, so restoring older
+//! Consul KV history is not detected by the provider.
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -232,6 +240,187 @@ impl ConsulAuthorityRecord {
     }
 }
 
+/// Canonical node/key pair included in a signed cluster membership revision.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+pub struct ConsulMembershipMember {
+    pub node_id: String,
+    pub identity_public_key: String,
+}
+
+/// Primary-signed membership snapshot with a monotonically increasing revision and content digest.
+/// The signing identity is not a bootstrap trust anchor by itself: callers must match it to a
+/// primary key already trusted through an administrator-approved enrollment.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConsulMembershipRevision {
+    pub version: u32,
+    pub cluster_id: String,
+    pub authority_node_id: String,
+    pub revision: u64,
+    pub members: Vec<ConsulMembershipMember>,
+    pub membership_digest: String,
+    pub signature: String,
+}
+
+impl ConsulMembershipRevision {
+    pub fn sign(
+        cluster_id: String,
+        authority_node_id: String,
+        revision: u64,
+        mut members: Vec<ConsulMembershipMember>,
+        signing_key: &SigningKey,
+    ) -> Result<Self> {
+        for member in &mut members {
+            member.identity_public_key.make_ascii_lowercase();
+        }
+        members.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+        let mut manifest = Self {
+            version: 1,
+            cluster_id,
+            authority_node_id,
+            revision,
+            membership_digest: String::new(),
+            members,
+            signature: String::new(),
+        };
+        manifest.membership_digest = manifest.compute_membership_digest()?;
+        manifest.validate_fields()?;
+        if manifest.primary_public_key()? != encode_hex(&signing_key.verifying_key().to_bytes()) {
+            bail!("membership signing key does not match its declared primary member")
+        }
+        manifest.signature = encode_hex(&signing_key.sign(&manifest.signing_bytes()?).to_bytes());
+        Ok(manifest)
+    }
+
+    /// `trusted_primary_public_key` must come from a separately administrator-approved node
+    /// enrollment. Consul and this manifest cannot establish their own initial trust anchor.
+    pub fn verify(
+        &self,
+        expected_cluster_id: &str,
+        expected_authority_node_id: &str,
+        trusted_primary_public_key: &str,
+    ) -> Result<()> {
+        self.validate_fields()?;
+        if self.cluster_id != expected_cluster_id
+            || self.authority_node_id != expected_authority_node_id
+            || self.primary_public_key()? != trusted_primary_public_key.to_ascii_lowercase()
+        {
+            bail!("Consul membership revision does not match its trusted primary anchor")
+        }
+        let public_key = decode_hex::<32>(trusted_primary_public_key, "membership primary key")?;
+        let key = VerifyingKey::from_bytes(&public_key)
+            .map_err(|_| anyhow!("membership primary key is invalid"))?;
+        let signature = decode_hex::<64>(&self.signature, "membership revision signature")?;
+        key.verify(&self.signing_bytes()?, &Signature::from_bytes(&signature))
+            .map_err(|_| anyhow!("membership revision signature is invalid"))
+    }
+
+    /// Verify this revision as the immediate successor of an already anchored revision.
+    /// Revisions fetched from Consul must be checked against a durable administrator-approved
+    /// anchor/high-water mark before they are used; this method only proves the signed link and
+    /// does not make Consul itself a trust root.
+    pub fn verify_successor(
+        &self,
+        previous: &Self,
+        trusted_primary_public_key: &str,
+    ) -> Result<()> {
+        previous.verify(
+            &previous.cluster_id,
+            &previous.authority_node_id,
+            trusted_primary_public_key,
+        )?;
+        self.verify(
+            &previous.cluster_id,
+            &previous.authority_node_id,
+            trusted_primary_public_key,
+        )?;
+        let expected_revision = previous
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("membership revision overflow"))?;
+        if self.revision != expected_revision {
+            bail!("Consul membership revision is not the immediate signed successor")
+        }
+        Ok(())
+    }
+
+    pub fn public_keys(&self) -> Result<BTreeMap<String, String>> {
+        self.validate_fields()?;
+        Ok(self
+            .members
+            .iter()
+            .map(|member| {
+                (
+                    member.node_id.clone(),
+                    member.identity_public_key.to_ascii_lowercase(),
+                )
+            })
+            .collect())
+    }
+
+    fn primary_public_key(&self) -> Result<String> {
+        self.members
+            .iter()
+            .find(|member| member.node_id == self.authority_node_id)
+            .map(|member| member.identity_public_key.to_ascii_lowercase())
+            .ok_or_else(|| anyhow!("membership revision omits its authority node"))
+    }
+
+    fn validate_fields(&self) -> Result<()> {
+        super::validate_node_id(&self.cluster_id)?;
+        super::validate_node_id(&self.authority_node_id)?;
+        if self.version != 1 || self.revision == 0 || self.members.is_empty() {
+            bail!("Consul membership revision fields are invalid")
+        }
+        if self
+            .members
+            .windows(2)
+            .any(|pair| pair[0].node_id >= pair[1].node_id)
+        {
+            bail!("Consul membership entries must be sorted and unique")
+        }
+        for member in &self.members {
+            super::validate_node_id(&member.node_id)?;
+            super::validate_public_key(&member.identity_public_key)?;
+            let key =
+                decode_hex::<32>(&member.identity_public_key, "membership member public key")?;
+            VerifyingKey::from_bytes(&key)
+                .map_err(|_| anyhow!("membership member public key is invalid"))?;
+        }
+        if self.membership_digest != self.compute_membership_digest()? {
+            bail!("Consul membership revision digest does not match its members")
+        }
+        Ok(())
+    }
+
+    fn compute_membership_digest(&self) -> Result<String> {
+        Ok(encode_hex(&Sha256::digest(serde_json::to_vec(
+            &self.members,
+        )?)))
+    }
+
+    fn signing_bytes(&self) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Unsigned<'a> {
+            version: u32,
+            cluster_id: &'a str,
+            authority_node_id: &'a str,
+            revision: u64,
+            members: &'a [ConsulMembershipMember],
+            membership_digest: &'a str,
+        }
+        Ok(serde_json::to_vec(&Unsigned {
+            version: self.version,
+            cluster_id: &self.cluster_id,
+            authority_node_id: &self.authority_node_id,
+            revision: self.revision,
+            members: &self.members,
+            membership_digest: &self.membership_digest,
+        })?)
+    }
+}
+
 /// Durable signed record containing each enrolled member's signed approval for one proposed epoch.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -243,6 +432,8 @@ pub struct ConsulTransferReceipt {
     pub current_epoch: u64,
     pub next_epoch: u64,
     pub operation_id: String,
+    pub membership_revision: u64,
+    pub membership_digest: String,
     pub member_acknowledgements: Vec<super::PrimaryTransferMemberAcknowledgement>,
     pub issued_at_unix_seconds: u64,
     pub signature: String,
@@ -251,11 +442,18 @@ pub struct ConsulTransferReceipt {
 impl ConsulTransferReceipt {
     pub fn sign(
         request: &super::PrimaryTransferFenceRequest,
+        membership: &ConsulMembershipRevision,
+        trusted_primary_public_key: &str,
         member_acknowledgements: Vec<super::PrimaryTransferMemberAcknowledgement>,
         issued_at_unix_seconds: u64,
         signing_key: &SigningKey,
     ) -> Result<Self> {
         request.validate()?;
+        membership.verify(
+            &request.cluster_id,
+            &request.current_primary_id,
+            trusted_primary_public_key,
+        )?;
         let mut receipt = Self {
             version: 1,
             cluster_id: request.cluster_id.clone(),
@@ -264,23 +462,33 @@ impl ConsulTransferReceipt {
             current_epoch: request.next_authority_epoch - 1,
             next_epoch: request.next_authority_epoch,
             operation_id: request.operation_id.clone(),
+            membership_revision: membership.revision,
+            membership_digest: membership.membership_digest.clone(),
             member_acknowledgements,
             issued_at_unix_seconds,
             signature: String::new(),
         };
         receipt.validate_fields()?;
-        receipt.validate_members(request, &BTreeMap::new(), issued_at_unix_seconds, false)?;
+        let enrolled_public_keys = membership.public_keys()?;
+        receipt.validate_members(
+            request,
+            &enrolled_public_keys,
+            issued_at_unix_seconds,
+            false,
+        )?;
         receipt.signature = encode_hex(&signing_key.sign(&receipt.signing_bytes()).to_bytes());
         Ok(receipt)
     }
 
     /// The key map must come from a future signed membership revision, not directly from the
-    /// current local peer table or a subset selected from the acknowledgements. Nodes does not yet
-    /// provide that signed revision; this contract cannot authorize a transfer until it does.
+    /// current local peer table or a subset selected from the acknowledgements. Nodes enrollment
+    /// and revocation do not yet maintain this revision atomically, so this contract cannot
+    /// authorize a transfer until that integration and its bootstrap anchor exist.
     pub fn verify(
         &self,
         request: &super::PrimaryTransferFenceRequest,
-        enrolled_public_keys: &BTreeMap<String, String>,
+        membership: &ConsulMembershipRevision,
+        trusted_primary_public_key: &str,
         clock: &LeaseClockGuard,
         verifying_key: &VerifyingKey,
     ) -> Result<()> {
@@ -288,9 +496,19 @@ impl ConsulTransferReceipt {
         if self.cluster_id != request.cluster_id || self.operation_id != request.operation_id {
             bail!("Consul transfer receipt binding does not match the request")
         }
+        membership.verify(
+            &request.cluster_id,
+            &request.current_primary_id,
+            trusted_primary_public_key,
+        )?;
+        if self.membership_revision != membership.revision
+            || self.membership_digest != membership.membership_digest
+        {
+            bail!("Consul transfer receipt is bound to another membership revision")
+        }
         self.validate_members(
             request,
-            enrolled_public_keys,
+            &membership.public_keys()?,
             clock.now_unix_seconds()?,
             true,
         )?;
@@ -336,6 +554,8 @@ impl ConsulTransferReceipt {
             || self.current_epoch.saturating_add(1) != request.next_authority_epoch
             || self.next_epoch != request.next_authority_epoch
             || self.operation_id != request.operation_id
+            || self.membership_revision == 0
+            || self.membership_digest.len() != 64
         {
             bail!("Consul transfer receipt does not match its transfer request")
         }
@@ -387,13 +607,15 @@ impl ConsulTransferReceipt {
         }
         let acknowledgements_digest = encode_hex(&digest.finalize());
         format!(
-            "homekhelper/consul-transfer/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            "homekhelper/consul-transfer/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.cluster_id,
             self.current_primary_id,
             self.replacement_primary_id,
             self.current_epoch,
             self.next_epoch,
             self.operation_id,
+            self.membership_revision,
+            self.membership_digest,
             acknowledgements_digest,
             self.issued_at_unix_seconds
         )
@@ -551,6 +773,88 @@ impl ConsulQuorumKvClient {
         }
     }
 
+    /// Read the current signed membership revision from Consul with a linearizable Consul KV
+    /// read. The trusted primary key must already be enrolled out-of-band.
+    pub async fn read_membership_revision(
+        &self,
+        cluster_id: &str,
+        authority_node_id: &str,
+        trusted_primary_public_key: &str,
+    ) -> Result<Option<ConsulKvRecord<ConsulMembershipRevision>>> {
+        super::validate_node_id(cluster_id)?;
+        super::validate_node_id(authority_node_id)?;
+        let key = self.kv_key(&format!("membership/{cluster_id}"));
+        let response = self
+            .authorized(self.client.get(self.endpoint(&key, Some("consistent"))?))
+            .await?
+            .send()
+            .await
+            .context("read Consul membership revision")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = self.checked_response(response).await?;
+        let entries: Vec<ConsulWireEntry> = serde_json::from_slice(&body)?;
+        if entries.len() != 1 || entries[0].modify_index == 0 || entries[0].key != key {
+            bail!("Consul membership response does not match the requested KV key")
+        }
+        let bytes = BASE64
+            .decode(&entries[0].value)
+            .context("decode Consul membership value")?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            bail!("Consul membership revision exceeds its size limit")
+        }
+        let revision: ConsulMembershipRevision = serde_json::from_slice(&bytes)?;
+        revision.verify(cluster_id, authority_node_id, trusted_primary_public_key)?;
+        Ok(Some(ConsulKvRecord {
+            modify_index: entries[0].modify_index,
+            value: revision,
+        }))
+    }
+
+    /// Advance a previously anchored membership revision with CAS. Bootstrap is intentionally
+    /// refused: nodes.core has no administrator-signed initial cluster anchor to trust yet.
+    pub async fn advance_membership_revision(
+        &self,
+        revision: &ConsulMembershipRevision,
+        expected_previous_revision: u64,
+        trusted_primary_public_key: &str,
+    ) -> Result<bool> {
+        revision.verify(
+            &revision.cluster_id,
+            &revision.authority_node_id,
+            trusted_primary_public_key,
+        )?;
+        let current = self
+            .read_membership_revision(
+                &revision.cluster_id,
+                &revision.authority_node_id,
+                trusted_primary_public_key,
+            )
+            .await?;
+        let next = expected_previous_revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("membership revision overflow"))?;
+        match current {
+            Some(current)
+                if current.value.revision == expected_previous_revision
+                    && revision.revision == next =>
+            {
+                revision.verify_successor(&current.value, trusted_primary_public_key)?;
+                self.compare_and_swap(
+                    &self.kv_key(&format!("membership/{}", revision.cluster_id)),
+                    current.modify_index,
+                    revision,
+                )
+                .await
+            }
+            None => bail!(
+                "membership revision bootstrap is blocked: no administrator-approved persistent cluster-key anchor exists"
+            ),
+            _ => bail!("membership revision is stale, skipped, or not monotonic"),
+        }
+    }
+
     /// Persist a signed transfer receipt under an operation-specific immutable key. CAS index
     /// zero prevents accidental overwrite or replay. This validates the quorum signature, every
     /// enrolled-member signature, the request binding and the strict-majority requirement first.
@@ -558,10 +862,17 @@ impl ConsulQuorumKvClient {
         &self,
         receipt: &ConsulTransferReceipt,
         request: &super::PrimaryTransferFenceRequest,
-        enrolled_public_keys: &BTreeMap<String, String>,
+        membership: &ConsulMembershipRevision,
+        trusted_primary_public_key: &str,
         verifying_key: &VerifyingKey,
     ) -> Result<bool> {
-        receipt.verify(request, enrolled_public_keys, &self.clock, verifying_key)?;
+        receipt.verify(
+            request,
+            membership,
+            trusted_primary_public_key,
+            &self.clock,
+            verifying_key,
+        )?;
         let key = self.kv_key(&format!(
             "transfers/{}/{}",
             receipt.cluster_id, receipt.operation_id
@@ -576,7 +887,8 @@ impl ConsulQuorumKvClient {
         cluster_id: &str,
         operation_id: &str,
         request: &super::PrimaryTransferFenceRequest,
-        enrolled_public_keys: &BTreeMap<String, String>,
+        membership: &ConsulMembershipRevision,
+        trusted_primary_public_key: &str,
         verifying_key: &VerifyingKey,
     ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
         super::validate_node_id(cluster_id)?;
@@ -610,7 +922,13 @@ impl ConsulQuorumKvClient {
             bail!("Consul transfer receipt exceeds its size limit")
         }
         let receipt: ConsulTransferReceipt = serde_json::from_slice(&bytes)?;
-        receipt.verify(request, enrolled_public_keys, &self.clock, verifying_key)?;
+        receipt.verify(
+            request,
+            membership,
+            trusted_primary_public_key,
+            &self.clock,
+            verifying_key,
+        )?;
         if receipt.cluster_id != cluster_id || receipt.operation_id != operation_id {
             bail!("Consul transfer receipt identity does not match the requested key")
         }
@@ -763,6 +1081,7 @@ fn decode_hex<const N: usize>(value: &str, name: &str) -> Result<[u8; N]> {
     Ok(output)
 }
 
+#[cfg(test)]
 fn unix_time_seconds() -> Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1055,6 +1374,116 @@ mod tests {
         server.await.expect("fixture completes");
     }
 
+    #[tokio::test]
+    async fn membership_revision_bootstrap_requires_an_external_admin_anchor() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let primary = SigningKey::from_bytes(&[21; 32]);
+        let secondary = SigningKey::from_bytes(&[22; 32]);
+        let primary_public_key = encode_hex(&primary.verifying_key().to_bytes());
+        let revision = ConsulMembershipRevision::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            1,
+            vec![
+                ConsulMembershipMember {
+                    node_id: "node-a".into(),
+                    identity_public_key: primary_public_key.clone(),
+                },
+                ConsulMembershipMember {
+                    node_id: "node-b".into(),
+                    identity_public_key: encode_hex(&secondary.verifying_key().to_bytes()),
+                },
+            ],
+            &primary,
+        )
+        .expect("sign candidate revision");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept consistent read");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/membership/cluster-a?consistent "
+            ));
+            respond(&mut stream, "404 Not Found", b"").await;
+        });
+        let client =
+            ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
+                .expect("build loopback client");
+        let error = client
+            .advance_membership_revision(&revision, 0, &primary_public_key)
+            .await
+            .expect_err("Consul must not establish the initial trust anchor");
+        assert!(error.to_string().contains("administrator-approved"));
+        server.await.expect("fixture completes");
+    }
+
+    #[test]
+    fn membership_revision_requires_an_immediate_successor_of_the_anchor() {
+        let primary = SigningKey::from_bytes(&[31; 32]);
+        let secondary = SigningKey::from_bytes(&[32; 32]);
+        let primary_public_key = encode_hex(&primary.verifying_key().to_bytes());
+        let members = || {
+            vec![
+                ConsulMembershipMember {
+                    node_id: "node-a".into(),
+                    identity_public_key: primary_public_key.clone(),
+                },
+                ConsulMembershipMember {
+                    node_id: "node-b".into(),
+                    identity_public_key: encode_hex(&secondary.verifying_key().to_bytes()),
+                },
+            ]
+        };
+        let anchored = ConsulMembershipRevision::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            4,
+            members(),
+            &primary,
+        )
+        .expect("sign anchored membership");
+        let next = ConsulMembershipRevision::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            5,
+            members(),
+            &primary,
+        )
+        .expect("sign next membership");
+        next.verify_successor(&anchored, &primary_public_key)
+            .expect("verify immediate successor");
+
+        let skipped = ConsulMembershipRevision::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            6,
+            members(),
+            &primary,
+        )
+        .expect("sign skipped membership");
+        assert!(
+            skipped
+                .verify_successor(&anchored, &primary_public_key)
+                .is_err()
+        );
+
+        let other_cluster = ConsulMembershipRevision::sign(
+            "cluster-b".into(),
+            "node-a".into(),
+            5,
+            members(),
+            &primary,
+        )
+        .expect("sign membership for another cluster");
+        assert!(
+            other_cluster
+                .verify_successor(&anchored, &primary_public_key)
+                .is_err()
+        );
+    }
+
     #[test]
     fn transfer_receipt_rejects_binding_replay_and_duplicate_acknowledgements() {
         let key = SigningKey::from_bytes(&[9; 32]);
@@ -1070,6 +1499,52 @@ mod tests {
             next_authority_epoch: 21,
             operation_id: "transfer-21".into(),
         };
+        let trusted_primary_key = encode_hex(&member_a.verifying_key().to_bytes());
+        let membership = ConsulMembershipRevision::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            7,
+            vec![
+                ConsulMembershipMember {
+                    node_id: "node-a".into(),
+                    identity_public_key: trusted_primary_key.clone(),
+                },
+                ConsulMembershipMember {
+                    node_id: "node-b".into(),
+                    identity_public_key: encode_hex(&member_b.verifying_key().to_bytes()),
+                },
+                ConsulMembershipMember {
+                    node_id: "node-c".into(),
+                    identity_public_key: encode_hex(&member_c.verifying_key().to_bytes()),
+                },
+            ],
+            &member_a,
+        )
+        .expect("sign active membership revision");
+        assert!(
+            membership
+                .verify(
+                    "cluster-a",
+                    "node-a",
+                    &encode_hex(&member_b.verifying_key().to_bytes()),
+                )
+                .is_err()
+        );
+        let mut altered_membership = membership.clone();
+        altered_membership.revision += 1;
+        assert!(
+            altered_membership
+                .verify("cluster-a", "node-a", &trusted_primary_key)
+                .is_err()
+        );
+        let mut altered_membership = membership.clone();
+        altered_membership.members[1].identity_public_key =
+            encode_hex(&member_c.verifying_key().to_bytes());
+        assert!(
+            altered_membership
+                .verify("cluster-a", "node-a", &trusted_primary_key)
+                .is_err()
+        );
         let signed_ack = |node_id: &str, signing_key: &SigningKey| {
             let mut acknowledgement = super::super::PrimaryTransferMemberAcknowledgement {
                 version: 1,
@@ -1091,6 +1566,8 @@ mod tests {
         };
         let receipt = ConsulTransferReceipt::sign(
             &request,
+            &membership,
+            &trusted_primary_key,
             vec![
                 signed_ack("node-a", &member_a),
                 signed_ack("node-b", &member_b),
@@ -1113,9 +1590,16 @@ mod tests {
                 encode_hex(&member_c.verifying_key().to_bytes()),
             ),
         ]);
+        assert_eq!(membership.public_keys().unwrap(), enrolled);
         let clock = LeaseClockGuard::default();
         receipt
-            .verify(&request, &enrolled, &clock, &key.verifying_key())
+            .verify(
+                &request,
+                &membership,
+                &trusted_primary_key,
+                &clock,
+                &key.verifying_key(),
+            )
             .expect("verify member majority and transfer receipt");
         assert!(
             receipt
@@ -1129,14 +1613,26 @@ mod tests {
         );
         assert!(
             receipt
-                .verify(&request, &BTreeMap::new(), &clock, &key.verifying_key())
+                .verify(
+                    &request,
+                    &membership,
+                    &encode_hex(&member_b.verifying_key().to_bytes()),
+                    &clock,
+                    &key.verifying_key(),
+                )
                 .is_err()
         );
         let mut forged = receipt.clone();
         forged.member_acknowledgements[0].signature = encode_hex(&[0; 64]);
         assert!(
             forged
-                .verify(&request, &enrolled, &clock, &key.verifying_key())
+                .verify(
+                    &request,
+                    &membership,
+                    &trusted_primary_key,
+                    &clock,
+                    &key.verifying_key(),
+                )
                 .is_err()
         );
         let replay = super::super::PrimaryTransferFenceRequest {
@@ -1145,7 +1641,13 @@ mod tests {
         };
         assert!(
             receipt
-                .verify(&replay, &enrolled, &clock, &key.verifying_key())
+                .verify(
+                    &replay,
+                    &membership,
+                    &trusted_primary_key,
+                    &clock,
+                    &key.verifying_key(),
+                )
                 .is_err()
         );
     }

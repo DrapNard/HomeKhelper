@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
 pub use homekhelper_core::PolicyAuthorityState;
 use homekhelper_core::{AclRule, PolicyEngine};
 use homekhelper_core::{
@@ -14,6 +14,7 @@ use homekhelper_plugin_api::{
 };
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,6 +27,7 @@ use std::{
 
 pub mod consul_quorum;
 mod handover;
+use consul_quorum::{ConsulMembershipMember, ConsulMembershipRevision};
 use handover::{Commit as GracefulHandoverCommit, Prepare as GracefulHandoverPrepare};
 
 pub const CONFIG_NAMESPACE: &str = "nodes.config";
@@ -52,6 +54,10 @@ const REMOTE_POWER_HANDOFF_NONCES_NAMESPACE: &str = "nodes.remote-power-handoff-
 const ENROLLMENT_REQUEST_NONCES_NAMESPACE: &str = "nodes.enrollment-request-nonces";
 const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
 const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
+const CLUSTER_ANCHOR_NAMESPACE: &str = "nodes.cluster-anchor";
+const CLUSTER_ANCHOR_KEY: &str = "current";
+const MEMBERSHIP_REVISION_NAMESPACE: &str = "nodes.membership-revisions";
+const MEMBERSHIP_REVISION_KEY: &str = "current";
 const TRANSPORT_SECRET_NAMESPACE: &str = "nodes.transport";
 const TRANSPORT_CONFIG_NAMESPACE: &str = "nodes.transport.config";
 const REMOTE_USER_MAPPING_NAMESPACE: &str = "nodes.remote-user-mappings";
@@ -121,6 +127,206 @@ pub struct NodePeer {
     /// belongs in this SQLite-backed configuration model.
     pub identity_public_key: String,
     pub revoked: bool,
+}
+
+/// Locally administrator-provisioned trust anchor for the current Nodes cluster.
+/// `membership_revision` and its digest are a durable local anti-rollback high-water mark. This
+/// anchor is intentionally not enough to enable crash failover: a rollback of the entire SQLite
+/// state or an unproved transport/fencing state still requires manual recovery.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NodeClusterAnchor {
+    pub version: u32,
+    pub cluster_id: String,
+    pub primary_node_id: String,
+    pub primary_public_key: String,
+    pub membership_revision: u64,
+    pub membership_digest: String,
+}
+
+fn validate_cluster_anchor(anchor: &NodeClusterAnchor) -> Result<()> {
+    validate_node_id(&anchor.cluster_id)?;
+    validate_node_id(&anchor.primary_node_id)?;
+    validate_public_key(&anchor.primary_public_key)?;
+    let public_key = decode_hex::<32>(&anchor.primary_public_key, "cluster primary key")?;
+    VerifyingKey::from_bytes(&public_key)
+        .map_err(|_| anyhow!("cluster primary identity key is invalid"))?;
+    if anchor.version != 1
+        || (anchor.membership_revision == 0 && !anchor.membership_digest.is_empty())
+        || (anchor.membership_revision > 0
+            && (anchor.membership_digest.len() != 64
+                || !anchor
+                    .membership_digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())))
+    {
+        bail!("Nodes cluster trust anchor fields are invalid")
+    }
+    Ok(())
+}
+
+/// If a local primary anchor has been provisioned, commit the current peer membership and its
+/// signed revision/high-water mark together with the caller's peer mutation. With no anchor, the
+/// legacy local peer operation remains available but cannot claim quorum-ready membership.
+fn update_cluster_membership_in_transaction(
+    transaction: &Transaction<'_>,
+    signing_key: &SigningKey,
+) -> Result<Option<ConsulMembershipRevision>> {
+    let serialized_anchor: String = transaction.query_row(
+        "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+        (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+        |row| row.get(0),
+    )?;
+    if serialized_anchor.is_empty() {
+        return Ok(None);
+    }
+    let mut anchor: NodeClusterAnchor = serde_json::from_str(&serialized_anchor)?;
+    validate_cluster_anchor(&anchor)?;
+
+    let serialized_configuration: String = transaction.query_row(
+        "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+        (CONFIG_NAMESPACE, CONFIG_KEY),
+        |row| row.get(0),
+    )?;
+    let configuration: NodeConfiguration = serde_json::from_str(&serialized_configuration)
+        .context("cluster anchor requires a configured primary node")?;
+    if configuration.mode != NodeMode::MasterSlave
+        || configuration.local_node_id != anchor.primary_node_id
+        || configuration.master_node_id.as_deref() != Some(anchor.primary_node_id.as_str())
+    {
+        bail!("membership can only be changed on its anchored configured primary")
+    }
+    let local_public_key = hex_encode(&signing_key.verifying_key().to_bytes());
+    if local_public_key != anchor.primary_public_key {
+        bail!("local Nodes identity does not match the persisted cluster primary anchor")
+    }
+
+    let serialized_current: String = transaction.query_row(
+        "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+        (MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY),
+        |row| row.get(0),
+    )?;
+    let previous = if anchor.membership_revision == 0 {
+        if !serialized_current.is_empty() {
+            bail!("membership revision exists without a matching high-water mark")
+        }
+        None
+    } else {
+        if serialized_current.is_empty() {
+            bail!("persisted membership high-water mark has no signed revision")
+        }
+        let revision: ConsulMembershipRevision = serde_json::from_str(&serialized_current)?;
+        revision.verify(
+            &anchor.cluster_id,
+            &anchor.primary_node_id,
+            &anchor.primary_public_key,
+        )?;
+        if revision.revision != anchor.membership_revision
+            || revision.membership_digest != anchor.membership_digest
+        {
+            bail!("persisted membership revision differs from its anti-rollback anchor")
+        }
+        Some(revision)
+    };
+    let next_revision = anchor
+        .membership_revision
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Nodes membership revision overflow"))?;
+
+    let peer_values = {
+        let mut statement =
+            transaction.prepare("SELECT value FROM kv WHERE namespace=?1 ORDER BY key")?;
+        let rows = statement.query_map([PEERS_NAMESPACE], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let mut members = Vec::with_capacity(peer_values.len() + 1);
+    members.push(ConsulMembershipMember {
+        node_id: anchor.primary_node_id.clone(),
+        identity_public_key: anchor.primary_public_key.clone(),
+    });
+    for value in peer_values {
+        let peer: NodePeer = serde_json::from_str(&value)?;
+        if peer.revoked {
+            continue;
+        }
+        if peer.node_id == anchor.primary_node_id {
+            bail!("peer table attempts to redefine the anchored local primary")
+        }
+        members.push(ConsulMembershipMember {
+            node_id: peer.node_id,
+            identity_public_key: peer.identity_public_key.to_ascii_lowercase(),
+        });
+    }
+    let revision = ConsulMembershipRevision::sign(
+        anchor.cluster_id.clone(),
+        anchor.primary_node_id.clone(),
+        next_revision,
+        members,
+        signing_key,
+    )?;
+    if let Some(previous) = previous {
+        revision.verify_successor(&previous, &anchor.primary_public_key)?;
+    }
+    anchor.membership_revision = revision.revision;
+    anchor.membership_digest = revision.membership_digest.clone();
+    validate_cluster_anchor(&anchor)?;
+    transaction.execute(
+        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+        (
+            MEMBERSHIP_REVISION_NAMESPACE,
+            MEMBERSHIP_REVISION_KEY,
+            serde_json::to_string(&revision)?,
+        ),
+    )?;
+    transaction.execute(
+        "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+        (
+            CLUSTER_ANCHOR_NAMESPACE,
+            CLUSTER_ANCHOR_KEY,
+            serde_json::to_string(&anchor)?,
+        ),
+    )?;
+    Ok(Some(revision))
+}
+
+fn persist_peer_transition(
+    state: &StateStore,
+    peer: &NodePeer,
+    signing_key: Option<&SigningKey>,
+) -> Result<()> {
+    let peer_json = serde_json::to_string(peer)?;
+    state.transaction(|transaction| {
+        let existing: String = transaction.query_row(
+            "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+            (PEERS_NAMESPACE, &peer.node_id),
+            |row| row.get(0),
+        )?;
+        if !existing.is_empty() {
+            let existing: NodePeer = serde_json::from_str(&existing)?;
+            if !existing
+                .identity_public_key
+                .eq_ignore_ascii_case(&peer.identity_public_key)
+            {
+                bail!("node identity key conflict; remove the existing peer before re-enrollment")
+            }
+        }
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+            (PEERS_NAMESPACE, &peer.node_id, peer_json),
+        )?;
+        let anchored: String = transaction.query_row(
+            "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+            (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+            |row| row.get(0),
+        )?;
+        if !anchored.is_empty() {
+            let signing_key = signing_key.context(
+                "updating anchored cluster membership requires the primary identity key",
+            )?;
+            update_cluster_membership_in_transaction(transaction, signing_key)?;
+        }
+        Ok(())
+    })
 }
 
 /// Explicit outbound connection details for one already-enrolled node. The credential is only a
@@ -1849,6 +2055,77 @@ impl NodesPlugin {
         configured_mode(&self.store()?)
     }
 
+    fn cluster_anchor(&self) -> Result<Option<NodeClusterAnchor>> {
+        self.store()?
+            .get(CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY)?
+            .map(|value| {
+                let anchor: NodeClusterAnchor = serde_json::from_str(&value)?;
+                validate_cluster_anchor(&anchor)?;
+                Ok(anchor)
+            })
+            .transpose()
+    }
+
+    async fn provision_cluster_anchor(&self, cluster_id: &str) -> Result<NodeClusterAnchor> {
+        validate_node_id(cluster_id)?;
+        let configuration = self
+            .configuration()?
+            .context("configure nodes.core before provisioning a cluster anchor")?;
+        if configuration.mode != NodeMode::MasterSlave
+            || configuration.master_node_id.as_deref() != Some(configuration.local_node_id.as_str())
+        {
+            bail!(
+                "only the locally configured master/slave primary can provision the cluster anchor"
+            )
+        }
+        let signing_key = self.identity_signing_key().await?;
+        let candidate = NodeClusterAnchor {
+            version: 1,
+            cluster_id: cluster_id.to_owned(),
+            primary_node_id: configuration.local_node_id.clone(),
+            primary_public_key: hex_encode(&signing_key.verifying_key().to_bytes()),
+            membership_revision: 0,
+            membership_digest: String::new(),
+        };
+        validate_cluster_anchor(&candidate)?;
+        let state = self.store()?;
+        let anchor = state.transaction(|transaction| {
+            let existing: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+                |row| row.get(0),
+            )?;
+            if !existing.is_empty() {
+                let existing: NodeClusterAnchor = serde_json::from_str(&existing)?;
+                validate_cluster_anchor(&existing)?;
+                if existing.cluster_id == candidate.cluster_id
+                    && existing.primary_node_id == candidate.primary_node_id
+                    && existing.primary_public_key == candidate.primary_public_key
+                {
+                    return Ok(existing);
+                }
+                bail!("a different Nodes cluster anchor is already provisioned")
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (
+                    CLUSTER_ANCHOR_NAMESPACE,
+                    CLUSTER_ANCHOR_KEY,
+                    serde_json::to_string(&candidate)?,
+                ),
+            )?;
+            update_cluster_membership_in_transaction(transaction, &signing_key)?;
+            let serialized: String = transaction.query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&serialized)?)
+        })?;
+        validate_cluster_anchor(&anchor)?;
+        Ok(anchor)
+    }
+
     fn primary_recovery_status(&self) -> Result<PrimaryRecoveryStatus> {
         let configuration = self.configuration()?;
         let handover_state = match self.store()?.get("nodes.primary-handover", "pending")? {
@@ -1959,22 +2236,6 @@ impl NodesPlugin {
             .is_some_and(|configuration| configuration.local_node_id == peer.node_id)
         {
             bail!("local node cannot be added as a peer")
-        }
-        Ok(())
-    }
-
-    /// A node ID is a stable identity handle, not an alias that can silently be rebound to a
-    /// different signing key. Require an explicit remove + fresh enrollment for key rotation so
-    /// delayed discovery messages from the old identity cannot be mistaken for the new peer.
-    fn ensure_peer_identity_matches(&self, node_id: &str, identity_public_key: &str) -> Result<()> {
-        if let Some(existing) = self.store()?.get(PEERS_NAMESPACE, node_id)? {
-            let existing: NodePeer = serde_json::from_str(&existing)?;
-            if !existing
-                .identity_public_key
-                .eq_ignore_ascii_case(identity_public_key)
-            {
-                bail!("node identity key conflict; remove the existing peer before re-enrollment")
-            }
         }
         Ok(())
     }
@@ -3683,7 +3944,7 @@ impl NodesPlugin {
         Ok(false)
     }
 
-    fn remove_peer_state(&self, node_id: &str) -> Result<()> {
+    fn remove_peer_state(&self, node_id: &str, signing_key: Option<&SigningKey>) -> Result<()> {
         let store = self.store()?;
         store.transaction(|transaction| {
             let peer: String = transaction.query_row(
@@ -3776,6 +4037,17 @@ impl NodesPlugin {
                         (ENDPOINT_AFFINITY_NAMESPACE, key),
                     )?;
                 }
+            }
+            let anchored: String = transaction.query_row(
+                "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+                |row| row.get(0),
+            )?;
+            if !anchored.is_empty() {
+                let signing_key = signing_key.context(
+                    "removing a peer from an anchored cluster requires the primary identity key",
+                )?;
+                update_cluster_membership_in_transaction(transaction, signing_key)?;
             }
             Ok(())
         })
@@ -4063,6 +4335,14 @@ impl NodesPlugin {
             .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &bytes)
             .await?;
         Ok(ed25519_dalek::SigningKey::from_bytes(&bytes))
+    }
+
+    async fn membership_signing_key_if_anchored(&self) -> Result<Option<SigningKey>> {
+        if self.cluster_anchor()?.is_some() {
+            Ok(Some(self.identity_signing_key().await?))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn create_enrollment_request(&self) -> Result<NodeEnrollmentRequest> {
@@ -5756,6 +6036,7 @@ fn accept_enrollment_once(
     request: &NodeEnrollmentRequest,
     peer: &NodePeer,
     now: u64,
+    signing_key: Option<&SigningKey>,
 ) -> Result<()> {
     let digest = Sha256::digest(
         format!("node-enrollment\n{}\n{}", request.node_id, request.nonce).as_bytes(),
@@ -5813,6 +6094,17 @@ fn accept_enrollment_once(
             "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
             (PEERS_NAMESPACE, &peer.node_id, peer_json),
         )?;
+        let anchored: String = transaction.query_row(
+            "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+            (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+            |row| row.get(0),
+        )?;
+        if !anchored.is_empty() {
+            let signing_key = signing_key.context(
+                "accepting enrollment into an anchored cluster requires the primary identity key",
+            )?;
+            update_cluster_membership_in_transaction(transaction, signing_key)?;
+        }
         Ok(())
     })
 }
@@ -6105,6 +6397,14 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"mode":"mesh","local_node_id":"home-a","master_node_id":null}),
             },
             PluginOperation {
+                id: "provision_cluster_anchor".into(),
+                title: "Provision cluster trust anchor".into(),
+                description: "Persist an administrator-approved cluster ID and primary identity key locally. Peer enrollment, revocation, and removal then update the signed membership snapshot and anti-rollback high-water mark in the same SQLite transaction. This does not enable crash failover.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({"cluster_id":"home-cluster"}),
+            },
+            PluginOperation {
                 id: "upsert_peer".into(),
                 title: "Add or update node peer".into(),
                 description: "Persist a peer's public identity and membership state; no peer is contacted."
@@ -6328,7 +6628,7 @@ impl Plugin for NodesPlugin {
             PluginOperation {
                 id: "start_graceful_handover".into(),
                 title: "Hand over primary leadership".into(),
-                description: "Voluntary online handover. Every active enrolled member must prepare and sign the same membership epoch. The old primary commits its demotion before sending the certificate. If it crashes before any peer receives that certificate, recovery requires restoring its durable state. This does not provide crash failover.".into(),
+                description: "Voluntary online handover. Every active enrolled member must prepare and sign the same membership epoch. The old primary commits its demotion before sending the certificate. If it crashes before any peer receives that certificate, recovery requires restoring its durable state. This does not provide crash failover. Handover is refused after cluster-anchor provisioning until the primary-key rotation protocol is implemented.".into(),
                 kind: OperationKind::Command,
                 capability: "nodes.handover.manage".into(),
                 input_example: serde_json::json!({"replacement_primary_id":"home-secondary"}),
@@ -6391,6 +6691,17 @@ impl Plugin for NodesPlugin {
             | "configure"
             | "create_enrollment_request"
             | "probe" => Ok("plugin:nodes.core".into()),
+            "provision_cluster_anchor" => {
+                let cluster_id = input
+                    .get("cluster_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("cluster_id is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("provision_cluster_anchor accepts only cluster_id")
+                }
+                validate_node_id(cluster_id)?;
+                Ok("plugin:nodes.core".into())
+            }
             "start_graceful_handover"
             | "prepare_graceful_handover"
             | "commit_graceful_handover"
@@ -6693,6 +7004,7 @@ impl Plugin for NodesPlugin {
                 Ok(serde_json::json!({
                     "configuration": self.configuration()?,
                     "peers": self.peers()?,
+                    "cluster_anchor": self.cluster_anchor()?,
                     "transports": self.transport_status()?,
                     "primary_recovery": self.primary_recovery_status()?,
                     "policy_snapshot_quarantine": policy_snapshot_quarantine,
@@ -6715,11 +7027,33 @@ impl Plugin for NodesPlugin {
                 }
                 Ok(serde_json::to_value(self.remote_user_mappings()?)?)
             }
+            "provision_cluster_anchor" => {
+                let cluster_id = input
+                    .get("cluster_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("cluster_id is required")?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("provision_cluster_anchor accepts only cluster_id")
+                }
+                let anchor = self.provision_cluster_anchor(cluster_id).await?;
+                self.publish_nodes_changed();
+                Ok(serde_json::to_value(anchor)?)
+            }
             "configure" => {
                 let configuration: NodeConfiguration = serde_json::from_value(input)?;
                 Self::validate_configuration(&configuration)?;
                 let previous = self.configuration()?;
                 Self::validate_configuration_transition(previous.as_ref(), &configuration)?;
+                if let Some(anchor) = self.cluster_anchor()?
+                    && (configuration.mode != NodeMode::MasterSlave
+                        || configuration.local_node_id != anchor.primary_node_id
+                        || configuration.master_node_id.as_deref()
+                            != Some(anchor.primary_node_id.as_str()))
+                {
+                    bail!(
+                        "configured node identity cannot change after cluster anchor provisioning"
+                    )
+                }
                 if let Some(previous) = previous {
                     let previous_primary = if previous.mode == NodeMode::MasterSlave
                         && previous.master_node_id.as_deref()
@@ -6743,11 +7077,30 @@ impl Plugin for NodesPlugin {
                         self.clear_replicated_policy(&previous_primary)?;
                     }
                 }
-                self.store()?.put(
-                    CONFIG_NAMESPACE,
-                    CONFIG_KEY,
-                    &serde_json::to_string(&configuration)?,
-                )?;
+                let serialized = serde_json::to_string(&configuration)?;
+                self.store()?.transaction(|transaction| {
+                    let anchor: String = transaction.query_row(
+                        "SELECT COALESCE((SELECT value FROM kv WHERE namespace=?1 AND key=?2), '')",
+                        (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+                        |row| row.get(0),
+                    )?;
+                    if !anchor.is_empty() {
+                        let anchor: NodeClusterAnchor = serde_json::from_str(&anchor)?;
+                        validate_cluster_anchor(&anchor)?;
+                        if configuration.mode != NodeMode::MasterSlave
+                            || configuration.local_node_id != anchor.primary_node_id
+                            || configuration.master_node_id.as_deref()
+                                != Some(anchor.primary_node_id.as_str())
+                        {
+                            bail!("configured node identity cannot change after cluster anchor provisioning")
+                        }
+                    }
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        (CONFIG_NAMESPACE, CONFIG_KEY, serialized),
+                    )?;
+                    Ok(())
+                })?;
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(configuration)?)
             }
@@ -6755,12 +7108,8 @@ impl Plugin for NodesPlugin {
                 let mut peer: NodePeer = serde_json::from_value(input)?;
                 self.validate_peer(&peer)?;
                 peer.identity_public_key.make_ascii_lowercase();
-                self.ensure_peer_identity_matches(&peer.node_id, &peer.identity_public_key)?;
-                self.store()?.put(
-                    PEERS_NAMESPACE,
-                    &peer.node_id,
-                    &serde_json::to_string(&peer)?,
-                )?;
+                let signing_key = self.membership_signing_key_if_anchored().await?;
+                persist_peer_transition(&self.store()?, &peer, signing_key.as_ref())?;
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
             }
@@ -6774,7 +7123,8 @@ impl Plugin for NodesPlugin {
                     identity_public_key: request.identity_public_key.to_ascii_lowercase(),
                     revoked: false,
                 };
-                accept_enrollment_once(&self.store()?, &request, &peer, now)?;
+                let signing_key = self.membership_signing_key_if_anchored().await?;
+                accept_enrollment_once(&self.store()?, &request, &peer, now, signing_key.as_ref())?;
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
             }
@@ -6801,8 +7151,8 @@ impl Plugin for NodesPlugin {
                     peer = self.peer(id)?;
                 } else {
                     peer.revoked = true;
-                    self.store()?
-                        .put(PEERS_NAMESPACE, id, &serde_json::to_string(&peer)?)?;
+                    let signing_key = self.membership_signing_key_if_anchored().await?;
+                    persist_peer_transition(&self.store()?, &peer, signing_key.as_ref())?;
                 }
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(peer)?)
@@ -6814,7 +7164,8 @@ impl Plugin for NodesPlugin {
                     .ok_or_else(|| anyhow!("node_id is required"))?;
                 validate_node_id(id)?;
                 self.clear_policy_for_removed_authority(id, true)?;
-                self.remove_peer_state(id)?;
+                let signing_key = self.membership_signing_key_if_anchored().await?;
+                self.remove_peer_state(id, signing_key.as_ref())?;
                 self.publish_nodes_changed();
                 Ok(serde_json::json!({"removed": id}))
             }
@@ -9172,6 +9523,367 @@ mod tests {
             status["primary_recovery"]["safe_next_actions"][0],
             "This node is the configured primary. Restore or re-enroll unavailable secondaries."
         );
+    }
+
+    #[tokio::test]
+    async fn cluster_anchor_provisioning_persists_revision_and_guards_primary_identity() {
+        let secrets = Arc::new(TestSecrets::default());
+        let plugin = NodesPlugin::with_secret_store(secrets);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke(
+                "configure",
+                serde_json::json!({
+                    "mode":"master_slave",
+                    "local_node_id":"home-a",
+                    "master_node_id":"home-a",
+                }),
+            )
+            .await
+            .unwrap();
+
+        let anchor = plugin
+            .invoke(
+                "provision_cluster_anchor",
+                serde_json::json!({"cluster_id":"home-cluster"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anchor["cluster_id"], "home-cluster");
+        assert_eq!(anchor["primary_node_id"], "home-a");
+        assert_eq!(anchor["membership_revision"], 1);
+        assert_eq!(anchor["primary_public_key"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            plugin
+                .invoke(
+                    "provision_cluster_anchor",
+                    serde_json::json!({"cluster_id":"home-cluster"}),
+                )
+                .await
+                .unwrap(),
+            anchor,
+            "same anchor provisioning is idempotent"
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "provision_cluster_anchor",
+                    serde_json::json!({"cluster_id":"other-cluster"}),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "configure",
+                    serde_json::json!({
+                        "mode":"master_slave",
+                        "local_node_id":"replacement",
+                        "master_node_id":"replacement",
+                    }),
+                )
+                .await
+                .is_err()
+        );
+
+        plugin
+            .invoke(
+                "upsert_peer",
+                serde_json::json!({
+                    "node_id":"home-b",
+                    "identity_public_key":hex_encode(
+                        &SigningKey::from_bytes(&[145; 32]).verifying_key().to_bytes()
+                    ),
+                    "revoked":false,
+                }),
+            )
+            .await
+            .unwrap();
+        let status = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["cluster_anchor"]["membership_revision"], 2);
+        let revision: ConsulMembershipRevision = serde_json::from_str(
+            &plugin
+                .store()
+                .unwrap()
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        revision
+            .verify(
+                "home-cluster",
+                "home-a",
+                status["cluster_anchor"]["primary_public_key"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            status["primary_recovery"]["crash_failover_available"],
+            false
+        );
+        assert!(
+            plugin
+                .invoke(
+                    "start_graceful_handover",
+                    serde_json::json!({"replacement_primary_id":"home-b"}),
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("primary-key anchor rotation")
+        );
+        plugin
+            .invoke("revoke_peer", serde_json::json!({"node_id":"home-b"}))
+            .await
+            .unwrap();
+        let revoked_status = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(revoked_status["cluster_anchor"]["membership_revision"], 3);
+        let revoked_revision: ConsulMembershipRevision = serde_json::from_str(
+            &plugin
+                .store()
+                .unwrap()
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(revoked_revision.members.len(), 1);
+        plugin
+            .invoke("remove_peer", serde_json::json!({"node_id":"home-b"}))
+            .await
+            .unwrap();
+        let removed_status = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(removed_status["cluster_anchor"]["membership_revision"], 4);
+        assert_eq!(
+            removed_status["primary_recovery"]["crash_failover_available"],
+            false
+        );
+
+        let joining_key = SigningKey::from_bytes(&[146; 32]);
+        let now = now_unix_seconds().unwrap();
+        let mut enrollment = NodeEnrollmentRequest {
+            version: ENROLLMENT_REQUEST_VERSION,
+            node_id: "home-c".into(),
+            identity_public_key: hex_encode(&joining_key.verifying_key().to_bytes()),
+            issued_at_unix_seconds: now,
+            expires_at_unix_seconds: now + 60,
+            nonce: "a1".repeat(32),
+            signature: String::new(),
+        };
+        enrollment.signature = hex_encode(
+            &joining_key
+                .sign(&enrollment_request_signing_bytes(&enrollment))
+                .to_bytes(),
+        );
+        let enrollment_nonce = enrollment.nonce.clone();
+        plugin
+            .invoke(
+                "accept_enrollment",
+                serde_json::to_value(enrollment).unwrap(),
+            )
+            .await
+            .unwrap();
+        let enrolled_status = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(enrolled_status["cluster_anchor"]["membership_revision"], 5);
+        assert_eq!(enrolled_status["peers"][0]["node_id"], "home-c");
+        let state = plugin.store().unwrap();
+        let accepted_peer: NodePeer = serde_json::from_str(
+            &state
+                .get(PEERS_NAMESPACE, "home-c")
+                .unwrap()
+                .expect("accepted peer row is persisted"),
+        )
+        .unwrap();
+        assert_eq!(accepted_peer.node_id, "home-c");
+        assert_eq!(
+            accepted_peer.identity_public_key,
+            hex_encode(&joining_key.verifying_key().to_bytes())
+        );
+        assert!(!accepted_peer.revoked);
+
+        let accepted_revision: ConsulMembershipRevision = serde_json::from_str(
+            &state
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)
+                .unwrap()
+                .expect("signed membership revision is persisted"),
+        )
+        .unwrap();
+        let primary_public_key = enrolled_status["cluster_anchor"]["primary_public_key"]
+            .as_str()
+            .unwrap();
+        accepted_revision
+            .verify("home-cluster", "home-a", primary_public_key)
+            .unwrap();
+        assert_eq!(accepted_revision.revision, 5);
+        assert!(accepted_revision.members.iter().any(|member| {
+            member.node_id == "home-c"
+                && member.identity_public_key == hex_encode(&joining_key.verifying_key().to_bytes())
+        }));
+
+        let accepted_anchor: NodeClusterAnchor = serde_json::from_str(
+            &state
+                .get(CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY)
+                .unwrap()
+                .expect("cluster high-water anchor is persisted"),
+        )
+        .unwrap();
+        assert_eq!(
+            accepted_anchor.membership_revision,
+            accepted_revision.revision
+        );
+        assert_eq!(
+            accepted_anchor.membership_digest,
+            accepted_revision.membership_digest
+        );
+        let replay_key = hex_encode(&Sha256::digest(
+            format!("node-enrollment\nhome-c\n{enrollment_nonce}").as_bytes(),
+        ));
+        assert!(
+            state
+                .get(ENROLLMENT_REQUEST_NONCES_NAMESPACE, &replay_key)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            enrolled_status["primary_recovery"]["crash_failover_available"],
+            false
+        );
+    }
+
+    #[test]
+    fn anchored_peer_changes_commit_signed_membership_and_high_water_atomically() {
+        let state = StateStore::open(":memory:").unwrap();
+        let primary = SigningKey::from_bytes(&[141; 32]);
+        let primary_public_key = hex_encode(&primary.verifying_key().to_bytes());
+        let configuration = NodeConfiguration {
+            mode: NodeMode::MasterSlave,
+            local_node_id: "home-a".into(),
+            master_node_id: Some("home-a".into()),
+        };
+        state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&configuration).unwrap(),
+            )
+            .unwrap();
+        let initial_anchor = NodeClusterAnchor {
+            version: 1,
+            cluster_id: "home-cluster".into(),
+            primary_node_id: "home-a".into(),
+            primary_public_key: primary_public_key.clone(),
+            membership_revision: 0,
+            membership_digest: String::new(),
+        };
+        state
+            .put(
+                CLUSTER_ANCHOR_NAMESPACE,
+                CLUSTER_ANCHOR_KEY,
+                &serde_json::to_string(&initial_anchor).unwrap(),
+            )
+            .unwrap();
+
+        let secondary = SigningKey::from_bytes(&[142; 32]);
+        let peer = NodePeer {
+            node_id: "home-b".into(),
+            identity_public_key: hex_encode(&secondary.verifying_key().to_bytes()),
+            revoked: false,
+        };
+        persist_peer_transition(&state, &peer, Some(&primary)).unwrap();
+        let anchor: NodeClusterAnchor = serde_json::from_str(
+            &state
+                .get(CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(anchor.membership_revision, 1);
+        let signed_revision: ConsulMembershipRevision = serde_json::from_str(
+            &state
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        signed_revision
+            .verify("home-cluster", "home-a", &primary_public_key)
+            .unwrap();
+        assert_eq!(signed_revision.revision, anchor.membership_revision);
+        assert_eq!(signed_revision.members.len(), 2);
+
+        let invalid_signer_peer = NodePeer {
+            node_id: "home-c".into(),
+            identity_public_key: hex_encode(
+                &SigningKey::from_bytes(&[143; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            ),
+            revoked: false,
+        };
+        let wrong_signer = SigningKey::from_bytes(&[144; 32]);
+        assert!(
+            persist_peer_transition(&state, &invalid_signer_peer, Some(&wrong_signer)).is_err()
+        );
+        assert!(state.get(PEERS_NAMESPACE, "home-c").unwrap().is_none());
+        assert_eq!(
+            serde_json::from_str::<NodeClusterAnchor>(
+                &state
+                    .get(CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY)
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+            .membership_revision,
+            1
+        );
+
+        let revoked_peer = NodePeer {
+            revoked: true,
+            ..peer
+        };
+        persist_peer_transition(&state, &revoked_peer, Some(&primary)).unwrap();
+        let final_anchor: NodeClusterAnchor = serde_json::from_str(
+            &state
+                .get(CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(final_anchor.membership_revision, 2);
+        let final_revision: ConsulMembershipRevision = serde_json::from_str(
+            &state
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        final_revision
+            .verify("home-cluster", "home-a", &primary_public_key)
+            .unwrap();
+        assert_eq!(final_revision.revision, 2);
+        assert_eq!(final_revision.members.len(), 1);
+        assert_eq!(final_revision.members[0].node_id, "home-a");
     }
 
     #[tokio::test]
