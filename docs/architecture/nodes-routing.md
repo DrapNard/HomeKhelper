@@ -135,12 +135,15 @@ For the current product scope, deployment needs an independent durable quorum (a
 members across failure domains or an independent witness) plus an out-of-band persistent fence such
 as BMC/IPMI, a managed PDU, or hypervisor/cloud power control on a separate failure domain. The
 fence must prevent the old primary from serving after reboot until an authorized release, and the
-quorum log must recover the committed epoch after coordinator crashes. Where operators cannot
-provision those systems, recovery remains manual: restore the configured primary or have an
-administrator establish that it is stopped and isolated before reconfiguring authority. No such
-quorum service, fencing device integration, or universal side-effect gate exists in the current Linux
-implementation, so the API keeps crash failover disabled instead of inferring safety from the
-existing node mesh or ACL transaction guard.
+quorum log must recover the committed epoch after coordinator crashes. A root-owned privileged
+helper already has a narrowly allowlisted libvirt VM fencing primitive with a durable receipt, but
+it is not registered as a `PrimaryFencingProvider` and its grant is not bound to the Consul quorum
+receipt. It therefore does not currently make cluster authority transfer safe. Where operators
+cannot provision and wire the quorum and fence through the central policy path, recovery remains
+manual: restore the configured primary or have an administrator establish that it is stopped and
+isolated before reconfiguring authority. No production quorum provider or universal side-effect
+gate exists in the current Linux implementation, so the API keeps crash failover disabled instead
+of inferring safety from the existing node mesh or ACL transaction guard.
 
 ## Same-origin HTTP and WebSocket application proxy
 
