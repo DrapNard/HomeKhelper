@@ -118,6 +118,15 @@ pub struct OpenVsCodeGateway {
     sockets: Arc<Semaphore>,
 }
 
+struct WebsocketProxyRequest {
+    request: Request<Body>,
+    upstream: SocketAddr,
+    path: String,
+    host: String,
+    origin: String,
+    upgrade: WebSocketUpgrade,
+}
+
 impl OpenVsCodeGateway {
     pub fn new(
         suffix: impl Into<String>,
@@ -269,8 +278,19 @@ impl OpenVsCodeGateway {
                     let Some(lease) = self.sessions.lease_proxy_websocket(id).await else {
                         return denied();
                     };
-                    self.proxy_websocket(request, upstream, path, host, &origin, ws, permit, lease)
-                        .await
+                    self.proxy_websocket(
+                        WebsocketProxyRequest {
+                            request,
+                            upstream,
+                            path,
+                            host,
+                            origin,
+                            upgrade: ws,
+                        },
+                        permit,
+                        lease,
+                    )
+                    .await
                 }
                 None => denied(),
             };
@@ -366,15 +386,18 @@ impl OpenVsCodeGateway {
 
     async fn proxy_websocket(
         &self,
-        request: Request<Body>,
-        upstream: SocketAddr,
-        path: String,
-        host: String,
-        origin: &str,
-        ws: WebSocketUpgrade,
+        proxy: WebsocketProxyRequest,
         permit: tokio::sync::OwnedSemaphorePermit,
         mut lease: ProxySocketLease,
     ) -> Response<Body> {
+        let WebsocketProxyRequest {
+            request,
+            upstream,
+            path,
+            host,
+            origin,
+            upgrade: ws,
+        } = proxy;
         let (parts, _body) = request.into_parts();
         let ws_uri = format!(
             "ws://{}{}{}",
@@ -406,7 +429,7 @@ impl OpenVsCodeGateway {
         let Ok(host_value) = HeaderValue::from_str(&host) else {
             return denied();
         };
-        let Ok(origin_value) = HeaderValue::from_str(origin) else {
+        let Ok(origin_value) = HeaderValue::from_str(&origin) else {
             return denied();
         };
         ws_request.headers_mut().insert(header::HOST, host_value);
