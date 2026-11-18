@@ -163,6 +163,13 @@ impl CoreExternalExposureIntegration {
         self.core.state.delete(SNAPSHOT_NAMESPACE, exposure_id)
     }
 
+    fn restore_snapshot(&self, exposure_id: &str, previous: Option<&DnsSnapshot>) -> Result<()> {
+        match previous {
+            Some(snapshot) => self.put_snapshot(exposure_id, snapshot),
+            None => self.delete_snapshot(exposure_id),
+        }
+    }
+
     fn owned_dns_id(exposure: &ExternalExposure) -> String {
         exposure.id.clone()
     }
@@ -306,6 +313,34 @@ struct DnsSnapshot {
     managed: Option<DnsRecord>,
     #[serde(default)]
     provider_id: Option<String>,
+    #[serde(default)]
+    pending: Option<PendingExposureReconcile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum PendingExposureReconcile {
+    Apply { desired_dns: DnsRecord },
+    Disable { expected_dns: Option<DnsRecord> },
+}
+
+impl DnsSnapshot {
+    /// An interrupted apply accepts either the last stable DNS value (`managed`) or exactly its
+    /// journaled `desired_dns`. An interrupted disable accepts either the last stable value, the
+    /// value present when disable began, or absence. Any third value is treated as an out-of-band
+    /// edit and remains fail-closed.
+    fn accepts_current_dns(&self, current: Option<&DnsRecord>) -> bool {
+        if self.managed.as_ref() == current {
+            return true;
+        }
+        match self.pending.as_ref() {
+            Some(PendingExposureReconcile::Apply { desired_dns }) => current == Some(desired_dns),
+            Some(PendingExposureReconcile::Disable { expected_dns }) => {
+                current.is_none() || current == expected_dns.as_ref()
+            }
+            None => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -349,7 +384,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         }
         if snapshot
             .as_ref()
-            .is_some_and(|snapshot| current_dns.as_ref() != snapshot.managed.as_ref())
+            .is_some_and(|snapshot| !snapshot.accepts_current_dns(current_dns.as_ref()))
         {
             bail!("managed DNS record changed outside this external exposure")
         }
@@ -403,7 +438,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         }
         if existing_snapshot
             .as_ref()
-            .is_some_and(|snapshot| current_dns.as_ref() != snapshot.managed.as_ref())
+            .is_some_and(|snapshot| !snapshot.accepts_current_dns(current_dns.as_ref()))
         {
             bail!("managed DNS record changed outside this external exposure")
         }
@@ -414,10 +449,10 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         {
             bail!("external exposure is owned by a different public DNS provider")
         }
-        let first_apply = existing_snapshot.is_none();
-        let mut snapshot = existing_snapshot.unwrap_or(DnsSnapshot {
+        let mut snapshot = existing_snapshot.clone().unwrap_or(DnsSnapshot {
             managed: None,
             provider_id: Some(public_dns_provider.to_owned()),
+            pending: None,
         });
         snapshot.provider_id = Some(public_dns_provider.to_owned());
         let desired_publication = Self::external_publication(exposure, &publication);
@@ -437,9 +472,10 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             self.nat.prepare(&desired_forwards)?;
         }
         self.firewall.preflight(&desired_firewall).await?;
-        if first_apply {
-            self.put_snapshot(&exposure.id, &snapshot)?;
-        }
+        snapshot.pending = Some(PendingExposureReconcile::Apply {
+            desired_dns: desired_dns.clone(),
+        });
+        self.put_snapshot(&exposure.id, &snapshot)?;
         let mut proxy_touched = false;
         let mut nat_attempted = false;
         let mut firewall_attempted = false;
@@ -477,7 +513,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         }
         .await;
         if let Err(error) = result {
-            let failures = self
+            let mut failures = self
                 .restore(
                     RestoreState {
                         publication: &publication,
@@ -496,14 +532,20 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                     &context,
                 )
                 .await;
-            if first_apply && failures.is_empty() {
-                let _ = self.delete_snapshot(&exposure.id);
+            if failures.is_empty()
+                && let Err(snapshot_error) =
+                    self.restore_snapshot(&exposure.id, existing_snapshot.as_ref())
+            {
+                failures.push(format!(
+                    "restore external exposure operation journal: {snapshot_error:#}"
+                ));
             }
             return Err(Self::rollback_error(error, failures));
         }
         snapshot.managed = Some(desired_dns);
+        snapshot.pending = None;
         if let Err(error) = self.put_snapshot(&exposure.id, &snapshot) {
-            let failures = self
+            let mut failures = self
                 .restore(
                     RestoreState {
                         publication: &publication,
@@ -522,8 +564,13 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                     &context,
                 )
                 .await;
-            if first_apply && failures.is_empty() {
-                let _ = self.delete_snapshot(&exposure.id);
+            if failures.is_empty()
+                && let Err(snapshot_error) =
+                    self.restore_snapshot(&exposure.id, existing_snapshot.as_ref())
+            {
+                failures.push(format!(
+                    "restore external exposure operation journal: {snapshot_error:#}"
+                ));
             }
             return Err(Self::rollback_error(error, failures));
         }
@@ -551,7 +598,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         }
         if snapshot
             .as_ref()
-            .is_some_and(|snapshot| current_dns.as_ref() != snapshot.managed.as_ref())
+            .is_some_and(|snapshot| !snapshot.accepts_current_dns(current_dns.as_ref()))
         {
             bail!("managed DNS record changed outside this external exposure")
         }
@@ -580,6 +627,15 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             self.nat.prepare(&desired_forwards)?;
         }
         self.firewall.preflight(&desired_firewall).await?;
+        let mut pending_snapshot = snapshot.clone().unwrap_or(DnsSnapshot {
+            managed: current_dns.clone(),
+            provider_id: Some(public_dns_provider.to_owned()),
+            pending: None,
+        });
+        pending_snapshot.pending = Some(PendingExposureReconcile::Disable {
+            expected_dns: current_dns.clone(),
+        });
+        self.put_snapshot(&exposure.id, &pending_snapshot)?;
         let mut proxy_touched = false;
         let mut nat_attempted = false;
         let mut firewall_attempted = false;
@@ -616,7 +672,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         }
         .await;
         if let Err(error) = result {
-            let failures = self
+            let mut failures = self
                 .restore(
                     RestoreState {
                         publication: &publication,
@@ -635,11 +691,16 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                     &context,
                 )
                 .await;
+            if failures.is_empty()
+                && let Err(snapshot_error) = self.restore_snapshot(&exposure.id, snapshot.as_ref())
+            {
+                failures.push(format!(
+                    "restore external exposure operation journal: {snapshot_error:#}"
+                ));
+            }
             return Err(Self::rollback_error(error, failures));
         }
-        if let Some(snapshot) = snapshot.as_ref()
-            && let Err(error) = self.delete_snapshot(&exposure.id)
-        {
+        if let Err(error) = self.delete_snapshot(&exposure.id) {
             let failures = self
                 .restore(
                     RestoreState {
@@ -660,7 +721,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                 )
                 .await;
             let mut failures = failures;
-            if let Err(snapshot_error) = self.put_snapshot(&exposure.id, snapshot) {
+            if let Err(snapshot_error) = self.restore_snapshot(&exposure.id, snapshot.as_ref()) {
                 failures.push(format!(
                     "restore external exposure ownership snapshot: {snapshot_error:#}"
                 ));
@@ -688,10 +749,53 @@ mod tests {
 
     const FIXTURE_PUBLIC_DNS_PLUGIN: &str = "dns.test-public";
 
+    #[test]
+    fn pending_exposure_journal_rejects_unexpected_dns_values() {
+        let managed = DnsRecord {
+            id: "photos".into(),
+            name: "photos.example.test".into(),
+            record_type: RecordType::A,
+            value: "203.0.113.10".into(),
+            ttl_seconds: 300,
+        };
+        let desired = DnsRecord {
+            value: "203.0.113.11".into(),
+            ..managed.clone()
+        };
+        let foreign = DnsRecord {
+            value: "203.0.113.99".into(),
+            ..managed.clone()
+        };
+        let applying = DnsSnapshot {
+            managed: Some(managed.clone()),
+            provider_id: Some(FIXTURE_PUBLIC_DNS_PLUGIN.into()),
+            pending: Some(PendingExposureReconcile::Apply {
+                desired_dns: desired.clone(),
+            }),
+        };
+        assert!(applying.accepts_current_dns(Some(&managed)));
+        assert!(applying.accepts_current_dns(Some(&desired)));
+        assert!(!applying.accepts_current_dns(Some(&foreign)));
+        assert!(!applying.accepts_current_dns(None));
+
+        let disabling = DnsSnapshot {
+            managed: Some(managed.clone()),
+            provider_id: Some(FIXTURE_PUBLIC_DNS_PLUGIN.into()),
+            pending: Some(PendingExposureReconcile::Disable {
+                expected_dns: Some(managed.clone()),
+            }),
+        };
+        assert!(disabling.accepts_current_dns(Some(&managed)));
+        assert!(disabling.accepts_current_dns(None));
+        assert!(!disabling.accepts_current_dns(Some(&desired)));
+        assert!(!disabling.accepts_current_dns(Some(&foreign)));
+    }
+
     #[derive(Default)]
     struct Fixture {
         publication: Mutex<Option<Publication>>,
         dns: Mutex<Vec<DnsRecord>>,
+        fail_dns_upsert_once: AtomicBool,
         fail_dns_once: AtomicBool,
         proxy_applies: Mutex<usize>,
         events: Mutex<Vec<&'static str>>,
@@ -885,6 +989,13 @@ mod tests {
                 )?),
                 (DNS_PLUGIN, "upsert") => {
                     self.fixture.events.lock().unwrap().push("dns-upsert");
+                    if self
+                        .fixture
+                        .fail_dns_upsert_once
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        bail!("loopback DNS desired-state write failed before mutation")
+                    }
                     let record: DnsRecord = serde_json::from_value(input)?;
                     let mut records = self.fixture.dns.lock().unwrap();
                     records.retain(|item| item.id != record.id);
@@ -1502,6 +1613,132 @@ mod tests {
             ExposureMode::ExternalTls
         );
         assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+    }
+
+    #[tokio::test]
+    async fn disable_retry_reconciles_after_dns_removal_and_failed_compensation() {
+        let (integration, fixture, context) = setup(true, true).await;
+        let exposure = fixture_exposure("203.0.113.10");
+        integration
+            .apply(
+                &exposure,
+                Vec::new(),
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                context.clone(),
+            )
+            .await
+            .unwrap();
+
+        fixture
+            .lose_dns_remove_response_once
+            .store(true, Ordering::SeqCst);
+        fixture.fail_dns_upsert_once.store(true, Ordering::SeqCst);
+        let error = integration
+            .disable(
+                &exposure,
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                Vec::new(),
+                context.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("compensating rollback also failed"));
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert_eq!(
+            integration.snapshot(&exposure.id).unwrap().unwrap().pending,
+            Some(PendingExposureReconcile::Disable {
+                expected_dns: Some(CoreExternalExposureIntegration::desired_dns(&exposure)),
+            })
+        );
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::ExternalTls
+        );
+        assert_eq!(*fixture.nat_mappings.lock().unwrap(), [fixture_forward()]);
+
+        integration
+            .disable(
+                &exposure,
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                Vec::new(),
+                context,
+            )
+            .await
+            .unwrap();
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert!(fixture.nat_mappings.lock().unwrap().is_empty());
+        assert!(fixture.firewall_bindings.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::VpnOnly
+        );
+        assert!(integration.snapshot(&exposure.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn disable_reconciles_durable_pending_state_after_integration_restart() {
+        let (integration, fixture, context) = setup(true, true).await;
+        let exposure = fixture_exposure("203.0.113.10");
+        integration
+            .apply(
+                &exposure,
+                Vec::new(),
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                context.clone(),
+            )
+            .await
+            .unwrap();
+
+        let mut journal = integration.snapshot(&exposure.id).unwrap().unwrap();
+        journal.pending = Some(PendingExposureReconcile::Disable {
+            expected_dns: Some(CoreExternalExposureIntegration::desired_dns(&exposure)),
+        });
+        integration.put_snapshot(&exposure.id, &journal).unwrap();
+
+        // Simulate a process stopping after the public DNS record and proxy publication changed,
+        // before the NAT/firewall reconciliation and journal deletion completed.
+        fixture.dns.lock().unwrap().clear();
+        let current_publication = fixture.publication.lock().unwrap().clone().unwrap();
+        *fixture.publication.lock().unwrap() = Some(
+            CoreExternalExposureIntegration::vpn_only_publication(&exposure, &current_publication)
+                .unwrap(),
+        );
+
+        let restarted = CoreExternalExposureIntegration::with_public_dns_provider(
+            Arc::clone(&integration.core),
+            Arc::clone(&integration.nat),
+            Arc::clone(&integration.firewall),
+            integration.nat_enabled,
+            Some(FIXTURE_PUBLIC_DNS_PLUGIN.to_owned()),
+        );
+        restarted
+            .disable(
+                &exposure,
+                vec![fixture_forward()],
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                Vec::new(),
+                context,
+            )
+            .await
+            .unwrap();
+
+        assert!(fixture.dns.lock().unwrap().is_empty());
+        assert!(fixture.nat_mappings.lock().unwrap().is_empty());
+        assert!(fixture.firewall_bindings.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.publication.lock().unwrap().as_ref().unwrap().mode,
+            ExposureMode::VpnOnly
+        );
+        assert!(restarted.snapshot(&exposure.id).unwrap().is_none());
     }
 
     #[tokio::test]
