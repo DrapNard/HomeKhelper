@@ -200,10 +200,12 @@ is portable and imports into the encrypted-vault backend on a replacement machin
 copy is user-requested and does not update automatically when secrets change. A package with its
 recovery key grants access to every secret in that package.
 
-By default, import restores secrets into the legacy local encrypted vault. To restore with a new
-TPM wrapper as well as an independent recovery wrapper, pass `--tpm-wrapped`; this publishes the
-versioned recoverable vault format described below. The target must be a new, empty path, and the
-replacement TPM must be usable by `systemd-creds`.
+On a host where Linux backend selection uses the encrypted vault, import without extra flags
+restores secrets into that legacy local encrypted vault. If both `systemd-creds` and a TPM are
+detected, import without `--tpm-wrapped` is refused before reading the recovery key or writing the
+target: the daemon would otherwise select systemd credentials and silently ignore the restored
+vault records. On a TPM host, pass `--tpm-wrapped` to create the versioned recoverable vault below;
+the replacement TPM must be usable by `systemd-creds`. The target must be a new, empty path.
 Protect both artifacts separately, validate restores in a temporary directory before relying on
 them, and preserve the original directory until service health is confirmed. Wrong keys, modified
 or missing records, malformed manifests, unsafe paths, and existing import destinations fail

@@ -295,6 +295,23 @@ fn default_tpm_credential_provider() -> Option<Arc<dyn TpmCredentialProvider>> {
     }
 }
 
+/// Return whether Linux backend selection would choose TPM-backed systemd credentials.
+/// Keep import/recovery preflights on the same check as [`platform_default`].
+pub fn linux_tpm_credentials_backend_detected() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let systemd_creds_available = Command::new("systemd-creds")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        systemd_creds_available && Path::new("/sys/class/tpm/tpm0").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[async_trait]
 pub trait SecretStore: Send + Sync {
     fn kind(&self) -> SecretBackendKind;
@@ -2640,12 +2657,7 @@ pub fn platform_default_with_tpm_provider(
                 Err(_) => Box::new(UnavailableSecretStore),
             };
         }
-        let systemd_creds = Command::new("systemd-creds")
-            .arg("--version")
-            .output()
-            .map(|x| x.status.success())
-            .unwrap_or(false);
-        if systemd_creds && Path::new("/sys/class/tpm/tpm0").exists() {
+        if linux_tpm_credentials_backend_detected() {
             if let Some(provider) = tpm_provider {
                 Box::new(SystemdCredentialsStore::tpm2_with_provider(
                     root,

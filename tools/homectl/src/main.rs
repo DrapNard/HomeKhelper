@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use homekhelper_auth::{AuthService, UserUpdate};
 use homekhelper_secrets::{
-    EncryptedVaultStore, RecoverableTpmVaultStore, SystemdCredentialsStore, platform_default,
+    EncryptedVaultStore, RecoverableTpmVaultStore, SystemdCredentialsStore,
+    linux_tpm_credentials_backend_detected, platform_default,
 };
 use homekhelper_state::StateStore;
 use homekhelper_webauthn::PasskeyService;
@@ -106,7 +107,7 @@ enum SecretCommand {
         #[arg(long)]
         i_understand_this_exports_all_secrets: bool,
     },
-    /// Restore an encrypted-vault recovery package into a missing SecretStore directory.
+    /// Restore a package on a vault-only host; TPM hosts require --tpm-wrapped.
     RecoveryImport {
         package: PathBuf,
         /// Database path used by the daemon; its parent contains the SecretStore directory.
@@ -568,6 +569,23 @@ fn recovery_key_pair_from_bytes(bytes: Zeroizing<Vec<u8>>) -> Result<RecoveryKey
     Ok((old, new))
 }
 
+fn ensure_recovery_import_backend_compatible(
+    tpm_credentials_backend_detected: bool,
+    tpm_wrapped: bool,
+) -> Result<()> {
+    if tpm_credentials_backend_detected && !tpm_wrapped {
+        anyhow::bail!(
+            "this host selects the TPM-backed SecretStore; refusing a vault-only import that the daemon would not read. Retry with --tpm-wrapped"
+        )
+    }
+    if !tpm_credentials_backend_detected && tpm_wrapped {
+        anyhow::bail!(
+            "--tpm-wrapped requires systemd-creds and a detected TPM; retry without the flag to restore into the encrypted vault"
+        )
+    }
+    Ok(())
+}
+
 fn require_secret_delete_ack(acknowledged: bool) -> Result<()> {
     if !acknowledged {
         anyhow::bail!("pass --i-understand-this-deletes-the-secret to delete a SecretStore value")
@@ -859,6 +877,10 @@ async fn main() -> Result<()> {
                 },
         } => {
             require_secret_store_owner(&state_path)?;
+            ensure_recovery_import_backend_compatible(
+                linux_tpm_credentials_backend_detected(),
+                tpm_wrapped,
+            )?;
             let recovery_key = read_recovery_key_stdin()?;
             let root = secret_store_root(&state_path);
             let result = if tpm_wrapped {
@@ -1618,6 +1640,16 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state.list("webauthn.registration").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn secret_recovery_import_rejects_a_vault_the_detected_tpm_backend_would_ignore() {
+        assert!(ensure_recovery_import_backend_compatible(false, false).is_ok());
+        assert!(ensure_recovery_import_backend_compatible(false, true).is_err());
+        assert!(ensure_recovery_import_backend_compatible(true, true).is_ok());
+        let error = ensure_recovery_import_backend_compatible(true, false).unwrap_err();
+        assert!(error.to_string().contains("daemon would not read"));
+        assert!(error.to_string().contains("--tpm-wrapped"));
     }
 
     #[test]
