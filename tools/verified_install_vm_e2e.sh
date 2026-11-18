@@ -536,6 +536,9 @@ printf '\n# interrupted-update recovery fixture\n' >> /etc/systemd/system/homekh
         case "$unit" in
             homekhelperd.service) active=$recovery_homekhelperd_active ;;
             homekhelper-privileged.service) active=$recovery_privileged_active ;;
+            homekhelper-wasm-component-worker.socket)
+                systemctl is-active --quiet "$unit" && active=active
+                ;;
         esac
         enabled=disabled
         enabled_state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
