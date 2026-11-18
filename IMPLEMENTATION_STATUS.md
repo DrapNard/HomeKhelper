@@ -6,8 +6,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 - The privileged helper now revalidates each HomeKhelper-managed bind mount against its live
   registered root before `Start` or `Restart`; unmanaged Docker volumes remain untouched. The
-  helper test suite passes 108/108. A real application-volume lifecycle on the scratch Btrfs disk
-  has not yet been exercised.
+  helper test suite passes 108/108. A later Docker+Podman application-volume lifecycle run on the
+  guest-only Btrfs QCOW passed; the VM's installed signed-candidate identity for that run was not
+  recorded, so this is runtime evidence, not validation of a specific release artifact.
 - SFTP staging creation is isolated from transfer/cleanup. A colliding `mkdir` now stops before
   upload or removal, and recovery cleanup requires the exact stage path. The SFTP suite passes
   25/25. A real OpenSSH SFTP VM run passed twice, including recovery after a lost rename response,
@@ -40,10 +41,16 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   continues to strip session credentials, and closes both WebSocket sides on ACL revocation. The
   real fixture verifies handshake, echo, invalid-origin rejection, and revocation close. The
   official browser VM scenario still needs a locally cached image to rerun on current source.
-- A real application-volume Btrfs VM gate now checks start/restart, persisted data, compression,
-  and mount-absent refusal/no-fallthrough. Its new guest preflight stopped safely because the
-  selected Debian guest had no local Docker image and no Podman; no network fetch or format took
-  place. The scratch QCOW remains blank and passed `qemu-img check`.
+- The first application-volume Btrfs VM attempt stopped safely at preflight because the Debian
+  guest lacked Podman and a cached Docker test image; it did not fetch an image or format a disk.
+  In a later, separate run, after Docker, Podman, and the test image were available in the same
+  disposable VM, `make container-btrfs-vm-e2e` passed for both runtimes. It exercised managed
+  subvolumes, requested compression, live start/restart with persisted data, refusal when the
+  Btrfs mount was absent, and exact-volume purge with sibling preservation. The guest root stayed
+  on ext4 `/dev/vda1`; the dedicated 4 GiB QCOW on `/dev/vdb` is now Btrfs-formatted and was
+  unmounted after cleanup. The VM test record does not identify which signed candidate was
+  installed, so the run does not validate the current release artifact. No host physical disk was
+  touched.
 - Anchored node membership now updates a primary-signed membership revision and the local
   high-water record in the same SQLite transaction as peer enrollment, add, revoke, and removal.
   A persisted cluster/key anchor is administrator-provisioned; enrollment tests verify the accepted
@@ -535,8 +542,10 @@ The clean commit `6101113` also produced signed candidate archive SHA-256
 `da2dfc4c7d012e7d5b68be21c27c827733df4341eaf7342c8909aac939c6c893`; its Debian VM test passed
 install, same-payload upgrade, diagnostics, tamper rejection, failed-upgrade rollback, and
 interrupted-update recovery. The guest root is ext4, so SnapshotFS correctly reported unsupported.
-The available Debian test VM currently has an ext4 root and lacks Docker, Podman, and Btrfs tools,
-so the modified Docker/Podman Btrfs scenarios were not run. No host physical disk was tested.
+The first preflight failure above was later superseded by the Docker+Podman Btrfs guest run. The VM
+still uses ext4 for its guest root; Btrfs volume coverage used only the explicitly attached scratch
+QCOW. Because the run lacks a signed-candidate identity record, it does not establish that these
+scenarios passed on the newly verified candidate. No host physical disk was tested.
 
 These changes do not complete production high availability: activation receipts are process-local,
 no production Consul activation/fencing chain is configured, and `transfer_supported` remains
