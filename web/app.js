@@ -3648,18 +3648,44 @@ document.querySelector('#create-user-form').onsubmit = async (event) => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   const error = document.querySelector('#create-user-error');
+  const username = form.get('username').trim();
+  const displayName = form.get('display_name').trim();
+  const alreadyListed = serverUsers.some((user) => user.username === username);
   error.hidden = true;
   try {
-    await json('/api/v1/users', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        username: form.get('username').trim(),
-        display_name: form.get('display_name').trim(),
-        password: form.get('password'),
-        administrator: form.get('administrator') === 'on',
-      }),
-    });
+    let mutationError = null;
+    try {
+      await json('/api/v1/users', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          username,
+          display_name: displayName,
+          password: form.get('password'),
+          administrator: form.get('administrator') === 'on',
+        }),
+      });
+    } catch (reason) {
+      mutationError = reason;
+    }
+    if (mutationError) {
+      try {
+        const directory = await refreshServerDirectory();
+        if (
+          !alreadyListed &&
+          directory.users.some(
+            (user) => user.username === username && user.display_name === displayName,
+          )
+        ) {
+          document.querySelector('#create-user-dialog').close();
+          toast('User created');
+          return;
+        }
+      } catch {
+        // Preserve the POST error if the confirmation read also fails.
+      }
+      throw mutationError;
+    }
     document.querySelector('#create-user-dialog').close();
     await refreshServerDirectory();
     toast('User created');
@@ -3677,16 +3703,39 @@ document.querySelector('#create-group-form').onsubmit = async (event) => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   const error = document.querySelector('#create-group-error');
+  const name = form.get('name').trim();
+  const displayName = form.get('display_name').trim();
+  const alreadyListed = serverGroups.some((group) => group.name === name);
   error.hidden = true;
   try {
-    await json('/api/v1/groups', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: form.get('name').trim(),
-        display_name: form.get('display_name').trim(),
-      }),
-    });
+    let mutationError = null;
+    try {
+      await json('/api/v1/groups', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, display_name: displayName }),
+      });
+    } catch (reason) {
+      mutationError = reason;
+    }
+    if (mutationError) {
+      try {
+        const directory = await refreshServerDirectory();
+        if (
+          !alreadyListed &&
+          directory.groups.some(
+            (group) => group.name === name && group.display_name === displayName,
+          )
+        ) {
+          document.querySelector('#create-group-dialog').close();
+          toast('Group created');
+          return;
+        }
+      } catch {
+        // Preserve the POST error if the confirmation read also fails.
+      }
+      throw mutationError;
+    }
     document.querySelector('#create-group-dialog').close();
     await refreshServerDirectory();
     toast('Group created');
@@ -11635,6 +11684,12 @@ async function reconcileComposeWorkloads(
           onMigrationProgress,
         );
         applied.push(item);
+        if (item.proxyPlan?.length) {
+          // Updating a Compose host port changes the reverse proxy's upstream target. Stage the
+          // rollback before dispatch because the provider may reload even if its response is lost.
+          item.proxyPlanApplied = true;
+          await applyCatalogProxyRoutePlan(item.proxyPlan);
+        }
         await applyComposeLauncherUpdate(item);
         if (proxyConfigurations.get(item.id)?.enabled) {
           await applyComposeProxyPlan(item.proxyCreatePlan, item.proxyExposurePlan);
@@ -11701,6 +11756,22 @@ async function reconcileComposeWorkloads(
   } catch (error) {
     const rollbackErrors = [];
     for (const item of [...applied].reverse()) {
+      if (item.proxyPlanApplied && item.action === 'update') {
+        try {
+          await applyCatalogProxyRoutePlan(
+            item.proxyPlan.map((route) => ({
+              ...route,
+              previous: route.next,
+              next: route.previous,
+            })),
+          );
+          item.proxyPlanApplied = false;
+        } catch (rollbackError) {
+          rollbackErrors.push(
+            `${item.id} proxy route: ${errorMessage(rollbackError, 'route restoration failed')}`,
+          );
+        }
+      }
       try {
         if (item.proxyCreateApplied) {
           await removeComposeProxyPublications(

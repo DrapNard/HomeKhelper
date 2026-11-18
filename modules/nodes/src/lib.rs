@@ -796,6 +796,16 @@ pub trait PrimaryClusterActivationProvider: Send + Sync {
         receipt: &PrimaryClusterActivationReceipt,
     ) -> Result<()>;
 
+    /// Return the provider's persisted current activation for this member after a daemon restart.
+    /// Implementations must read provider-owned anti-rollback state and fail closed if the member
+    /// is not part of the current activation. The default keeps older providers deny-by-default.
+    async fn load_current_activation(
+        &self,
+        _local_node_id: &str,
+    ) -> Result<PrimaryClusterActivationReceipt> {
+        bail!("activation provider cannot restore its current activation")
+    }
+
     /// Must consult provider-owned rollback-resistant state, not the caller's SQLite database;
     /// it runs at authorization boundaries and must not perform unbounded blocking I/O.
     fn validate_current_activation(
@@ -1319,10 +1329,62 @@ impl PrimaryAuthorityRegistry {
         Ok(receipt)
     }
 
+    /// Restore the process-local activation cache from provider-owned durable state after a
+    /// restart. This does not create or change an activation: the provider must return its exact
+    /// current record, and both its receipt verifier and anti-rollback current-state check must
+    /// accept it before policy operations can use it.
+    pub async fn restore_current_activation(
+        &self,
+        local_node_id: &str,
+    ) -> Result<PrimaryClusterActivationReceipt> {
+        validate_node_id(local_node_id)?;
+        let provider = self
+            .activation_provider
+            .read()
+            .map_err(|_| anyhow!("primary activation registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("primary cluster activation provider is not registered"))?;
+        let receipt = provider.load_current_activation(local_node_id).await?;
+        let proposal = PrimaryClusterActivationProposal {
+            version: 1,
+            cluster_id: receipt.cluster_id.clone(),
+            primary_node_id: receipt.primary_node_id.clone(),
+            membership_revision: receipt.membership_revision,
+            membership_digest: receipt.membership_digest.clone(),
+            active_member_ids: receipt.active_member_ids.clone(),
+            activation_id: receipt.activation_id.clone(),
+        };
+        receipt.validate_binding(&proposal, provider.provider_id())?;
+        if !receipt
+            .active_member_ids
+            .iter()
+            .any(|member_id| member_id == local_node_id)
+        {
+            bail!("provider current activation does not include this node")
+        }
+        provider
+            .verify_activation_receipt(&proposal, &receipt)
+            .await?;
+        provider.validate_current_activation(
+            &receipt.cluster_id,
+            &receipt.activation_id,
+            receipt.activation_epoch,
+            receipt.membership_revision,
+            &receipt.membership_digest,
+            local_node_id,
+        )?;
+        *self
+            .current_activation
+            .write()
+            .map_err(|_| anyhow!("primary activation receipt lock poisoned"))? =
+            Some(receipt.clone());
+        Ok(receipt)
+    }
+
     /// Enforce the provider's current activation proof at every ACL boundary. The receipt is
     /// intentionally process-local: after restart, policy operations remain blocked until the
-    /// external provider revalidates and republishes the current activation through
-    /// `activate_planned_cluster`.
+    /// external provider revalidates its durable current activation through
+    /// `restore_current_activation`.
     fn validate_current_activation_for(
         &self,
         cluster_id: &str,
@@ -1843,6 +1905,26 @@ mod primary_transfer_contract_tests {
             receipt: &PrimaryClusterActivationReceipt,
         ) -> Result<()> {
             receipt.validate_binding(proposal, self.provider_id())
+        }
+
+        async fn load_current_activation(
+            &self,
+            _local_node_id: &str,
+        ) -> Result<PrimaryClusterActivationReceipt> {
+            let proposal = activation_proposal();
+            Ok(PrimaryClusterActivationReceipt {
+                version: 1,
+                provider_id: self.provider_id().into(),
+                cluster_id: proposal.cluster_id,
+                activation_id: proposal.activation_id,
+                activation_epoch: 4,
+                primary_node_id: proposal.primary_node_id,
+                membership_revision: proposal.membership_revision,
+                membership_digest: proposal.membership_digest,
+                active_member_ids: proposal.active_member_ids,
+                issued_at_unix_seconds: 1_900_000_000,
+                provider_proof: "test-provider-proof".into(),
+            })
         }
 
         fn validate_current_activation(
@@ -2805,6 +2887,51 @@ mod primary_transfer_contract_tests {
                 .crash_failover_blockers
                 .iter()
                 .any(|item| item.contains("privileged persistent fence"))
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_restores_only_provider_verified_current_activation_after_restart() {
+        let activation_calls = Arc::new(AtomicUsize::new(0));
+        let current_checks = Arc::new(AtomicUsize::new(0));
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .register_activation_provider(Arc::new(TestActivationProvider {
+                activation_calls: Arc::clone(&activation_calls),
+                current_checks: Arc::clone(&current_checks),
+            }))
+            .unwrap();
+
+        let receipt = registry
+            .restore_current_activation("node-b")
+            .await
+            .expect("restore provider-owned activation after daemon restart");
+
+        assert_eq!(receipt.activation_id, "activation-3");
+        assert_eq!(activation_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(current_checks.load(Ordering::SeqCst), 1);
+        registry
+            .validate_current_activation_for("family-home", "node-a", "node-b")
+            .expect("restored process-local cache should be usable after current-state check");
+        assert_eq!(current_checks.load(Ordering::SeqCst), 2);
+        assert!(!registry.readiness().unwrap().transfer_supported);
+    }
+
+    #[tokio::test]
+    async fn registry_refuses_restored_activation_for_non_member() {
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .register_activation_provider(Arc::new(TestActivationProvider {
+                activation_calls: Arc::new(AtomicUsize::new(0)),
+                current_checks: Arc::new(AtomicUsize::new(0)),
+            }))
+            .unwrap();
+
+        assert!(
+            registry
+                .restore_current_activation("node-outsider")
+                .await
+                .is_err()
         );
     }
 

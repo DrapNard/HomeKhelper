@@ -503,6 +503,12 @@ impl CloudflareDnsPlugin {
                 if remote.comment.as_deref() != Some(comment.as_str()) {
                     bail!("Cloudflare create did not return the HomeKhelper ownership marker")
                 }
+                // `create_or_find` may have recovered a record left behind by a previous
+                // interrupted sync. Reapply the desired value before adopting its remote ID;
+                // update rechecks the ownership marker immediately before the write.
+                self.api
+                    .update(token, &self.config.zone_id, &remote.id, &comment, record)
+                    .await?;
                 if let Err(error) = state.put(
                     STATE_NAMESPACE,
                     &record.id,
@@ -648,6 +654,7 @@ mod tests {
         created: Mutex<Vec<DnsRecord>>,
         updated: Mutex<Vec<String>>,
         deleted: Mutex<Vec<String>>,
+        recover_existing: bool,
         foreign_owner: bool,
         fail_update: bool,
     }
@@ -691,6 +698,22 @@ mod tests {
                 id: format!("{:032x}", self.created.lock().unwrap().len()),
                 comment: Some(owner_comment(record)),
             })
+        }
+
+        async fn create_or_find(
+            &self,
+            token: &str,
+            zone_id: &str,
+            record: &DnsRecord,
+        ) -> Result<ProviderRecord> {
+            if self.recover_existing {
+                Ok(ProviderRecord {
+                    id: format!("{:032x}", 42),
+                    comment: Some(owner_comment(record)),
+                })
+            } else {
+                self.create(token, zone_id, record).await
+            }
         }
 
         async fn update(
@@ -840,6 +863,45 @@ mod tests {
             format!("\"{:032x}\"", 1)
         );
         assert_eq!(*secrets.reads.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_reconciles_a_recovered_orphan_before_adopting_its_remote_id() {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                "dns.records",
+                "home",
+                &serde_json::to_string(&record("home")).unwrap(),
+            )
+            .unwrap();
+        let api = Arc::new(FakeApi {
+            recover_existing: true,
+            ..FakeApi::default()
+        });
+        let plugin = plugin(
+            api.clone(),
+            Arc::new(FakeSecrets {
+                reads: Mutex::new(0),
+            }),
+            state.clone(),
+        )
+        .await;
+
+        plugin
+            .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+            .await
+            .unwrap();
+
+        assert!(api.created.lock().unwrap().is_empty());
+        assert_eq!(
+            api.updated.lock().unwrap().as_slice(),
+            [format!("{:032x}", 42)]
+        );
+        assert_eq!(
+            state.get(STATE_NAMESPACE, "home").unwrap().unwrap(),
+            format!("\"{:032x}\"", 42)
+        );
     }
 
     #[tokio::test]

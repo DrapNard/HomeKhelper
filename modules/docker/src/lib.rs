@@ -85,6 +85,7 @@ impl DockerPlugin {
             ports,
             volumes,
             Vec::new(),
+            Vec::new(),
             network,
             confirmation,
         )
@@ -102,6 +103,7 @@ impl DockerPlugin {
         ports: Vec<ContainerPort>,
         volumes: Vec<ContainerVolume>,
         environment: Vec<ContainerEnvironment>,
+        command: Vec<String>,
         network: Option<String>,
         confirmation: Option<String>,
     ) -> Result<serde_json::Value> {
@@ -120,6 +122,7 @@ impl DockerPlugin {
             ports,
             volumes,
             environment,
+            command,
             network,
             confirmation,
         })?;
@@ -355,11 +358,11 @@ impl Plugin for DockerPlugin {
             PluginOperation {
                 id: "create".into(),
                 title: "Create pre-pulled container".into(),
-                description: "Create a container from an already-present immutable image digest; this operation does not pull images."
+                description: "Create a container from an already-present immutable image digest; optional command is passed as bounded argv after the image without a shell. This operation does not pull images."
                     .into(),
                 kind: OperationKind::Command,
                 capability: "containers.manage".into(),
-                input_example: serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]}),
+                input_example: serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","command":["/usr/bin/jellyfin"],"ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]}),
             },
             PluginOperation {
                 id: "ensure_network".into(),
@@ -600,6 +603,16 @@ impl DockerPlugin {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        let command: Vec<String> = input
+            .get("command")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        homekhelper_privileged::validate_container_command(
+            &command,
+            matches!(operation, "create" | "preflight_create"),
+        )?;
         let network = input
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -625,6 +638,7 @@ impl DockerPlugin {
                             | "devices"
                             | "ports"
                             | "volumes"
+                            | "command"
                             | "network"
                             | "secret_environment"
                     )
@@ -686,6 +700,7 @@ impl DockerPlugin {
                     ports,
                     volumes,
                     environment,
+                    command,
                     network,
                     None,
                 )
@@ -827,6 +842,7 @@ impl DockerPlugin {
                     Some(id),
                     Some(new_id),
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1191,12 +1207,14 @@ mod tests {
                 PrivilegedRequest::Container {
                     action: ContainerAction::Create,
                     environment,
+                    command,
                     ..
                 } => {
                     assert_eq!(environment.len(), 1);
                     assert_eq!(environment[0].name, "DATABASE_PASSWORD");
                     assert_eq!(environment[0].value, "transient-secret-value");
                     assert!(!format!("{environment:?}").contains("transient-secret-value"));
+                    assert_eq!(command, ["sleep", "600"]);
                 }
                 other => panic!("unexpected privileged request: {other:?}"),
             }
@@ -1215,6 +1233,7 @@ mod tests {
         let input = serde_json::json!({
             "id":"media-app",
             "image":"registry.example/media@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "command":["sleep","600"],
             "secret_environment":[{"environment":"DATABASE_PASSWORD","secret_ref":"database-password"}]
         });
         let error = plugin

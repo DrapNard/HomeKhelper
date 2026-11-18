@@ -3936,6 +3936,222 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn subprocess_crash_after_remote_publish_recovers_durable_journal_without_touching_neighbors()
+    -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-sftp-process-crash-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let source_root = root.join("data");
+        let source = source_root.join("source");
+        let remote_root = root.join("remote");
+        let remote_base = remote_root.join("backups/home");
+        let adjacent = remote_base.join("unrelated-archive");
+        let unrelated_stage =
+            remote_base.join(".homekhelper-staging-11111111-1111-4111-8111-111111111111");
+        fs::create_dir_all(&source)?;
+        fs::create_dir_all(&adjacent)?;
+        fs::create_dir_all(&unrelated_stage)?;
+        fs::write(source.join("settings.db"), b"durable source payload")?;
+        fs::write(adjacent.join("keep.txt"), b"adjacent published data")?;
+        fs::write(
+            unrelated_stage.join("keep.txt"),
+            b"adjacent in-progress data",
+        )?;
+
+        let keyscan = root.join("ssh-keyscan");
+        let keygen = root.join("ssh-keygen");
+        let sftp = root.join("sftp");
+        let fail_reconciliation = root.join("fail-first-manifest-read");
+        fs::write(
+            &keyscan,
+            "#!/bin/sh\nprintf '%s\\n' 'backup.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'\n",
+        )?;
+        fs::write(
+            &keygen,
+            "#!/bin/sh\nkey=$(cat)\ntest \"$key\" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey'\nprintf '%s\\n' '256 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= backup.example.test (ED25519)'\n",
+        )?;
+        let fake_sftp = r##"#!/usr/bin/python3
+import os
+import pathlib
+import shlex
+import shutil
+import sys
+
+remote_root = pathlib.Path('__REMOTE_ROOT__')
+fail_reconciliation = pathlib.Path('__FAIL_RECONCILIATION__')
+batch = pathlib.Path(sys.argv[sys.argv.index('-b') + 1])
+
+def mapped(path):
+    value = pathlib.PurePosixPath(path)
+    if not value.is_absolute() or '..' in value.parts:
+        raise ValueError('unsafe fixture remote path')
+    return remote_root.joinpath(*value.parts[1:])
+
+for line in batch.read_text(encoding='utf-8').splitlines():
+    if not line or line.startswith('#'):
+        continue
+    args = shlex.split(line)
+    if args[0] == 'lumask':
+        continue
+    if args[0] == 'mkdir':
+        mapped(args[1]).mkdir()
+        continue
+    if args[0] == 'put':
+        local = pathlib.Path(args[-2])
+        destination = mapped(args[-1])
+        if local.is_dir():
+            shutil.copytree(local, destination / local.name)
+        else:
+            shutil.copyfile(local, destination)
+        continue
+    if args[0] == 'rename':
+        old, new = mapped(args[1]), mapped(args[2])
+        os.rename(old, new)
+        if old.name.startswith('.homekhelper-staging-') and new.name.startswith('version-'):
+            # The remote commit happened, but this subprocess disappears before acknowledging it.
+            raise SystemExit(75)
+        continue
+    if args[0] == 'get':
+        if fail_reconciliation.exists():
+            fail_reconciliation.unlink()
+            print('simulated transport loss during immediate reconciliation', file=sys.stderr)
+            raise SystemExit(74)
+        shutil.copyfile(mapped(args[1]), pathlib.Path(args[2]))
+        continue
+    if args[0] == 'ls':
+        for child in sorted(mapped(args[-1]).iterdir(), key=lambda entry: entry.name):
+            print(child.name)
+        continue
+    if args[0] == 'cd':
+        directory = mapped(args[1])
+        if not directory.is_dir():
+            print('No such file or directory', file=sys.stderr)
+            raise SystemExit(1)
+        print(f'Remote working directory: {args[1]}')
+        continue
+    if args[0] == 'pwd':
+        continue
+    if args[0] == '-rm' or args[0] == 'rm':
+        mapped(args[-1]).unlink(missing_ok=True)
+        continue
+    if args[0] == '-rmdir' or args[0] == 'rmdir':
+        try:
+            mapped(args[-1]).rmdir()
+        except FileNotFoundError:
+            if args[0] != '-rmdir':
+                raise
+        continue
+    raise SystemExit(f'unsupported fixture SFTP command: {args[0]}')
+"##
+        .replace("__REMOTE_ROOT__", &remote_root.display().to_string())
+        .replace(
+            "__FAIL_RECONCILIATION__",
+            &fail_reconciliation.display().to_string(),
+        );
+        fs::write(&sftp, fake_sftp)?;
+        for executable in [&keyscan, &keygen, &sftp] {
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o700))?;
+        }
+
+        // The first GET is the adapter's read-after-write check. Fail it after the fake remote
+        // has atomically renamed the exact stage to its final version, leaving only the durable
+        // local journal to reconcile after reconstructing StateStore and the plugin.
+        fs::write(&fail_reconciliation, b"inject once")?;
+        let state_path = root.join("state.db");
+        let state = StateStore::open(&state_path)?;
+        let secrets = Arc::new(CountingSecrets(AtomicUsize::new(0)));
+        let make_adapter = || OpenSshSftpAdapter {
+            ssh_keyscan: keyscan.clone(),
+            ssh_keygen: keygen.clone(),
+            sftp: sftp.clone(),
+            verified_host_keys: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        let first = BackupSftpPlugin::with_secret_store_and_adapter(
+            &source_root,
+            secrets.clone(),
+            Arc::new(make_adapter()),
+        );
+        first
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await?;
+        state.put(PLANS_NAMESPACE, "offsite", &serde_json::to_string(&plan())?)?;
+
+        let error = first.run("offsite", "source", 1024).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("publication state could not be confirmed"),
+            "unexpected injected crash result: {error:#}"
+        );
+        let journal = state.list(STAGING_NAMESPACE)?;
+        assert_eq!(journal.len(), 1);
+        let ownership: SftpStagingOwnership = serde_json::from_str(&journal[0].1)?;
+        let committed = remote_base.join(&ownership.version_id);
+        assert!(committed.join(MANIFEST_FILENAME).is_file());
+        assert_eq!(
+            fs::read(committed.join("payload/settings.db"))?,
+            b"durable source payload"
+        );
+        assert!(
+            !remote_base
+                .join(format!(".homekhelper-staging-{}", ownership.stage_uuid))
+                .exists()
+        );
+
+        // Drop the daemon-side objects and reopen the SQLite file as a fresh process would.
+        drop(first);
+        drop(state);
+        let restarted_state = StateStore::open(&state_path)?;
+        let restarted = BackupSftpPlugin::with_secret_store_and_adapter(
+            &source_root,
+            secrets,
+            Arc::new(make_adapter()),
+        );
+        restarted
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: restarted_state.clone(),
+            })
+            .await?;
+        let report = restarted.run("offsite", "source", 1024).await?;
+        assert_eq!(
+            report.remote_path,
+            format!("/backups/home/{}", ownership.version_id)
+        );
+        assert!(restarted_state.list(STAGING_NAMESPACE)?.is_empty());
+        assert_eq!(
+            fs::read(adjacent.join("keep.txt"))?,
+            b"adjacent published data"
+        );
+        assert_eq!(
+            fs::read(unrelated_stage.join("keep.txt"))?,
+            b"adjacent in-progress data"
+        );
+        assert_eq!(
+            fs::read(committed.join("payload/settings.db"))?,
+            b"durable source payload"
+        );
+        assert_eq!(
+            fs::read_dir(&remote_base)?
+                .filter_map(std::result::Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("version-"))
+                .count(),
+            1,
+            "restart reconciliation must not duplicate a committed version"
+        );
+
+        drop(restarted);
+        drop(restarted_state);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn interrupted_upload_uses_bounded_cleanup_for_both_staging_layouts() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 

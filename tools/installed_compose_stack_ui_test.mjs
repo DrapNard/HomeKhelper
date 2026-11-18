@@ -997,6 +997,102 @@ assert.deepEqual(
   'rollback confirms a lost stack-removal response by reading state back',
 );
 
+const composeRollbackReconcileStart = source.indexOf('async function reconcileComposeWorkloads(');
+const composeRollbackReconcileEnd = source.indexOf(
+  '\nasync function removeComposeProxyPublications(',
+  composeRollbackReconcileStart,
+);
+assert.ok(
+  composeRollbackReconcileStart >= 0 && composeRollbackReconcileEnd > composeRollbackReconcileStart,
+);
+const composeRollbackEvents = [];
+let composeWorkloadDefinition = 'previous';
+let composeRoutePort = 8080;
+const previousComposeStack = {
+  manifest_version: 1,
+  id: 'media',
+  name: 'Media',
+  runtime: 'docker',
+  app_ids: ['media-web'],
+  network: 'media-default',
+  enabled: true,
+};
+const nextComposeStack = { ...previousComposeStack, name: 'Updated media' };
+const composeRollbackContext = vm.createContext({
+  runtimePluginId: () => 'containers.docker',
+  managedVolumeRootMigrations: () => [],
+  preflightComposeReconciliation: async () => ({ existingNetworks: [], missingNetworks: [] }),
+  composeStackAfterSelectedRemovals: (stack) => stack,
+  composeDependencyDefinitions: () => [],
+  waitForComposeDependency: async () => {},
+  updateCatalogWorkloadWithRollback: async (previous, next) => {
+    composeWorkloadDefinition = next === previousComposeWorkload ? 'previous' : 'next';
+    composeRollbackEvents.push(`workload:${composeWorkloadDefinition}`);
+  },
+  applyCatalogProxyRoutePlan: async (routes) => {
+    for (const route of routes) {
+      composeRoutePort = route.next.upstream_port;
+      composeRollbackEvents.push(`proxy:${composeRoutePort}`);
+    }
+  },
+  applyComposeLauncherUpdate: async () => {},
+  verifyComposeLauncherUpdates: async () => {},
+  verifyComposeReconciliationApplied: async () => {},
+  restoreComposeLauncherUpdate: async () => {},
+  compensateComposeStackWrite: async () => {},
+  stackMatches: (left, right) => JSON.stringify(left) === JSON.stringify(right),
+  pluginOperation: async (plugin, operation) => {
+    composeRollbackEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'apps.core' && operation === 'upsert_stack') {
+      throw new Error('stack metadata write failed after workload and proxy update');
+    }
+    return {};
+  },
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(
+  source.slice(composeRollbackReconcileStart, composeRollbackReconcileEnd),
+  composeRollbackContext,
+);
+const previousComposeWorkload = { id: 'media-web', package: { deployment: { ports: [] } } };
+const nextComposeWorkload = { ...previousComposeWorkload, package: { deployment: { ports: [] } } };
+await assert.rejects(
+  composeRollbackContext.reconcileComposeWorkloads(
+    {
+      runtime: 'docker',
+      actions: [
+        {
+          action: 'update',
+          id: 'media-web',
+          previous: previousComposeWorkload,
+          next: nextComposeWorkload,
+          runtimeState: 'running',
+          proxyPlan: [
+            {
+              previous: { id: 'media-web', upstream_port: 8080 },
+              next: { id: 'media-web', upstream_port: 8181 },
+              providerId: 'vpn.reverse-proxy.caddy',
+            },
+          ],
+        },
+      ],
+      removalCandidates: [],
+      previousStack: previousComposeStack,
+      nextStack: nextComposeStack,
+      networkSnapshot: [],
+    },
+    new Map(),
+  ),
+  /stack metadata write failed/,
+);
+assert.equal(composeWorkloadDefinition, 'previous');
+assert.equal(composeRoutePort, 8080);
+assert.deepEqual(
+  composeRollbackEvents.filter((event) => event.startsWith('proxy:') || event.startsWith('workload:')),
+  ['workload:next', 'proxy:8181', 'proxy:8080', 'workload:previous'],
+  'a later stack-write failure restores the reverse-proxy upstream before rolling back the workload',
+);
+
 const managedMigrationsStart = source.indexOf('function managedVolumeRootMigrations(');
 const updateWorkloadStart = source.indexOf('async function updateCatalogWorkloadWithRollback(');
 const updateWorkloadEnd = source.indexOf(

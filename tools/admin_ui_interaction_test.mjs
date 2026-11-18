@@ -156,6 +156,7 @@ async function createUserFlow() {
   const context = vm.createContext({
     document,
     FormData: FormDataStub,
+    serverUsers: [],
     json: async (url, options = {}) => {
       requests.push([url, options]);
       if (fail) throw Object.assign(new Error('Access denied by policy.'), { status: 403 });
@@ -191,8 +192,9 @@ async function createUserFlow() {
   await context.handler(event);
   assert.equal(dialog.closed, true);
   assert.equal(
-    requests.filter(([url]) => url === '/api/v1/users' && !url.endsWith('/users/casey')).length,
-    3,
+    requests.filter(([url, options]) => url === '/api/v1/users' && options.method === 'POST').length,
+    2,
+    'failed creation is reported once and the retry submits once',
   );
 }
 

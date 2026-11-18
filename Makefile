@@ -27,6 +27,7 @@ check:
 	node tools/managed_volume_purge_ui_test.mjs
 	node tools/plugin_component_tree_ui_test.mjs
 	node tools/admin_ui_interaction_test.mjs
+	node tools/admin_access_browser_fixture.mjs
 	node tools/acl_quick_access_a11y_ui_test.mjs
 	node tools/file_acl_status_accessibility_ui_test.mjs
 	node tools/system_power_ui_contract_test.mjs

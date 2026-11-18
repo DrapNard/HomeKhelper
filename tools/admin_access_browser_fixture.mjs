@@ -48,6 +48,8 @@ const browserScript = [
   `
     const state = { users: [], groups: [], rules: [] };
     let authenticatedUser = null;
+    let simulatedUserPostResponseLoss = false;
+    let simulatedGroupPostResponseLoss = false;
     const clone = (value) => JSON.parse(JSON.stringify(value));
     const matches = (pattern, value) => {
       const wildcard = pattern.indexOf('*');
@@ -81,13 +83,19 @@ const browserScript = [
         if (state.users.some((user) => user.username === body.username)) throw new Error('User exists');
         const user = { username: body.username, display_name: body.display_name, enabled: true, groups: [], roles: [] };
         state.users.push(user);
+        if (body.username === 'casey') {
+          simulatedUserPostResponseLoss = true;
+          throw new Error('Simulated lost response after user commit');
+        }
         return clone(user);
       }
       if (url === '/api/v1/users') return clone(state.users);
       if (url === '/api/v1/groups' && method === 'POST') {
+        if (state.groups.some((group) => group.name === body.name)) throw new Error('Group exists');
         const group = { name: body.name, display_name: body.display_name };
         state.groups.push(group);
-        return clone(group);
+        simulatedGroupPostResponseLoss = true;
+        throw new Error('Simulated lost response after group commit');
       }
       if (url === '/api/v1/groups') return clone(state.groups);
       if (url === '/api/v1/users/casey/groups' && method === 'PUT') {
@@ -121,7 +129,7 @@ const browserScript = [
     function renderAclRules() {}
     function toast() {}
     function errorMessage(reason, fallback) { return reason?.message || fallback; }
-    window.fixture = { state, json, authorize, setUser(username) { authenticatedUser = username; } };
+    window.fixture = { state, json, authorize, setUser(username) { authenticatedUser = username; }, get lostResponses() { return {user: simulatedUserPostResponseLoss, group: simulatedGroupPostResponseLoss}; } };
   `,
   `
     window.runJourney = async () => {
@@ -135,18 +143,33 @@ const browserScript = [
           target.querySelector('[name="' + name + '"]').value = value;
         };
         const userForm = document.querySelector('#create-user-form');
+        const userDialog = document.querySelector('#create-user-dialog');
+        userDialog.showModal();
         set(userForm, 'username', 'casey');
         set(userForm, 'display_name', 'Casey');
         set(userForm, 'password', 'fixture-local-password');
         await submit('create-user-form');
+        const userCreateRecovered = !userDialog.open && document.querySelector('#create-user-error').hidden;
+        userDialog.showModal();
+        await submit('create-user-form');
+        const duplicateUserNotReportedAsCreated = userDialog.open && !document.querySelector('#create-user-error').hidden;
+        userDialog.close();
+        userDialog.showModal();
         set(userForm, 'username', 'outsider');
         set(userForm, 'display_name', 'Outsider');
         set(userForm, 'password', 'fixture-outsider-password');
         await submit('create-user-form');
         const groupForm = document.querySelector('#create-group-form');
+        const groupDialog = document.querySelector('#create-group-dialog');
+        groupDialog.showModal();
         set(groupForm, 'name', 'family');
         set(groupForm, 'display_name', 'Family');
         await submit('create-group-form');
+        const groupCreateRecovered = !groupDialog.open && document.querySelector('#create-group-error').hidden;
+        groupDialog.showModal();
+        await submit('create-group-form');
+        const duplicateGroupNotReportedAsCreated = groupDialog.open && !document.querySelector('#create-group-error').hidden;
+        groupDialog.close();
         openMembershipEditor(serverUsers.find((user) => user.username === 'casey'));
         const familyMembership = document.querySelector('#group-membership-options input[name="family"]');
         if (!familyMembership) throw new Error('membership UI did not create the family control');
@@ -184,6 +207,10 @@ const browserScript = [
         catch (error) { outsiderStatus = error.status || 0; }
         const checks = {
           createdUserAndGroup: state.users.some((user) => user.username === 'casey') && state.groups.some((group) => group.name === 'family'),
+          committedUserResponseLossRecovered: window.fixture.lostResponses.user && userCreateRecovered,
+          committedGroupResponseLossRecovered: window.fixture.lostResponses.group && groupCreateRecovered,
+          duplicateUserConflictIsNotReportedAsSuccess: duplicateUserNotReportedAsCreated,
+          duplicateGroupConflictIsNotReportedAsSuccess: duplicateGroupNotReportedAsCreated,
           membershipSaved: state.users.find((user) => user.username === 'casey')?.groups.includes('family'),
           appAllowedByApi: app.status === 200,
           managedFileAllowedByApi: file.status === 200,

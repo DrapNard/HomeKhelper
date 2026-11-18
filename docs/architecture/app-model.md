@@ -70,8 +70,11 @@ immutable source only; it still does not cause a pull, container creation, or ru
 The Linux Docker and Podman providers create a named workload only from an already present,
 digest-pinned package image and use `--pull never` during creation. A separate typed image-pull
 operation retrieves only an immutable `@sha256:` reference before installation; it has no
-caller-provided runtime arguments. Network policy, ports, volumes, secrets, and lifecycle
-composition remain separate reviewed runtime responsibilities. The same constrained Compose
+caller-provided runtime arguments. The generic `create` operation optionally accepts a bounded
+JSON `command` array (at most 64 argv entries, 16 KiB total); the helper appends those entries
+after the image name without invoking a shell. This selects the image's command only and does not
+grant host command execution or arbitrary runtime flags. Network policy, ports, volumes, secrets,
+and lifecycle composition remain separate reviewed runtime responsibilities. The same constrained Compose
 catalog import can target Apple Container on macOS: it remains metadata-only until the Apple
 provider validates the platform capability and materializes typed ports, native volumes, and (on
 macOS 26+) networks.

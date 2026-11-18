@@ -259,7 +259,7 @@ print(json.dumps({
 PY
 )
 invoke_apps upsert_catalog "$volume_catalog_payload" >/dev/null
-invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
+invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"command\":[\"sleep\",\"600\"],\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 retained_volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/retained-data"
 btrfs subvolume show "$volume_path" >/dev/null

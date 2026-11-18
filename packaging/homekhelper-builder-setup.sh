@@ -178,6 +178,14 @@ builder_enable_failure() {
         fail "$message; could not restore the previous state; inspect homekhelper-builder.service"
     fi
 }
+builder_disable_failure() {
+    local message=$1
+    if restore_builder_service_state; then
+        fail "$message; previous enable/active state was restored"
+    else
+        fail "$message; could not restore the previous state; inspect homekhelper-builder.service"
+    fi
+}
 remove_imported_builder_base_while_locked() {
     python3 - "$1" "$2" <<'PY'
 import fcntl
@@ -272,11 +280,19 @@ case "$mode" in
     server-disable)
         need_root
         command -v systemctl >/dev/null || fail 'systemd is required'
-        systemctl disable --now homekhelper-builder.service
-        systemctl is-active --quiet homekhelper-builder.service \
-            && fail 'builder service remains active; configuration was preserved'
-        systemctl is-enabled --quiet homekhelper-builder.service \
-            && fail 'builder service remains enabled; configuration was preserved'
+        was_active=0
+        was_enabled=0
+        if systemctl is-active --quiet homekhelper-builder.service; then was_active=1; fi
+        if systemctl is-enabled --quiet homekhelper-builder.service; then was_enabled=1; fi
+        if ! systemctl disable --now homekhelper-builder.service; then
+            builder_disable_failure 'systemctl disable --now failed'
+        fi
+        if systemctl is-active --quiet homekhelper-builder.service; then
+            builder_disable_failure 'builder service remains active; configuration was preserved'
+        fi
+        if systemctl is-enabled --quiet homekhelper-builder.service; then
+            builder_disable_failure 'builder service remains enabled; configuration was preserved'
+        fi
         printf '%s\n' 'Builder service: disabled and stopped; signing keys, state, and base cache were preserved.'
         ;;
     server)

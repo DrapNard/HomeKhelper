@@ -98,6 +98,7 @@ impl PodmanPlugin {
             ports,
             volumes,
             Vec::new(),
+            Vec::new(),
             network,
             confirmation,
         )
@@ -115,6 +116,7 @@ impl PodmanPlugin {
         ports: Vec<ContainerPort>,
         volumes: Vec<ContainerVolume>,
         environment: Vec<ContainerEnvironment>,
+        command: Vec<String>,
         network: Option<String>,
         confirmation: Option<String>,
     ) -> Result<serde_json::Value> {
@@ -130,6 +132,7 @@ impl PodmanPlugin {
                 ports,
                 volumes,
                 environment,
+                command,
                 network,
                 confirmation,
             )
@@ -154,6 +157,7 @@ impl PodmanPlugin {
                 ports,
                 volumes,
                 environment,
+                command,
                 network,
                 confirmation,
             })?;
@@ -318,6 +322,7 @@ async fn call_macos_podman(
     ports: Vec<ContainerPort>,
     volumes: Vec<ContainerVolume>,
     environment: Vec<ContainerEnvironment>,
+    command: Vec<String>,
     network: Option<String>,
     confirmation: Option<String>,
 ) -> Result<serde_json::Value> {
@@ -387,6 +392,7 @@ async fn call_macos_podman(
                 args.extend(["--env".into(), variable.name.clone()]);
             }
             args.push(image);
+            args.extend(command);
             args
         }
         ContainerAction::Logs => vec![
@@ -616,7 +622,7 @@ impl Plugin for PodmanPlugin {
             (
                 "create",
                 "Create pre-pulled container",
-                "Create from an already-present immutable image digest without pulling it.",
+                "Create from an already-present immutable image digest without pulling it. Optional command is a bounded argv array passed after the image without a shell.",
                 OperationKind::Command,
                 "containers.manage",
             ),
@@ -754,7 +760,7 @@ impl Plugin for PodmanPlugin {
                 } else if id == "preflight_network" {
                     serde_json::json!({"id":"media-private"})
                 } else if id == "create" {
-                    serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
+                    serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","command":["/usr/bin/jellyfin"],"ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
                 } else if matches!(id, "ensure_network" | "remove_network" | "logs" | "inspect") {
                     serde_json::json!({"id": "media-private"})
                 } else if id == "purge_managed_volumes" {
@@ -921,6 +927,16 @@ impl PodmanPlugin {
             .map(serde_json::from_value)
             .transpose()?
             .unwrap_or_default();
+        let command: Vec<String> = input
+            .get("command")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        homekhelper_privileged::validate_container_command(
+            &command,
+            matches!(operation, "create" | "preflight_create"),
+        )?;
         let network = input
             .get("network")
             .and_then(serde_json::Value::as_str)
@@ -946,6 +962,7 @@ impl PodmanPlugin {
                             | "devices"
                             | "ports"
                             | "volumes"
+                            | "command"
                             | "network"
                             | "secret_environment"
                     )
@@ -1007,6 +1024,7 @@ impl PodmanPlugin {
                     ports,
                     volumes,
                     environment,
+                    command,
                     network,
                     None,
                 )
@@ -1028,6 +1046,7 @@ impl PodmanPlugin {
                     Some(id),
                     Some(new_id),
                     None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1499,12 +1518,14 @@ mod tests {
                     runtime: ContainerRuntime::Podman,
                     action: ContainerAction::Create,
                     environment,
+                    command,
                     ..
                 } => {
                     assert_eq!(environment.len(), 1);
                     assert_eq!(environment[0].name, "DATABASE_PASSWORD");
                     assert_eq!(environment[0].value, "transient-secret-value");
                     assert!(!format!("{environment:?}").contains("transient-secret-value"));
+                    assert_eq!(command, ["sleep", "600"]);
                 }
                 other => panic!("unexpected privileged request: {other:?}"),
             }
@@ -1523,6 +1544,7 @@ mod tests {
         let input = serde_json::json!({
             "id":"media-app",
             "image":"registry.example/media@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "command":["sleep","600"],
             "secret_environment":[{"environment":"DATABASE_PASSWORD","secret_ref":"database-password"}]
         });
         let error = plugin

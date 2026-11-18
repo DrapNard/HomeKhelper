@@ -203,6 +203,30 @@ ss -ltn | grep --fixed-strings --quiet '127.0.0.1:9444'
 ! ss -ltn | grep --extended-regexp --quiet '0\.0\.0\.0:9444|\*:9444'
 printf '%s\n' 'builder setup rollback, enabled service, loopback bind, and health passed.'
 
+cat > "$shim" <<'SHIM'
+#!/usr/bin/env bash
+if [[ $1 == disable && $2 == --now && $3 == homekhelper-builder.service ]]; then
+  /usr/bin/systemctl "$@"
+  status=$?
+  if (( status == 0 )); then
+    printf '%s\n' 'injected builder disable failure after stop/disable' >&2
+    exit 73
+  fi
+  exit "$status"
+fi
+exec /usr/bin/systemctl "$@"
+SHIM
+chmod 0755 "$shim"
+if PATH="$shim_directory:$PATH" "$setup" server-disable > "$root/partial-disable.log" 2>&1; then
+  echo 'builder server-disable ignored a partial systemctl failure' >&2
+  exit 1
+fi
+grep --fixed-strings --quiet 'injected builder disable failure after stop/disable' "$root/partial-disable.log"
+grep --fixed-strings --quiet 'previous enable/active state was restored' "$root/partial-disable.log"
+systemctl is-active --quiet homekhelper-builder.service
+systemctl is-enabled --quiet homekhelper-builder.service
+test -f "$builder_configuration/generation.key"
+
 "$setup" server-disable > "$root/disable.log"
 ! systemctl is-active --quiet homekhelper-builder.service
 ! systemctl is-enabled --quiet homekhelper-builder.service

@@ -1604,6 +1604,9 @@ impl EncryptedVaultStore {
         let master_key = Zeroizing::new(master_key);
         private_create_new(&master_path, &master_key[..])
             .context("restore encrypted vault master key")?;
+        // The key is not recoverable from secret records if this directory entry disappears
+        // after a successful return. Persist the new name before reporting recovery complete.
+        sync_parent_directory(&master_path).context("persist recovered vault master key")?;
         Ok(Self { root, master_key })
     }
 
@@ -3111,11 +3114,21 @@ mod tests {
         let store = EncryptedVaultStore::new(&root).unwrap();
         store.configure_recovery_key(&recovery_key).unwrap();
         let recovery = root.join(EncryptedVaultStore::RECOVERY_FILE);
+        let master_path = root.join(EncryptedVaultStore::MASTER_KEY_FILE);
+        std::fs::remove_file(&master_path).unwrap();
+        assert!(EncryptedVaultStore::recover(&root, &[0xA7; 32]).is_err());
+        assert!(
+            !master_path.exists(),
+            "a wrong recovery key must not publish a replacement master key"
+        );
         let mut ciphertext = std::fs::read(&recovery).unwrap();
         *ciphertext.last_mut().unwrap() ^= 1;
         std::fs::write(recovery, ciphertext).unwrap();
-        std::fs::remove_file(root.join(EncryptedVaultStore::MASTER_KEY_FILE)).unwrap();
         assert!(EncryptedVaultStore::recover(&root, &recovery_key).is_err());
+        assert!(
+            !master_path.exists(),
+            "tampered recovery material must not publish a replacement master key"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

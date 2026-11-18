@@ -26,6 +26,9 @@ pub const MAX_TPM_CIPHERTEXT_BYTES: usize = 256 * 1024;
 pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_CONTAINER_ENVIRONMENT_VARIABLES: usize = 32;
 pub const MAX_CONTAINER_ENVIRONMENT_BYTES: usize = 256 * 1024;
+pub const MAX_CONTAINER_COMMAND_ARGUMENTS: usize = 64;
+pub const MAX_CONTAINER_COMMAND_ARGUMENT_BYTES: usize = 4096;
+pub const MAX_CONTAINER_COMMAND_BYTES: usize = 16 * 1024;
 /// Bounded runtime for explicit recursive Btrfs recompression of one managed app volume.
 pub const MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS: u64 = 6 * 60 * 60;
 /// Host directory listings are deliberately bounded so a privileged request cannot turn into an
@@ -1790,6 +1793,10 @@ pub enum PrivilegedRequest {
         /// through runtime command-line arguments or persistent configuration.
         #[serde(default)]
         environment: Vec<ContainerEnvironment>,
+        /// Optional typed argv passed to the image entrypoint after the immutable image name.
+        /// It is never interpreted by a shell and is accepted only for `create`.
+        #[serde(default)]
+        command: Vec<String>,
         /// An existing isolated runtime network, used only for workload creation.
         #[serde(default)]
         network: Option<String>,
@@ -2327,6 +2334,7 @@ pub struct ContainerCommand<'a> {
     pub ports: &'a [ContainerPort],
     pub volumes: &'a [ContainerVolume],
     pub environment: &'a [ContainerEnvironment],
+    pub command: &'a [String],
     pub network: Option<&'a str>,
     pub confirmation: Option<&'a str>,
 }
@@ -2901,12 +2909,14 @@ pub fn handle_request(
             ports,
             volumes,
             environment,
+            command,
             network,
             confirmation,
         } => match validate_container_environment(environment).and_then(|()| {
             if !matches!(action, ContainerAction::Create) && !environment.is_empty() {
                 bail!("container environment is only valid during create")
             }
+            validate_container_command(command, matches!(action, ContainerAction::Create))?;
             validate_container_request_with_new_id_and_confirmation(
                 action,
                 id.as_deref(),
@@ -2915,6 +2925,7 @@ pub fn handle_request(
                 devices,
                 ports,
                 volumes,
+                command,
                 network.as_deref(),
                 confirmation.as_deref(),
             )
@@ -2930,6 +2941,7 @@ pub fn handle_request(
                     ports,
                     volumes,
                     environment,
+                    command,
                     network: network.as_deref(),
                     confirmation: confirmation.as_deref(),
                 }) {
@@ -4195,6 +4207,34 @@ fn validate_container_environment(environment: &[ContainerEnvironment]) -> Resul
     Ok(())
 }
 
+/// Bound an image command as individual UTF-8 argv entries. These values are appended after the
+/// immutable image reference and never pass through a shell, command string, or environment
+/// expansion. Keep this separate from the host helper's fixed runtime command.
+pub fn validate_container_command(command: &[String], allowed: bool) -> Result<()> {
+    if !allowed && !command.is_empty() {
+        bail!("container command is only valid during create")
+    }
+    if command.len() > MAX_CONTAINER_COMMAND_ARGUMENTS {
+        bail!("container command has too many arguments")
+    }
+    let mut total_bytes = 0usize;
+    for argument in command {
+        if argument.is_empty()
+            || argument.len() > MAX_CONTAINER_COMMAND_ARGUMENT_BYTES
+            || argument.contains('\0')
+        {
+            bail!("container command argument is invalid")
+        }
+        total_bytes = total_bytes
+            .checked_add(argument.len())
+            .context("container command size overflows")?;
+        if total_bytes > MAX_CONTAINER_COMMAND_BYTES {
+            bail!("container command exceeds its size limit")
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 fn validate_container_request_with_confirmation(
@@ -4215,6 +4255,7 @@ fn validate_container_request_with_confirmation(
         devices,
         ports,
         volumes,
+        &[],
         network,
         confirmation,
     )
@@ -4229,6 +4270,7 @@ fn validate_container_request_with_new_id_and_confirmation(
     devices: &[ContainerDevice],
     ports: &[ContainerPort],
     volumes: &[ContainerVolume],
+    command: &[String],
     network: Option<&str>,
     confirmation: Option<&str>,
 ) -> Result<()> {
@@ -4239,6 +4281,7 @@ fn validate_container_request_with_new_id_and_confirmation(
         && devices.is_empty()
         && ports.is_empty()
         && volumes.is_empty()
+        && command.is_empty()
         && network.is_none()
         && confirmation.is_none()
     {
@@ -4251,6 +4294,7 @@ fn validate_container_request_with_new_id_and_confirmation(
         && devices.is_empty()
         && ports.is_empty()
         && volumes.is_empty()
+        && command.is_empty()
         && network.is_none()
         && confirmation.is_none()
     {
@@ -4270,6 +4314,7 @@ fn validate_container_request_with_new_id_and_confirmation(
             validate_container_devices(devices)?;
             validate_container_ports(ports)?;
             validate_container_volumes(volumes)?;
+            validate_container_command(command, true)?;
             if new_id.is_some()
                 || confirmation.is_some()
                 || network.is_some_and(|network| !valid_container_identifier(network))
@@ -4283,6 +4328,7 @@ fn validate_container_request_with_new_id_and_confirmation(
                 && devices.is_empty()
                 && ports.is_empty()
                 && volumes.is_empty()
+                && command.is_empty()
                 && network.is_none()
                 && new_id.is_none()
                 && confirmation.is_none() =>
@@ -4294,6 +4340,7 @@ fn validate_container_request_with_new_id_and_confirmation(
                 && devices.is_empty()
                 && ports.is_empty()
                 && volumes.is_empty()
+                && command.is_empty()
                 && new_id.is_none()
                 && network.is_some_and(valid_container_identifier)
                 && confirmation.is_none() =>
@@ -7687,6 +7734,7 @@ mod tests {
                 ports: _,
                 volumes: _,
                 environment: _,
+                command: _,
                 network: _,
                 confirmation: _,
             }
@@ -7701,6 +7749,7 @@ mod tests {
             ports: Vec::new(),
             volumes: Vec::new(),
             environment: Vec::new(),
+            command: Vec::new(),
             network: None,
             confirmation: None,
         };
@@ -8170,6 +8219,28 @@ mod tests {
     }
 
     #[test]
+    fn container_command_is_bounded_typed_argv_and_create_only() {
+        assert!(validate_container_command(&["sleep".into(), "600".into()], true).is_ok());
+        assert!(validate_container_command(&["sleep".into()], false).is_err());
+        assert!(validate_container_command(&["".into()], true).is_err());
+        assert!(validate_container_command(&["sleep\0now".into()], true).is_err());
+        assert!(
+            validate_container_command(
+                &["x".repeat(MAX_CONTAINER_COMMAND_ARGUMENT_BYTES + 1)],
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_container_command(
+                &vec!["x".into(); MAX_CONTAINER_COMMAND_ARGUMENTS + 1],
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn container_inspection_is_a_read_only_typed_id_only_operation() {
         assert!(
             validate_container_request(
@@ -8211,6 +8282,7 @@ mod tests {
                 empty.0,
                 empty.1,
                 empty.2,
+                &[],
                 None,
                 None,
             )
@@ -8225,6 +8297,7 @@ mod tests {
                 empty.0,
                 empty.1,
                 empty.2,
+                &[],
                 None,
                 None,
             )
@@ -8239,6 +8312,7 @@ mod tests {
                 empty.0,
                 empty.1,
                 empty.2,
+                &[],
                 None,
                 None,
             )

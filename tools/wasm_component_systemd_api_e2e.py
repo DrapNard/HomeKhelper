@@ -6,6 +6,8 @@ import base64
 import http.cookiejar
 import json
 import socket
+import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -14,6 +16,8 @@ from pathlib import Path
 BASE_URL = "http://127.0.0.1:9080"
 SOCKET_PATH = Path("/run/homekhelper/wasm-component.sock")
 COMPONENT_PATH = Path("/tmp/homekhelper-wasm-systemd-e2e/component.wasm")
+WORKER_SERVICE = "homekhelper-wasm-component-worker.service"
+WORKER_SOCKET = "homekhelper-wasm-component-worker.socket"
 
 
 def http_request(opener, path: str, body: dict, csrf: str | None = None):
@@ -63,6 +67,26 @@ def send_worker_request(request: dict) -> dict:
     if not response.endswith(b"\n"):
         raise RuntimeError("worker did not return a complete response frame")
     return json.loads(response)
+
+
+def active_state(unit: str) -> str:
+    result = subprocess.run(
+        ["systemctl", "show", "--property=ActiveState", "--value", unit],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    return result.stdout.strip()
+
+
+def wait_for_worker_exit(timeout_seconds: float = 5) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if active_state(WORKER_SERVICE) in {"inactive", "failed"}:
+            return
+        time.sleep(0.1)
+    raise RuntimeError("systemd did not record the terminated component worker as stopped")
 
 
 def main() -> None:
@@ -156,9 +180,39 @@ def main() -> None:
         if json.load(response).get("component_tree", {}).get("title") != "systemd-worker-ok":
             raise RuntimeError("worker did not recover after rejecting invalid IPC requests")
 
+    # A crash must only discard the on-demand worker, not its listening socket or the daemon's
+    # ability to invoke components. The next daemon request should make systemd start a fresh
+    # worker from the still-active socket unit.
+    subprocess.run(
+        [
+            "systemctl",
+            "kill",
+            "--kill-whom=main",
+            "--signal=SIGKILL",
+            WORKER_SERVICE,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    wait_for_worker_exit()
+    if active_state(WORKER_SOCKET) != "active":
+        raise RuntimeError("worker crash also stopped the systemd activation socket")
+    with http_request(
+        opener,
+        "/api/v1/plugins/e2e.component/operations/run",
+        {},
+        csrf,
+    ) as response:
+        if json.load(response).get("component_tree", {}).get("title") != "systemd-worker-ok":
+            raise RuntimeError("daemon invocation did not recover after systemd worker restart")
+    if active_state(WORKER_SERVICE) != "active":
+        raise RuntimeError("systemd socket did not reactivate the component worker")
+
     print(
         "systemd component E2E passed: daemon/WIT result, oversized input, unknown capability, "
-        "memory ceiling, and worker reuse"
+        "memory ceiling, worker reuse, and crash/reactivation recovery"
     )
 
 

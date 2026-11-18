@@ -504,6 +504,13 @@ recovery_targets=(
     etc/systemd/system/homekhelper-privileged.service
     usr/lib/homekhelper/recover-debian-install.sh
 )
+recovery_units=(homekhelper-privileged.service homekhelperd.service)
+if [[ $component_worker_enabled == 1 ]]; then
+    # The worker socket is an enabled, independently supervised activation unit. Include its
+    # state in this interruption fixture because restarting the privileged helper stops its
+    # Requires= socket; recovery must restore the socket after restarting the helper.
+    recovery_units+=(homekhelper-wasm-component-worker.socket)
+fi
 for relative in "${recovery_targets[@]}"; do
     cp -a -- "/$relative" "$recovery_transaction/_${relative//\//_}"
 done
@@ -524,7 +531,7 @@ printf '\n# interrupted-update recovery fixture\n' >> /etc/systemd/system/homekh
         backup_hash=$(sha256sum -- "$backup" | cut -d' ' -f1)
         printf 'file %s present %s %s\n' "$relative" "$source_hash" "$backup_hash"
     done
-    for unit in homekhelper-privileged.service homekhelperd.service; do
+    for unit in "${recovery_units[@]}"; do
         active=inactive
         case "$unit" in
             homekhelperd.service) active=$recovery_homekhelperd_active ;;

@@ -139,11 +139,21 @@ impl Plugin for NodesPrimarySecondaryPlugin {
                 capability: "nodes.manage".into(),
                 input_example: serde_json::json!({}),
             },
+            PluginOperation {
+                id: "revalidate_activation".into(),
+                title: "Revalidate cluster activation".into(),
+                description: "After a daemon restart, ask the configured activation provider to load its durable current activation and revalidate its provider proof. This cannot create or change an activation and does not enable failover.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
-        if matches!(operation, "status" | "refresh_quorum_observation")
-            && input == &serde_json::json!({})
+        if matches!(
+            operation,
+            "status" | "refresh_quorum_observation" | "revalidate_activation"
+        ) && input == &serde_json::json!({})
         {
             Ok("plugin:nodes.primary-secondary".into())
         } else {
@@ -162,6 +172,32 @@ impl Plugin for NodesPrimarySecondaryPlugin {
                 "authority_epoch": lease.authority_epoch,
                 "lease_expires_at_unix_seconds": lease.lease_expires_at_unix_seconds,
                 "observation_only": true,
+                "transfer_supported": false,
+                "failover_enabled": false
+            }))
+        } else if operation == "revalidate_activation" && input == serde_json::json!({}) {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| anyhow!("primary-secondary state lock poisoned"))?
+                .clone()
+                .ok_or_else(|| anyhow!("primary-secondary provider is not initialized"))?;
+            let configuration = configured_mode(&state)?
+                .filter(|configuration| configuration.mode == NodeMode::MasterSlave)
+                .ok_or_else(|| anyhow!("primary-secondary mode is not configured"))?;
+            let receipt = self
+                .authority_registry
+                .restore_current_activation(&configuration.local_node_id)
+                .await?;
+            Ok(serde_json::json!({
+                "provider_id": receipt.provider_id,
+                "cluster_id": receipt.cluster_id,
+                "activation_id": receipt.activation_id,
+                "activation_epoch": receipt.activation_epoch,
+                "primary_node_id": receipt.primary_node_id,
+                "membership_revision": receipt.membership_revision,
+                "local_node_id": configuration.local_node_id,
+                "revalidated": true,
                 "transfer_supported": false,
                 "failover_enabled": false
             }))

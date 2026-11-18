@@ -3422,6 +3422,7 @@ impl SystemActions for LinuxActions {
             ports,
             volumes,
             environment,
+            command: container_command,
             network,
             confirmation: _,
         } = request;
@@ -3533,6 +3534,7 @@ impl SystemActions for LinuxActions {
                         ));
                     }
                     command.arg(image.expect("validated container image"));
+                    command.args(container_command);
                 }
                 ContainerAction::Logs => {
                     command.args(["logs", "--tail", "200", id.expect("validated container id")]);
@@ -10769,15 +10771,49 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
         if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
             bail!("managed volume retirement requires Btrfs source and target roots")
         }
-        let source_container = managed_container_root(&source_root, &retirement.container, false)?;
+        let source_container =
+            managed_container_root_if_present(&source_root, &retirement.container)?;
         let target_container = managed_container_root(&target_root, &retirement.container, false)?;
-        let source = source_container.join(&retirement.volume);
         let target = target_container.join(&retirement.volume);
-        validate_existing_managed_subvolume(&source, &source_container)?;
         validate_existing_managed_subvolume(&target, &target_container)?;
-        ensure_no_nested_btrfs_subvolumes(&source)?;
         ensure_no_nested_btrfs_subvolumes(&target)?;
         let target_subvolume_uuid = btrfs_subvolume_uuid(&target)?;
+
+        let source = source_container
+            .as_ref()
+            .map(|container_root| container_root.join(&retirement.volume))
+            .unwrap_or_else(|| {
+                source_root
+                    .join(&retirement.container)
+                    .join(&retirement.volume)
+            });
+        match fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // The source may already have been removed by a previous invocation that lost
+                // its response after the Btrfs delete. The target UUID is the durable receipt;
+                // verify it again and finish the directory sync rather than leaving an
+                // unretryable half-success.
+                complete_idempotent_managed_volume_retirement(
+                    &source,
+                    source_container.as_deref(),
+                    &source_root,
+                    &target,
+                    &target_container,
+                    &retirement.target_subvolume_uuid,
+                    &target_subvolume_uuid,
+                )?;
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(error).context("inspect old managed volume before retirement");
+            }
+            Ok(_) => {}
+        }
+        let source_container = source_container
+            .as_ref()
+            .context("old managed volume exists without a managed container root")?;
+        validate_existing_managed_subvolume(&source, source_container)?;
+        ensure_no_nested_btrfs_subvolumes(&source)?;
         retire_verified_managed_volume_source(
             &source,
             &target,
@@ -10786,10 +10822,61 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
             delete_managed_subvolume,
         )
         .context("retire old managed application volume after receipt-verified migration")?;
-        remove_empty_managed_container_root(&source_container, &source_root)?;
+        remove_empty_managed_container_root(source_container, &source_root)?;
         sync_directory(&source_root)?;
         Ok(())
     })
+}
+
+fn complete_idempotent_managed_volume_retirement(
+    source: &Path,
+    source_container: Option<&Path>,
+    source_root: &Path,
+    target: &Path,
+    target_container: &Path,
+    expected_target_uuid: &str,
+    actual_target_uuid: &str,
+) -> Result<()> {
+    match fs::symlink_metadata(source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("recheck retired managed volume source"),
+        Ok(_) => bail!("managed volume source reappeared during idempotent retirement"),
+    }
+    let target_metadata = fs::symlink_metadata(target)
+        .context("inspect retained target after managed-volume retirement")?;
+    if target_metadata.file_type().is_symlink() || !target_metadata.is_dir() {
+        bail!("retained managed-volume target is not a real directory")
+    }
+    let target = fs::canonicalize(target)?;
+    let target_container = fs::canonicalize(target_container)?;
+    if target.parent() != Some(target_container.as_path()) {
+        bail!("retained managed-volume target escaped its container root")
+    }
+    if expected_target_uuid != actual_target_uuid {
+        bail!("managed volume retirement receipt does not match the current destination")
+    }
+    if let Some(container_root) = source_container {
+        remove_empty_managed_container_root(container_root, source_root)?;
+    }
+    sync_directory(source_root)
+}
+
+fn managed_container_root_if_present(root: &Path, container: &str) -> Result<Option<PathBuf>> {
+    let path = root.join(container);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect managed container root"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container root is not a real directory")
+    }
+    let canonical = fs::canonicalize(path)?;
+    if canonical.parent() != Some(root) {
+        bail!("managed container root escaped its boundary")
+    }
+    ensure_btrfs_subvolume(&canonical)?;
+    Ok(Some(canonical))
 }
 
 fn retire_verified_managed_volume_source(
@@ -15376,6 +15463,53 @@ mod tests {
             fs::read_to_string(target.join("new")).unwrap(),
             "verified destination data"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_retirement_retry_finishes_after_source_was_already_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-volume-retirement-retry-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source_root = root.join("old-root");
+        let target_container = root.join("new-root/app");
+        let source = source_root.join("app/config");
+        let target = target_container.join("config");
+        fs::create_dir_all(&source_root).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("new"), "verified destination data").unwrap();
+
+        let receipt = "123e4567-e89b-42d3-a456-426614174000";
+        complete_idempotent_managed_volume_retirement(
+            &source,
+            None,
+            &source_root,
+            &target,
+            &target_container,
+            receipt,
+            receipt,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("new")).unwrap(),
+            "verified destination data"
+        );
+
+        let error = complete_idempotent_managed_volume_retirement(
+            &source,
+            None,
+            &source_root,
+            &target,
+            &target_container,
+            "123e4567-e89b-42d3-a456-426614174001",
+            receipt,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("receipt does not match"));
         fs::remove_dir_all(root).unwrap();
     }
 
