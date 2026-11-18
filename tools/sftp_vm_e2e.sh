@@ -74,8 +74,20 @@ cleanup() {
         tail -n 80 "$RUN_ROOT/daemon.log" >&2 || true
     fi
     if [ -n "$daemon_pid" ]; then
-        kill "$daemon_pid" >/dev/null 2>&1 || true
+        # `runuser` may fork while opening its PAM session. Killing only `$!` can
+        # terminate the wrapper and leave the daemon orphaned after SSH exits.
+        # Start it in a dedicated session and stop the entire process group.
+        kill -TERM -- "-$daemon_pid" >/dev/null 2>&1 || kill "$daemon_pid" >/dev/null 2>&1 || true
         wait "$daemon_pid" >/dev/null 2>&1 || true
+        for _ in {1..20}; do
+            if ! kill -0 -- "-$daemon_pid" >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.1
+        done
+        if kill -0 -- "-$daemon_pid" >/dev/null 2>&1; then
+            kill -KILL -- "-$daemon_pid" >/dev/null 2>&1 || true
+        fi
     fi
     rm -f -- "$ssh_key_file" "$ssh_key_file.pub"
     [ -n "$jar" ] && rm -f -- "$jar"
@@ -398,15 +410,22 @@ post() {
 restart_daemon() {
     local signal="${1:-TERM}"
     local previous_daemon_pid="$daemon_pid"
-    kill "-$signal" "$daemon_pid" >/dev/null 2>&1 || true
+    kill "-$signal" -- "-$daemon_pid" >/dev/null 2>&1 || \
+        kill "-$signal" "$daemon_pid" >/dev/null 2>&1 || true
     wait "$daemon_pid" >/dev/null 2>&1 || true
-    if kill -0 "$previous_daemon_pid" >/dev/null 2>&1; then
-        printf 'old HomeKhelper daemon process is still alive after restart: %s\n' \
+    for _ in {1..20}; do
+        if ! kill -0 -- "-$previous_daemon_pid" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+    done
+    if kill -0 -- "-$previous_daemon_pid" >/dev/null 2>&1; then
+        printf 'old HomeKhelper daemon process group is still alive after restart: %s\n' \
             "$previous_daemon_pid" >&2
         return 1
     fi
     daemon_pid=''
-    runuser -u homekhelper -- env \
+    setsid runuser -u homekhelper -- env \
         HOMEKHELPER_LISTEN="127.0.0.1:$DAEMON_PORT" \
         HOMEKHELPER_STATE_PATH="$isolated_state" \
         HOMEKHELPER_DEV_BOOTSTRAP_AUTH=true \
