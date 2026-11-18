@@ -227,6 +227,14 @@ impl PcpNatProvider {
     fn lease_status(&self) -> Result<Vec<NatLeaseStatus>> {
         let active = self.active_exposures()?;
         let records = self.lease_records()?;
+        if records
+            .keys()
+            .any(|exposure_id| !active.contains(exposure_id))
+        {
+            bail!(
+                "PCP lease inventory contains a record outside the managed mapping inventory; reconcile manually"
+            )
+        }
         let now = unix_time_seconds();
         Ok(active
             .into_iter()
@@ -695,6 +703,31 @@ mod tests {
             "scoped renewal must not reconcile away unrelated mappings"
         );
         assert_eq!(provider.lease_status().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn orphan_lease_state_fails_closed_instead_of_disappearing_from_status() {
+        let state = StateStore::open(":memory:").unwrap();
+        let provider = PcpNatProvider::for_loopback_test(config(), state, 5351);
+        provider
+            .store_active(&BTreeSet::from(["media".to_owned()]))
+            .unwrap();
+        provider
+            .store_lease_records(&std::collections::BTreeMap::from([(
+                "stale-router-mapping".to_owned(),
+                PcpLeaseRecord {
+                    expires_at_unix: Some(unix_time_seconds().saturating_add(600)),
+                    renewal_pending: false,
+                },
+            )]))
+            .unwrap();
+
+        let error = provider.lease_status().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("outside the managed mapping inventory")
+        );
     }
 
     #[tokio::test]
