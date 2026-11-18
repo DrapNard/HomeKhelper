@@ -125,6 +125,23 @@ pub trait PolicyMutationAuthorityGuard: Send + Sync {
     fn check_policy_mutation(&self, context: &PolicyMutationAuthorityContext) -> Result<()>;
 }
 
+/// Authority facts passed to synchronous guards before the policy engine returns an
+/// authorization decision. This is an admission check for the central API policy path; services
+/// that perform effects outside that path still need their own epoch-aware commit gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyEvaluationAuthorityContext {
+    pub mode: String,
+    pub local_node_id: String,
+    pub primary_node_id: String,
+    pub lease: Option<PolicyAuthorityState>,
+}
+
+/// Synchronous fail-closed gate for policy decisions in a configured clustered authority model.
+pub trait PolicyEvaluationAuthorityGuard: Send + Sync {
+    fn id(&self) -> &str;
+    fn check_policy_evaluation(&self, context: &PolicyEvaluationAuthorityContext) -> Result<()>;
+}
+
 /// Performance budgets are architectural targets, not release guarantees.
 /// Keeping them in code makes regressions visible to tooling and the API.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -659,6 +676,7 @@ pub struct PolicyEngine {
     // the idle footprint smaller than a concurrent map and no lock is held over await.
     providers: RwLock<HashMap<String, Arc<dyn PolicyProvider>>>,
     mutation_authority_guards: RwLock<HashMap<String, Arc<dyn PolicyMutationAuthorityGuard>>>,
+    evaluation_authority_guards: RwLock<HashMap<String, Arc<dyn PolicyEvaluationAuthorityGuard>>>,
     state: StateStore,
     events: EventBus,
 }
@@ -867,6 +885,7 @@ impl PolicyEngine {
         Self {
             providers: RwLock::new(HashMap::new()),
             mutation_authority_guards: RwLock::new(HashMap::new()),
+            evaluation_authority_guards: RwLock::new(HashMap::new()),
             state,
             events,
         }
@@ -908,6 +927,110 @@ impl PolicyEngine {
         let mut guards: Vec<_> = guards.values().cloned().collect();
         guards.sort_by(|left, right| left.id().cmp(right.id()));
         Ok(guards)
+    }
+
+    /// Register an authority guard that runs before policy decisions. Duplicate ids fail closed.
+    pub fn register_evaluation_authority_guard(
+        &self,
+        guard: Arc<dyn PolicyEvaluationAuthorityGuard>,
+    ) -> Result<()> {
+        let id = guard.id();
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(anyhow!("policy evaluation authority guard id is invalid"));
+        }
+        let mut guards = self
+            .evaluation_authority_guards
+            .write()
+            .map_err(|_| anyhow!("policy evaluation authority guard registry is poisoned"))?;
+        if guards.contains_key(id) {
+            return Err(anyhow!(
+                "policy evaluation authority guard `{id}` is already registered"
+            ));
+        }
+        guards.insert(id.to_owned(), guard);
+        Ok(())
+    }
+
+    fn evaluation_authority_guards(&self) -> Result<Vec<Arc<dyn PolicyEvaluationAuthorityGuard>>> {
+        let guards = self
+            .evaluation_authority_guards
+            .read()
+            .map_err(|_| anyhow!("policy evaluation authority guard registry is poisoned"))?;
+        let mut guards: Vec<_> = guards.values().cloned().collect();
+        guards.sort_by(|left, right| left.id().cmp(right.id()));
+        Ok(guards)
+    }
+
+    fn evaluation_authority_context(&self) -> Result<PolicyEvaluationAuthorityContext> {
+        self.state.transaction(|transaction| {
+            let configuration: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (NODE_CONFIGURATION_NAMESPACE, NODE_CONFIGURATION_KEY),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let serialized_lease: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let lease = serialized_lease
+                .map(|value| {
+                    serde_json::from_str(&value).context("stored node authority lease is invalid")
+                })
+                .transpose()?;
+            let Some(configuration) = configuration else {
+                if lease.is_some() {
+                    bail!("node authority lease exists without Nodes configuration")
+                }
+                return Ok(PolicyEvaluationAuthorityContext {
+                    mode: "unconfigured".into(),
+                    local_node_id: String::new(),
+                    primary_node_id: String::new(),
+                    lease: None,
+                });
+            };
+            let configuration: serde_json::Value = serde_json::from_str(&configuration)
+                .context("stored Nodes authority configuration is invalid")?;
+            let mode = configuration
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .context("stored Nodes mode is invalid")?;
+            let local_node_id = configuration
+                .get("local_node_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .context("stored local node identity is invalid")?;
+            let primary_node_id = match mode {
+                "mesh" => {
+                    if lease.is_some() {
+                        bail!("mesh configuration has a primary authority lease")
+                    }
+                    "".to_owned()
+                }
+                "master_slave" => configuration
+                    .get("master_node_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .context("stored primary node identity is invalid")?
+                    .to_owned(),
+                _ => bail!("stored Nodes mode is unsupported"),
+            };
+            Ok(PolicyEvaluationAuthorityContext {
+                mode: mode.to_owned(),
+                local_node_id: local_node_id.to_owned(),
+                primary_node_id,
+                lease,
+            })
+        })
     }
 
     pub fn upsert_rule(&self, rule: &AclRule) -> Result<()> {
@@ -1343,6 +1466,44 @@ impl PolicyEngine {
     }
 
     pub async fn evaluate(&self, subject: &Subject, request: &PolicyRequest) -> PolicyDecision {
+        let evaluation_guards = match self.evaluation_authority_guards() {
+            Ok(guards) => guards,
+            Err(error) => {
+                return PolicyDecision {
+                    allowed: false,
+                    reason: format!("policy evaluation authority unavailable: {error}"),
+                    obligations: vec![],
+                };
+            }
+        };
+        let evaluation_context = if evaluation_guards.is_empty() {
+            None
+        } else {
+            let context = match self.evaluation_authority_context() {
+                Ok(context) => context,
+                Err(error) => {
+                    return PolicyDecision {
+                        allowed: false,
+                        reason: format!("policy evaluation authority state unavailable: {error}"),
+                        obligations: vec![],
+                    };
+                }
+            };
+            for guard in &evaluation_guards {
+                if let Err(error) = guard.check_policy_evaluation(&context) {
+                    return PolicyDecision {
+                        allowed: false,
+                        reason: format!(
+                            "policy evaluation authority guard `{}` denied the decision: {error}",
+                            guard.id()
+                        ),
+                        obligations: vec![],
+                    };
+                }
+            }
+            Some(context)
+        };
+
         let providers: Vec<_> = self
             .providers
             .read()
@@ -1360,6 +1521,23 @@ impl PolicyEngine {
                     ),
                     obligations: vec![],
                 };
+            }
+        }
+        // Context enrichment may await external identity providers. Re-check the local lease and
+        // fencing state immediately before using any ACL/capability result so a lease that
+        // expires during that wait does not authorize the request.
+        if let Some(context) = evaluation_context.as_ref() {
+            for guard in &evaluation_guards {
+                if let Err(error) = guard.check_policy_evaluation(context) {
+                    return PolicyDecision {
+                        allowed: false,
+                        reason: format!(
+                            "policy evaluation authority guard `{}` denied the decision: {error}",
+                            guard.id()
+                        ),
+                        obligations: vec![],
+                    };
+                }
             }
         }
         match self.rules() {

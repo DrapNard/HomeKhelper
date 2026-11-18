@@ -94,10 +94,14 @@ primary disk is outside this voluntary protocol's safety model.
 `homekhelper-module-nodes` also retains the separate quorum/fencing provider contracts for crash
 failover. Linux startup registers their registry with the core `PolicyEngine`; when provider leases
 are configured, ACL writes and replicated snapshot replacement call the synchronous authority
-guard inside the same SQLite transaction. Version 2 snapshots bind an optional provider-authenticated
-authority lease and epoch into the primary signature. No concrete quorum/fencing providers are
-registered, so automatic/crash failover remains unsupported. The voluntary handover rejects
-clusters with these provider leases configured rather than mixing authority models.
+guard inside the same SQLite transaction. The policy decision point also checks the persisted
+authority lease, current quorum, and fence state before evaluating ACL rules, then repeats the
+check after asynchronous identity enrichment. A missing/expired lease, unavailable quorum,
+partial provider configuration, or fenced authority denies the central policy decision. Version 2
+snapshots bind an optional provider-authenticated authority lease and epoch into the primary
+signature. No concrete quorum/fencing providers are registered, so automatic/crash failover remains
+unsupported. The voluntary handover rejects clusters with these provider leases configured rather
+than mixing authority models.
 
 The primary-secondary status response keeps `crash_failover_supported` and `transfer_supported`
 false and includes `crash_failover_blockers` so the UI/API names the missing safety conditions.
@@ -116,10 +120,13 @@ authorities. A usable crash-failover provider must supply both (1) durable quoru
 epoch/lease decisions and a recovery/activation protocol that survives a crash between fencing and
 replication. A quorum lease can reject stale control-plane writes only when every relevant operation
 checks the current epoch at its commit point. That is not the current coverage: `PolicyMutationAuthorityGuard`
-runs for ACL rule writes and replicated ACL snapshot replacement, but `PolicyEngine::evaluate` does
-not consult the authority lease or quorum, and plugin, host-service, and application side effects are
-not universally wrapped in an epoch-aware commit gate. An isolated former primary can therefore
-continue serving local applications and performing effects outside those ACL storage transactions.
+runs for ACL rule writes and replicated ACL snapshot replacement, and the new evaluation guard gates
+decisions returned by the central policy engine. The evaluation guard does not keep an atomic lease
+through an unrelated operation's later commit. Plugin calls, host-service mutations, app/container
+side effects, and already-running local applications are not universally wrapped in an epoch-aware
+commit gate. An isolated former primary can therefore continue serving local applications and
+performing effects outside the central policy decision path. This guard is a useful fail-closed
+improvement for the PEP, not proof of cluster-wide fencing or failover safety.
 
 `modules/nodes/src/consul_quorum.rs` now contains a bounded, HTTPS-only Consul KV client that reads
 signed authority records consistently, advances epochs with `ModifyIndex` CAS, and stores transfer

@@ -4,8 +4,9 @@ use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
 pub use homekhelper_core::PolicyAuthorityState;
 use homekhelper_core::{AclRule, PolicyEngine};
 use homekhelper_core::{
-    NODE_AUTHORITY_STATE_KEY, NODE_AUTHORITY_STATE_NAMESPACE, PolicyMutationAuthorityContext,
-    PolicyMutationAuthorityGuard, PolicyReplicaAuthority,
+    NODE_AUTHORITY_STATE_KEY, NODE_AUTHORITY_STATE_NAMESPACE, PolicyEvaluationAuthorityContext,
+    PolicyEvaluationAuthorityGuard, PolicyMutationAuthorityContext, PolicyMutationAuthorityGuard,
+    PolicyReplicaAuthority,
 };
 use homekhelper_events::{Event, EventBus};
 use homekhelper_plugin_api::{
@@ -932,6 +933,9 @@ impl PrimaryAuthorityRegistry {
     pub fn install_policy_guard(self: &Arc<Self>, policy: &PolicyEngine) -> Result<()> {
         policy.register_mutation_authority_guard(
             Arc::clone(self) as Arc<dyn PolicyMutationAuthorityGuard>
+        )?;
+        policy.register_evaluation_authority_guard(
+            Arc::clone(self) as Arc<dyn PolicyEvaluationAuthorityGuard>
         )
     }
 
@@ -1218,6 +1222,59 @@ impl PolicyMutationAuthorityGuard for PrimaryAuthorityRegistry {
     }
 }
 
+impl PolicyEvaluationAuthorityGuard for PrimaryAuthorityRegistry {
+    fn id(&self) -> &str {
+        "nodes.primary-authority"
+    }
+
+    fn check_policy_evaluation(&self, context: &PolicyEvaluationAuthorityContext) -> Result<()> {
+        let fencing = self
+            .fencing_provider
+            .read()
+            .map_err(|_| anyhow!("primary fencing registry lock poisoned"))?
+            .clone();
+        let quorum = self
+            .quorum_provider
+            .read()
+            .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?
+            .clone();
+        match (fencing, quorum) {
+            (None, None) if context.lease.is_none() => Ok(()),
+            (None, None) => {
+                bail!("authority lease exists but its quorum and fencing providers are unavailable")
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                bail!("primary authority providers are only partially configured")
+            }
+            (Some(fencing), Some(quorum)) => {
+                if context.mode != "master_slave" {
+                    bail!("quorum authority providers require configured primary-secondary mode")
+                }
+                validate_node_id(&context.local_node_id)?;
+                validate_node_id(&context.primary_node_id)?;
+                let lease = context
+                    .lease
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("no current primary authority lease is persisted"))?;
+                validate_authority_lease(lease)?;
+                if lease.local_node_id != context.primary_node_id {
+                    bail!("authority lease does not belong to the configured primary")
+                }
+                if lease.provider_id != quorum.provider_id() {
+                    bail!("authority lease uses an unregistered quorum provider")
+                }
+                if !quorum.quorum_available(&lease.cluster_id)? {
+                    bail!("primary authority quorum is unavailable")
+                }
+                quorum.verify_lease(lease)?;
+                quorum.ensure_current_quorum_lease(lease)?;
+                fencing
+                    .validate_node_policy_authority(&context.primary_node_id, lease.authority_epoch)
+            }
+        }
+    }
+}
+
 fn validate_provider_id(provider_id: &str) -> Result<()> {
     if provider_id.is_empty()
         || provider_id.len() > 128
@@ -1475,6 +1532,114 @@ mod primary_transfer_contract_tests {
             .unwrap();
         assert!(valid.readiness().unwrap().mutation_guard_ready);
         assert!(!valid.readiness().unwrap().transfer_supported);
+    }
+
+    async fn evaluate_with_authority(
+        lease_expiry: Option<u64>,
+        quorum_available: bool,
+    ) -> homekhelper_core::PolicyDecision {
+        let state = StateStore::open(":memory:").unwrap();
+        let configuration = NodeConfiguration {
+            mode: NodeMode::MasterSlave,
+            local_node_id: "node-a".into(),
+            master_node_id: Some("node-a".into()),
+        };
+        state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&configuration).unwrap(),
+            )
+            .unwrap();
+        if let Some(lease_expiry) = lease_expiry {
+            let lease = PolicyAuthorityState {
+                version: 1,
+                cluster_id: "family-home".into(),
+                local_node_id: "node-a".into(),
+                authority_epoch: 7,
+                lease_expires_at_unix_seconds: lease_expiry,
+                provider_id: "quorum.test".into(),
+                provider_proof: "test-quorum-proof".into(),
+            };
+            state
+                .put(
+                    NODE_AUTHORITY_STATE_NAMESPACE,
+                    NODE_AUTHORITY_STATE_KEY,
+                    &serde_json::to_string(&lease).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let registry = Arc::new(PrimaryAuthorityRegistry::default());
+        registry
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: quorum_available,
+            }))
+            .unwrap();
+        registry
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        let policy = PolicyEngine::new(state);
+        registry.install_policy_guard(&policy).unwrap();
+        policy
+            .evaluate(
+                &homekhelper_auth::Subject::bootstrap_admin(),
+                &homekhelper_core::PolicyRequest {
+                    resource: "app:media".into(),
+                    action: "app.open".into(),
+                    context: BTreeMap::new(),
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn policy_evaluation_requires_current_quorum_lease_when_authority_is_configured() {
+        let valid = evaluate_with_authority(Some(now_unix_seconds().unwrap() + 60), true).await;
+        assert!(valid.allowed, "{}", valid.reason);
+
+        let expired =
+            evaluate_with_authority(Some(now_unix_seconds().unwrap().saturating_sub(1)), true)
+                .await;
+        assert!(!expired.allowed);
+        assert!(expired.reason.contains("lease"));
+
+        let lost_quorum =
+            evaluate_with_authority(Some(now_unix_seconds().unwrap() + 60), false).await;
+        assert!(!lost_quorum.allowed);
+        assert!(lost_quorum.reason.contains("quorum"));
+    }
+
+    #[tokio::test]
+    async fn policy_evaluation_preserves_unprovisioned_fixed_primary_behavior() {
+        let state = StateStore::open(":memory:").unwrap();
+        let configuration = NodeConfiguration {
+            mode: NodeMode::MasterSlave,
+            local_node_id: "node-a".into(),
+            master_node_id: Some("node-a".into()),
+        };
+        state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&configuration).unwrap(),
+            )
+            .unwrap();
+        let registry = Arc::new(PrimaryAuthorityRegistry::default());
+        let policy = PolicyEngine::new(state);
+        registry.install_policy_guard(&policy).unwrap();
+        let decision = policy
+            .evaluate(
+                &homekhelper_auth::Subject::bootstrap_admin(),
+                &homekhelper_core::PolicyRequest {
+                    resource: "app:media".into(),
+                    action: "app.open".into(),
+                    context: BTreeMap::new(),
+                },
+            )
+            .await;
+        assert!(decision.allowed, "{}", decision.reason);
     }
 
     #[tokio::test]
