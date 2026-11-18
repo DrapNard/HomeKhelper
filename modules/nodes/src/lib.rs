@@ -92,6 +92,7 @@ const MAX_CONCURRENT_ENDPOINT_PROBES: usize = 8;
 const MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE: usize = 256;
 const MAX_ENDPOINT_ADVERTISEMENTS_PER_DISCOVERY: usize = 4_096;
 const MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES: usize = 8;
+const MAX_PRIMARY_ACTIVATION_MEMBERS: usize = 1_024;
 const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 600;
 const MAX_ACTIVE_ENROLLMENT_REQUESTS: i64 = 4_096;
@@ -588,6 +589,268 @@ pub struct PrimaryTransferFenceRequest {
     pub operation_id: String,
 }
 
+/// Immutable proposal to activate a primary-secondary cluster against one exact, already
+/// accepted membership revision. Activation is a separate protocol from enrollment: every
+/// non-revoked member must acknowledge this exact proposal before an external anti-rollback
+/// provider can publish it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryClusterActivationProposal {
+    pub version: u32,
+    pub cluster_id: String,
+    pub primary_node_id: String,
+    pub membership_revision: u64,
+    pub membership_digest: String,
+    /// Canonical sorted IDs from the verified membership snapshot, including the primary.
+    pub active_member_ids: Vec<String>,
+    pub activation_id: String,
+}
+
+impl PrimaryClusterActivationProposal {
+    pub fn validate(&self) -> Result<()> {
+        validate_node_id(&self.cluster_id)?;
+        validate_node_id(&self.primary_node_id)?;
+        if self.version != 1
+            || self.membership_revision == 0
+            || self.membership_digest.len() != 64
+            || !self
+                .membership_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || self.active_member_ids.len() < 2
+            || self.active_member_ids.len() > MAX_PRIMARY_ACTIVATION_MEMBERS
+            || !self
+                .active_member_ids
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+            || !self
+                .active_member_ids
+                .iter()
+                .any(|member_id| member_id == &self.primary_node_id)
+            || self.activation_id.is_empty()
+            || self.activation_id.len() > 128
+            || !self
+                .activation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("primary cluster activation proposal is invalid")
+        }
+        for member_id in &self.active_member_ids {
+            validate_node_id(member_id)?;
+        }
+        Ok(())
+    }
+
+    fn signing_bytes(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let members = self.active_member_ids.join(",");
+        Ok(format!(
+            "homekhelper/primary-cluster-activation/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.version,
+            self.cluster_id,
+            self.primary_node_id,
+            self.membership_revision,
+            self.membership_digest.to_ascii_lowercase(),
+            members,
+            self.activation_id,
+        )
+        .into_bytes())
+    }
+
+    pub fn digest(&self) -> Result<String> {
+        Ok(hex_encode(&Sha256::digest(self.signing_bytes()?)))
+    }
+}
+
+/// Signature from one currently enrolled member acknowledging the exact activation proposal.
+/// Acknowledgements are not themselves a quorum/anti-rollback proof; the external activation
+/// provider must durably publish and attest the rollout.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryClusterActivationAcknowledgement {
+    pub version: u32,
+    pub node_id: String,
+    pub cluster_id: String,
+    pub activation_id: String,
+    pub membership_revision: u64,
+    pub membership_digest: String,
+    pub proposal_digest: String,
+    pub issued_at_unix_seconds: u64,
+    pub signature: String,
+}
+
+impl PrimaryClusterActivationAcknowledgement {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "homekhelper/primary-cluster-activation-ack/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.version,
+            self.node_id,
+            self.cluster_id,
+            self.activation_id,
+            self.membership_revision,
+            self.membership_digest.to_ascii_lowercase(),
+            self.proposal_digest.to_ascii_lowercase(),
+            self.issued_at_unix_seconds,
+        )
+        .into_bytes()
+    }
+
+    fn validate_binding(
+        &self,
+        proposal: &PrimaryClusterActivationProposal,
+        now: u64,
+    ) -> Result<()> {
+        let proposal_digest = proposal.digest()?;
+        if self.version != 1
+            || !proposal
+                .active_member_ids
+                .iter()
+                .any(|id| id == &self.node_id)
+            || self.cluster_id != proposal.cluster_id
+            || self.activation_id != proposal.activation_id
+            || self.membership_revision != proposal.membership_revision
+            || !self
+                .membership_digest
+                .eq_ignore_ascii_case(&proposal.membership_digest)
+            || !self.proposal_digest.eq_ignore_ascii_case(&proposal_digest)
+            || self.issued_at_unix_seconds == 0
+            || self.issued_at_unix_seconds > now
+            || now.saturating_sub(self.issued_at_unix_seconds) > 120
+            || self.signature.is_empty()
+            || self.signature.len() > 128
+        {
+            bail!("primary cluster activation acknowledgement is stale or mismatched")
+        }
+        validate_node_id(&self.node_id)?;
+        Ok(())
+    }
+
+    fn verify_signature(&self, enrolled_public_key: &str) -> Result<()> {
+        let key = decode_hex::<32>(enrolled_public_key, "activation acknowledgement public key")?;
+        let signature = decode_hex::<64>(&self.signature, "activation acknowledgement signature")?;
+        VerifyingKey::from_bytes(&key)
+            .map_err(|_| anyhow!("activation acknowledgement public key is invalid"))?
+            .verify(&self.signing_bytes(), &Signature::from_bytes(&signature))
+            .map_err(|_| anyhow!("activation acknowledgement signature is invalid"))
+    }
+}
+
+/// Verify exact all-member approval against keys from the caller's verified, non-revoked
+/// membership snapshot. A stale or missing acknowledgement prevents activation; a request may
+/// not supply or replace those public keys.
+pub fn validate_primary_cluster_activation_acknowledgements(
+    proposal: &PrimaryClusterActivationProposal,
+    acknowledgements: &[PrimaryClusterActivationAcknowledgement],
+    enrolled_member_keys: &BTreeMap<String, String>,
+    now: u64,
+) -> Result<()> {
+    proposal.validate()?;
+    if acknowledgements.len() != proposal.active_member_ids.len() {
+        bail!("primary cluster activation requires every active member acknowledgement")
+    }
+    let mut acknowledged = BTreeSet::new();
+    for acknowledgement in acknowledgements {
+        acknowledgement.validate_binding(proposal, now)?;
+        if !acknowledged.insert(acknowledgement.node_id.as_str()) {
+            bail!("duplicate primary cluster activation acknowledgement")
+        }
+        let public_key = enrolled_member_keys
+            .get(&acknowledgement.node_id)
+            .ok_or_else(|| anyhow!("activation acknowledgement is from an unenrolled member"))?;
+        acknowledgement.verify_signature(public_key)?;
+    }
+    if acknowledged
+        != proposal
+            .active_member_ids
+            .iter()
+            .map(String::as_str)
+            .collect()
+    {
+        bail!("primary cluster activation acknowledgement set is incomplete")
+    }
+    Ok(())
+}
+
+/// External, rollback-resistant authority for cluster activation. Production implementations
+/// must persist activation outside each node's rollbackable SQLite state and expose a bounded,
+/// synchronous current-state check that the policy/fencing path can call on every node. A signed
+/// local activation record or Consul KV CAS alone is not sufficient to implement this contract.
+#[async_trait]
+pub trait PrimaryClusterActivationProvider: Send + Sync {
+    fn provider_id(&self) -> &str;
+
+    async fn activate_and_roll_out(
+        &self,
+        proposal: &PrimaryClusterActivationProposal,
+        acknowledgements: &[PrimaryClusterActivationAcknowledgement],
+    ) -> Result<PrimaryClusterActivationReceipt>;
+
+    async fn verify_activation_receipt(
+        &self,
+        proposal: &PrimaryClusterActivationProposal,
+        receipt: &PrimaryClusterActivationReceipt,
+    ) -> Result<()>;
+
+    /// Must consult provider-owned rollback-resistant state, not the caller's SQLite database;
+    /// it runs at authorization boundaries and must not perform unbounded blocking I/O.
+    fn validate_current_activation(
+        &self,
+        cluster_id: &str,
+        activation_id: &str,
+        activation_epoch: u64,
+        membership_revision: u64,
+        membership_digest: &str,
+        local_node_id: &str,
+    ) -> Result<()>;
+}
+
+/// Provider-issued proof that an all-member activation was durably committed and rolled out.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryClusterActivationReceipt {
+    pub version: u32,
+    pub provider_id: String,
+    pub cluster_id: String,
+    pub activation_id: String,
+    pub activation_epoch: u64,
+    pub primary_node_id: String,
+    pub membership_revision: u64,
+    pub membership_digest: String,
+    pub active_member_ids: Vec<String>,
+    pub issued_at_unix_seconds: u64,
+    pub provider_proof: String,
+}
+
+impl PrimaryClusterActivationReceipt {
+    pub fn validate_binding(
+        &self,
+        proposal: &PrimaryClusterActivationProposal,
+        expected_provider_id: &str,
+    ) -> Result<()> {
+        proposal.validate()?;
+        validate_provider_id(expected_provider_id)?;
+        if self.version != 1
+            || self.provider_id != expected_provider_id
+            || self.cluster_id != proposal.cluster_id
+            || self.activation_id != proposal.activation_id
+            || self.activation_epoch == 0
+            || self.primary_node_id != proposal.primary_node_id
+            || self.membership_revision != proposal.membership_revision
+            || !self
+                .membership_digest
+                .eq_ignore_ascii_case(&proposal.membership_digest)
+            || self.active_member_ids != proposal.active_member_ids
+            || self.issued_at_unix_seconds == 0
+            || self.provider_proof.is_empty()
+            || self.provider_proof.len() > 8_192
+        {
+            bail!("primary cluster activation receipt does not match the proposal")
+        }
+        Ok(())
+    }
+}
+
 impl PrimaryTransferFenceRequest {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
@@ -961,7 +1224,7 @@ impl PrimaryAuthorityRegistry {
         ) {
             (true, true) => (
                 "blocked_cluster_activation_missing",
-                "quorum and fencing providers are registered, but durable cluster activation and member rollout are not implemented",
+                "quorum and fencing providers are registered, but no external rollback-resistant cluster activation and member-rollout provider is wired",
             ),
             (true, false) => (
                 "blocked_quorum_provider_missing",
@@ -984,7 +1247,7 @@ impl PrimaryAuthorityRegistry {
             transfer_state: transfer_state.to_owned(),
             reason: reason.to_owned(),
             crash_failover_blockers: vec![
-                "No cluster-wide activation and member policy-rollout protocol is implemented."
+                "Typed all-member acknowledgements are checked, but no external rollback-resistant provider persists and verifies activation/member rollout."
                     .to_owned(),
                 "No registered provider proves a majority-backed lease with rollback-resistant expiry across daemon restarts."
                     .to_owned(),
@@ -1018,12 +1281,7 @@ impl PrimaryAuthorityRegistry {
         }
         request.validate()?;
         validate_authority_lease(current_lease)?;
-        if current_lease.cluster_id != request.cluster_id
-            || current_lease.local_node_id != request.current_primary_id
-            || request.next_authority_epoch != current_lease.authority_epoch.saturating_add(1)
-        {
-            bail!("primary transfer request does not advance the current authority lease")
-        }
+        validate_primary_transfer_advance(request, current_lease)?;
         let quorum = self
             .quorum_provider
             .read()
@@ -1161,6 +1419,20 @@ impl PrimaryAuthorityRegistry {
             Ok(())
         })
     }
+}
+
+fn validate_primary_transfer_advance(
+    request: &PrimaryTransferFenceRequest,
+    current_lease: &PolicyAuthorityState,
+) -> Result<()> {
+    let expected_epoch = current_lease.authority_epoch.checked_add(1);
+    if current_lease.cluster_id != request.cluster_id
+        || current_lease.local_node_id != request.current_primary_id
+        || expected_epoch != Some(request.next_authority_epoch)
+    {
+        bail!("primary transfer request does not advance the current authority lease")
+    }
+    Ok(())
 }
 
 impl PolicyMutationAuthorityGuard for PrimaryAuthorityRegistry {
@@ -1318,7 +1590,7 @@ pub enum PrimaryTransferState {
 #[cfg(test)]
 mod primary_transfer_contract_tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signer, SigningKey};
 
     struct TestFenceProvider {
         fenced: bool,
@@ -1929,6 +2201,184 @@ mod primary_transfer_contract_tests {
         request.replacement_primary_id = "node-b".into();
         request.next_authority_epoch = 0;
         assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn primary_transfer_epoch_overflow_fails_closed_instead_of_reusing_max_epoch() {
+        let request = PrimaryTransferFenceRequest {
+            version: 1,
+            cluster_id: "family-home".into(),
+            current_primary_id: "node-a".into(),
+            replacement_primary_id: "node-b".into(),
+            next_authority_epoch: u64::MAX,
+            operation_id: "transfer-max-epoch".into(),
+        };
+        let lease = PolicyAuthorityState {
+            version: 1,
+            cluster_id: "family-home".into(),
+            local_node_id: "node-a".into(),
+            authority_epoch: u64::MAX,
+            lease_expires_at_unix_seconds: u64::MAX,
+            provider_id: "quorum.test".into(),
+            provider_proof: "test-proof".into(),
+        };
+
+        assert!(validate_primary_transfer_advance(&request, &lease).is_err());
+
+        let mut valid_next_epoch = request;
+        valid_next_epoch.next_authority_epoch = 8;
+        let mut current_lease = lease;
+        current_lease.authority_epoch = 7;
+        assert!(validate_primary_transfer_advance(&valid_next_epoch, &current_lease).is_ok());
+    }
+
+    fn activation_proposal() -> PrimaryClusterActivationProposal {
+        PrimaryClusterActivationProposal {
+            version: 1,
+            cluster_id: "family-home".into(),
+            primary_node_id: "node-a".into(),
+            membership_revision: 3,
+            membership_digest: "ab".repeat(32),
+            active_member_ids: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+            activation_id: "activation-3".into(),
+        }
+    }
+
+    fn activation_acknowledgement(
+        proposal: &PrimaryClusterActivationProposal,
+        node_id: &str,
+        key: &SigningKey,
+        issued_at_unix_seconds: u64,
+    ) -> PrimaryClusterActivationAcknowledgement {
+        let mut acknowledgement = PrimaryClusterActivationAcknowledgement {
+            version: 1,
+            node_id: node_id.into(),
+            cluster_id: proposal.cluster_id.clone(),
+            activation_id: proposal.activation_id.clone(),
+            membership_revision: proposal.membership_revision,
+            membership_digest: proposal.membership_digest.clone(),
+            proposal_digest: proposal.digest().unwrap(),
+            issued_at_unix_seconds,
+            signature: String::new(),
+        };
+        acknowledgement.signature =
+            hex_encode(&key.sign(&acknowledgement.signing_bytes()).to_bytes());
+        acknowledgement
+    }
+
+    #[test]
+    fn cluster_activation_requires_fresh_signed_ack_from_every_active_member() {
+        let proposal = activation_proposal();
+        let keys = [
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+            SigningKey::from_bytes(&[3; 32]),
+        ];
+        let member_keys = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| {
+                (
+                    node_id.to_owned(),
+                    hex_encode(&key.verifying_key().to_bytes()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let now = 1_900_000_000;
+        let acknowledgements = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| activation_acknowledgement(&proposal, node_id, key, now))
+            .collect::<Vec<_>>();
+
+        validate_primary_cluster_activation_acknowledgements(
+            &proposal,
+            &acknowledgements,
+            &member_keys,
+            now,
+        )
+        .unwrap();
+
+        assert!(
+            validate_primary_cluster_activation_acknowledgements(
+                &proposal,
+                &acknowledgements[..2],
+                &member_keys,
+                now,
+            )
+            .is_err()
+        );
+
+        let mut stale = acknowledgements.clone();
+        stale[1] = activation_acknowledgement(&proposal, "node-b", &keys[1], now - 121);
+        assert!(
+            validate_primary_cluster_activation_acknowledgements(
+                &proposal,
+                &stale,
+                &member_keys,
+                now,
+            )
+            .is_err()
+        );
+
+        let mut wrong_membership = proposal.clone();
+        wrong_membership.membership_revision += 1;
+        assert!(
+            validate_primary_cluster_activation_acknowledgements(
+                &wrong_membership,
+                &acknowledgements,
+                &member_keys,
+                now,
+            )
+            .is_err()
+        );
+
+        let mut unenrolled = acknowledgements;
+        unenrolled[2] =
+            activation_acknowledgement(&proposal, "node-d", &SigningKey::from_bytes(&[4; 32]), now);
+        assert!(
+            validate_primary_cluster_activation_acknowledgements(
+                &proposal,
+                &unenrolled,
+                &member_keys,
+                now,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cluster_activation_receipt_binds_provider_and_all_members() {
+        let proposal = activation_proposal();
+        let receipt = PrimaryClusterActivationReceipt {
+            version: 1,
+            provider_id: "activation.external-anchor".into(),
+            cluster_id: proposal.cluster_id.clone(),
+            activation_id: proposal.activation_id.clone(),
+            activation_epoch: 1,
+            primary_node_id: proposal.primary_node_id.clone(),
+            membership_revision: proposal.membership_revision,
+            membership_digest: proposal.membership_digest.clone(),
+            active_member_ids: proposal.active_member_ids.clone(),
+            issued_at_unix_seconds: 1_900_000_000,
+            provider_proof: "opaque-provider-proof".into(),
+        };
+        receipt
+            .validate_binding(&proposal, "activation.external-anchor")
+            .unwrap();
+
+        let mut missing_member = receipt.clone();
+        missing_member.active_member_ids.pop();
+        assert!(
+            missing_member
+                .validate_binding(&proposal, "activation.external-anchor")
+                .is_err()
+        );
+        assert!(
+            receipt
+                .validate_binding(&proposal, "activation.untrusted")
+                .is_err()
+        );
     }
 }
 
