@@ -66,6 +66,15 @@ def main() -> None:
             f"local Linux gate does not enforce/include {required}"
         )
 
+    reproducible_builder = WORKFLOW.parents[2] / "tools/reproducible_build_check.sh"
+    reproducible_builder_text = reproducible_builder.read_text(encoding="utf-8")
+    remote_build = reproducible_builder_text.split("REMOTE_BUILD", 1)[1]
+    assert remote_build.index("cargo fetch --locked") < remote_build.index(
+        "cargo build --offline --locked"
+    ), "a fresh remote builder must fetch the locked dependency graph before its offline build"
+    assert "checksummed graph in Cargo.lock" in reproducible_builder_text
+    assert "no release build was produced" in reproducible_builder_text
+
     rust_matrix = parsed["jobs"]["rust"]["strategy"]["matrix"]["os"]
     assert rust_matrix == ["ubuntu-latest"], "default Rust CI must not start macOS jobs"
     assert any(

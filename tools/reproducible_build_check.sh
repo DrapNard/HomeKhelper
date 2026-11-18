@@ -232,9 +232,12 @@ if [[ $actual_extracted_archive_sha256 != "$expected_archive_sha256" ]]; then
 fi
 (
     cd -- "$workspace"
-    if ! cargo fetch --offline --locked; then
+    # A newly provisioned remote builder normally has no Cargo registry cache. Resolve only the
+    # exact checksummed graph in Cargo.lock while network access is available, then perform the
+    # actual build offline so neither workspace can resolve a different dependency set mid-build.
+    if ! cargo fetch --locked; then
         printf '%s\n' \
-            'remote builder Rust dependency cache is incomplete; prefetch the committed Cargo.lock graph before running the offline comparison' >&2
+            'remote builder could not fetch the locked Rust dependency graph; check its crates.io access or registry proxy; no release build was produced' >&2
         exit 1
     fi
     taskset -c "$remote_cpu" env \
