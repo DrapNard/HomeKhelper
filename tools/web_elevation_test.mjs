@@ -3112,7 +3112,7 @@ const runtimeStatePlan = composePlanContext.planComposeWorkloadChanges(
 const beforeRuntimeStatePreflight = repairEvents.length;
 await assert.rejects(
   composePlanContext.reconcileComposeWorkloads(runtimeStatePlan, new Map()),
-  /Running state for media-web changed after preview/,
+  /Running state for media-web changed after preview \(planned running, currently stopped\)/,
   'Compose refuses to apply a stale plan after a workload changes running state',
 );
 assert.equal(repairState.container.running, false);

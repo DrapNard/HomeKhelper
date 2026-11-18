@@ -11017,32 +11017,32 @@ async function preflightComposeReconciliation(
     const present = currentNames.includes(item.id);
     if (present !== item.runtimePresent) {
       throw new Error(
-        `Runtime state for ${item.id} changed after preview. Plan again before applying.`,
+        `Runtime presence for ${item.id} changed after preview (planned ${item.runtimePresent ? 'present' : 'absent'}, currently ${present ? 'present' : 'absent'}). Plan again before applying.`,
       );
     }
-    if (
-      present &&
-      item.runtimeState &&
-      parseRuntimeContainerState(currentInventory, item.id) !== item.runtimeState
-    ) {
-      throw new Error(
-        `Running state for ${item.id} changed after preview. Plan again before applying.`,
-      );
+    if (present && item.runtimeState) {
+      const currentState = parseRuntimeContainerState(currentInventory, item.id);
+      if (currentState !== item.runtimeState) {
+        throw new Error(
+          `Running state for ${item.id} changed after preview (planned ${item.runtimeState}, currently ${currentState}). Plan again before applying.`,
+        );
+      }
     }
   }
   for (const candidate of plan.removalCandidates) {
-    if (currentNames.includes(candidate.id) !== candidate.runtimePresent) {
+    const present = currentNames.includes(candidate.id);
+    if (present !== candidate.runtimePresent) {
       throw new Error(
-        `Runtime state for removal candidate ${candidate.id} changed after preview. Plan again before applying.`,
+        `Runtime presence for removal candidate ${candidate.id} changed after preview (planned ${candidate.runtimePresent ? 'present' : 'absent'}, currently ${present ? 'present' : 'absent'}). Plan again before applying.`,
       );
     }
-    if (
-      candidate.runtimePresent &&
-      parseRuntimeContainerState(currentInventory, candidate.id) !== candidate.state
-    ) {
-      throw new Error(
-        `Running state for removal candidate ${candidate.id} changed after preview. Plan again before applying.`,
-      );
+    if (present) {
+      const currentState = parseRuntimeContainerState(currentInventory, candidate.id);
+      if (currentState !== candidate.state) {
+        throw new Error(
+          `Running state for removal candidate ${candidate.id} changed after preview (planned ${candidate.state}, currently ${currentState}). Plan again before applying.`,
+        );
+      }
     }
   }
   const newProxyConfigurations = plan.actions

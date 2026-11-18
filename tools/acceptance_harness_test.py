@@ -747,6 +747,15 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("test.stage === 'remove' && routes.some", UI_BROWSER)
         self.assertIn("verify_compose_caddy_route(compose_hostname, 28483)", UI_BROWSER)
         self.assertIn("verify_compose_caddy_route(compose_hostname, 28484)", UI_BROWSER)
+        compose_expression = UI_BROWSER[
+            UI_BROWSER.index("def compose_browser_expression(") :
+            UI_BROWSER.index("def cleanup_compose_browser_expression(")
+        ]
+        preview = compose_expression.index("previewButton.click()")
+        self.assertLess(preview, compose_expression.index("if (test.publishProxy)"))
+        self.assertLess(preview, compose_expression.index("removal.checked = true"))
+        self.assertLess(preview, compose_expression.index("launcher.value = test.stage"))
+        self.assertLess(preview, compose_expression.index("applyButton.click()"))
 
     def test_tailnet_storage_and_s3_vm_gates_consume_the_signed_candidate(self) -> None:
         for source, executable in (

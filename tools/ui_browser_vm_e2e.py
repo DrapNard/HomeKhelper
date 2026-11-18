@@ -179,6 +179,8 @@ def compose_browser_expression(
       }}
 
       const form = await chooseCompose();
+      // The reconciliation preview renders the proxy editors, launcher inputs, and removal
+      // controls. Keep those controls after the preview, as they do not exist before it.
       const previewButton = [...form.querySelectorAll('button')]
         .find(button => button.textContent.trim() === 'Preview reconciliation');
       if (!previewButton) throw new Error('Compose reconciliation preview button did not render');
