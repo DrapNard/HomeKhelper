@@ -202,6 +202,35 @@ def compose_browser_expression(
       const previewButton = [...form.querySelectorAll('button')]
         .find(button => button.textContent.trim() === 'Preview reconciliation');
       if (!previewButton) throw new Error('Compose reconciliation preview button did not render');
+      const runtimeSnapshots = [];
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (input, options) => {{
+        const response = await originalFetch(input, options);
+        const requestPath = String(input).split('?')[0];
+        if (requestPath.endsWith(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`)) {{
+          try {{
+            const result = await response.clone().json();
+            const output = String(result?.output || '');
+            const containers = output.split('\\n').filter(Boolean).flatMap(line => {{
+              try {{
+                const record = JSON.parse(line);
+                const name = String(record.Names || record.names || record.Name || record.name || '');
+                return name ? [{{
+                  name,
+                  state: String(record.State || record.state || ''),
+                  status: String(record.Status || record.status || ''),
+                }}] : [];
+              }} catch {{ return []; }}
+            }});
+            runtimeSnapshots.push({{point: 'runtime-list', at: Date.now(), status: response.status,
+              containers: containers.filter(item => item.name.includes(appId)).slice(0, 10)}});
+          }} catch (error) {{
+            runtimeSnapshots.push({{point: 'runtime-list-parse-error', at: Date.now(),
+              error: String(error?.message || error)}});
+          }}
+        }}
+        return response;
+      }};
       previewButton.click();
       const applyButton = await waitFor(() => {{
         const feedback = form.querySelector('.ui-alert--danger:not([hidden])');
@@ -242,17 +271,41 @@ def compose_browser_expression(
           ? 'https://compose-candidate-e2e.homekhelper.test/'
           : 'https://compose-replacement.invalid/';
       }}
+      const runtimeResponse = await request(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`, {{
+        method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+      }});
+      const runtimeBeforeApply = runtimeResponse.ok ? await runtimeResponse.json() : null;
+      const runtimeNames = (runtimeBeforeApply?.output || '').split('\\n').filter(Boolean).flatMap(line => {{
+        try {{
+          const record = JSON.parse(line);
+          return [String(record.Names || record.names || record.Name || record.name || '')];
+        }} catch {{ return []; }}
+      }});
+      runtimeSnapshots.push({{point: 'before-apply', names: runtimeNames}});
+      if (test.stage === 'update' && !runtimeNames.some(name => name.includes(appId))) {{
+        throw new Error(`Compose update inventory lost ${{appId}} before Apply; runtime observations: ${{JSON.stringify(runtimeSnapshots)}}`);
+      }}
       applyButton.click();
-      const finalState = await waitFor(async () => {{
+      let finalState;
+      let finalStateRequestError = null;
+      try {{
+        try {{
+          finalState = await waitFor(async () => {{
         const feedback = form.querySelector('.ui-alert--danger:not([hidden])');
-        if (feedback) throw new Error(feedback.textContent.trim());
-        const [catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse] = await Promise.all([
-          request('/api/v1/plugins/apps.core/operations/list_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
-          request('/api/v1/plugins/apps.core/operations/list', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
-          request('/api/v1/plugins/apps.core/operations/list_stacks', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
-          request('/api/v1/plugins/vpn.reverse-proxy/operations/list', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
-          request(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
-        ]);
+        if (feedback) throw new Error(`${{feedback.textContent.trim()}}; runtime observations: ${{JSON.stringify(runtimeSnapshots)}}`);
+        let catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse;
+        try {{
+          [catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse] = await Promise.all([
+            request('/api/v1/plugins/apps.core/operations/list_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+            request('/api/v1/plugins/apps.core/operations/list', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+            request('/api/v1/plugins/apps.core/operations/list_stacks', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+            request('/api/v1/plugins/vpn.reverse-proxy/operations/list', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+            request(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`, {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'}}),
+          ]);
+        }} catch (error) {{
+          finalStateRequestError = String(error?.message || error);
+          return null;
+        }}
         if ([catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse].some(response => !response.ok)) return null;
         const [catalog, apps, stacks, routes, runtimeResult] = await Promise.all([
           catalogResponse.json(), appResponse.json(), stackResponse.json(), routeResponse.json(), runtimeResponse.json()
@@ -279,7 +332,13 @@ def compose_browser_expression(
         return {{catalogImage: app?.package?.image || null, launcher: launcher?.url || null,
           stackMembers: stack?.app_ids || [], routeId: route?.id || null,
           routePort: route?.upstream_port || null, runtimePresent, removed: test.stage === 'remove'}};
-      }}, `Compose ${{test.stage}} final state`);
+          }}, `Compose ${{test.stage}} final state`);
+        }} catch (error) {{
+          throw new Error(`${{error?.message || error}}; last API request error: ${{finalStateRequestError || 'none'}}`);
+        }}
+      }} finally {{
+        window.fetch = originalFetch;
+      }}
       return JSON.stringify(finalState);
     }})()"""
 
@@ -1434,10 +1493,14 @@ def main() -> None:
                     const waitForUserActions = async (timeout = 5000) => {
                       const deadline = Date.now() + timeout;
                       while (Date.now() < deadline) {
+                        const panel = document.querySelector('#settings-users');
                         const row = document.querySelector('#server-users .setting-row');
                         const actions = row?.querySelector('.setting-row-actions');
                         const buttons = actions ? [...actions.querySelectorAll('button')] : [];
-                        if (row && actions && buttons.length >= 4) return {row, actions, buttons};
+                        if (!panel?.hidden && row && actions && buttons.length >= 4
+                          && buttons.every(button => button.getBoundingClientRect().height >= 44)) {
+                          return {row, actions, buttons};
+                        }
                         await delay(50);
                       }
                       const row = document.querySelector('#server-users .setting-row');
@@ -1524,9 +1587,19 @@ def main() -> None:
                     const settingsLoaded = settings.open && document.querySelector('#server-settings').textContent.includes('Platform');
                     const settingsTab = name => document.querySelector(`[data-settings-tab="${name}"]`);
                     settingsTab('apps').click();
+                    await waitFor(
+                      () => !document.querySelector('#settings-apps').hidden
+                        && document.querySelector('#server-apps').textContent.includes('Application administration'),
+                      'Application administration settings',
+                    );
                     const appsSettingsLoaded = !document.querySelector('#settings-apps').hidden
                       && document.querySelector('#server-apps').textContent.includes('Application administration');
                     settingsTab('network').click();
+                    await waitFor(
+                      () => !document.querySelector('#settings-network').hidden
+                        && document.querySelector('#server-network').textContent.includes('Network and node providers'),
+                      'Network and node provider settings',
+                    );
                     const networkSettingsLoaded = !document.querySelector('#settings-network').hidden
                       && document.querySelector('#server-network').textContent.includes('Network and node providers');
                     const button = (root, text) => [...root.querySelectorAll('button')]
@@ -3417,12 +3490,28 @@ def main() -> None:
                         const appsNavigation = [...document.querySelectorAll('#nav button')]
                           .find(button => button.getAttribute('aria-label') === 'Apps');
                         appsNavigation.click();
-                        await delay(350);
-                        const deploy = [...document.querySelectorAll('#plugin-page .app-manager-card')]
-                          .filter(card => card.textContent.includes('Browser UI container E2E'))
-                          .flatMap(card => [...card.querySelectorAll('button')])
-                          .find(button => button.textContent.trim() === 'Deploy');
-                        if (!deploy || deploy.textContent.trim() !== 'Deploy') throw new Error('Docker catalog deployment action did not render');
+                        let deploy = null;
+                        for (let attempt = 0; attempt < 120; attempt += 1) {{
+                          const card = [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .find(candidate => candidate.textContent.includes('Browser UI container E2E'));
+                          deploy = [...(card?.querySelectorAll('button') || [])]
+                            .find(button => button.textContent.trim() === 'Deploy');
+                          if (deploy) break;
+                          await delay(100);
+                        }}
+                        if (!deploy || deploy.textContent.trim() !== 'Deploy') {{
+                          const cards = [...document.querySelectorAll('#plugin-page .app-manager-card')];
+                          const pageState = {{
+                            title: document.querySelector('#page-title')?.textContent.trim() || null,
+                            pluginPageHidden: document.querySelector('#plugin-page')?.hidden ?? null,
+                            appsManagerRendered: Boolean(document.querySelector('#plugin-page .apps-manager')),
+                            targetCardPresent: cards.some(card => card.textContent.includes('Browser UI container E2E')),
+                            cardTitles: cards.map(card => card.textContent.trim().slice(0, 180)).slice(0, 12),
+                            buttons: [...document.querySelectorAll('#plugin-page button')]
+                              .map(button => button.textContent.trim()).filter(Boolean).slice(0, 30),
+                          }};
+                          throw new Error(`Docker catalog Deploy action did not render; page state: ${{JSON.stringify(pageState)}}`);
+                        }}
                         deploy.click();
                         await delay(100);
                         const deployForm = document.querySelector('#plugin-page form.manager-form');
@@ -3800,11 +3889,24 @@ def main() -> None:
                           const returnToApps = [...document.querySelectorAll('#plugin-page form.manager-form button')]
                             .find(button => button.textContent.trim() === 'Cancel');
                           returnToApps?.click();
-                          await delay(250);
                         }}
-                        const createStackAfterUpdate = [...document.querySelectorAll('#plugin-page button')]
-                          .find(button => button.textContent.trim() === '+ Create stack');
-                        if (!createStackAfterUpdate) throw new Error('Create stack action did not return after image update');
+                        let createStackAfterUpdate = null;
+                        for (let attempt = 0; attempt < 120; attempt += 1) {{
+                          createStackAfterUpdate = [...document.querySelectorAll('#plugin-page button')]
+                            .find(button => button.textContent.trim() === '+ Create stack');
+                          if (createStackAfterUpdate) break;
+                          await delay(100);
+                        }}
+                        if (!createStackAfterUpdate) {{
+                          const pageState = {{
+                            pageText: document.querySelector('#plugin-page')?.innerText.slice(0, 1200) ?? null,
+                            forms: [...document.querySelectorAll('#plugin-page form')]
+                              .map(form => form.innerText.slice(0, 500)).slice(0, 4),
+                            buttons: [...document.querySelectorAll('#plugin-page button')]
+                              .map(button => button.textContent.trim()).filter(Boolean).slice(0, 30),
+                          }};
+                          throw new Error(`Create stack action did not return after image update; page state: ${{JSON.stringify(pageState)}}`);
+                        }}
                         createStackAfterUpdate.click();
                         await delay(100);
                         const stackForm = document.querySelector('#plugin-page form.manager-form');
