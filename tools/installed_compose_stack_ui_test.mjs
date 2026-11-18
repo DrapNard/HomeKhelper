@@ -10,13 +10,17 @@ const documentStart = source.indexOf('function buildInstalledStackComposeDocumen
 const documentEnd = source.indexOf('\n// Stack metadata is intentionally separate', documentStart);
 assert.ok(documentStart >= 0 && documentEnd > documentStart, 'installed Compose serializer exists');
 vm.runInContext(source.slice(documentStart, documentEnd), context);
+const orderingStart = source.indexOf('function orderComposeItemsByDependencies(');
+const orderingEnd = source.indexOf('\n// Stack metadata is intentionally separate', orderingStart);
+assert.ok(orderingStart >= 0 && orderingEnd > orderingStart, 'dependency ordering helper exists');
+vm.runInContext(source.slice(orderingStart, orderingEnd), context);
 
 const stack = {
   id: 'media',
   name: 'Media',
   runtime: 'docker',
   network: 'media-private',
-  app_ids: ['media-web'],
+  app_ids: ['media-web', 'media-db'],
 };
 const catalog = [
   {
@@ -26,6 +30,7 @@ const catalog = [
       image: `example.invalid/web@sha256:${'a'.repeat(64)}`,
       deployment: {
         networks: [{ name: 'media-private' }],
+        depends_on: ['media-db'],
         ports: [{ host_port: 8080, container_port: 80, protocol: 'tcp' }],
         volumes: [
           {
@@ -41,9 +46,18 @@ const catalog = [
       },
     },
   },
+  {
+    id: 'media-db',
+    runtime: 'docker',
+    package: {
+      image: `example.invalid/database@sha256:${'b'.repeat(64)}`,
+      deployment: { networks: [{ name: 'media-private' }], volumes: [] },
+    },
+  },
 ];
 const generated = JSON.parse(context.buildInstalledStackComposeDocument(stack, catalog));
 assert.equal(generated.services.web.image, catalog[0].package.image);
+assert.deepEqual(Array.from(generated.services.web.depends_on), ['db']);
 assert.deepEqual(Array.from(generated.services.web.ports), ['8080:80']);
 assert.deepEqual(Array.from(generated.services.web.networks), ['private']);
 assert.equal(generated.volumes['web-data']['x-homekhelper'].btrfs_compression, 'zstd');
@@ -65,6 +79,34 @@ assert.throws(
   () => context.buildInstalledStackComposeDocument({ ...stack, runtime: 'native' }, catalog),
   /Docker and Podman/,
   'unsupported runtimes are refused',
+);
+const dependencyOrder = context.orderComposeItemsByDependencies(
+  [
+    { id: 'web', dependencies: ['db'] },
+    { id: 'db', dependencies: [] },
+  ],
+  (item) => item.dependencies,
+);
+assert.deepEqual(Array.from(dependencyOrder, (item) => item.id), ['db', 'web']);
+const removalOrder = context.orderComposeItemsByDependencies(
+  [
+    { id: 'web', dependencies: ['db'] },
+    { id: 'db', dependencies: [] },
+  ],
+  (item) => item.dependencies,
+  true,
+);
+assert.deepEqual(Array.from(removalOrder, (item) => item.id), ['web', 'db']);
+assert.throws(
+  () =>
+    context.orderComposeItemsByDependencies(
+      [
+        { id: 'web', dependencies: ['db'] },
+        { id: 'db', dependencies: ['web'] },
+      ],
+      (item) => item.dependencies,
+    ),
+  /cycle/,
 );
 
 const downloadStart = source.indexOf('function downloadTextFile(');
@@ -675,16 +717,22 @@ const composeManifestEnd = source.indexOf(
   '\nasync function reconcileComposeWorkloads(',
   composeManifestStart,
 );
+const composeOrderingStart = source.indexOf('function orderComposeItemsByDependencies(');
+const composeOrderingEnd = source.indexOf('\n// Stack metadata is intentionally separate', composeOrderingStart);
 assert.ok(
   composePlanStart >= 0 &&
     composePlanEnd > composePlanStart &&
     composeManifestStart >= 0 &&
     composeManifestEnd > composeManifestStart &&
     composeEntryStart >= 0 &&
-    composeEntryEnd > composeEntryStart,
+    composeEntryEnd > composeEntryStart &&
+    composeOrderingStart >= 0 &&
+    composeOrderingEnd > composeOrderingStart,
 );
 vm.runInContext(
-  source.slice(composeEntryStart, composeEntryEnd) +
+  source.slice(composeOrderingStart, composeOrderingEnd) +
+    '\n' +
+    source.slice(composeEntryStart, composeEntryEnd) +
     '\n' +
     source.slice(composeManifestStart, composeManifestEnd) +
     '\n' +
@@ -692,14 +740,18 @@ vm.runInContext(
   runtimeContext,
 );
 const sharedComposeNetwork = { name: 'media-default', exposure: 'internal' };
-const firstDeployEntries = ['media-db', 'media-web'].map((id) => ({
+const firstDeployEntries = ['media-web', 'media-db'].map((id) => ({
   manifest_version: 1,
   id,
   name: id,
   runtime: 'docker',
   package: {
     image: `example.invalid/${id}@sha256:${'b'.repeat(64)}`,
-    deployment: { networks: [sharedComposeNetwork], volumes: [] },
+    deployment: {
+      networks: [sharedComposeNetwork],
+      volumes: [],
+      depends_on: id === 'media-web' ? ['media-db'] : [],
+    },
   },
 }));
 const firstDeployPlan = runtimeContext.planComposeWorkloadChanges(
@@ -713,13 +765,18 @@ const firstDeployPlan = runtimeContext.planComposeWorkloadChanges(
   { output: JSON.stringify([{ Name: 'media-default' }]) },
 );
 assert.deepEqual(
+  Array.from(firstDeployPlan.actions, (item) => item.id),
+  ['media-db', 'media-web'],
+  'Compose action order follows service dependencies instead of YAML alphabetical order',
+);
+assert.deepEqual(
   JSON.parse(JSON.stringify(firstDeployPlan.nextStack)),
   {
     manifest_version: 1,
     id: 'media',
     name: 'media',
     runtime: 'docker',
-    app_ids: ['media-db', 'media-web'],
+    app_ids: ['media-web', 'media-db'],
     network: 'media-default',
     enabled: true,
   },

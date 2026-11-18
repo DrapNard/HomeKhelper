@@ -6881,6 +6881,7 @@ async function renderAppsManager(root) {
         'create',
         'start',
         'remove',
+        ...(entry.package?.deployment?.depends_on?.length ? ['list'] : []),
         ...(entry.package?.deployment?.networks?.length ? ['ensure_network'] : []),
         ...(entry.runtime !== 'apple_container' && entry.package?.deployment?.networks?.length > 1
           ? ['connect_network']
@@ -6893,7 +6894,7 @@ async function renderAppsManager(root) {
       deploy.title = deploy.disabled
         ? 'This catalog entry needs a runtime operation unsupported by the installed platform.'
         : 'Review and deploy this immutable workload.';
-      deploy.onclick = () => renderCatalogDeploymentEditor(root, entry);
+      deploy.onclick = () => renderCatalogDeploymentEditor(root, entry, apps, catalog);
       const installed = apps.some((app) => app.id === entry.id);
       const edit = document.createElement('button');
       edit.type = 'button';
@@ -7180,6 +7181,24 @@ function buildInstalledStackComposeDocument(stack, catalog) {
       networks[composeName] = {};
     }
     service.networks = composeNetworks;
+    const dependencies = deployment.depends_on || [];
+    if (!Array.isArray(dependencies)) {
+      throw new Error(`Dependency metadata for ${id} is invalid.`);
+    }
+    if (dependencies.length) {
+      service.depends_on = dependencies.map((dependencyId) => {
+        if (typeof dependencyId !== 'string' || !dependencyId.startsWith(prefix)) {
+          throw new Error(
+            `Dependency ${dependencyId} for ${id} is outside the ${stack.id} Compose stack.`,
+          );
+        }
+        const dependencyName = dependencyId.slice(prefix.length);
+        if (!services[dependencyName] && !stack.app_ids.includes(dependencyId)) {
+          throw new Error(`Dependency ${dependencyId} is not a member of stack ${stack.id}.`);
+        }
+        return dependencyName;
+      });
+    }
     service.ports = [];
     service.expose = [];
     for (const port of deployment.ports || []) {
@@ -7237,6 +7256,23 @@ function buildInstalledStackComposeDocument(stack, catalog) {
     null,
     2,
   );
+}
+
+function orderComposeItemsByDependencies(items, dependenciesFor, reverse = false) {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  if (byId.size !== items.length) throw new Error('Compose workload identifiers are duplicated.');
+  const remaining = new Set(byId.keys());
+  const ordered = [];
+  while (remaining.size) {
+    const next = items.find((item) => {
+      if (!remaining.has(item.id)) return false;
+      return dependenciesFor(item).every((id) => !remaining.has(id));
+    });
+    if (!next) throw new Error('Compose workload dependencies contain a cycle.');
+    remaining.delete(next.id);
+    ordered.push(next);
+  }
+  return reverse ? ordered.reverse() : ordered;
 }
 
 function stackWorkloadRuntimeStatus(inventory, workloadId) {
@@ -8009,9 +8045,15 @@ async function applyCatalogDeploymentProxy(publications) {
   }
 }
 
-function renderCatalogDeploymentEditor(root, entry) {
+function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
+  const dependencies = deployment.depends_on || [];
+  const dependencyEntries = dependencies.map((id) =>
+    catalog.find((candidate) => candidate.id === id),
+  );
+  const missingDependencyDefinitions = dependencies.filter((_, index) => !dependencyEntries[index]);
+  const pendingDependencies = dependencies.filter((id) => !apps.some((app) => app.id === id));
   const runtime = entry.runtime;
   const proxyProviders = [
     ['vpn.reverse-proxy.caddy', 'Caddy'],
@@ -8032,6 +8074,9 @@ function renderCatalogDeploymentEditor(root, entry) {
       : []),
     ...(unsupportedExposures.length
       ? [`network exposure not yet materialized: ${unsupportedExposures.join(', ')}`]
+      : []),
+    ...(missingDependencyDefinitions.length
+      ? [`missing dependency definitions: ${missingDependencyDefinitions.join(', ')}`]
       : []),
   ];
   root.replaceChildren();
@@ -8091,6 +8136,30 @@ function renderCatalogDeploymentEditor(root, entry) {
   submit.type = 'submit';
   submit.className = 'ui-button ui-button--primary';
   submit.textContent = 'Deploy and start';
+  submit.disabled = pendingDependencies.length > 0;
+  if (pendingDependencies.length) {
+    const dependencySection = document.createElement('section');
+    dependencySection.className = 'ui-card';
+    const dependencyHeading = document.createElement('strong');
+    dependencyHeading.textContent = 'Deploy dependencies first';
+    const dependencyHint = document.createElement('p');
+    dependencyHint.className = 'hint';
+    dependencyHint.textContent =
+      'Each dependency is installed through its own reviewed deployment form.';
+    dependencySection.append(dependencyHeading, dependencyHint);
+    for (const dependencyId of pendingDependencies) {
+      const dependencyEntry = catalog.find((candidate) => candidate.id === dependencyId);
+      if (!dependencyEntry) continue;
+      const dependencyButton = document.createElement('button');
+      dependencyButton.type = 'button';
+      dependencyButton.className = 'ui-button ui-button--ghost';
+      dependencyButton.textContent = `Deploy ${dependencyEntry.name}`;
+      dependencyButton.onclick = () =>
+        renderCatalogDeploymentEditor(root, dependencyEntry, apps, catalog);
+      dependencySection.append(dependencyButton);
+    }
+    editor.append(dependencySection);
+  }
   actions.append(cancel, submit);
   if (proxyAvailable && publishedTcpPorts.length) {
     const proxy = document.createElement('fieldset');
@@ -8203,6 +8272,14 @@ function renderCatalogDeploymentEditor(root, entry) {
     let proxyPublications = [];
     try {
       await pluginOperation('apps.core', 'preflight_workload', { id: entry.id });
+      if (dependencies.length) {
+        const dependencyInventory = await pluginOperation(runtimePlugin, 'list', {});
+        for (const dependencyId of dependencies) {
+          if (parseRuntimeContainerState(dependencyInventory, dependencyId) !== 'running') {
+            throw new Error(`Start dependency ${dependencyId} before deploying ${entry.id}.`);
+          }
+        }
+      }
       if (fields.get('proxy_enabled') === 'on') {
         proxyPublications = catalogDeploymentProxyPublications(entry, {
           enabled: true,
@@ -10469,6 +10546,19 @@ function planComposeWorkloadChanges(
       launcherUrl: '',
     });
   }
+  for (const item of actions) {
+    const dependencies = item.next.package?.deployment?.depends_on || [];
+    const missing = dependencies.filter((dependencyId) => !ids.has(dependencyId));
+    if (missing.length) {
+      throw new Error(
+        `${item.id} depends on ${missing.join(', ')}, which is absent from this Compose project.`,
+      );
+    }
+  }
+  const orderedActions = orderComposeItemsByDependencies(
+    actions,
+    (item) => item.next.package?.deployment?.depends_on || [],
+  );
   const nextStack = stack
     ? {
         ...stack,
@@ -10482,58 +10572,62 @@ function planComposeWorkloadChanges(
     ...(stack?.app_ids || []),
   ]);
   for (const id of ids) removalIds.delete(id);
-  const removalCandidates = [...removalIds]
-    .sort((left, right) => left.localeCompare(right))
-    .map((id) => {
-      const previous = catalogById.get(id);
-      const app = appsById.get(id) || null;
-      const recordsForId = records.filter((record) => recordNames(record).includes(id));
-      if (!previous || previous.runtime !== runtime) {
-        throw new Error(
-          `Stack or Compose prefix contains ${id} without a matching ${runtime} catalog entry.`,
+  const removalCandidates = orderComposeItemsByDependencies(
+    [...removalIds]
+      .sort((left, right) => left.localeCompare(right))
+      .map((id) => {
+        const previous = catalogById.get(id);
+        const app = appsById.get(id) || null;
+        const recordsForId = records.filter((record) => recordNames(record).includes(id));
+        if (!previous || previous.runtime !== runtime) {
+          throw new Error(
+            `Stack or Compose prefix contains ${id} without a matching ${runtime} catalog entry.`,
+          );
+        }
+        if (recordsForId.length > 1) {
+          throw new Error(`Runtime inventory contains multiple workloads named ${id}.`);
+        }
+        if (recordsForId.length && !previous.package) {
+          throw new Error(`${id} has a runtime workload but no pinned package for safe recovery.`);
+        }
+        const memberships = stacks.filter((candidate) => candidate.app_ids.includes(id));
+        if (!app && memberships.length) {
+          throw new Error(
+            `${id} has a stack membership without a launcher; repair its metadata first.`,
+          );
+        }
+        if (memberships.some((candidate) => candidate.runtime !== runtime)) {
+          throw new Error(`${id} belongs to a stack with a different runtime.`);
+        }
+        const networkNames = (previous.package?.deployment?.networks || []).map(
+          (network) => network.name,
         );
-      }
-      if (recordsForId.length > 1) {
-        throw new Error(`Runtime inventory contains multiple workloads named ${id}.`);
-      }
-      if (recordsForId.length && !previous.package) {
-        throw new Error(`${id} has a runtime workload but no pinned package for safe recovery.`);
-      }
-      const memberships = stacks.filter((candidate) => candidate.app_ids.includes(id));
-      if (!app && memberships.length) {
-        throw new Error(
-          `${id} has a stack membership without a launcher; repair its metadata first.`,
-        );
-      }
-      if (memberships.some((candidate) => candidate.runtime !== runtime)) {
-        throw new Error(`${id} belongs to a stack with a different runtime.`);
-      }
-      const networkNames = (previous.package?.deployment?.networks || []).map(
-        (network) => network.name,
-      );
-      const currentNetworkNames = parseRuntimeNetworkNamesStrict(networkInventory);
-      if (
-        recordsForId.length &&
-        networkNames.some((network) => !currentNetworkNames.includes(network))
-      ) {
-        throw new Error(
-          `${id} is attached to a declared network that is missing from the runtime.`,
-        );
-      }
-      return {
-        id,
-        previous,
-        app,
-        runtimePresent: recordsForId.length === 1,
-        orphan: !app || recordsForId.length === 0,
-        state: recordsForId.length ? parseRuntimeContainerState(inventory, id) : null,
-        memberships,
-      };
-    });
+        const currentNetworkNames = parseRuntimeNetworkNamesStrict(networkInventory);
+        if (
+          recordsForId.length &&
+          networkNames.some((network) => !currentNetworkNames.includes(network))
+        ) {
+          throw new Error(
+            `${id} is attached to a declared network that is missing from the runtime.`,
+          );
+        }
+        return {
+          id,
+          previous,
+          app,
+          runtimePresent: recordsForId.length === 1,
+          orphan: !app || recordsForId.length === 0,
+          state: recordsForId.length ? parseRuntimeContainerState(inventory, id) : null,
+          memberships,
+        };
+      }),
+    (item) => item.previous.package?.deployment?.depends_on || [],
+    true,
+  );
   return {
     runtime,
     prefix,
-    actions,
+    actions: orderedActions,
     previousStack: stack,
     nextStack,
     preservedStackMembers: (stack?.app_ids || []).filter((id) => !ids.has(id)),

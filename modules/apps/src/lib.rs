@@ -21,6 +21,7 @@ const MAX_DEPLOYMENT_PORTS: usize = 16;
 const MAX_DEPLOYMENT_VOLUMES: usize = 32;
 const MAX_DEPLOYMENT_NETWORKS: usize = 16;
 const MAX_DEPLOYMENT_SECRETS: usize = 32;
+const MAX_DEPLOYMENT_DEPENDENCIES: usize = 64;
 const MAX_REQUESTED_CAPABILITIES: usize = 32;
 const MAX_PRIVILEGED_ACCESS_REQUESTS: usize = 8;
 
@@ -114,6 +115,10 @@ pub struct ContainerDeployment {
     pub volumes: Vec<ManagedVolume>,
     #[serde(default)]
     pub networks: Vec<AppNetwork>,
+    /// Workloads that must be started first. This is ordering metadata only; it never grants
+    /// access to the dependency's network, data, or authorization resources.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     #[serde(default)]
     pub secret_environment: Vec<SecretEnvironment>,
     #[serde(default)]
@@ -273,6 +278,7 @@ pub struct ComposeService {
     pub image: String,
     pub container_name: Option<String>,
     pub networks: Vec<String>,
+    pub depends_on: Vec<String>,
     pub ports: Vec<PublishedPort>,
     pub volumes: Vec<ManagedVolume>,
     pub secret_environment: Vec<SecretEnvironment>,
@@ -324,6 +330,8 @@ struct ComposeServiceInput {
     #[serde(default)]
     networks: Vec<String>,
     #[serde(default)]
+    depends_on: Vec<String>,
+    #[serde(default)]
     ports: Vec<String>,
     #[serde(default)]
     expose: Vec<String>,
@@ -342,7 +350,7 @@ struct ComposeServiceOptions {
     secret_environment: BTreeMap<String, String>,
 }
 
-/// Parse services, numeric TCP ports, named networks, and declared managed volumes from a safe
+/// Parse services, numeric ports, declared service dependencies, named networks, and managed volumes from a safe
 /// Compose subset. Host bind mounts, environment literals, command overrides, privileged mode,
 /// and extension keys are intentionally not accepted; they need typed HomeKhelper equivalents.
 pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
@@ -395,6 +403,21 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     {
         return Err(anyhow!("Compose managed volume name is invalid"));
     }
+    let service_ids: BTreeSet<_> = parsed.services.keys().cloned().collect();
+    let mut dependency_graph = BTreeMap::new();
+    for (service_id, service) in &parsed.services {
+        if service.depends_on.len() > MAX_DEPLOYMENT_DEPENDENCIES
+            || service
+                .depends_on
+                .iter()
+                .any(|dependency| dependency == service_id || !service_ids.contains(dependency))
+            || service.depends_on.iter().collect::<BTreeSet<_>>().len() != service.depends_on.len()
+        {
+            bail!("Compose service dependency is missing, duplicated, or self-referential");
+        }
+        dependency_graph.insert(service_id.clone(), service.depends_on.clone());
+    }
+    validate_dependency_graph(&dependency_graph)?;
     let mut services = Vec::with_capacity(parsed.services.len());
     for (id, service) in parsed.services {
         if !portable_identifier(&id)
@@ -507,6 +530,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             image: service.image,
             container_name: service.container_name,
             networks: service.networks,
+            depends_on: service.depends_on,
             ports,
             volumes,
             secret_environment,
@@ -523,6 +547,27 @@ fn compose_network_declaration_is_empty(configuration: &serde_json::Value) -> bo
         || configuration
             .as_object()
             .is_some_and(serde_json::Map::is_empty)
+}
+
+fn validate_dependency_graph(graph: &BTreeMap<String, Vec<String>>) -> Result<()> {
+    let mut remaining: BTreeSet<_> = graph.keys().cloned().collect();
+    let mut completed = BTreeSet::new();
+    while !remaining.is_empty() {
+        let next = remaining
+            .iter()
+            .find(|service| {
+                graph.get(*service).is_some_and(|dependencies| {
+                    dependencies.iter().all(|id| completed.contains(id))
+                })
+            })
+            .cloned();
+        let Some(next) = next else {
+            bail!("Compose service dependencies contain a cycle");
+        };
+        remaining.remove(&next);
+        completed.insert(next);
+    }
+    Ok(())
 }
 
 fn parse_compose_port(value: &str, allow_private: bool) -> Result<PublishedPort> {
@@ -655,6 +700,11 @@ fn compose_catalog_entries(
                                 name,
                                 exposure: NetworkExposure::Internal,
                             })
+                            .collect(),
+                        depends_on: service
+                            .depends_on
+                            .iter()
+                            .map(|dependency| format!("{prefix}-{dependency}"))
                             .collect(),
                         secret_environment: service.secret_environment,
                         requested_capabilities: Vec::new(),
@@ -1052,6 +1102,13 @@ impl AppsPlugin {
                 ));
             }
             validate_app_package(package)?;
+            if package
+                .deployment
+                .as_ref()
+                .is_some_and(|deployment| deployment.depends_on.iter().any(|id| id == &entry.id))
+            {
+                bail!("an application cannot depend on itself");
+            }
             if entry.runtime != "apple_container"
                 && package.deployment.as_ref().is_some_and(|deployment| {
                     deployment
@@ -1174,11 +1231,21 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         || deployment.volumes.len() > MAX_DEPLOYMENT_VOLUMES
         || deployment.networks.len() > MAX_DEPLOYMENT_NETWORKS
         || deployment.secret_environment.len() > MAX_DEPLOYMENT_SECRETS
+        || deployment.depends_on.len() > MAX_DEPLOYMENT_DEPENDENCIES
         || deployment.requested_capabilities.len() > MAX_REQUESTED_CAPABILITIES
         || deployment.privileged_access.len() > MAX_PRIVILEGED_ACCESS_REQUESTS
         || deployment.devices.len() > 16
     {
         return Err(anyhow!("container deployment exceeds a manifest limit"));
+    }
+    if deployment
+        .depends_on
+        .iter()
+        .any(|id| !portable_identifier(id))
+        || deployment.depends_on.iter().collect::<BTreeSet<_>>().len()
+            != deployment.depends_on.len()
+    {
+        bail!("container deployment dependencies are invalid");
     }
 
     let mut published_ports = BTreeSet::new();
@@ -1875,6 +1942,7 @@ mod tests {
                     ports: Vec::new(),
                     volumes,
                     networks: Vec::new(),
+                    depends_on: Vec::new(),
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
@@ -1993,6 +2061,7 @@ mod tests {
                     name: "private".into(),
                     exposure: NetworkExposure::Internal,
                 }],
+                depends_on: Vec::new(),
                 secret_environment: vec![SecretEnvironment {
                     environment: "DATABASE_PASSWORD".into(),
                     secret_ref: "app-db-password".into(),
@@ -2061,6 +2130,7 @@ mod tests {
                 ports: Vec::new(),
                 volumes: Vec::new(),
                 networks: Vec::new(),
+                depends_on: Vec::new(),
                 secret_environment: Vec::new(),
                 requested_capabilities: Vec::new(),
                 privileged_access: Vec::new(),
@@ -2081,6 +2151,7 @@ mod tests {
             ports: Vec::new(),
             volumes: Vec::new(),
             networks: Vec::new(),
+            depends_on: Vec::new(),
             secret_environment: Vec::new(),
             requested_capabilities: Vec::new(),
             privileged_access: Vec::new(),
@@ -2145,6 +2216,7 @@ mod tests {
                     ports: Vec::new(),
                     volumes,
                     networks: Vec::new(),
+                    depends_on: Vec::new(),
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
@@ -2700,6 +2772,7 @@ mod tests {
                     ports: Vec::new(),
                     volumes: Vec::new(),
                     networks: Vec::new(),
+                    depends_on: Vec::new(),
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
@@ -2758,6 +2831,29 @@ mod tests {
         let import = parse_compose_subset(&valid).unwrap();
         assert_eq!(import.services[0].ports[0].container_port, 80);
         assert_eq!(import.networks, vec!["private"]);
+
+        let dependent = format!(
+            "services:\n  web:\n    image: {image}\n    depends_on: [db]\n  db:\n    image: {image}\n"
+        );
+        let import = parse_compose_subset(&dependent).unwrap();
+        assert_eq!(import.services[1].id, "web");
+        assert_eq!(import.services[1].depends_on, vec!["db"]);
+        assert!(parse_compose_subset(&dependent.replace("[db]", "[missing]")).is_err());
+        assert!(
+            parse_compose_subset(&dependent.replace("depends_on: [db]", "depends_on: [db, web]"))
+                .is_err()
+        );
+        assert!(
+            parse_compose_subset(&dependent.replace("depends_on: [db]", "depends_on: [db, db]"))
+                .is_err()
+        );
+        assert!(
+            parse_compose_subset(&dependent.replace(
+                "  db:\n    image:",
+                "  db:\n    depends_on: [web]\n    image:"
+            ))
+            .is_err()
+        );
 
         let managed_volume = format!(
             "services:\n  web:\n    image: {image}\n    volumes: [\"app-data:/var/lib/web:ro\"]\nvolumes:\n  app-data: {{}}\n"
@@ -2921,6 +3017,24 @@ mod tests {
     #[test]
     fn compose_catalog_entries_namespace_networks_and_reject_shared_volumes() {
         let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let dependencies = format!(
+            "services:\n  web:\n    image: {image}\n    depends_on: [db]\n  db:\n    image: {image}\n"
+        );
+        let dependency_entries = compose_catalog_entries("docker", "media", &dependencies).unwrap();
+        let web = dependency_entries
+            .iter()
+            .find(|entry| entry.id == "media-web")
+            .unwrap();
+        assert_eq!(
+            web.package
+                .as_ref()
+                .unwrap()
+                .deployment
+                .as_ref()
+                .unwrap()
+                .depends_on,
+            vec!["media-db"]
+        );
         let isolated = format!(
             "services:\n  web:\n    image: {image}\n  worker:\n    image: {image}\n    networks: [private]\nnetworks:\n  private: {{}}\n"
         );

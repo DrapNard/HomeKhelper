@@ -85,6 +85,12 @@ managed volumes are intentionally per workload so they can be isolated and backe
 subvolumes; a Compose named volume shared across services is therefore refused rather than being
 silently split into unrelated directories.
 
+The subset supports list-form `depends_on` for services in the same imported project. Dependencies
+must exist, be unique, and form an acyclic graph. Compose reconciliation creates and starts them
+before dependents and removes dependents first; installing a catalog item individually requires
+its dependencies to be present and running. `service_healthy` readiness conditions are not
+implemented, so `depends_on` means startup ordering only.
+
 Docker and Podman Compose volumes may declare paired numeric `owner_uid` and `owner_gid` under
 `volumes.<name>.x-homekhelper`. The privileged helper applies the requested owner only when it
 creates a new managed volume, allowing non-root images to write their data without opening the
