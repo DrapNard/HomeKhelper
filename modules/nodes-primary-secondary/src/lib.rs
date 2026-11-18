@@ -380,7 +380,7 @@ mod tests {
             .unwrap();
         assert_eq!(status["leadership"]["fencing_provider_id"], "fence.test");
         assert_eq!(status["leadership"]["quorum_provider_id"], "quorum.test");
-        assert_eq!(status["leadership"]["policy_mutation_guard_ready"], true);
+        assert_eq!(status["leadership"]["policy_mutation_guard_ready"], false);
         assert_eq!(status["leadership"]["transfer_supported"], false);
         assert_eq!(
             status["leadership"]["transfer_state"],

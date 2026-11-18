@@ -250,32 +250,58 @@ const removablePlan = {
   enabled: true,
   keep_versions: null,
 };
+let mountState = true;
+let mountListRequests = 0;
 operationHandler = async (plugin, operation) => {
   assert.equal(plugin, 'backup.removable');
-  assert.equal(operation, 'list');
-  return [{ ...removablePlan, mount_available: mountState }];
+  if (operation === 'list') {
+    mountListRequests += 1;
+    return [{ ...removablePlan, mount_available: mountState }];
+  }
+  if (operation === 'run') {
+    throw new Error('configured removable destination is not an active removable filesystem mount');
+  }
+  throw new Error(`unexpected operation ${operation}`);
 };
 const managerRoot = new Element('main');
-let mountState = true;
-const renderAndReadMountState = async () => {
-  await context.renderRemovableBackupsManager(managerRoot);
+const readMountState = () => {
   const rendered = descendants(managerRoot);
   return {
     status: rendered.find(
       (element) => element.attributes.get('aria-live') === 'polite',
     ).textContent,
     runDisabled: rendered.find((element) => element.textContent === 'Run now').disabled,
+    run: rendered.find((element) => element.textContent === 'Run now'),
+    refresh: rendered.find((element) => element.textContent === 'Refresh status'),
+    snapshotNotice: rendered.find((element) =>
+      element.textContent.includes('Connection status is checked when this view loads'),
+    ),
   };
+};
+const renderAndReadMountState = async () => {
+  await context.renderRemovableBackupsManager(managerRoot);
+  return readMountState();
 };
 let mountView = await renderAndReadMountState();
 assert.match(mountView.status, /Drive connected/);
 assert.equal(mountView.runDisabled, false);
+assert.ok(mountView.refresh, 'the UI exposes an explicit status refresh command');
+assert.ok(mountView.snapshotNotice, 'the UI explains that connection state is a snapshot');
+assert.equal(mountListRequests, 1);
 mountState = false;
-mountView = await renderAndReadMountState();
+await mountView.run.onclick();
+mountView = readMountState();
+assert.equal(mountView.runDisabled, true, 'a mount loss discovered during a run marks the status stale');
+assert.match(mountView.status, /Refresh status before trying again/);
+await mountView.refresh.onclick();
+mountView = readMountState();
 assert.match(mountView.status, /Drive offline/);
 assert.equal(mountView.runDisabled, true, 'offline media cannot be started from the UI');
+assert.equal(mountListRequests, 2, 'refresh asks the API for a new mount snapshot');
 mountState = true;
-mountView = await renderAndReadMountState();
+await mountView.refresh.onclick();
+mountView = readMountState();
 assert.match(mountView.status, /Drive connected/);
 assert.equal(mountView.runDisabled, false, 'reconnected media can be used after refreshing the list');
+assert.equal(mountListRequests, 3);
 console.log('Removable backup plan editor and operation wiring checks passed');

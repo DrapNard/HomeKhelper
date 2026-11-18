@@ -153,6 +153,14 @@ loopback health endpoint to report `ready`. It refuses unsafe credentials before
 unit. Debian package upgrades preserve the builder state and restart the unit only when it was
 active before the upgrade. Keep the optional service disabled when the host is not serving builds.
 
+The loopback `/healthz` response reports cache use and free bytes on the builder state filesystem.
+The service refuses new build requests below its minimum headroom reserve (two maximum-size
+responses plus 256 MiB); health returns `low_disk` and HTTP 503 there. This protects the bounded
+response cache and staging workflow from starting with an already constrained filesystem, but does
+not reserve disk space against unrelated processes. Run the builder on a host with separately
+monitored storage capacity. The Debian package check also parses the shipped unit with
+`systemd-analyze verify` inside an isolated temporary root; it does not activate a host service.
+
 The builder process itself is plain HTTP on loopback only. For remote access, configure the
 operator's HTTPS reverse proxy with a valid certificate, exact client address allowlist, request
 rate limit and a strict route to `/api/v1/plugins/build`. A hardened Nginx example is included at

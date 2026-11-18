@@ -2518,6 +2518,56 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct RecoveryIntegration(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl ExternalExposureIntegration for RecoveryIntegration {
+        async fn apply(
+            &self,
+            exposure: &ExternalExposure,
+            _: Vec<PortForward>,
+            _: Vec<PortForward>,
+            _: Vec<ExternalFirewallBinding>,
+            _: Vec<ExternalFirewallBinding>,
+            _: InvocationContext,
+        ) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("apply:{}", exposure.id));
+            Ok(())
+        }
+
+        async fn disable(
+            &self,
+            exposure: &ExternalExposure,
+            _: Vec<PortForward>,
+            _: Vec<PortForward>,
+            _: Vec<ExternalFirewallBinding>,
+            _: Vec<ExternalFirewallBinding>,
+            _: InvocationContext,
+        ) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("disable:{}", exposure.id));
+            Ok(())
+        }
+
+        async fn apply_proxy_provider(
+            &self,
+            provider_id: &str,
+            _: InvocationContext,
+        ) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("apply-proxy:{provider_id}"));
+            Ok(())
+        }
+    }
+
     #[cfg(unix)]
     async fn firewall_socket_fixture(
         response: PrivilegedResponse,
@@ -2802,6 +2852,135 @@ mod tests {
         assert_eq!(persisted.request, record.request);
         clear_compose_recovery(&state, &record).unwrap();
         assert!(load_compose_recovery(&state).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_compose_apply_recovers_after_plugin_restart_with_acl_rechecks() {
+        use homekhelper_auth::Subject;
+
+        struct AllowAll;
+        #[async_trait]
+        impl InvocationAuthorizer for AllowAll {
+            async fn can(&self, _: &str, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+        }
+
+        struct DenyExposure;
+        #[async_trait]
+        impl InvocationAuthorizer for DenyExposure {
+            async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+                Ok(
+                    !(resource == "external-exposure:photos"
+                        && action == "network.exposure.manage"),
+                )
+            }
+        }
+
+        let state = StateStore::open(":memory:").unwrap();
+        let mut desired_publication = compose_publication(2283);
+        desired_publication.mode = ExposureMode::VpnOnly;
+        let request = ComposeProxyStateReplacement {
+            app_id: "photos".into(),
+            expected_publications: Vec::new(),
+            publications: vec![desired_publication],
+            expected_exposures: Vec::new(),
+            exposures: vec![exposure()],
+        };
+        let recovery = ComposeRecoveryRecord {
+            version: 1,
+            phase: "applying:photos-public".into(),
+            request: request.clone(),
+        };
+
+        // Simulate a daemon stopping after the journal and SQLite intent were saved, while a
+        // provider's response was still ambiguous.
+        write_compose_recovery(&state, &recovery).unwrap();
+        replace_compose_proxy_state_transaction(
+            &state,
+            &request.app_id,
+            &request.expected_publications,
+            &request.publications,
+            &request.expected_exposures,
+            &request.exposures,
+        )
+        .unwrap();
+        update_compose_recovery(&state, &recovery.phase).unwrap();
+
+        let calls = Arc::new(RecoveryIntegration::default());
+        let first_instance = ExternalExposurePlugin::new(Arc::new(ReadOnlyNatProvider))
+            .with_integration(calls.clone());
+        first_instance
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        drop(first_instance);
+
+        // A fresh plugin instance sees the durable pending record. Its mutations fail closed,
+        // the status remains inspectable, and denied recovery cannot reach any provider.
+        let restarted = ExternalExposurePlugin::new(Arc::new(ReadOnlyNatProvider))
+            .with_integration(calls.clone());
+        restarted
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            restarted
+                .invoke("upsert", serde_json::to_value(exposure()).unwrap())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("must be inspected and recovered")
+        );
+
+        let denied = InvocationContext::new(Subject::bootstrap_admin(), Arc::new(DenyExposure));
+        assert!(
+            restarted
+                .invoke_with_context("recover_compose_state", serde_json::json!({}), denied,)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not authorized")
+        );
+        assert!(calls.0.lock().unwrap().is_empty());
+        assert!(load_compose_recovery(&state).unwrap().is_some());
+
+        let allowed = InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowAll));
+        let recovery_status = restarted
+            .invoke_with_context(
+                "list_compose_recoveries",
+                serde_json::json!({}),
+                allowed.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            recovery_status["pending"]["phase"],
+            "applying:photos-public"
+        );
+
+        let result = restarted
+            .invoke_with_context("recover_compose_state", serde_json::json!({}), allowed)
+            .await
+            .unwrap();
+        assert_eq!(result["recovered"], true);
+        assert_eq!(result["state_restored"], true);
+        assert!(load_compose_recovery(&state).unwrap().is_none());
+        assert!(load_publications(&state).unwrap().is_empty());
+        assert!(restarted.list().unwrap().is_empty());
+        assert_eq!(
+            *calls.0.lock().unwrap(),
+            vec![
+                "disable:photos".to_owned(),
+                "apply-proxy:vpn.reverse-proxy.caddy".to_owned(),
+            ]
+        );
     }
 
     #[tokio::test]

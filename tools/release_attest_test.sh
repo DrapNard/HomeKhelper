@@ -8,7 +8,20 @@ readonly temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-release-at
 trap 'rm -rf -- "$temporary_directory"' EXIT
 
 mkdir -- "$temporary_directory/trust"
-printf 'release payload\n' > "$temporary_directory/release.tar"
+readonly release_commit=0123456789abcdef0123456789abcdef01234567
+readonly next_release_commit=1123456789abcdef0123456789abcdef01234567
+create_release_archive() {
+    local version=$1 commit=$2 archive=$3 package
+    package="homekhelper-$version-linux-x86_64"
+    mkdir -p -- "$temporary_directory/$package/artifacts"
+    printf 'format homekhelper-release-package-v1\nversion %s\ntarget linux-x86_64\ncommit %s\ntag v%s\n' \
+        "$version" "$commit" "$version" > "$temporary_directory/$package/RELEASE-METADATA.txt"
+    printf 'artifact payload\n' > "$temporary_directory/$package/artifacts/homekhelperd"
+    tar -cf "$archive" -C "$temporary_directory" "$package"
+    rm -rf -- "$temporary_directory/$package"
+}
+create_release_archive v1.0.0 "$release_commit" "$temporary_directory/release.tar"
+create_release_archive v1.0.1 "$next_release_commit" "$temporary_directory/next-release.tar"
 openssl genpkey -algorithm ED25519 -out "$temporary_directory/release-key.pem"
 chmod 0600 "$temporary_directory/release-key.pem"
 openssl pkey -in "$temporary_directory/release-key.pem" -pubout \
@@ -36,9 +49,26 @@ grep -Fxq "release-2026 $release_fingerprint" "$temporary_directory/trust-list-o
 grep -Fxq 'Trusted release keys: 1' "$temporary_directory/trust-list-one.out"
 "$tool" sign "$temporary_directory/release.tar" "$temporary_directory/release.manifest" \
     "$temporary_directory/release.sig" "$temporary_directory/release-key.pem" \
-    release-2026 v1.0.0 linux-x86_64 "0123456789abcdef0123456789abcdef01234567"
+    release-2026 v1.0.0 linux-x86_64 "$release_commit"
 "$tool" verify "$temporary_directory/release.tar" "$temporary_directory/release.manifest" \
     "$temporary_directory/release.sig" "$temporary_directory/trust" >/dev/null
+if "$tool" sign "$temporary_directory/release.tar" "$temporary_directory/mismatch.manifest" \
+    "$temporary_directory/mismatch.sig" "$temporary_directory/release-key.pem" \
+    release-2026 v9.9.9 linux-x86_64 "$release_commit" >/dev/null 2>&1; then
+    printf '%s\n' 'release signing accepted metadata that disagrees with the package' >&2
+    exit 1
+fi
+[[ ! -e $temporary_directory/mismatch.manifest && ! -e $temporary_directory/mismatch.sig ]]
+printf 'format homekhelper-release-v1\nkey-id release-2026\nversion v9.9.9\ntarget linux-x86_64\ncommit %s\narchive-sha256 %s\n' \
+    "$release_commit" "$(sha256sum "$temporary_directory/release.tar" | cut -d ' ' -f 1)" \
+    > "$temporary_directory/mismatch.manifest"
+openssl pkeyutl -sign -rawin -inkey "$temporary_directory/release-key.pem" \
+    -in "$temporary_directory/mismatch.manifest" -out "$temporary_directory/mismatch.sig"
+if "$tool" verify "$temporary_directory/release.tar" "$temporary_directory/mismatch.manifest" \
+    "$temporary_directory/mismatch.sig" "$temporary_directory/trust" >/dev/null 2>&1; then
+    printf '%s\n' 'release verification accepted a valid signature with mismatched package metadata' >&2
+    exit 1
+fi
 
 # If the second evidence file cannot be staged, remove the first temporary file as well.
 mkdir -- "$temporary_directory/evidence-manifest"
@@ -46,7 +76,7 @@ if "$tool" sign "$temporary_directory/release.tar" \
     "$temporary_directory/evidence-manifest/release.manifest" \
     "$temporary_directory/missing-signature-directory/release.sig" \
     "$temporary_directory/release-key.pem" release-failure v1.0.0 linux-x86_64 \
-    "0123456789abcdef0123456789abcdef01234567" >/dev/null 2>&1; then
+    "$release_commit" >/dev/null 2>&1; then
     printf '%s\n' 'release signing succeeded without a signature output directory' >&2
     exit 1
 fi
@@ -68,7 +98,7 @@ if PATH="$temporary_directory/failing-mv:$PATH" "$tool" sign \
     "$temporary_directory/release.tar" "$temporary_directory/publish-failure.manifest" \
     "$temporary_directory/publish-failure.sig" "$temporary_directory/release-key.pem" \
     release-failure v1.0.0 linux-x86_64 \
-    "0123456789abcdef0123456789abcdef01234567" >/dev/null 2>&1; then
+    "$release_commit" >/dev/null 2>&1; then
     printf '%s\n' 'release signing ignored a failed signature publication' >&2
     exit 1
 fi
@@ -94,12 +124,12 @@ if "$tool" trust-list "$temporary_directory/trust" >/dev/null 2>&1; then
     exit 1
 fi
 rm -- "$temporary_directory/trust/.unexpected"
-"$tool" sign "$temporary_directory/release.tar" "$temporary_directory/next.manifest" \
+"$tool" sign "$temporary_directory/next-release.tar" "$temporary_directory/next.manifest" \
     "$temporary_directory/next.sig" "$temporary_directory/next-release-key.pem" \
-    release-2027 v1.0.1 linux-x86_64 "1123456789abcdef0123456789abcdef01234567"
+    release-2027 v1.0.1 linux-x86_64 "$next_release_commit"
 "$tool" verify "$temporary_directory/release.tar" "$temporary_directory/release.manifest" \
     "$temporary_directory/release.sig" "$temporary_directory/trust" >/dev/null
-"$tool" verify "$temporary_directory/release.tar" "$temporary_directory/next.manifest" \
+"$tool" verify "$temporary_directory/next-release.tar" "$temporary_directory/next.manifest" \
     "$temporary_directory/next.sig" "$temporary_directory/trust" >/dev/null
 
 # A locally writable trust root lets another account replace the key and must never be accepted.
@@ -131,13 +161,13 @@ if "$tool" verify "$temporary_directory/release.tar" "$temporary_directory/relea
     printf '%s\n' 'tampered release archive was accepted' >&2
     exit 1
 fi
-printf 'release payload\n' > "$temporary_directory/release.tar"
+create_release_archive v1.0.0 "$release_commit" "$temporary_directory/release.tar"
 "$tool" trust-remove release-2026 "$temporary_directory/trust"
 if "$tool" verify "$temporary_directory/release.tar" "$temporary_directory/release.manifest" \
     "$temporary_directory/release.sig" "$temporary_directory/trust" >/dev/null 2>&1; then
     printf '%s\n' 'release was accepted after signer revocation' >&2
     exit 1
 fi
-"$tool" verify "$temporary_directory/release.tar" "$temporary_directory/next.manifest" \
+"$tool" verify "$temporary_directory/next-release.tar" "$temporary_directory/next.manifest" \
     "$temporary_directory/next.sig" "$temporary_directory/trust" >/dev/null
 printf '%s\n' 'release attestation signing, trust permissions, overlap rotation, tamper rejection and revocation passed.'

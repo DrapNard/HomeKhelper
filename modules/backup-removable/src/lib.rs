@@ -2584,6 +2584,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removable_version_operations_refuse_a_disconnected_mount() {
+        let root = root("hotplug-operations-offline");
+        fs::create_dir_all(root.join("source/documents")).unwrap();
+        fs::create_dir_all(root.join("mounts/usb1/homekhelper/documents")).unwrap();
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            root.join("source"),
+            root.join("mounts"),
+            Arc::new(HotplugMountInspector(AtomicBool::new(false))),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+
+        for (operation, input) in [
+            ("list_versions", serde_json::json!({"id":"usb-documents"})),
+            (
+                "verify",
+                serde_json::json!({"id":"usb-documents","version":"00000000000000000001"}),
+            ),
+        ] {
+            let error = plugin.invoke(operation, input).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("not an active removable filesystem mount"),
+                "{operation} returned an unclear offline error: {error:#}"
+            );
+        }
+        assert!(
+            fs::read_dir(root.join("mounts/usb1/homekhelper/documents"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn app_volume_lease_is_released_only_after_removable_version_publish() {
         let root = root("volume-source");
         let snapshot = root

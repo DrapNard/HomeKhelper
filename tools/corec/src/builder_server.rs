@@ -14,7 +14,9 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+#[cfg(unix)]
+use std::{ffi::CString, mem::MaybeUninit};
 use std::{net::SocketAddr, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
@@ -27,6 +29,7 @@ const BASE_IMPORT_STAGING_PREFIX: &str = ".homekhelper-base-import-";
 const MAX_INTERRUPTED_BASE_IMPORTS: usize = 32;
 const CACHE_ENTRY_LIMIT: i64 = 4096;
 const CACHE_BYTE_LIMIT: i64 = 2 * 1024 * 1024 * 1024;
+const MINIMUM_STATE_HEADROOM_BYTES: u64 = 2 * RESPONSE_LIMIT as u64 + 256 * 1024 * 1024;
 const INSTALL_PROTOCOL_VERSION: u32 = 3;
 const REMOVE_PROTOCOL_VERSION: u32 = 4;
 const BUILDER_TOKEN_LENGTH: usize = 43;
@@ -65,6 +68,8 @@ struct BuilderHealthSnapshot {
     cached_response_bytes: i64,
     cache_byte_limit: i64,
     largest_response_headroom_bytes: i64,
+    state_available_bytes: u64,
+    minimum_state_headroom_bytes: u64,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -700,7 +705,7 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
 async fn builder_health(State(state): State<BuilderState>) -> Response<String> {
     match builder_health_snapshot(&state) {
         Ok(snapshot) => {
-            let status = if snapshot.status == "full" {
+            let status = if matches!(snapshot.status, "full" | "low_disk") {
                 StatusCode::SERVICE_UNAVAILABLE
             } else {
                 StatusCode::OK
@@ -741,24 +746,73 @@ fn builder_health_snapshot(state: &BuilderState) -> Result<BuilderHealthSnapshot
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let largest_response_headroom_bytes = CACHE_BYTE_LIMIT.saturating_sub(cached_response_bytes);
-    let full = cache_entries >= CACHE_ENTRY_LIMIT || largest_response_headroom_bytes == 0;
-    let near_limit = cache_entries >= CACHE_ENTRY_LIMIT - 8
-        || largest_response_headroom_bytes < RESPONSE_LIMIT as i64;
+    let state_available_bytes = available_disk_bytes(&state.config.state_directory)?;
+    let status = builder_health_status(
+        cache_entries,
+        largest_response_headroom_bytes,
+        state_available_bytes,
+    );
     Ok(BuilderHealthSnapshot {
-        status: if full {
-            "full"
-        } else if near_limit {
-            "near_limit"
-        } else {
-            "ready"
-        },
+        status,
         build_busy: state.gate.available_permits() == 0,
         cache_entries,
         cache_entry_limit: CACHE_ENTRY_LIMIT,
         cached_response_bytes,
         cache_byte_limit: CACHE_BYTE_LIMIT,
         largest_response_headroom_bytes,
+        state_available_bytes,
+        minimum_state_headroom_bytes: MINIMUM_STATE_HEADROOM_BYTES,
     })
+}
+
+fn builder_health_status(
+    cache_entries: i64,
+    largest_response_headroom_bytes: i64,
+    state_available_bytes: u64,
+) -> &'static str {
+    if cache_entries >= CACHE_ENTRY_LIMIT || largest_response_headroom_bytes == 0 {
+        "full"
+    } else if !has_minimum_state_headroom(state_available_bytes) {
+        "low_disk"
+    } else if cache_entries >= CACHE_ENTRY_LIMIT - 8
+        || largest_response_headroom_bytes < RESPONSE_LIMIT as i64
+    {
+        "near_limit"
+    } else {
+        "ready"
+    }
+}
+
+fn has_minimum_state_headroom(state_available_bytes: u64) -> bool {
+    state_available_bytes >= MINIMUM_STATE_HEADROOM_BYTES
+}
+
+fn available_disk_bytes(path: &Path) -> Result<u64> {
+    #[cfg(unix)]
+    {
+        let path = CString::new(path.as_os_str().as_bytes())
+            .context("builder state path contains an unexpected NUL byte")?;
+        let mut statistics = MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: `path` is a NUL-terminated CString and `statistics` points to writable storage
+        // for the duration of the call. The kernel initializes the statvfs structure on success.
+        let result = unsafe { libc::statvfs(path.as_ptr(), statistics.as_mut_ptr()) };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("read builder state disk headroom");
+        }
+        // SAFETY: statvfs returned success and initialized the output structure.
+        let statistics = unsafe { statistics.assume_init() };
+        let available_blocks: u64 = statistics.f_bavail;
+        let block_size: u64 = statistics.f_frsize;
+        available_blocks
+            .checked_mul(block_size)
+            .context("builder filesystem available-byte count overflowed")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        bail!("builder disk headroom is unsupported on this platform")
+    }
 }
 
 #[cfg(unix)]
@@ -896,6 +950,22 @@ async fn handle_request(
             );
         }
     };
+    let state_available_bytes = match available_disk_bytes(&state.config.state_directory) {
+        Ok(available_bytes) => available_bytes,
+        Err(error) => {
+            eprintln!("corec builder state capacity check failed: {error:#}");
+            return failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "builder state capacity is unavailable",
+            );
+        }
+    };
+    if !has_minimum_state_headroom(state_available_bytes) {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "builder state filesystem has insufficient free space",
+        );
+    }
     match handle_request_inner(&state, &body).await {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
@@ -2256,6 +2326,11 @@ mod tests {
         let ready: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(ready["status"], "ready");
         assert_eq!(ready["cache_entries"], 0);
+        assert!(ready["state_available_bytes"].as_u64().is_some());
+        assert_eq!(
+            ready["minimum_state_headroom_bytes"],
+            MINIMUM_STATE_HEADROOM_BYTES
+        );
         assert!(!body.contains(state_dir.to_string_lossy().as_ref()));
         assert!(!body.contains(TEST_BUILDER_TOKEN));
 
@@ -2289,6 +2364,30 @@ mod tests {
             "full"
         );
         fs::remove_dir_all(state_dir).unwrap();
+    }
+
+    #[test]
+    fn builder_health_fails_closed_when_state_filesystem_has_low_headroom() {
+        assert_eq!(
+            builder_health_status(
+                0,
+                CACHE_BYTE_LIMIT,
+                MINIMUM_STATE_HEADROOM_BYTES.saturating_sub(1),
+            ),
+            "low_disk"
+        );
+        assert_eq!(
+            builder_health_status(0, CACHE_BYTE_LIMIT, MINIMUM_STATE_HEADROOM_BYTES),
+            "ready"
+        );
+        assert_eq!(
+            builder_health_status(
+                CACHE_ENTRY_LIMIT,
+                0,
+                MINIMUM_STATE_HEADROOM_BYTES.saturating_sub(1),
+            ),
+            "full"
+        );
     }
 
     #[test]

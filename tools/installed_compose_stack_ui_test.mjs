@@ -588,7 +588,7 @@ assert.ok(composeImport.includes('requestRevision !== previewRevision'));
 assert.ok(composeImport.includes('will create the managed stack'));
 assert.ok(composeImport.includes('do not share one declared network'));
 
-const applyProxyStart = source.indexOf('async function applyComposeProxyPlan(');
+const applyProxyStart = source.indexOf('function composeProxyRouteSnapshot(');
 const applyProxyEnd = source.indexOf('\nasync function createComposeWorkload(', applyProxyStart);
 assert.ok(applyProxyStart >= 0 && applyProxyEnd > applyProxyStart);
 const proxyEvents = [];
@@ -663,13 +663,72 @@ proxyContext.pluginOperation = async (plugin, operation, input) => {
   if (plugin === 'network.external-exposure' && operation === 'replace_compose_state') {
     throw new Error('provider apply failed and coordinator compensation was incomplete');
   }
+  if (plugin === 'vpn.reverse-proxy' && operation === 'list') return [];
+  if (plugin === 'network.external-exposure' && operation === 'list') return [];
+  if (plugin === 'network.external-exposure' && operation === 'list_compose_recoveries') {
+    return { pending: null };
+  }
   return {};
 };
 await assert.rejects(
   proxyContext.applyComposeProxyPlan([externalRoutePublication], [coordinatedExposure]),
   /coordinator compensation was incomplete/,
 );
-assert.deepEqual(proxyEvents, ['network.external-exposure/replace_compose_state:']);
+assert.deepEqual(proxyEvents, [
+  'network.external-exposure/replace_compose_state:',
+  'vpn.reverse-proxy/list:',
+  'network.external-exposure/list:',
+  'network.external-exposure/list_compose_recoveries:',
+]);
+
+proxyEvents.length = 0;
+let committedRoutes = [];
+let committedExposures = [];
+proxyContext.pluginOperation = async (plugin, operation, input) => {
+  proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
+  if (plugin === 'network.external-exposure' && operation === 'replace_compose_state') {
+    committedRoutes = input.publications;
+    committedExposures = input.exposures;
+    throw new Error('connection lost after server commit');
+  }
+  if (plugin === 'vpn.reverse-proxy' && operation === 'list') return committedRoutes;
+  if (plugin === 'network.external-exposure' && operation === 'list') return committedExposures;
+  if (plugin === 'network.external-exposure' && operation === 'list_compose_recoveries') {
+    return { pending: null };
+  }
+  throw new Error(`Unexpected reconciliation operation ${plugin}/${operation}`);
+};
+await proxyContext.applyComposeProxyPlan([externalRoutePublication], [coordinatedExposure]);
+assert.deepEqual(proxyEvents, [
+  'network.external-exposure/replace_compose_state:',
+  'vpn.reverse-proxy/list:',
+  'network.external-exposure/list:',
+  'network.external-exposure/list_compose_recoveries:',
+]);
+
+proxyEvents.length = 0;
+proxyContext.pluginOperation = async (plugin, operation, input) => {
+  proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
+  if (plugin === 'network.external-exposure' && operation === 'replace_compose_state') {
+    throw new Error('connection lost while provider outcome is unknown');
+  }
+  if (plugin === 'vpn.reverse-proxy' && operation === 'list') return [externalRoutePublication];
+  if (plugin === 'network.external-exposure' && operation === 'list') return [coordinatedExposure];
+  if (plugin === 'network.external-exposure' && operation === 'list_compose_recoveries') {
+    return { pending: { phase: 'needs_recovery' } };
+  }
+  throw new Error(`Unexpected pending-recovery operation ${plugin}/${operation}`);
+};
+await assert.rejects(
+  proxyContext.applyComposeProxyPlan([externalRoutePublication], [coordinatedExposure]),
+  (error) => error.composeProxyReconciliationUncertain === true,
+);
+assert.deepEqual(proxyEvents, [
+  'network.external-exposure/replace_compose_state:',
+  'vpn.reverse-proxy/list:',
+  'network.external-exposure/list:',
+  'network.external-exposure/list_compose_recoveries:',
+]);
 
 const composeEntryStart = source.indexOf('function composeReconciliationEntry(');
 const composeEntryEnd = source.indexOf('\nfunction composeLauncherUpdate(', composeEntryStart);

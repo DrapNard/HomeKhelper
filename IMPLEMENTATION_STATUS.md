@@ -517,6 +517,28 @@ Status vocabulary: **DONE** means the scoped path and its tests are verified; **
 | Signed acceptance candidate artifact | DONE for this acceptance run | `tools/candidate_artifact.sh` stages a source-free archive with packaging and runtime executables, signs its digest inventory with an ephemeral Ed25519 acceptance key, and verifies the signature, archive digest and installed runtime hashes after every gate. Archive creation now uses a shared deterministic packer that normalizes member order, archive format, timestamps, ownership and safe permission bits; a regression test confirms identical bytes despite differing source timestamps and ordinary permission variation. All gates in the recorded run consumed the same archived candidate. This proves artifact continuity for that run; the ephemeral key is not a production trust root or release-signing ceremony. Same-host reproducibility is separately verified for two binaries, but not the full artifact or other hosts/toolchains. |
 | Full Linux V0 acceptance matrix | DONE for this recorded development candidate | Latest record `/home/DrapNard/.cache/homekhelper/acceptance/homekhelper-acceptance-record.yPMLwZkG` completed 34 steps with exit 0 on 2026-11-02. The same signed candidate and runtime hashes were verified after all gates. Archive SHA-256: `764cf67a49ca0a72d6907b043d1267b0f1247098b47a9515ff9f57a3c78f143a`; detached signature SHA-256: `b7c5cfb1c40a3411412ddaaafc95920357b4a1412cacdb08f9c5719a3d5f52be`. The current cross-node HTTP proxy, per-request signed ticket, destination ACL, deny/allow and cookie-isolation E2E are included. Btrfs used only the explicitly attached guest QCOW2 data disk and guest loop files; the main VM root was ext4 and did not receive SnapshotFS guarantees. Host CPU work was pinned to one core at `nice -n 19`, Cargo used one job, and guests used one vCPU. No host physical disk, route or firewall was modified. This is not a clean tagged production release or production key ceremony, and it does not prove unfinished roadmap items. |
 
+## Follow-up verification — 2026-11-18
+
+The latest source follow-up adds provider revalidation at each primary-authority ACL boundary,
+cancellable mesh-worker shutdown/restart, Consul-observation isolation tests, lost-response
+reconciliation for Compose proxy publication, plugin-form validation recovery, stale removable
+backup status handling, remote-builder disk-headroom refusal, and release-archive metadata binding.
+The Docker and Podman Btrfs guest scripts now assert that a confirmed purge removes only the
+selected app volume and preserves a sibling subvolume; those updated guest scenarios have not yet
+run.
+
+Validation on the current source: `cargo test --workspace --locked --offline -j1` passed on one
+CPU; strict workspace Clippy passed; formatting, targeted UI tests, release-attestation tests,
+packaging checks, documentation checks, and shell syntax checks passed. No macOS tests were run.
+The available Debian test VM currently has an ext4 root and lacks Docker, Podman, and Btrfs tools,
+so the modified Docker/Podman Btrfs scenarios were not run. No host physical disk was tested.
+
+These changes do not complete production high availability: activation receipts are process-local,
+no production Consul activation/fencing chain is configured, and `transfer_supported` remains
+false. A production remote builder still needs operator infrastructure and signing-key
+provisioning. Real router/firewall and public DNS/TLS integration, plus removable-media hotplug
+events, also remain unverified or unimplemented.
+
 ## Remaining roadmap
 
 | Domain | Status | Remaining work |

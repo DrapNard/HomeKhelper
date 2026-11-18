@@ -62,6 +62,20 @@ sha256_file() {
         shasum -a 256 "$1" | cut -d ' ' -f 1
     fi
 }
+validate_release_archive_metadata() {
+    local archive=$1 version=$2 target=$3 commit=$4 package_name metadata_path entry_count metadata expected
+    package_name="homekhelper-$version-$target"
+    metadata_path="$package_name/RELEASE-METADATA.txt"
+    command -v tar >/dev/null 2>&1 || fail 'tar is required to validate release metadata'
+    entry_count=$(tar -tf "$archive" | awk -v wanted="$metadata_path" '$0 == wanted { count++ } END { print count + 0 }')
+    [[ $entry_count == 1 ]] || fail 'release archive must contain exactly one matching RELEASE-METADATA.txt'
+    metadata=$(tar -xOf "$archive" "$metadata_path") \
+        || fail 'release archive metadata cannot be read'
+    expected=$(printf 'format homekhelper-release-package-v1\nversion %s\ntarget %s\ncommit %s\ntag v%s' \
+        "$version" "$target" "$commit" "$version")
+    [[ $metadata == "$expected" ]] \
+        || fail 'release archive metadata does not match the signed version, target, and commit'
+}
 public_key_fingerprint() {
     local key=$1
     if command -v sha256sum >/dev/null 2>&1; then
@@ -121,6 +135,7 @@ case "$action" in
         valid_token "$target" || fail 'invalid release target'
         valid_commit "$commit" || fail 'commit must be a full lowercase Git object id'
         is_safe_file "$archive" || fail "release archive must be a regular file: $archive"
+        validate_release_archive_metadata "$archive" "$version" "$target" "$commit"
         is_safe_file "$private_key" || fail 'private signing key must be a regular, non-symlink file'
         key_mode=$(stat -c '%a' "$private_key" 2>/dev/null || stat -f '%Lp' "$private_key")
         (( (8#$key_mode & 077) == 0 )) || fail 'private signing key permissions must exclude group and other access'
@@ -187,6 +202,7 @@ case "$action" in
         valid_token "$version" && valid_token "$target" && valid_commit "$commit" \
             || fail 'manifest metadata is invalid'
         [[ $archive_hash =~ ^[0-9a-f]{64}$ ]] || fail 'manifest archive digest is invalid'
+        validate_release_archive_metadata "$archive" "$version" "$target" "$commit"
         trusted_key="$trust_directory/$key_id.pub.pem"
         trust_owner=$(path_owner_uid "$trust_directory")
         require_trusted_key_file "$trusted_key" "$trust_owner"

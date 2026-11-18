@@ -21,6 +21,7 @@ class ElementFixture {
     this.disabled = false;
     this.value = '';
     this.checked = false;
+    this.listeners = new Map();
   }
   append(...nodes) {
     this.children.push(...nodes);
@@ -30,6 +31,18 @@ class ElementFixture {
   }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
+  }
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
+  addEventListener(name, callback) {
+    this.listeners.set(name, callback);
+  }
+  emit(name) {
+    this.listeners.get(name)?.({ target: this });
   }
   focus() {
     this.focused = true;
@@ -181,6 +194,31 @@ const formFeedback = form.children.at(-1).children[1];
 assert.equal(formFeedback.attributes.role, 'status');
 assert.equal(formFeedback.attributes['aria-live'], 'polite');
 
+const numericForm = context.renderPluginComponentTree(
+  {
+    type: 'form',
+    operation: 'set_limit',
+    fields: [{ name: 'limit', label: 'Item limit', type: 'number', value: 5 }],
+  },
+  'fixture.health',
+);
+const numericInput = numericForm.children[0].children[0];
+const numericFeedback = numericForm.children.at(-1).children[1];
+numericInput.value = '';
+await numericForm.onsubmit({ preventDefault() {} });
+assert.equal(numericInput.attributes['aria-invalid'], 'true');
+assert.equal(numericInput.attributes['aria-describedby'], numericFeedback.id);
+assert.equal(numericInput.focused, true);
+numericInput.value = '8';
+numericInput.emit('input');
+assert.equal(numericInput.attributes['aria-invalid'], undefined);
+assert.equal(numericInput.attributes['aria-describedby'], undefined);
+assert.equal(
+  numericFeedback.textContent,
+  '',
+  'correcting the field clears its live validation error',
+);
+
 const enumSchemaOperation = {
   id: 'set_permissions',
   input_example: { permissions: ['read'] },
@@ -238,7 +276,10 @@ assert.throws(
 );
 
 const nestedSchema = JSON.parse(
-  readFileSync(new URL('../crates/homekhelper-wasm-sdk/src/nested-input.schema.json', import.meta.url), 'utf8'),
+  readFileSync(
+    new URL('../crates/homekhelper-wasm-sdk/src/nested-input.schema.json', import.meta.url),
+    'utf8',
+  ),
 );
 const nestedFields = context.pluginOperationSchemaFields(nestedSchema);
 assert.equal(nestedFields[0].type, 'object');
@@ -280,9 +321,13 @@ assert.equal(
   `required and optional nested WIT records render as grouped fields: editor=${nestedEditor.children.length}, form=${nestedForm.children.length}, alert=${nestedEditor.children[0]?.textContent}`,
 );
 const primaryGroup = groups.find((node) => node.children[0]?.textContent === 'Primary');
-const hostInput = primaryGroup.children.find((node) => node.tagName === 'LABEL').children.find((node) => node.tagName === 'INPUT');
+const hostInput = primaryGroup.children
+  .find((node) => node.tagName === 'LABEL')
+  .children.find((node) => node.tagName === 'INPUT');
 assert.equal(hostInput.value, 'node.local');
-const tlsGroup = primaryGroup.children.find((node) => node.className?.split(' ').includes('ui-object-group'));
+const tlsGroup = primaryGroup.children.find((node) =>
+  node.className?.split(' ').includes('ui-object-group'),
+);
 const tlsInclude = tlsGroup.children[1].children[0];
 assert.equal(tlsInclude.checked, true, 'a valid object example enables an optional nested object');
 const tlsEnabled = tlsGroup.children[2].children.find((node) => node.tagName === 'INPUT');

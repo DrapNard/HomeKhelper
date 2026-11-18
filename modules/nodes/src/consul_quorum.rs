@@ -1813,9 +1813,25 @@ mod tests {
         let client =
             ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
                 .expect("build loopback-only Consul client");
+        let state = homekhelper_state::StateStore::open(":memory:").expect("open fixture state");
+        // The observation path may advance its own anti-rollback high-water record. It must not
+        // write policy ACLs or replace the authority record consumed by the central policy gate.
+        state
+            .put("policy.acl", "sentinel-rule", r#"{"id":"sentinel-rule"}"#)
+            .expect("seed ACL sentinel");
+        state
+            .put("policy.metadata", "revision", "17")
+            .expect("seed ACL revision");
+        state
+            .put(
+                homekhelper_core::NODE_AUTHORITY_STATE_NAMESPACE,
+                homekhelper_core::NODE_AUTHORITY_STATE_KEY,
+                r#"{"sentinel":"existing-authority"}"#,
+            )
+            .expect("seed current authority sentinel");
         let provider = ConsulPrimaryQuorumProvider::new(
             Arc::new(client),
-            homekhelper_state::StateStore::open(":memory:").expect("open fixture state"),
+            state.clone(),
             ConsulPrimaryQuorumSettings {
                 cluster_id: "cluster-a".into(),
                 local_node_id: "node-a".into(),
@@ -1839,6 +1855,37 @@ mod tests {
             .expect("fresh linearizable observation is current");
         assert!(provider.quorum_available("cluster-a").unwrap());
         assert!(!provider.quorum_available("cluster-other").unwrap());
+        assert_eq!(
+            state.get("policy.acl", "sentinel-rule").unwrap().as_deref(),
+            Some(r#"{"id":"sentinel-rule"}"#),
+            "a Consul observation must never mutate ACL rules"
+        );
+        assert_eq!(
+            state.get("policy.metadata", "revision").unwrap().as_deref(),
+            Some("17"),
+            "a Consul observation must never advance the ACL revision"
+        );
+        assert_eq!(
+            state
+                .get(
+                    homekhelper_core::NODE_AUTHORITY_STATE_NAMESPACE,
+                    homekhelper_core::NODE_AUTHORITY_STATE_KEY,
+                )
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"sentinel":"existing-authority"}"#),
+            "an observation is not activation and must not replace current authority"
+        );
+        assert!(
+            state
+                .get(
+                    CONSUL_HIGH_WATER_NAMESPACE,
+                    &format!("{}cluster-a", CONSUL_HIGH_WATER_KEY_PREFIX),
+                )
+                .unwrap()
+                .is_some(),
+            "validated observations may advance only their dedicated anti-rollback record"
+        );
     }
 
     #[test]

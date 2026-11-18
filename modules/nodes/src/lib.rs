@@ -1140,8 +1140,7 @@ pub struct PrimaryAuthorityReadiness {
     pub quorum_observer_id: Option<String>,
     pub activation_provider_id: Option<String>,
     pub mutation_guard_ready: bool,
-    /// Cluster-wide authority activation is not implemented; registered providers alone never
-    /// make a leadership transfer ready.
+    /// Transfer remains disabled until the complete transfer/commit path is production-backed.
     pub transfer_supported: bool,
     pub transfer_state: String,
     pub reason: String,
@@ -1176,6 +1175,7 @@ pub struct PrimaryAuthorityRegistry {
     quorum_provider: RwLock<Option<Arc<dyn PrimaryQuorumLeaseProvider>>>,
     quorum_observer: RwLock<Option<Arc<dyn PrimaryQuorumLeaseProvider>>>,
     activation_provider: RwLock<Option<Arc<dyn PrimaryClusterActivationProvider>>>,
+    current_activation: RwLock<Option<PrimaryClusterActivationReceipt>>,
 }
 
 impl PrimaryAuthorityRegistry {
@@ -1311,7 +1311,54 @@ impl PrimaryAuthorityRegistry {
             &proposal.membership_digest,
             local_node_id,
         )?;
+        *self
+            .current_activation
+            .write()
+            .map_err(|_| anyhow!("primary activation receipt lock poisoned"))? =
+            Some(receipt.clone());
         Ok(receipt)
+    }
+
+    /// Enforce the provider's current activation proof at every ACL boundary. The receipt is
+    /// intentionally process-local: after restart, policy operations remain blocked until the
+    /// external provider revalidates and republishes the current activation through
+    /// `activate_planned_cluster`.
+    fn validate_current_activation_for(
+        &self,
+        cluster_id: &str,
+        primary_node_id: &str,
+        local_node_id: &str,
+    ) -> Result<()> {
+        let provider = self
+            .activation_provider
+            .read()
+            .map_err(|_| anyhow!("primary activation registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("cluster activation provider is not registered"))?;
+        let receipt = self
+            .current_activation
+            .read()
+            .map_err(|_| anyhow!("primary activation receipt lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("no current cluster activation has been verified locally"))?;
+        if receipt.provider_id != provider.provider_id()
+            || receipt.cluster_id != cluster_id
+            || receipt.primary_node_id != primary_node_id
+            || !receipt
+                .active_member_ids
+                .iter()
+                .any(|member_id| member_id == local_node_id)
+        {
+            bail!("current cluster activation does not authorize this node and primary")
+        }
+        provider.validate_current_activation(
+            &receipt.cluster_id,
+            &receipt.activation_id,
+            receipt.activation_epoch,
+            receipt.membership_revision,
+            &receipt.membership_digest,
+            local_node_id,
+        )
     }
 
     pub fn install_policy_guard(self: &Arc<Self>, policy: &PolicyEngine) -> Result<()> {
@@ -1348,7 +1395,15 @@ impl PrimaryAuthorityRegistry {
             .map_err(|_| anyhow!("primary activation registry lock poisoned"))?
             .as_ref()
             .map(|provider| provider.provider_id().to_owned());
-        let mutation_guard_ready = fencing_provider_id.is_some() && quorum_provider_id.is_some();
+        let current_activation_available = self
+            .current_activation
+            .read()
+            .map_err(|_| anyhow!("primary activation receipt lock poisoned"))?
+            .is_some();
+        let mutation_guard_ready = fencing_provider_id.is_some()
+            && quorum_provider_id.is_some()
+            && activation_provider_id.is_some()
+            && current_activation_available;
         let (transfer_state, reason) = match (
             fencing_provider_id.is_some(),
             quorum_provider_id.is_some(),
@@ -1629,6 +1684,11 @@ impl PolicyMutationAuthorityGuard for PrimaryAuthorityRegistry {
                 if lease.provider_id != quorum.provider_id() {
                     bail!("authority lease uses an unregistered quorum provider")
                 }
+                self.validate_current_activation_for(
+                    &lease.cluster_id,
+                    &context.authority_node_id,
+                    &context.local_node_id,
+                )?;
                 if !quorum.quorum_available(&lease.cluster_id)? {
                     bail!("primary authority lease has no available quorum")
                 }
@@ -1684,6 +1744,11 @@ impl PolicyEvaluationAuthorityGuard for PrimaryAuthorityRegistry {
                 if lease.provider_id != quorum.provider_id() {
                     bail!("authority lease uses an unregistered quorum provider")
                 }
+                self.validate_current_activation_for(
+                    &lease.cluster_id,
+                    &context.primary_node_id,
+                    &context.local_node_id,
+                )?;
                 if !quorum.quorum_available(&lease.cluster_id)? {
                     bail!("primary authority quorum is unavailable")
                 }
@@ -1973,8 +2038,8 @@ mod primary_transfer_contract_tests {
         assert!(!readiness.transfer_supported);
     }
 
-    #[test]
-    fn registry_rejects_partial_quorum_stale_epoch_and_fenced_primary() {
+    #[tokio::test]
+    async fn registry_rejects_partial_quorum_stale_epoch_and_fenced_primary() {
         let partial = PrimaryAuthorityRegistry::default();
         partial
             .register_quorum_provider(Arc::new(TestQuorumProvider {
@@ -1999,6 +2064,7 @@ mod primary_transfer_contract_tests {
         stale
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
             .unwrap();
+        register_and_activate_test_cluster(&stale, "node-b").await;
         assert!(
             stale
                 .check_policy_mutation(&policy_context(Some(7)))
@@ -2015,6 +2081,7 @@ mod primary_transfer_contract_tests {
         fenced
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: true }))
             .unwrap();
+        register_and_activate_test_cluster(&fenced, "node-b").await;
         assert!(
             fenced
                 .check_policy_mutation(&policy_context(Some(7)))
@@ -2031,6 +2098,13 @@ mod primary_transfer_contract_tests {
         valid
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
             .unwrap();
+        assert!(
+            valid
+                .check_policy_mutation(&policy_context(Some(7)))
+                .is_err()
+        );
+        assert!(!valid.readiness().unwrap().mutation_guard_ready);
+        register_and_activate_test_cluster(&valid, "node-b").await;
         valid
             .check_policy_mutation(&policy_context(Some(7)))
             .unwrap();
@@ -2041,6 +2115,7 @@ mod primary_transfer_contract_tests {
     async fn evaluate_with_authority(
         lease_expiry: Option<u64>,
         quorum_available: bool,
+        activate_cluster: bool,
     ) -> homekhelper_core::PolicyDecision {
         let state = StateStore::open(":memory:").unwrap();
         let configuration = NodeConfiguration {
@@ -2084,6 +2159,9 @@ mod primary_transfer_contract_tests {
         registry
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
             .unwrap();
+        if activate_cluster {
+            register_and_activate_test_cluster(&registry, "node-a").await;
+        }
         let policy = PolicyEngine::new(state);
         registry.install_policy_guard(&policy).unwrap();
         policy
@@ -2100,19 +2178,28 @@ mod primary_transfer_contract_tests {
 
     #[tokio::test]
     async fn policy_evaluation_requires_current_quorum_lease_when_authority_is_configured() {
-        let valid = evaluate_with_authority(Some(now_unix_seconds().unwrap() + 60), true).await;
+        let valid =
+            evaluate_with_authority(Some(now_unix_seconds().unwrap() + 60), true, true).await;
         assert!(valid.allowed, "{}", valid.reason);
 
-        let expired =
-            evaluate_with_authority(Some(now_unix_seconds().unwrap().saturating_sub(1)), true)
-                .await;
+        let expired = evaluate_with_authority(
+            Some(now_unix_seconds().unwrap().saturating_sub(1)),
+            true,
+            true,
+        )
+        .await;
         assert!(!expired.allowed);
         assert!(expired.reason.contains("lease"));
 
         let lost_quorum =
-            evaluate_with_authority(Some(now_unix_seconds().unwrap() + 60), false).await;
+            evaluate_with_authority(Some(now_unix_seconds().unwrap() + 60), false, true).await;
         assert!(!lost_quorum.allowed);
         assert!(lost_quorum.reason.contains("quorum"));
+
+        let missing_activation =
+            evaluate_with_authority(Some(now_unix_seconds().unwrap() + 60), true, false).await;
+        assert!(!missing_activation.allowed);
+        assert!(missing_activation.reason.contains("activation"));
     }
 
     #[tokio::test]
@@ -2496,6 +2583,50 @@ mod primary_transfer_contract_tests {
         acknowledgement
     }
 
+    async fn register_and_activate_test_cluster(
+        registry: &PrimaryAuthorityRegistry,
+        local_node_id: &str,
+    ) -> PrimaryClusterActivationReceipt {
+        let proposal = activation_proposal();
+        let keys = [
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+            SigningKey::from_bytes(&[3; 32]),
+        ];
+        let member_keys = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| {
+                (
+                    node_id.to_owned(),
+                    hex_encode(&key.verifying_key().to_bytes()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let now = now_unix_seconds().expect("current time");
+        let acknowledgements = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| activation_acknowledgement(&proposal, node_id, key, now))
+            .collect::<Vec<_>>();
+        registry
+            .register_activation_provider(Arc::new(TestActivationProvider {
+                activation_calls: Arc::new(AtomicUsize::new(0)),
+                current_checks: Arc::new(AtomicUsize::new(0)),
+            }))
+            .unwrap();
+        registry
+            .activate_planned_cluster(
+                &proposal,
+                &acknowledgements,
+                &member_keys,
+                local_node_id,
+                now,
+            )
+            .await
+            .unwrap()
+    }
+
     #[test]
     fn cluster_activation_requires_fresh_signed_ack_from_every_active_member() {
         let proposal = activation_proposal();
@@ -2654,6 +2785,10 @@ mod primary_transfer_contract_tests {
         assert_eq!(receipt.activation_epoch, 4);
         assert_eq!(activation_calls.load(Ordering::SeqCst), 1);
         assert_eq!(current_checks.load(Ordering::SeqCst), 1);
+        registry
+            .check_policy_mutation(&policy_context(Some(7)))
+            .expect("policy write requires the provider's current activation proof");
+        assert_eq!(current_checks.load(Ordering::SeqCst), 2);
 
         let readiness = registry.readiness().unwrap();
         assert_eq!(
@@ -2946,7 +3081,12 @@ pub struct NodesPlugin {
     probe_semaphore: Arc<tokio::sync::Semaphore>,
     handover_lock: tokio::sync::Mutex<()>,
     policy_snapshot_lock: Mutex<()>,
-    sync_worker_shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    sync_worker: Mutex<Option<NodesSyncWorker>>,
+}
+
+struct NodesSyncWorker {
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Default for NodesPlugin {
@@ -2960,7 +3100,7 @@ impl Default for NodesPlugin {
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
             handover_lock: tokio::sync::Mutex::new(()),
             policy_snapshot_lock: Mutex::new(()),
-            sync_worker_shutdown: Mutex::new(None),
+            sync_worker: Mutex::new(None),
         }
     }
 }
@@ -4442,6 +4582,20 @@ impl NodesPlugin {
         }
     }
 
+    async fn endpoint_discovery_until_shutdown<F, T>(
+        shutdown: &mut tokio::sync::oneshot::Receiver<()>,
+        work: F,
+    ) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::select! {
+            biased;
+            _ = shutdown => None,
+            result = work => Some(result),
+        }
+    }
+
     /// Remove one stale hint after the consumer observes a connection failure. This is a
     /// failover signal, not an authorization decision: the next selected endpoint still has to
     /// authorize every request independently.
@@ -5056,7 +5210,14 @@ impl NodesPlugin {
         loop {
             if endpoint_discovery_pending {
                 endpoint_discovery_pending = false;
-                let (had_resources, complete) = self.discover_known_endpoint_resources().await;
+                let Some((had_resources, complete)) = Self::endpoint_discovery_until_shutdown(
+                    &mut shutdown,
+                    self.discover_known_endpoint_resources(),
+                )
+                .await
+                else {
+                    break;
+                };
                 endpoint_discovery_retry_at = Self::endpoint_discovery_retry_delay(
                     had_resources,
                     complete,
@@ -5073,10 +5234,12 @@ impl NodesPlugin {
             }
 
             if pending {
-                let synchronized = self
-                    .sync_policy_to_secondaries()
-                    .await
-                    .is_ok_and(|result| result["complete"] == true);
+                let sync_result = tokio::select! {
+                    biased;
+                    _ = &mut shutdown => break,
+                    result = self.sync_policy_to_secondaries() => result,
+                };
+                let synchronized = sync_result.is_ok_and(|result| result["complete"] == true);
                 if synchronized {
                     pending = false;
                     retry_seconds = 1;
@@ -7306,15 +7469,12 @@ impl Plugin for NodesPlugin {
             .context("nodes plugin was not initialized with an event bus")?;
         let state = self.store()?;
         let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
-        {
-            let mut current = self
-                .sync_worker_shutdown
-                .lock()
-                .map_err(|_| anyhow!("node sync worker lock is poisoned"))?;
-            if current.is_some() {
-                bail!("nodes policy replication worker is already running")
-            }
-            *current = Some(shutdown_sender);
+        let mut current = self
+            .sync_worker
+            .lock()
+            .map_err(|_| anyhow!("node sync worker lock is poisoned"))?;
+        if current.is_some() {
+            bail!("nodes background worker is already running")
         }
         let worker = Self {
             state: RwLock::new(Some(state)),
@@ -7325,20 +7485,30 @@ impl Plugin for NodesPlugin {
             probe_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ENDPOINT_PROBES)),
             handover_lock: tokio::sync::Mutex::new(()),
             policy_snapshot_lock: Mutex::new(()),
-            sync_worker_shutdown: Mutex::new(None),
+            sync_worker: Mutex::new(None),
         };
-        tokio::spawn(worker.automatic_policy_sync_loop(event_bus.subscribe(), shutdown_receiver));
+        let task = tokio::spawn(
+            worker.automatic_policy_sync_loop(event_bus.subscribe(), shutdown_receiver),
+        );
+        *current = Some(NodesSyncWorker {
+            shutdown: shutdown_sender,
+            task,
+        });
         Ok(())
     }
 
     async fn stop(&self) -> Result<()> {
-        let shutdown = self
-            .sync_worker_shutdown
+        let worker = self
+            .sync_worker
             .lock()
             .map_err(|_| anyhow!("node sync worker lock is poisoned"))?
             .take();
-        if let Some(shutdown) = shutdown {
-            let _ = shutdown.send(());
+        if let Some(worker) = worker {
+            let _ = worker.shutdown.send(());
+            worker
+                .task
+                .await
+                .context("join nodes background discovery and replication worker")?;
         }
         Ok(())
     }
@@ -11991,6 +12161,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_discovery_shutdown_cancels_an_in_flight_transport_wait() {
+        let (shutdown_sender, mut shutdown_receiver) = tokio::sync::oneshot::channel();
+        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            NodesPlugin::endpoint_discovery_until_shutdown(&mut shutdown_receiver, async move {
+                started_sender.send(()).expect("test observes worker start");
+                std::future::pending::<()>().await;
+            })
+            .await
+        });
+        started_receiver
+            .await
+            .expect("discovery work started before shutdown");
+        shutdown_sender
+            .send(())
+            .expect("shutdown receiver is still active");
+        assert_eq!(worker.await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn automatic_endpoint_discovery_reconciles_on_restart_and_retries_with_backoff() {
         let now = now_unix_seconds().unwrap();
         let peer_key = SigningKey::from_bytes(&[62; 32]);
@@ -12102,6 +12292,8 @@ mod tests {
         .expect("a membership event should wake discovery without waiting for the retry timer");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(transport.0.lock().unwrap().len(), 3);
+        plugin.stop().await.unwrap();
+        assert!(plugin.start().await.is_ok());
         plugin.stop().await.unwrap();
     }
 

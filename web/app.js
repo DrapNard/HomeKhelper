@@ -11811,6 +11811,76 @@ async function removeComposeProxyPublications(publications, exposures = []) {
   if (errors.length) throw new Error(errors.join('; '));
 }
 
+function composeProxyRouteSnapshot(route) {
+  return {
+    id: route?.id,
+    app_id: route?.app_id,
+    provider_id: route?.provider_id ?? null,
+    hostname: route?.hostname,
+    bind_address: route?.bind_address,
+    upstream_port: route?.upstream_port,
+    mode: route?.mode,
+  };
+}
+
+function composeExposureSnapshot(exposure) {
+  return {
+    id: exposure?.id,
+    publication_id: exposure?.publication_id,
+    hostname: exposure?.hostname,
+    public_address: exposure?.public_address,
+    proxy_address: exposure?.proxy_address,
+    vpn_bind_address: exposure?.vpn_bind_address ?? null,
+    external_port: exposure?.external_port,
+    proxy_port: exposure?.proxy_port,
+    protocol: exposure?.protocol,
+  };
+}
+
+function composeProxySnapshot(items, project) {
+  return items.map(project).sort((left, right) => left.id.localeCompare(right.id));
+}
+
+async function reconcileLostComposeProxyResponse(publications, exposures, appId) {
+  try {
+    const [routes, allExposures, recovery] = await Promise.all([
+      pluginOperation('vpn.reverse-proxy', 'list', {}),
+      pluginOperation('network.external-exposure', 'list', {}),
+      pluginOperation('network.external-exposure', 'list_compose_recoveries', {}),
+    ]);
+    if (recovery?.pending) {
+      const error = new Error(
+        'Compose proxy state is awaiting provider recovery; inspect the external exposure recovery before retrying.',
+      );
+      error.composeProxyReconciliationUncertain = true;
+      throw error;
+    }
+    const appRoutes = Array.isArray(routes)
+      ? routes.filter((route) => route?.app_id === appId)
+      : null;
+    const publicationIds = new Set(publications.map((publication) => publication.id));
+    const appExposures = Array.isArray(allExposures)
+      ? allExposures.filter((exposure) => publicationIds.has(exposure?.publication_id))
+      : null;
+    const routesMatch =
+      appRoutes &&
+      JSON.stringify(composeProxySnapshot(appRoutes, composeProxyRouteSnapshot)) ===
+        JSON.stringify(composeProxySnapshot(publications, composeProxyRouteSnapshot));
+    const exposuresMatch =
+      appExposures &&
+      JSON.stringify(composeProxySnapshot(appExposures, composeExposureSnapshot)) ===
+        JSON.stringify(composeProxySnapshot(exposures, composeExposureSnapshot));
+    return routesMatch && exposuresMatch;
+  } catch (error) {
+    if (error?.composeProxyReconciliationUncertain) throw error;
+    const uncertain = new Error(
+      `Could not confirm whether the Compose proxy request completed: ${errorMessage(error, 'reconciliation query failed')}. Inspect the proxy and external exposure state before retrying.`,
+    );
+    uncertain.composeProxyReconciliationUncertain = true;
+    throw uncertain;
+  }
+}
+
 async function applyComposeProxyPlan(publications = [], exposures = []) {
   if (!publications.length && !exposures.length) return;
   const attemptedPublications = [];
@@ -11822,13 +11892,18 @@ async function applyComposeProxyPlan(publications = [], exposures = []) {
   }
   try {
     if (coordinated) {
-      await pluginOperation('network.external-exposure', 'replace_compose_state', {
-        app_id: appId,
-        expected_publications: [],
-        publications,
-        expected_exposures: [],
-        exposures,
-      });
+      try {
+        await pluginOperation('network.external-exposure', 'replace_compose_state', {
+          app_id: appId,
+          expected_publications: [],
+          publications,
+          expected_exposures: [],
+          exposures,
+        });
+      } catch (error) {
+        if (await reconcileLostComposeProxyResponse(publications, exposures, appId)) return;
+        throw error;
+      }
       return;
     } else {
       for (const publication of publications) {
@@ -11856,6 +11931,7 @@ async function applyComposeProxyPlan(publications = [], exposures = []) {
       if (!exposureProviderIds.has(providerId)) await pluginOperation(providerId, 'apply', {});
     }
   } catch (error) {
+    if (error?.composeProxyReconciliationUncertain) throw error;
     if (coordinated) throw error;
     try {
       await removeComposeProxyPublications(attemptedPublications, attemptedExposures);
@@ -11892,6 +11968,7 @@ async function createComposeWorkload(
     await pluginOperation(runtimePlugin, 'start', { id: item.id });
     await applyComposeProxyPlan(proxyPublications, proxyExposureIntents);
   } catch (error) {
+    if (error?.composeProxyReconciliationUncertain) throw error;
     const rollbackErrors = [];
     try {
       await rollbackComposeCreateWorkload(item, runtimePlugin);
@@ -15294,6 +15371,14 @@ async function renderRemovableBackupsManager(root) {
   const addPlan = heading.lastElementChild;
   const headingActions = document.createElement('div');
   headingActions.className = 'file-browser-actions';
+  const refreshStatus = ui.button('Refresh status', {
+    variant: 'ghost',
+    icon: 'refresh',
+    onClick: async () => {
+      refreshStatus.disabled = true;
+      await renderRemovableBackupsManager(root);
+    },
+  });
   headingActions.append(
     ui.button('Restore center', {
       variant: 'ghost',
@@ -15301,6 +15386,7 @@ async function renderRemovableBackupsManager(root) {
       onClick: () =>
         renderUnifiedBackupRestoreWorkspace(root, () => renderRemovableBackupsManager(root)),
     }),
+    refreshStatus,
     addPlan,
   );
   heading.replaceChildren(heading.firstElementChild, headingActions);
@@ -15308,7 +15394,7 @@ async function renderRemovableBackupsManager(root) {
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
-    'The selected mount must already exist in Storage and be an active removable-device filesystem. HomeKhelper will not format or mount it. Restores are verified and always go to a new managed folder.';
+    'The selected mount must already exist in Storage and be an active removable-device filesystem. HomeKhelper will not format or mount it. Connection status is checked when this view loads; refresh it after connecting or removing a drive. Restores are verified and always go to a new managed folder.';
   const grid = document.createElement('section');
   grid.className = 'apps-manager-grid';
   grid.setAttribute('aria-busy', 'true');
@@ -15366,6 +15452,7 @@ async function renderRemovableBackupsManager(root) {
       const controls = document.createElement('div');
       controls.className = 'app-manager-controls';
       const run = ui.button('Run now', { variant: 'primary', icon: 'play' });
+      let connectionStatusStale = false;
       run.disabled = !plan.enabled || plan.mount_available === false;
       run.onclick = async () => {
         if (!window.confirm(`Run ${plan.name} on the currently mounted removable drive?`)) return;
@@ -15377,8 +15464,16 @@ async function renderRemovableBackupsManager(root) {
           toast('Removable-drive backup completed');
         } catch (error) {
           status.textContent = errorMessage(error, 'The removable-drive backup did not complete.');
+          if (
+            /not an active removable filesystem mount|mount identity changed|destination changed|became unavailable/i.test(
+              status.textContent,
+            )
+          ) {
+            connectionStatusStale = true;
+            status.textContent += ' Refresh status before trying again.';
+          }
         } finally {
-          run.disabled = !plan.enabled || plan.mount_available === false;
+          run.disabled = !plan.enabled || plan.mount_available === false || connectionStatusStale;
         }
       };
       const versionsButton = ui.button('Versions', { variant: 'ghost', icon: 'archive' });
@@ -16630,6 +16725,19 @@ function renderPluginComponentTree(value, pluginId) {
       feedback.id = `plugin-form-feedback-${renderId}-${++pluginFormSequence}`;
       feedback.setAttribute('role', 'status');
       feedback.setAttribute('aria-live', 'polite');
+      for (const { field, input: fieldInput } of inputs) {
+        if (field.type !== 'number') continue;
+        fieldInput.addEventListener('input', () => {
+          if (
+            fieldInput.value.trim() !== '' &&
+            fieldInput.getAttribute('aria-describedby') === feedback.id
+          ) {
+            fieldInput.removeAttribute('aria-invalid');
+            fieldInput.removeAttribute('aria-describedby');
+            feedback.textContent = '';
+          }
+        });
+      }
       submitHost.append(button, feedback);
       form.onsubmit = async (event) => {
         event.preventDefault();

@@ -121,6 +121,7 @@ cleanup() {
   docker rm --force "$rollback_volume_container_name" >/dev/null 2>&1 || true
   docker rm --force "$cli_container_name" >/dev/null 2>&1 || true
   btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
+  btrfs subvolume delete "$managed_volume_root/$volume_container_name/retained-data" >/dev/null 2>&1 || true
   btrfs subvolume delete "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || true
   btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
   btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
@@ -474,16 +475,23 @@ print(json.dumps({
         'format_version': 1,
         'image': os.environ['HOMEKHELPER_VOLUME_IMAGE'],
         'deployment': {
-            'volumes': [{'name': 'app-data', 'mount_path': '/var/lib/app'}],
+            'volumes': [
+                {'name': 'app-data', 'mount_path': '/var/lib/app'},
+                {'name': 'retained-data', 'mount_path': '/var/lib/retained'},
+            ],
         },
     },
 }))
 PY
 )
 invoke_apps upsert_catalog "$volume_catalog_payload" >/dev/null
-invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null
+invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
+retained_volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/retained-data"
 btrfs subvolume show "$volume_path" >/dev/null
+btrfs subvolume show "$retained_volume_path" >/dev/null
+printf '%s' 'preserve-this-sibling-volume' > "$retained_volume_path/purge-sibling-marker"
+retained_volume_sha256=$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
 docker inspect --format '{{json .Mounts}}' "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
 if [ -n "$btrfs_vm_device" ]; then
@@ -552,7 +560,16 @@ invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volu
 # btrfs-progs; inherited/default compression must therefore mean that no local property exists.
 test -z "$(btrfs property get "$volume_path" compression)"
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
-! test -e "/var/lib/homekhelper-privileged/containers/$volume_container_name"
+# A retry after a lost success response is safe, and an exact-volume purge must preserve every
+# unselected sibling subvolume and its contents.
+! test -e "$volume_path"
+btrfs subvolume show "$retained_volume_path" >/dev/null
+test "$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')" = "$retained_volume_sha256"
+test "$(find "/var/lib/homekhelper-privileged/containers/$volume_container_name" -mindepth 1 -maxdepth 1 -printf '%f\n')" = retained-data
+invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
+! test -e "$volume_path"
+btrfs subvolume show "$retained_volume_path" >/dev/null
+test "$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')" = "$retained_volume_sha256"
 invoke_apps remove_catalog "{\"id\":\"$volume_container_name\"}" >/dev/null
 
 # The runtime create itself can still fail after the helper has created a bind-mount source.
