@@ -8,6 +8,32 @@ set -euo pipefail
     exit 2
 }
 
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the directory containing the signed release candidate}"
+: "${HOMEKHELPER_CANDIDATE_SHA256:?set the release-record SHA-256 of candidate-artifact.tar}"
+[[ $HOMEKHELPER_CANDIDATE_SHA256 =~ ^[a-f0-9]{64}$ ]] || {
+    printf '%s\n' 'HOMEKHELPER_CANDIDATE_SHA256 must be a 64-character lowercase SHA-256 digest' >&2
+    exit 2
+}
+readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly candidate_directory=$(realpath -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR")
+[[ -d $candidate_directory && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
+    printf '%s\n' 'signed candidate directory must be a real directory, not a symlink' >&2
+    exit 2
+}
+for evidence_file in candidate-artifact.tar candidate-artifact.manifest \
+    candidate-artifact.pub.pem candidate-artifact.sig artifacts.sha256 candidate-package.sha256; do
+    [[ -f $candidate_directory/$evidence_file && ! -L $candidate_directory/$evidence_file ]] || {
+        printf 'signed candidate evidence is missing or unsafe: %s\n' "$evidence_file" >&2
+        exit 2
+    }
+done
+"$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+readonly actual_candidate_sha256=$(sha256sum -- "$candidate_directory/candidate-artifact.tar" | cut -d ' ' -f1)
+[[ $actual_candidate_sha256 == "$HOMEKHELPER_CANDIDATE_SHA256" ]] || {
+    printf 'signed candidate digest does not match the release record\n  expected: %s\n  actual:   %s\n' \
+        "$HOMEKHELPER_CANDIDATE_SHA256" "$actual_candidate_sha256" >&2
+    exit 1
+}
 : "${HOMEKHELPER_VM_ROOT:?set to the root of the already-running disposable Debian 13 QEMU VM}"
 readonly vm_root=$(realpath -- "$HOMEKHELPER_VM_ROOT")
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
@@ -85,12 +111,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-CARGO_BUILD_JOBS=1 cargo build --release --locked -p homekhelperd
-CARGO_BUILD_JOBS=1 cargo build --locked -p corec
-install --directory --mode 0755 "$artifact_root/target/release" "$artifact_root/web"
-install --mode 0755 target/release/homekhelperd "$artifact_root/target/release/homekhelperd"
-install --mode 0755 target/debug/corec "$artifact_root/corec"
-cp -R web/. "$artifact_root/web/"
+# Use the exact daemon and compiler covered by the signed candidate digest. The guest receives no
+# source tree and does not compile; the test-only key below signs only its synthetic generation
+# manifests so activation/rollback can be tested without exposing the release signing key.
+install --directory --mode 0755 "$artifact_root/target/release"
+tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
+    -- target/release/homekhelperd > "$artifact_root/target/release/homekhelperd"
+tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
+    -- target/debug/corec > "$artifact_root/corec"
+tar --extract --file "$candidate_directory/candidate-artifact.tar" \
+    --directory "$artifact_root" -- web
+chmod 0755 "$artifact_root/target/release/homekhelperd" "$artifact_root/corec"
+printf '%s\n' "$actual_candidate_sha256" > "$artifact_root/candidate-artifact.sha256"
 
 # Build the two signed releases before transfer.  The VM must receive only immutable release
 # payloads: it neither has this source tree nor runs Cargo.  This prevents the gate from merely
@@ -126,10 +158,13 @@ cat > "$artifact_root/migrations/002-generation-two.json" <<'EOF'
   ]
 }
 EOF
-"$artifact_root/corec" build --output "$artifact_root/generation-one" --signing-key "$signing_key" \
-    --migration "$artifact_root/migrations/001-generation-one.json" >/dev/null
-"$artifact_root/corec" build --output "$artifact_root/generation-two" --signing-key "$signing_key" \
-    --migration "$artifact_root/migrations/002-generation-two.json" >/dev/null
+(
+    cd -- "$artifact_root"
+    ./corec build --output "$artifact_root/generation-one" --signing-key "$signing_key" \
+        --migration "$artifact_root/migrations/001-generation-one.json" >/dev/null
+    ./corec build --output "$artifact_root/generation-two" --signing-key "$signing_key" \
+        --migration "$artifact_root/migrations/002-generation-two.json" >/dev/null
+)
 python3 - "$artifact_root/generation-one/generation.json" "$artifact_root/trusted.public" <<'PY'
 import json
 import sys
@@ -142,7 +177,7 @@ PY
 # VM extracts anything.  Excluding `signing.key` is intentional; an installed host receives only
 # public trust material and already-signed generations.
 tar --create --gzip --file "$release_archive" --directory "$artifact_root" \
-    corec generation-one generation-two trusted.public
+    candidate-artifact.sha256 corec generation-one generation-two trusted.public
 (
     cd "$(dirname "$release_archive")"
     sha256sum "$(basename "$release_archive")" > "$release_checksum"
@@ -219,6 +254,8 @@ tar --extract --gzip --file "$archive" --directory "$artifacts" --no-same-owner 
 test ! -e "$artifacts/Cargo.toml"
 test ! -e "$artifacts/signing.key"
 test -x "$artifacts/corec"
+candidate_sha256=$(cat "$artifacts/candidate-artifact.sha256")
+[[ $candidate_sha256 =~ ^[a-f0-9]{64}$ ]]
 printf '%s\n' 'verified and unpacked immutable release archive without source or signing key'
 
 command -v btrfs >/dev/null
@@ -421,4 +458,5 @@ PY
 printf '%s\n' 'recovered the interrupted activation from its Btrfs snapshot during systemd startup'
 REMOTE
 
-printf '%s\n' 'Signed generation activation and rollback VM integration test passed.'
+printf 'Signed candidate %s passed Btrfs generation activation and rollback VM integration.\n' \
+    "$actual_candidate_sha256"

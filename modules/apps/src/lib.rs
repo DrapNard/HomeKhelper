@@ -812,6 +812,7 @@ impl AppsPlugin {
                             || previous.btrfs_compression != volume.btrfs_compression
                             || previous.owner_uid != volume.owner_uid
                             || previous.owner_gid != volume.owner_gid
+                            || previous.apfs != volume.apfs
                     })
             })
             .map(|volume| volume.name.clone())
@@ -2268,6 +2269,76 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(plugin.catalog().unwrap(), vec![updated]);
+    }
+
+    #[test]
+    fn apfs_volume_allocation_changes_require_per_volume_storage_acl() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let entry = |apfs| {
+            let mut entry = catalog_entry_with_volumes(vec![ManagedVolume {
+                name: "config".into(),
+                mount_path: "/config".into(),
+                read_only: false,
+                storage_root: None,
+                btrfs_compression: None,
+                owner_uid: None,
+                owner_gid: None,
+                apfs,
+            }]);
+            entry.runtime = "apple_container".into();
+            entry
+        };
+        let initial = entry(None);
+        ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            serde_json::to_value(&initial).unwrap(),
+            volume_storage_context(true),
+        ))
+        .unwrap();
+
+        let allocation = ApfsVolumeAllocation {
+            id: uuid::Uuid::from_u128(1),
+            container: uuid::Uuid::from_u128(2),
+            quota_bytes: 1024 * 1024,
+            reserve_bytes: 0,
+        };
+        let added = entry(Some(allocation.clone()));
+        assert_eq!(
+            plugin
+                .changed_managed_volume_storage_policies(&added)
+                .unwrap(),
+            vec!["config"]
+        );
+        let denied = ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            serde_json::to_value(&added).unwrap(),
+            volume_storage_context(false),
+        ))
+        .unwrap_err();
+        assert!(denied.to_string().contains("storage.manage denied"));
+        assert_eq!(plugin.catalog().unwrap(), vec![initial]);
+        ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            serde_json::to_value(&added).unwrap(),
+            volume_storage_context(true),
+        ))
+        .unwrap();
+
+        let resized = entry(Some(ApfsVolumeAllocation {
+            quota_bytes: 2 * 1024 * 1024,
+            ..allocation
+        }));
+        let denied_resize = ready(plugin.invoke_with_context(
+            "upsert_catalog",
+            serde_json::to_value(&resized).unwrap(),
+            volume_storage_context(false),
+        ))
+        .unwrap_err();
+        assert!(denied_resize.to_string().contains("storage.manage denied"));
+        assert_eq!(plugin.catalog().unwrap(), vec![added]);
     }
 
     #[test]

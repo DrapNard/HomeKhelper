@@ -8,6 +8,104 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
+cpu2() { nice -n 19 taskset -c 2 "$@"; }
+
+# Read-only gate for checking that the signed candidate and disposable Debian guest are ready.
+# Unlike the E2E paths below, preflight never installs packages, copies files, or starts services.
+if [[ ${HOMEKHELPER_UI_VM_PREFLIGHT:-0} == 1 ]]; then
+    readonly source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+    failures=0
+    fail() {
+        printf 'NOT READY: %s\n' "$1" >&2
+        failures=$((failures + 1))
+    }
+    pass() { printf 'READY: %s\n' "$1"; }
+
+    if [[ $ssh_host != 127.0.0.1 || $ssh_target != root@127.0.0.1 ]]; then
+        fail 'SSH target must be root@127.0.0.1; this gate may only use the disposable VM loopback forward'
+    else
+        pass 'SSH target is restricted to the disposable VM loopback forward'
+    fi
+    if [[ ! -f $ssh_key || -L $ssh_key ]]; then
+        fail "VM SSH key is missing or is a symlink: $ssh_key"
+    else
+        pass 'VM SSH key exists'
+    fi
+    if [[ ! -f $ssh_known_hosts || -L $ssh_known_hosts ]]; then
+        fail "pinned VM known_hosts file is missing or is a symlink: $ssh_known_hosts"
+    else
+        pass 'pinned VM known_hosts file exists'
+    fi
+
+    candidate_directory=''
+    candidate_daemon=''
+    if [[ -z ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
+        fail 'HOMEKHELPER_SIGNED_CANDIDATE_DIR is not set'
+    elif [[ ! -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR || -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]]; then
+        fail 'signed candidate path must be an existing real directory'
+    else
+        candidate_directory="$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)"
+        candidate_daemon="$candidate_directory/target/debug/homekhelperd"
+        if [[ ! -f $candidate_daemon || -L $candidate_daemon || ! -x $candidate_daemon ]]; then
+            fail "candidate daemon is missing, not executable, or a symlink: $candidate_daemon"
+        elif [[ ! -f $candidate_directory/candidate-artifact.manifest || -L $candidate_directory/candidate-artifact.manifest ]]; then
+            fail 'candidate manifest is missing or is a symlink'
+        else
+            pass 'candidate daemon exists and is executable'
+            candidate_commit="$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")"
+            checkout_commit="$(git -C "$source_root" rev-parse HEAD)"
+            if [[ -n $candidate_commit && $candidate_commit == "$checkout_commit" ]]; then
+                pass "candidate commit matches checkout ($checkout_commit)"
+                if cpu2 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"; then
+                    pass 'candidate signature and payload digests verify'
+                else
+                    fail 'candidate signature or payload digest verification failed'
+                fi
+            else
+                fail "candidate commit (${candidate_commit:-missing}) does not match checkout ($checkout_commit); skipping expensive artifact digest verification"
+            fi
+        fi
+    fi
+
+    ssh_options=(-F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes
+        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port")
+    if [[ $ssh_host == 127.0.0.1 && $ssh_target == root@127.0.0.1 && -f $ssh_key && -f $ssh_known_hosts ]]; then
+        if guest_info="$(ssh "${ssh_options[@]}" "$ssh_target" \
+            'virt=$(systemd-detect-virt --vm) || exit 10; . /etc/os-release || exit 11; printf "%s %s %s %s\\n" "$virt" "$ID" "$VERSION_ID" "$(command -v chromium >/dev/null && echo chromium-ready || echo chromium-missing)"' 2>&1)"; then
+            read -r guest_virt guest_os guest_version chromium_status <<<"$guest_info"
+            if [[ $guest_virt == qemu || $guest_virt == kvm ]] && [[ $guest_os == debian && $guest_version == 13 ]]; then
+                pass 'reachable guest identifies as Debian 13 under QEMU/KVM'
+            else
+                fail "reachable guest is not Debian 13/QEMU: ${guest_info//$'\n'/ }"
+            fi
+            if [[ ${chromium_status:-} == chromium-ready ]]; then
+                pass 'Chromium is installed in the guest'
+            else
+                fail 'Chromium is missing; install it in the disposable guest before running the mutating browser gate'
+            fi
+            if [[ -n $candidate_daemon && -f $candidate_daemon ]]; then
+                candidate_bytes="$(wc -c < "$candidate_daemon")"
+                remote_available="$(ssh "${ssh_options[@]}" "$ssh_target" 'df -Pk /tmp | awk "NR == 2 { print \$4 * 1024 }"' 2>/dev/null || true)"
+                if [[ $remote_available =~ ^[0-9]+$ ]] && (( remote_available >= candidate_bytes + 104857600 )); then
+                    pass 'guest /tmp has room for the candidate daemon and temporary files'
+                else
+                    fail "guest /tmp free space is insufficient or could not be read (daemon=${candidate_bytes} bytes, available=${remote_available:-unknown})"
+                fi
+            fi
+        else
+            fail "disposable VM SSH connection failed: ${guest_info//$'\n'/ }"
+        fi
+    else
+        fail 'cannot probe guest until loopback target, SSH key, and pinned known_hosts are configured'
+    fi
+
+    if (( failures != 0 )); then
+        printf 'Preflight failed with %d unmet prerequisite(s); no VM or host state was changed.\n' "$failures" >&2
+        exit 1
+    fi
+    printf '%s\n' 'Preflight passed; the signed-candidate browser E2E may now be started explicitly.'
+    exit 0
+fi
 
 if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
     : "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the freshly built signed candidate directory}"
@@ -19,7 +117,6 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
     readonly candidate_directory="$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)"
     readonly candidate_daemon="$candidate_directory/target/debug/homekhelperd"
     readonly remote_root="/tmp/homekhelper-ui-candidate-$(id -u)-$$"
-    cpu2() { nice -n 19 taskset -c 2 "$@"; }
     ssh_vm() {
         ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"

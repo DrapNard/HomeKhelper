@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Validate a real cross-filesystem Btrfs workload-volume copy using sparse image files inside a
-# disposable Debian VM. No host block device is opened or modified.
+# Validate a real cross-filesystem Btrfs workload-volume copy using QCOW2 images attached to
+# guest-only NBD devices inside a disposable Debian VM. No host block device is opened or modified.
 set -euo pipefail
 umask 077
 
@@ -17,6 +17,32 @@ readonly run_orphan_recovery_e2e="${HOMEKHELPER_RUN_BACKUP_SNAPSHOT_ORPHAN_VM_E2
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
+[[ -d $vm_root && ! -L $vm_root ]] || {
+    printf 'storage migration requires an existing disposable Debian QCOW2 VM root: %s\n' "$vm_root" >&2
+    exit 2
+}
+readonly vm_root_real=$(cd -- "$vm_root" && pwd -P)
+[[ $(stat -f -c %T -- "$vm_root_real") != tmpfs && $(stat -f -c %T -- "$vm_root_real") != ramfs ]] || {
+    printf 'refusing a disposable VM root on memory-backed storage: %s\n' "$vm_root_real" >&2
+    exit 2
+}
+shopt -s nullglob
+vm_images=("$vm_root_real"/*.qcow2)
+shopt -u nullglob
+if ((${#vm_images[@]} == 0)); then
+    printf 'no existing disposable QCOW2 VM image was found under %s; no VM will be created\n' "$vm_root_real" >&2
+    exit 2
+fi
+for vm_image in "${vm_images[@]}"; do
+    [[ -f $vm_image && ! -L $vm_image ]] || {
+        printf 'refusing a non-regular or symlinked VM image: %s\n' "$vm_image" >&2
+        exit 2
+    }
+    qemu-img info --output=json -- "$vm_image" | python3 -c 'import json,sys; info=json.load(sys.stdin); sys.exit(0 if info.get("format")=="qcow2" else 1)' || {
+        printf 'refusing a VM image that is not valid QCOW2: %s\n' "$vm_image" >&2
+        exit 2
+    }
+done
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-${vm_root}/id_ed25519}"
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
@@ -25,8 +51,12 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly token="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 readonly remote_root="/var/tmp/homekhelper-storage-copy-${token}"
 
-if [[ $run_orphan_recovery_e2e == 1 && $ssh_host != 127.0.0.1 && $ssh_host != ::1 ]]; then
-    printf '%s\n' 'orphan recovery test requires the disposable VM SSH endpoint to be loopback-only' >&2
+if [[ $ssh_host != 127.0.0.1 || $ssh_target != root@127.0.0.1 ]]; then
+    printf '%s\n' 'storage migration E2E only supports root SSH through the disposable VM loopback port-forward' >&2
+    exit 2
+fi
+if [[ ! $ssh_port =~ ^[0-9]+$ ]] || ((ssh_port < 1 || ssh_port > 65535)); then
+    printf '%s\n' 'HOMEKHELPER_VM_SSH_PORT must be a valid TCP port' >&2
     exit 2
 fi
 
@@ -45,6 +75,29 @@ scp_vm() {
         -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" "$@"
 }
 
+# Refuse non-VM or non-Debian targets before compiling or copying any helper. All Btrfs format,
+# mount and migration operations below use private QCOW2 files created in the guest stage and
+# verified NBD attachments. The gate has no external-network operations or host block-device path.
+ssh_vm 'set -euo pipefail
+  virtualization=$(systemd-detect-virt --vm)
+  [[ $virtualization == qemu || $virtualization == kvm ]]
+  . /etc/os-release
+  [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]
+  [[ -x /usr/bin/homekhelper-privileged ]]
+  command -v qemu-img >/dev/null
+  command -v qemu-nbd >/dev/null
+  command -v modprobe >/dev/null
+  command -v blockdev >/dev/null
+  command -v mkfs.btrfs >/dev/null
+  command -v btrfs >/dev/null
+  command -v docker >/dev/null
+  command -v setfacl >/dev/null
+  [[ -S /var/run/docker.sock ]]
+  env -u DOCKER_CONTEXT DOCKER_HOST=unix:///var/run/docker.sock docker info >/dev/null 2>&1
+  [[ $(df -Pk /var/tmp | awk "NR == 2 {print \$4}") -ge 131072 ]]
+  [[ ! -L /var/tmp ]]'
+ssh_vm "! docker container inspect 'copy-e2e-$token' >/dev/null 2>&1 && ! docker image inspect 'homekhelper-storage-copy-e2e:$token' >/dev/null 2>&1"
+
 nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build --offline --locked --jobs 1 \
     --manifest-path "$project_root/Cargo.toml" -p homekhelper-privileged --bin homekhelper-privileged
 
@@ -54,6 +107,8 @@ ssh_vm "bash -s -- '$remote_root' '$token' '$run_orphan_recovery_e2e'" <<'REMOTE
 set -euo pipefail
 umask 077
 trap 'status=$?; printf "storage migration guest failed: %s (status %s)\\n" "$BASH_COMMAND" "$status" >&2' ERR
+unset DOCKER_CONTEXT
+export DOCKER_HOST=unix:///var/run/docker.sock
 stage=$1
 token=$2
 run_orphan_recovery_e2e=$3
@@ -72,15 +127,14 @@ readonly operation_lock="/etc/homekhelper/.container-volume-operation-copy-e2e-$
 readonly registry_backup="$stage/registry.backup"
 readonly lock_backup="$stage/lock.backup"
 readonly operation_lock_backup="$stage/operation-lock.backup"
-readonly source_image="$work/source.img"
-readonly target_image="$work/target.img"
+readonly source_image="$work/source.qcow2"
+readonly target_image="$work/target.qcow2"
 readonly source_mount="$work/source-mount"
 readonly target_mount="$work/target-mount"
-readonly source_loop_file="$work/source.loop"
-readonly target_loop_file="$work/target.loop"
 readonly source_root_id="copy-src-$token"
 readonly target_root_id="copy-dst-$token"
 readonly container_id="copy-e2e-$token"
+readonly runtime_image="homekhelper-storage-copy-e2e:$token"
 readonly volume_name=config
 readonly source_data="$source_mount/.homekhelper/containers/$container_id/$volume_name"
 readonly target_data="$target_mount/.homekhelper/containers/$container_id/$volume_name"
@@ -96,10 +150,16 @@ operation_lock_saved=false
 registry_written=false
 mounted_source=false
 mounted_target=false
-source_loop=''
-target_loop=''
+source_nbd=''
+target_nbd=''
+source_nbd_attached=false
+target_nbd_attached=false
 guest_clock_changed=false
 guest_original_epoch=''
+readonly default_volume_state=/var/lib/homekhelper-privileged
+readonly default_volume_root=$default_volume_state/containers
+default_volume_state_created=false
+default_volume_root_created=false
 
 cleanup() {
   status=$?
@@ -133,16 +193,40 @@ cleanup() {
   elif [[ -e $operation_lock && -f $operation_lock ]]; then
     rm -f -- "$operation_lock"
   fi
+  if [[ $default_volume_root_created == true ]]; then
+    if rmdir -- "$default_volume_root"; then
+      default_volume_root_created=false
+    else
+      status=1
+      preserve_stage=true
+    fi
+  fi
+  if [[ $default_volume_state_created == true ]]; then
+    if rmdir -- "$default_volume_state"; then
+      default_volume_state_created=false
+    else
+      status=1
+      preserve_stage=true
+    fi
+  fi
   if [[ -d $stage && ! -L $stage && $stage == "/var/tmp/homekhelper-storage-copy-$token" ]]; then
     local_mounts=''
     if mountpoint -q "$target_mount" || mountpoint -q "$source_mount"; then
       local_mounts=mounted
     fi
-    if [[ -z $local_mounts && -n $target_loop ]]; then
-      losetup -d "$target_loop" || local_mounts=loop-attached
+    if [[ -z $local_mounts && $target_nbd_attached == true ]]; then
+      if disconnect_owned_nbd "$target_nbd" "$target_image"; then
+        target_nbd_attached=false
+      else
+        local_mounts=nbd-attached
+      fi
     fi
-    if [[ -z $local_mounts && -n $source_loop ]]; then
-      losetup -d "$source_loop" || local_mounts=loop-attached
+    if [[ -z $local_mounts && $source_nbd_attached == true ]]; then
+      if disconnect_owned_nbd "$source_nbd" "$source_image"; then
+        source_nbd_attached=false
+      else
+        local_mounts=nbd-attached
+      fi
     fi
     if [[ -z $local_mounts && $preserve_stage == false ]]; then
       rm -rf -- "$stage"
@@ -156,6 +240,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
+disconnect_owned_nbd() {
+  local device=$1 image=$2 block_name sysfs pid command_line
+  [[ -b $device ]] || return 1
+  block_name=${device##*/}
+  sysfs="/sys/block/$block_name"
+  [[ -r $sysfs/pid && -r $sysfs/size ]] || return 1
+  pid=$(<"$sysfs/pid")
+  if [[ $pid == 0 && $(<"$sysfs/size") == 0 ]]; then
+    return 0
+  fi
+  [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/cmdline ]] || return 1
+  command_line=$(tr '\0' ' ' < "/proc/$pid/cmdline")
+  [[ $command_line == *"$image"* ]] || return 1
+  qemu-nbd --disconnect "$device"
+}
+
 [[ -x $helper && -d /etc/homekhelper && ! -L /etc/homekhelper ]]
 command -v setfacl >/dev/null
 command -v runuser >/dev/null
@@ -163,11 +263,14 @@ id homekhelper >/dev/null
 # A freshly provisioned Debian guest does not have the installer-created default managed-volume
 # root. The helper's orphan inventory always checks that root before considering named roots, so
 # create the same root-owned private directory tree the package installer provides.
-readonly default_volume_state=/var/lib/homekhelper-privileged
-readonly default_volume_root=$default_volume_state/containers
 for directory in "$default_volume_state" "$default_volume_root"; do
   if [[ ! -e $directory && ! -L $directory ]]; then
     install -d -o root -g root -m 0700 -- "$directory"
+    if [[ $directory == "$default_volume_root" ]]; then
+      default_volume_root_created=true
+    else
+      default_volume_state_created=true
+    fi
   fi
   [[ -d $directory && ! -L $directory && $(stat -c '%u:%g:%a' -- "$directory") == 0:0:700 ]]
 done
@@ -193,18 +296,63 @@ if [[ -e $operation_lock ]]; then
   operation_lock_saved=true
 fi
 
-# Both files live inside this uniquely named guest-only stage. Their loop devices are checked
-# against the backing filenames before Btrfs formatting is allowed.
-truncate -s 320M "$source_image" "$target_image"
-source_loop=$(losetup --find --show "$source_image")
-target_loop=$(losetup --find --show "$target_image")
-[[ $(losetup --list --noheadings --output BACK-FILE "$source_loop" | xargs) == "$source_image" ]]
-[[ $(losetup --list --noheadings --output BACK-FILE "$target_loop" | xargs) == "$target_image" ]]
-mkfs.btrfs --force --quiet "$source_loop"
-mkfs.btrfs --force --quiet "$target_loop"
-mount -t btrfs -o nosuid,nodev,noexec "$source_loop" "$source_mount"
+# Both QCOW2 files live inside this uniquely named guest-only stage. Never choose a connected NBD
+# device: the guest kernel must report zero capacity and no owning qemu-nbd PID before selection.
+modprobe nbd max_part=0
+udevadm settle
+find_free_nbd_device() {
+  local exclude=${1:-} sysfs block_name device
+  for sysfs in /sys/block/nbd[0-9]*; do
+    [[ -r $sysfs/size && -r $sysfs/pid ]] || continue
+    [[ $(<"$sysfs/size") == 0 && $(<"$sysfs/pid") == 0 ]] || continue
+    block_name=${sysfs##*/}
+    device="/dev/$block_name"
+    [[ $device != "$exclude" ]] || continue
+    [[ -b $device ]] || continue
+    printf '%s\n' "$device"
+    return 0
+  done
+  return 1
+}
+source_nbd=$(find_free_nbd_device)
+target_nbd=$(find_free_nbd_device "$source_nbd")
+[[ -n $source_nbd && -n $target_nbd && $source_nbd != "$target_nbd" ]]
+[[ ! -e $source_image && ! -L $source_image && ! -e $target_image && ! -L $target_image ]]
+qemu-img create --quiet -f qcow2 "$source_image" 320M
+qemu-img create --quiet -f qcow2 "$target_image" 320M
+python3 - "$source_image" "$target_image" <<'PY'
+import json
+import subprocess
+import sys
+
+for image in sys.argv[1:]:
+    info = json.loads(subprocess.check_output(["qemu-img", "info", "--output=json", image]))
+    if (
+        info.get("format") != "qcow2"
+        or info.get("virtual-size") != 320 * 1024 * 1024
+        or info.get("backing-filename") is not None
+    ):
+        raise SystemExit(f"test image is not the expected 320 MiB QCOW2: {image}")
+PY
+source_nbd_attached=true
+qemu-nbd --connect="$source_nbd" --format=qcow2 "$source_image"
+target_nbd_attached=true
+qemu-nbd --connect="$target_nbd" --format=qcow2 "$target_image"
+udevadm settle
+for device in "$source_nbd" "$target_nbd"; do
+  block_name=${device##*/}
+  device_image=$source_image
+  [[ $device == "$source_nbd" ]] || device_image=$target_image
+  [[ $(blockdev --getsize64 "$device") == 335544320 ]]
+  device_pid=$(<"/sys/block/$block_name/pid")
+  [[ $device_pid =~ ^[1-9][0-9]*$ && -r /proc/$device_pid/cmdline ]]
+  tr '\0' ' ' < "/proc/$device_pid/cmdline" | grep --fixed-strings --quiet -- "$device_image"
+done
+mkfs.btrfs --force --quiet "$source_nbd"
+mkfs.btrfs --force --quiet "$target_nbd"
+mount -t btrfs -o nosuid,nodev,noexec "$source_nbd" "$source_mount"
 mounted_source=true
-mount -t btrfs -o nosuid,nodev,noexec "$target_loop" "$target_mount"
+mount -t btrfs -o nosuid,nodev,noexec "$target_nbd" "$target_mount"
 mounted_target=true
 chmod 0700 "$source_mount" "$target_mount"
 install -d -o root -g root -m 0700 "$source_mount/.homekhelper/containers" \
@@ -431,7 +579,6 @@ test "$(find "$target_mount/.homekhelper/containers/$container_id" -maxdepth 1 -
 
 # A receipt-bound rollback must refuse an active workload and a substituted target UUID, retain
 # the source in both cases, and delete only the exact copied destination after confirmation.
-runtime_image="homekhelper-storage-copy-e2e:$token"
 mkdir "$work/runtime-root"
 printf 'local rollback test image %s\n' "$token" > "$work/runtime-root/marker"
 tar --create --file "$work/runtime-image.tar" --directory "$work/runtime-root" .

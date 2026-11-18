@@ -4778,9 +4778,19 @@ pub fn validate_external_firewall_bindings(bindings: &[ExternalFirewallBinding])
 }
 
 fn is_global_unicast_ipv6(address: std::net::Ipv6Addr) -> bool {
-    // Global unicast is 2000::/3. Require a precise unicast destination; loopback, link-local,
-    // multicast, ULA, mapped and unspecified addresses are not admitted by this branch.
+    let segments = address.segments();
+    let non_global_special_purpose = (segments[0] == 0x2001
+        && (segments[1] <= 0x01ff || segments[1] == 0x0db8)) // IETF assignments and documentation.
+            || segments[0] == 0x2002 // Deprecated 6to4.
+            || (segments[0] == 0x3fff && segments[1] <= 0x0fff) // Documentation.
+            || segments[0] == 0x5f00 // SRv6 SIDs are not globally reachable.
+            || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
+            || (segments[0] == 0x0100
+                && segments[1] == 0
+                && segments[2] == 0
+                && (segments[3] == 0 || segments[3] == 1));
     (address.segments()[0] & 0xe000) == 0x2000
+        && !non_global_special_purpose
         && !address.is_loopback()
         && !address.is_unspecified()
         && !address.is_multicast()
@@ -7387,16 +7397,33 @@ mod tests {
         assert!(validate_external_firewall_bindings(std::slice::from_ref(&binding)).is_ok());
         let global_ipv6 = ExternalFirewallBinding {
             exposure_id: "photos-v6".into(),
-            address: "2001:db8::20".parse().unwrap(),
+            address: "2606:4700::20".parse().unwrap(),
             port: 443,
         };
         assert!(validate_external_firewall_bindings(std::slice::from_ref(&global_ipv6)).is_ok());
-        for address in ["::", "::1", "fe80::1", "ff02::1", "fd00::1"] {
+        let private_ipv6 = ExternalFirewallBinding {
+            address: "fd00::1".parse().unwrap(),
+            ..global_ipv6.clone()
+        };
+        assert!(validate_external_firewall_bindings(&[private_ipv6]).is_ok());
+        for address in [
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "2001:db8::20",
+            "3fff::1",
+            "2002::1",
+            "5f00::1",
+        ] {
             let unsafe_address = ExternalFirewallBinding {
                 address: address.parse().unwrap(),
                 ..global_ipv6.clone()
             };
-            assert!(validate_external_firewall_bindings(&[unsafe_address]).is_err());
+            assert!(
+                validate_external_firewall_bindings(&[unsafe_address]).is_err(),
+                "accepted non-global IPv6 address {address}"
+            );
         }
         let actions = TestActions::stable();
         assert!(check_external_firewall(std::slice::from_ref(&binding), &actions).is_ok());

@@ -279,21 +279,28 @@ rotation, revocation, and refusal to unlock after revocation. It removes its tem
 success and preserves it for diagnosis on failure.
 
 For a generation-capable release, also run the signed Btrfs activation/rollback test with its
-explicit virtual disk selection:
+exact signed candidate and explicit virtual disk selection. Obtain the candidate digest from the
+release record independently of the candidate directory; the gate verifies the candidate signature,
+all packaged payload digests, and this pinned archive digest before checking the VM or mutating any
+guest state:
 
 ```bash
+HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/signed-candidate \
+HOMEKHELPER_CANDIDATE_SHA256=<release-record-sha256> \
 HOMEKHELPER_RUN_GENERATION_VM_E2E=1 \
+HOMEKHELPER_VM_ROOT=/path/to/running-disposable-debian-vm \
 HOMEKHELPER_BTRFS_VM_DEVICE=/dev/vdb \
 make release-upgrade-vm-e2e
 ```
 
-This gate assembles signed generations on the release-builder host, transfers only a
-gzip-compressed release archive and separately transferred SHA-256 sidecar to the VM, and rejects
-a deliberately tampered received archive before extraction. It also confirms that neither source
-nor the generation signing key reaches the host. It activates the earlier signed generation and
-verifies that a candidate generation failing its health gate restores both Btrfs state and the
-earlier generation. Keep the resulting archive digest with the release record; a production
-upgrade must use a recorded artifact, never an arbitrary checkout.
+This gate uses the candidate's exact `corec`, release daemon, and web assets to assemble synthetic
+signed generations; it does not rebuild the workspace. It transfers only those generated immutable
+payloads and the candidate digest in a gzip-compressed archive with a separate SHA-256 sidecar. The
+VM rejects a deliberately tampered received archive before extraction. It confirms that neither
+source nor the generation signing key reaches the guest, then activates a generation and verifies
+that a candidate failing its health gate restores both Btrfs state and the earlier generation. Keep
+the candidate digest and gate output with the release record; production upgrades must use a
+recorded artifact, never an arbitrary checkout.
 
 ## Installation and incident diagnostics
 

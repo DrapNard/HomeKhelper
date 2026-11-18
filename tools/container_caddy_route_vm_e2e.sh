@@ -66,6 +66,31 @@ if [[ $image_mode == offline ]]; then
     offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE: path to the self-contained Debian 13 QCOW2')
   elif [[ ! -f $HOMEKHELPER_VM_BASE_IMAGE || -L $HOMEKHELPER_VM_BASE_IMAGE ]]; then
     offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE: must be a regular, non-symlink QCOW2 file')
+  elif command -v qemu-img >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    qcow2_info=$(qemu-img info --output=json "$HOMEKHELPER_VM_BASE_IMAGE" 2>/dev/null) || qcow2_info=''
+    if [[ -z $qcow2_info ]]; then
+      offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE: qemu-img could not read the image metadata')
+    else
+      qcow2_issue=$(python3 -c '
+import json, sys
+try:
+    image = json.load(sys.stdin)
+except (json.JSONDecodeError, ValueError):
+    print("metadata is not valid qemu-img JSON")
+    raise SystemExit(0)
+issues = []
+if image.get("format") != "qcow2":
+    issues.append("format must be qcow2 (found {!r})".format(image.get("format")))
+if image.get("backing-filename"):
+    issues.append("must be self-contained with no backing file")
+if image.get("virtual-size", 0) < 8 * 1024**3:
+    issues.append("virtual disk must be at least 8 GiB")
+print("; ".join(issues))
+' <<<"$qcow2_info")
+      if [[ -n $qcow2_issue ]]; then
+        offline_preflight_missing+=("HOMEKHELPER_VM_BASE_IMAGE: $qcow2_issue")
+      fi
+    fi
   fi
   if [[ -z ${HOMEKHELPER_VM_BASE_IMAGE_SHA256:-} ]]; then
     offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE_SHA256: exact SHA-256 for that QCOW2')
@@ -79,6 +104,10 @@ if [[ $image_mode == offline ]]; then
     offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: signed candidate built from the current HEAD')
   elif [[ ! -d $candidate_directory || -L $candidate_directory ]]; then
     offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: must name a regular candidate directory')
+  elif ! tools/candidate_artifact.sh verify "$candidate_directory" >/dev/null 2>&1; then
+    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: signature or payload verification failed')
+  elif [[ $(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest") != "$(git -C "$root_directory" rev-parse HEAD)" ]]; then
+    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: verified candidate commit does not match the current checkout HEAD')
   fi
   for executable in qemu-system-x86_64 qemu-img ssh scp taskset chromium python3 openssl; do
     command -v "$executable" >/dev/null 2>&1 || offline_preflight_missing+=("host executable: $executable")

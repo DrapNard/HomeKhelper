@@ -13,6 +13,63 @@ usage() {
     exit 2
 }
 
+write_worktree_inventory() {
+    local repository=$1
+    local inventory_path=$2
+
+    python3 - "$repository" "$inventory_path" <<'PY'
+import hashlib
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+
+repository = pathlib.Path(sys.argv[1])
+output = pathlib.Path(sys.argv[2])
+
+def git_bytes(*args):
+    return subprocess.run(
+        ["git", "-C", str(repository), *args],
+        check=True,
+        stdout=subprocess.PIPE,
+    ).stdout
+
+head = git_bytes("rev-parse", "HEAD").decode("ascii").strip()
+status = git_bytes("status", "--porcelain=v1", "-z", "--untracked-files=all")
+changed = set(git_bytes("diff", "--no-renames", "--name-only", "-z", "HEAD").split(b"\0"))
+changed.discard(b"")
+untracked = set(git_bytes("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
+untracked.discard(b"")
+
+records = []
+for raw_path in sorted(changed | untracked):
+    path = repository / os.fsdecode(raw_path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        records.append(("deleted", raw_path.hex(), "-", "-"))
+        continue
+    mode = format(stat.S_IMODE(info.st_mode), "04o")
+    if stat.S_ISREG(info.st_mode):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        kind = "file"
+    elif stat.S_ISLNK(info.st_mode):
+        digest = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        kind = "symlink"
+    else:
+        raise SystemExit(f"candidate source inventory cannot record special path: {path}")
+    records.append((kind, raw_path.hex(), mode, digest))
+
+with output.open("w", encoding="ascii", newline="\n") as inventory:
+    inventory.write("format homekhelper-worktree-inventory-v1\n")
+    inventory.write(f"commit {head}\n")
+    inventory.write(f"status-sha256 {hashlib.sha256(status).hexdigest()}\n")
+    for kind, path_hex, mode, digest in records:
+        inventory.write(f"{kind} {path_hex} {mode} {digest}\n")
+PY
+}
+
 [[ -n $command_name && -n $output_directory ]] || usage
 [[ $build_component_worker == 0 || $build_component_worker == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_BUILD_WASM_COMPONENT_WORKER must be 0 or 1' >&2
@@ -41,6 +98,26 @@ case "$command_name" in
         trap 'exit 130' INT
         trap 'exit 143' TERM
 
+        readonly source_commit=$(git -C "$root_directory" rev-parse HEAD)
+        write_worktree_inventory "$root_directory" "$stage_directory/worktree.before.txt"
+        if [[ -e $output_directory/worktree.txt || -L $output_directory/worktree.txt ]]; then
+            [[ -f $output_directory/worktree.txt && ! -L $output_directory/worktree.txt ]] || {
+                printf '%s\n' 'refusing unsafe candidate worktree inventory input' >&2
+                exit 1
+            }
+            git -C "$root_directory" status --porcelain=v1 --untracked-files=all \
+                > "$stage_directory/worktree.legacy-status.txt"
+            if ! cmp -s -- "$output_directory/worktree.txt" \
+                    "$stage_directory/worktree.legacy-status.txt" \
+                && ! cmp -s -- "$output_directory/worktree.txt" \
+                    "$stage_directory/worktree.before.txt"; then
+                printf '%s\n' 'candidate worktree inventory does not match this checkout' >&2
+                exit 1
+            fi
+        fi
+        install --mode 0600 -- "$stage_directory/worktree.before.txt" \
+            "$output_directory/worktree.txt"
+
         (
             cd -- "$root_directory"
             cargo build --workspace --locked --jobs 1
@@ -53,8 +130,17 @@ case "$command_name" in
             fi
         )
 
+        write_worktree_inventory "$root_directory" "$stage_directory/worktree.after.txt"
+        [[ $(git -C "$root_directory" rev-parse HEAD) == "$source_commit" ]] \
+            && cmp -s -- "$stage_directory/worktree.before.txt" \
+                "$stage_directory/worktree.after.txt" || {
+                printf '%s\n' 'source checkout changed while building the signed candidate' >&2
+                exit 1
+            }
+
         mkdir -p -- "$stage_directory/target/debug" "$stage_directory/target/release"
         cp -- "$root_directory/LICENSE" "$stage_directory/LICENSE"
+        cp -a -- "$root_directory/web" "$stage_directory/web"
         debug_binaries=(homekhelperd homekhelper-privileged homekhelper-webdav \
             homekhelper-generation-resolver homekhelper-buildd homectl corec)
         if [[ $build_component_worker == 1 ]]; then
@@ -92,7 +178,7 @@ case "$command_name" in
         "$root_directory/tools/reproducible_archive.sh" \
             "$stage_directory" \
             "$output_directory/candidate-artifact.tar" \
-            LICENSE packaging target/debug target/release
+            LICENSE packaging target/debug target/release web
         (
             cd -- "$output_directory"
             sha256sum candidate-artifact.tar > candidate-package.sha256
@@ -100,11 +186,9 @@ case "$command_name" in
 
         {
             printf 'format homekhelper-candidate-v1\n'
-            printf 'commit %s\n' "$(git -C "$root_directory" rev-parse HEAD)"
-            if [[ -f $output_directory/worktree.txt ]]; then
-                printf 'worktree-inventory-sha256 '
-                sha256sum "$output_directory/worktree.txt" | cut -d ' ' -f 1
-            fi
+            printf 'commit %s\n' "$source_commit"
+            printf 'worktree-inventory-sha256 '
+            sha256sum "$output_directory/worktree.txt" | cut -d ' ' -f 1
             printf 'source-artifact-digests\n'
             cat "$output_directory/artifacts.sha256"
             printf 'signed-package-digest\n'
@@ -150,6 +234,13 @@ case "$command_name" in
             printf '%s\n' 'candidate archive digest does not match its package record' >&2
             exit 1
         }
+        for asset in web/index.html web/app.js web/style.css web/favicon.svg; do
+            tar --list --file "$output_directory/candidate-artifact.tar" -- "$asset" \
+                >/dev/null 2>&1 || {
+                printf 'signed candidate archive omits required UI asset: %s\n' "$asset" >&2
+                exit 1
+            }
+        done
         ((${#candidate_manifest_lines[@]} >= 6)) \
             || { printf '%s\n' 'candidate artifact manifest is incomplete' >&2; exit 1; }
         [[ ${candidate_manifest_lines[0]} == 'format homekhelper-candidate-v1' \

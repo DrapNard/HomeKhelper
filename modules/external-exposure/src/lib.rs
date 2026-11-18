@@ -1204,7 +1204,19 @@ pub fn validate(exposure: &ExternalExposure) -> Result<()> {
 }
 
 fn is_global_unicast_ipv6(address: std::net::Ipv6Addr) -> bool {
+    let segments = address.segments();
+    let non_global_special_purpose = (segments[0] == 0x2001
+        && (segments[1] <= 0x01ff || segments[1] == 0x0db8)) // IETF assignments and documentation.
+            || segments[0] == 0x2002 // Deprecated 6to4.
+            || (segments[0] == 0x3fff && segments[1] <= 0x0fff) // Documentation.
+            || segments[0] == 0x5f00 // SRv6 SIDs are not globally reachable.
+            || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001)
+            || (segments[0] == 0x0100
+                && segments[1] == 0
+                && segments[2] == 0
+                && (segments[3] == 0 || segments[3] == 1));
     (address.segments()[0] & 0xe000) == 0x2000
+        && !non_global_special_purpose
         && !address.is_loopback()
         && !address.is_unspecified()
         && !address.is_multicast()
@@ -1296,7 +1308,7 @@ impl Plugin for ExternalExposurePlugin {
         vec![
             PluginOperation { id: "list".into(), title: "List external exposures".into(), description: "List reviewed external HTTPS exposure intents.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "upsert".into(), title: "Configure external exposure".into(), description: "Save an IPv4 router-forward or direct IPv6 HTTPS exposure. IPv6 requires its exact proxy address and a separate VPN fallback bind.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","vpn_bind_address":null,"external_port":443,"proxy_port":443,"protocol":"tcp"}) },
-            PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"2001:db8::20","proxy_address":"2001:db8::20","vpn_bind_address":"fd00::10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
+            PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"2606:4700::20","proxy_address":"2606:4700::20","vpn_bind_address":"fd00::10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "remove".into(), title: "Remove external exposure".into(), description: "Remove one exposure intent.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
             PluginOperation { id: "plan".into(), title: "Preview external exposure plan".into(), description: "Show IPv4 router forwards, direct IPv6 listener addresses, exact public DNS targets, and firewall bindings.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply_nat".into(), title: "Reconcile router mappings".into(), description: "Manually reconcile the complete reviewed port-forward set. PCP renewal can be scheduled only through a separate, bounded per-exposure consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
@@ -2078,7 +2090,7 @@ mod tests {
     #[test]
     fn direct_ipv6_requires_one_exact_global_proxy_destination() {
         let mut item = exposure();
-        item.public_address = "2001:db8::20".parse().unwrap();
+        item.public_address = "2606:4700::20".parse().unwrap();
         item.proxy_address = item.public_address;
         item.vpn_bind_address = Some("fd00::10".parse().unwrap());
         assert!(validate(&item).is_ok());
@@ -2097,7 +2109,7 @@ mod tests {
         }
         item.vpn_bind_address = Some("fd00::10".parse().unwrap());
 
-        item.proxy_address = "2001:db8::21".parse().unwrap();
+        item.proxy_address = "2606:4700::21".parse().unwrap();
         assert!(
             validate(&item).is_err(),
             "must not permit a different destination"
@@ -2110,6 +2122,10 @@ mod tests {
             "fe80::1",
             "fd00::1",
             "ff02::1",
+            "2001:db8::30",
+            "3fff::1",
+            "2002::1",
+            "5f00::1",
             "::ffff:192.0.2.1",
         ] {
             item.public_address = address.parse().unwrap();
@@ -2120,7 +2136,7 @@ mod tests {
             );
         }
 
-        item.public_address = "2001:db8::20".parse().unwrap();
+        item.public_address = "2606:4700::20".parse().unwrap();
         item.proxy_address = "192.168.1.10".parse().unwrap();
         item.vpn_bind_address = Some("fd00::10".parse().unwrap());
         assert!(
@@ -2132,7 +2148,7 @@ mod tests {
     #[test]
     fn ipv6_publication_transitions_require_external_or_explicit_vpn_bind() {
         let mut item = exposure();
-        item.public_address = "2001:db8::20".parse().unwrap();
+        item.public_address = "2606:4700::20".parse().unwrap();
         item.proxy_address = item.public_address;
         item.vpn_bind_address = Some("fd00::10".parse().unwrap());
         let publication = Publication {
@@ -2148,11 +2164,11 @@ mod tests {
 
         let external = external_publication(&item, &publication);
         assert_eq!(external.mode, ExposureMode::ExternalTls);
-        assert_eq!(external.bind_address, "2001:db8::20");
+        assert_eq!(external.bind_address, "2606:4700::20");
         assert!(publication_binding_matches(&item, &external).unwrap());
 
         let stale_public_vpn = Publication {
-            bind_address: "2001:db8::20".into(),
+            bind_address: "2606:4700::20".into(),
             ..publication.clone()
         };
         assert!(!publication_binding_matches(&item, &stale_public_vpn).unwrap());
@@ -2291,7 +2307,7 @@ mod tests {
                     "id":"photos-v6",
                     "app_id":"photos",
                     "hostname":"photos.example.net",
-                    "bind_address":"2001:db8::20",
+                    "bind_address":"2606:4700::20",
                     "upstream_port":2283,
                     "mode":"external_tls"
                 }),
@@ -2310,7 +2326,7 @@ mod tests {
         let mut item = exposure();
         item.id = "photos-v6".into();
         item.publication_id = "photos-v6".into();
-        item.public_address = "2001:db8::20".parse().unwrap();
+        item.public_address = "2606:4700::20".parse().unwrap();
         item.proxy_address = item.public_address;
         item.vpn_bind_address = Some("fd00::10".parse().unwrap());
         plugin
@@ -2322,8 +2338,8 @@ mod tests {
         let plan = plugin.invoke("plan", serde_json::json!({})).await.unwrap();
         assert!(plan["port_forwards"].as_array().unwrap().is_empty());
         assert_eq!(plan["dns_targets"][0]["record_type"], "AAAA");
-        assert_eq!(plan["dns_targets"][0]["value"], "2001:db8::20");
-        assert_eq!(plan["firewall_bindings"][0]["address"], "2001:db8::20");
+        assert_eq!(plan["dns_targets"][0]["value"], "2606:4700::20");
+        assert_eq!(plan["firewall_bindings"][0]["address"], "2606:4700::20");
 
         item.proxy_address = "fd00::20".parse().unwrap();
         assert!(validate(&item).is_err());

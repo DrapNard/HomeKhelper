@@ -966,7 +966,7 @@ mod tests {
     }
 
     fn fixture_ipv6_exposure() -> (ExternalExposure, Publication, ExternalFirewallBinding) {
-        let address: std::net::IpAddr = "2001:db8::20".parse().unwrap();
+        let address: std::net::IpAddr = "2606:4700::20".parse().unwrap();
         let exposure = ExternalExposure {
             id: "photos".into(),
             publication_id: "photos-public".into(),
@@ -1019,11 +1019,11 @@ mod tests {
 
     #[test]
     fn direct_ipv6_exposure_uses_an_aaaa_record() {
-        let mut exposure = fixture_exposure("2001:db8::20");
+        let mut exposure = fixture_exposure("2606:4700::20");
         exposure.proxy_address = exposure.public_address;
         let record = CoreExternalExposureIntegration::desired_dns(&exposure);
         assert_eq!(record.record_type, RecordType::Aaaa);
-        assert_eq!(record.value, "2001:db8::20");
+        assert_eq!(record.value, "2606:4700::20");
     }
 
     async fn setup(
@@ -1223,11 +1223,11 @@ mod tests {
         let managed_dns = fixture.dns.lock().unwrap().clone();
         assert_eq!(managed_dns.len(), 1);
         assert_eq!(managed_dns[0].record_type, RecordType::Aaaa);
-        assert_eq!(managed_dns[0].value, "2001:db8::20");
+        assert_eq!(managed_dns[0].value, "2606:4700::20");
         assert!(fixture.nat_mappings.lock().unwrap().is_empty());
         assert_eq!(
-            *fixture.firewall_bindings.lock().unwrap(),
-            [firewall.clone()]
+            fixture.firewall_bindings.lock().unwrap().as_slice(),
+            std::slice::from_ref(&firewall)
         );
         assert_eq!(
             fixture.publication.lock().unwrap().as_ref().unwrap().mode,
@@ -1241,7 +1241,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .bind_address,
-            "2001:db8::20"
+            "2606:4700::20"
         );
         homekhelper_module_reverse_proxy::validate(
             fixture.publication.lock().unwrap().as_ref().unwrap(),
@@ -1253,9 +1253,9 @@ mod tests {
             &exposure,
             Vec::new(),
             Vec::new(),
-            vec![firewall],
+            vec![firewall.clone()],
             Vec::new(),
-            context,
+            context.clone(),
         )
         .await
         .unwrap();
@@ -1299,7 +1299,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .bind_address,
-            "2001:db8::20"
+            "2606:4700::20"
         );
         ExternalExposureIntegration::disable(
             &integration,
