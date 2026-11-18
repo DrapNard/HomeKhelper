@@ -3553,6 +3553,7 @@ function renderQuickAccess() {
     const detail = document.createElement('p');
     detail.textContent = description;
     const resource = document.createElement('select');
+    resource.setAttribute('aria-label', `Choose a ${titleText} resource`);
     for (const item of resources) {
       const option = document.createElement('option');
       option.value = JSON.stringify(item);
@@ -3563,10 +3564,19 @@ function renderQuickAccess() {
     allow.type = 'button';
     allow.className = 'soft-button';
     allow.textContent = 'Allow';
+    allow.setAttribute('aria-label', `Allow ${titleText} access for the selected subject`);
     const deny = document.createElement('button');
     deny.type = 'button';
     deny.className = 'link-button danger-button';
     deny.textContent = 'Deny';
+    deny.setAttribute('aria-label', `Deny ${titleText} access for the selected subject`);
+    const updateActionNames = () => {
+      const selected = resources.find((item) => JSON.stringify(item) === resource.value);
+      const target = selected?.label || `${titleText} resource`;
+      allow.setAttribute('aria-label', `Allow ${target} for the selected subject`);
+      deny.setAttribute('aria-label', `Deny ${target} for the selected subject`);
+    };
+    resource.onchange = updateActionNames;
     const open = (effect) => {
       const separator = subject.value.indexOf(':');
       const kind = subject.value.slice(0, separator);
@@ -3588,6 +3598,7 @@ function renderQuickAccess() {
     };
     allow.onclick = () => open('allow');
     deny.onclick = () => open('deny');
+    updateActionNames();
     const controls = document.createElement('div');
     controls.className = 'access-card-controls';
     controls.append(allow, deny);
