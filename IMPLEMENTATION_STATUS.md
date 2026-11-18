@@ -31,6 +31,18 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   readiness in topological order, and stops in reverse order. The UI dependency/lifecycle harnesses
   and formatting checks pass. File ACL Properties now announce loading, empty, success, and denial
   states to assistive technology, with focused DOM/accessibility tests passing.
+- Plugin command dispatch now revalidates the full operation, nested-resource, file, and host ACL
+  plan after asynchronous preflight and immediately before invocation. The API/plugin/daemon suites
+  pass 82/82, 27/27 plus integration, and 90/90. This narrows the authorization race but does not
+  make plugin side effects atomic with the authority lease; crash failover remains disabled.
+- OpenVSCode forwards only the already-validated public `Host` and `Origin` to its backend,
+  continues to strip session credentials, and closes both WebSocket sides on ACL revocation. The
+  real fixture verifies handshake, echo, invalid-origin rejection, and revocation close. The
+  official browser VM scenario still needs a locally cached image to rerun on current source.
+- A real application-volume Btrfs VM gate now checks start/restart, persisted data, compression,
+  and mount-absent refusal/no-fallthrough. Its new guest preflight stopped safely because the
+  selected Debian guest had no local Docker image and no Podman; no network fetch or format took
+  place. The scratch QCOW remains blank and passed `qemu-img check`.
 - Anchored node membership now updates a primary-signed membership revision and the local
   high-water record in the same SQLite transaction as peer enrollment, add, revoke, and removal.
   A persisted cluster/key anchor is administrator-provisioned; enrollment tests verify the accepted
