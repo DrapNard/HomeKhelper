@@ -9,6 +9,7 @@ After=network-online.target homekhelper-privileged.service mnt-homekhelper-stora
 Type=simple
 User=homekhelper
 Group=homekhelper
+SupplementaryGroups=homekhelper-wasm-auth
 UMask=0077
 Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock HOMEKHELPER_WASM_COMPONENT_SOCKET=/run/homekhelper/wasm-component.sock
 # Optional signed remote-builder client configuration. The file is absent on default installs.
@@ -21,13 +22,15 @@ ExecStart=/usr/bin/homekhelper-generation-resolver --execute
 Restart=on-failure
 RestartSec=2s
 
-# homekhelperd is deliberately not a privileged daemon. Its state directory is the only
-# writable path granted by this unit; privileged host changes use homekhelper-privileged.
+# homekhelperd is deliberately not a privileged daemon. Apart from its state and managed storage,
+# its only additional writable path is the dedicated WASM authorization socket directory.
+# Privileged host changes use homekhelper-privileged.
 StateDirectory=homekhelper
 # The installer creates this root-controlled mountpoint before systemd starts the daemon. Removable
 # media is mounted here by the privileged storage provider; the installer never changes a live
 # mount's ownership or mode.
 ReadWritePaths=/mnt/homekhelper/storage
+ReadWritePaths=/run/homekhelper-wasm-auth
 # Receive storage-provider mount changes from the host without propagating daemon mounts back.
 MountFlags=slave
 NoNewPrivileges=yes

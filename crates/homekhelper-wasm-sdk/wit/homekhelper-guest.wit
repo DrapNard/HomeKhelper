@@ -12,6 +12,17 @@ interface host {
     /// Returns 1 only when a known capability code is granted for this invocation.
     capability-granted: func(capability: s32) -> s32;
 
+    /// Ask the central HomeKhelper authorizer about a resource/action pair for the authenticated
+    /// subject already bound to this invocation. The guest cannot supply a subject identifier.
+    /// Resource and action are UTF-8 and bounded to 512 and 128 bytes respectively.
+    /// Without a host-provided invocation authority, this returns `unavailable`.
+    enum authorization-error {
+        invalid,
+        unavailable,
+        too-many-requests,
+    }
+    can: func(target-resource: string, action: string) -> result<bool, authorization-error>;
+
     /// Returns the JSON operation ABI version implemented by this host. Current value: 2.
     invocation-abi-version: func() -> s32;
 

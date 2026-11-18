@@ -18,11 +18,25 @@ use alloc::vec::Vec;
 use homekhelper::guest::host as wit_host;
 use homekhelper::guest::ui as wit;
 
+/// Errors returned when the host has no invocation authorizer or rejects a malformed query.
+pub use homekhelper::guest::host::AuthorizationError as HostAuthorizationError;
 /// Result errors returned by the callback-scoped component plugin-state interface.
 pub use homekhelper::guest::host::PluginStateError as HostStateError;
 
 /// Errors returned by the component guest's bounded diagnostic host call.
 pub type HostLogError = crate::HostLogError;
+
+/// Ask the central authorizer about the authenticated subject already bound to this invocation.
+/// The component guest cannot provide a subject identifier. The host fails closed when no
+/// invocation authority is available.
+pub fn can(resource: &str, action: &str) -> Result<bool, HostAuthorizationError> {
+    crate::validate_authorization_query(resource, action)
+        .map_err(|_| HostAuthorizationError::Invalid)?;
+    if wit_host::host_api_version() != crate::GUEST_API_VERSION {
+        return Err(HostAuthorizationError::Unavailable);
+    }
+    wit_host::can(resource, action)
+}
 
 /// Log one bounded diagnostic message through the generated WIT host binding.
 ///
@@ -141,6 +155,30 @@ mod capability_tests {
             validate_log_message(&"x".repeat(crate::MAX_HOST_LOG_BYTES + 1)),
             Err(HostLogError::MessageTooLong)
         );
+    }
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::HostAuthorizationError;
+
+    #[test]
+    fn component_authorization_query_validation_is_bounded_and_subjectless() {
+        assert_eq!(
+            crate::validate_authorization_query("share:photos", "share.connect"),
+            Ok(())
+        );
+        assert_eq!(
+            crate::validate_authorization_query(&"r".repeat(513), "file.read"),
+            Err(HostAuthorizationError::Invalid)
+        );
+        assert_eq!(
+            crate::validate_authorization_query("file:/private", "file.read\n"),
+            Err(HostAuthorizationError::Invalid)
+        );
+        let wit = include_str!("../wit/homekhelper-guest.wit");
+        assert!(wit.contains("can: func(target-resource: string, action: string)"));
+        assert!(!wit.contains("can: func(subject:"));
     }
 }
 

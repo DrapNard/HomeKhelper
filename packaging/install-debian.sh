@@ -212,6 +212,9 @@ if ! id --user "$service_user" >/dev/null 2>&1; then
     useradd --system --gid "$service_group" --home-dir /nonexistent --shell /usr/sbin/nologin "$service_user"
 fi
 id --groups --name "$service_user" | tr ' ' '\n' | grep --fixed-strings --quiet "$service_group" || usermod --append --groups "$service_group" "$service_user"
+if ! getent group homekhelper-wasm-auth >/dev/null; then
+    groupadd --system homekhelper-wasm-auth
+fi
 if ! getent group homekhelper-builder >/dev/null; then
     groupadd --system homekhelper-builder
 fi

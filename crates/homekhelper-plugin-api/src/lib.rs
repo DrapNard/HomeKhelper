@@ -1881,17 +1881,16 @@ fn validate_input_property_schema(schema: &serde_json::Value, depth: usize) -> R
             "type",
         ],
     )?;
-    if let Some(format) = object.get("format") {
-        if object.get("type").and_then(serde_json::Value::as_str) != Some("integer")
+    if let Some(format) = object.get("format")
+        && (object.get("type").and_then(serde_json::Value::as_str) != Some("integer")
             || !matches!(
                 format.as_str(),
                 Some(
                     "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
                 )
-            )
-        {
-            return Err(anyhow!("plugin input integer format is unsupported"));
-        }
+            ))
+    {
+        return Err(anyhow!("plugin input integer format is unsupported"));
     }
     match object.get("type").and_then(serde_json::Value::as_str) {
         Some("string" | "boolean" | "integer" | "number") => {

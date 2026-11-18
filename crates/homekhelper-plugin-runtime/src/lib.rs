@@ -458,9 +458,11 @@ impl LoadedNativePlugin {
                 .then_some(native_plugin_unix_time_ms_v2),
             authorization: &authorization_table,
         };
-        // Safety: callback came from a validated table in a loaded library. Request and response
-        // point to stack values retained for this call; output is a mutable host-owned buffer.
         let log_scope = NativePluginLogScope::begin();
+        // SAFETY: the callback came from a validated operation table in a loaded library. Every
+        // pointer passed below refers to stack-owned ABI structs or the host-owned output buffer,
+        // all of which remain alive for the complete synchronous call; the ABI forbids retaining
+        // these borrowed pointers after the callback returns.
         let callback_status = unsafe {
             match operations {
                 NativeOperationTable::V1(operations) => {
@@ -836,35 +838,32 @@ mod tests {
         7
     }
 
+    fn call_native_log(message: &[u8]) -> i32 {
+        // SAFETY: the callback receives the pointer and exact length of a live slice, and it
+        // cannot retain that borrowed pointer after returning.
+        unsafe { native_plugin_log_v1(4, message.as_ptr(), message.len()) }
+    }
+
     #[test]
     fn native_log_callback_is_callback_scoped_and_bounded_per_invocation() {
         let message = vec![b'x'; MAX_NATIVE_PLUGIN_LOG_BYTES];
         // Even though the function pointer is static for ABI compatibility, a saved callback
         // cannot be used outside an active native operation callback.
-        assert_eq!(
-            unsafe { native_plugin_log_v1(4, message.as_ptr(), message.len()) },
-            -1
-        );
+        assert_eq!(call_native_log(&message), -1);
 
         let scope = NativePluginLogScope::begin();
         for _ in 0..MAX_NATIVE_PLUGIN_LOG_BYTES_PER_INVOCATION / message.len() {
-            assert_eq!(
-                unsafe { native_plugin_log_v1(4, message.as_ptr(), message.len()) },
-                0
-            );
+            assert_eq!(call_native_log(&message), 0);
         }
-        assert_eq!(
-            unsafe { native_plugin_log_v1(4, message.as_ptr(), message.len()) },
-            -1
-        );
+        assert_eq!(call_native_log(&message), -1);
         drop(scope);
 
         let empty = [];
         let _scope = NativePluginLogScope::begin();
         for _ in 0..MAX_NATIVE_PLUGIN_LOG_MESSAGES_PER_INVOCATION {
-            assert_eq!(unsafe { native_plugin_log_v1(4, empty.as_ptr(), 0) }, 0);
+            assert_eq!(call_native_log(&empty), 0);
         }
-        assert_eq!(unsafe { native_plugin_log_v1(4, empty.as_ptr(), 0) }, -1);
+        assert_eq!(call_native_log(&empty), -1);
     }
 
     #[test]

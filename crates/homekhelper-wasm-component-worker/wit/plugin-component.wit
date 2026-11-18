@@ -8,6 +8,14 @@ interface host {
     /// Returns exactly 1 for a signed-manifest grant active in this invocation, otherwise 0.
     /// This is discovery only; each host service call revalidates the grant and policy.
     capability-granted: func(capability: s32) -> s32;
+    /// Ask the central authorizer for the authenticated subject of the active invocation. No
+    /// subject identifier crosses the guest boundary. Bounds are 512/128 UTF-8 bytes.
+    enum authorization-error {
+        invalid,
+        unavailable,
+        too-many-requests,
+    }
+    can: func(target-resource: string, action: string) -> result<bool, authorization-error>;
     /// Emit bounded diagnostics only when the signed `logging` capability (code 3) is granted.
     /// Messages must be non-empty UTF-8, at most 4096 bytes, and contain no control characters.
     log: func(level: u32, message: string) -> s32;

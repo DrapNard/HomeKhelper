@@ -30,6 +30,13 @@ pub const WASM_GUEST_MAX_LOG_BYTES: usize = 4096;
 pub const WASM_GUEST_MAX_STATE_KEY_BYTES: usize = 128;
 /// Maximum persistent value size for one plugin state entry.
 pub const WASM_GUEST_MAX_STATE_VALUE_BYTES: usize = 4096;
+/// Maximum resource length accepted by the invocation-scoped authorizer bridge.
+pub const WASM_GUEST_MAX_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
+/// Maximum action length accepted by the invocation-scoped authorizer bridge.
+pub const WASM_GUEST_MAX_AUTHORIZATION_ACTION_BYTES: usize = 128;
+/// Maximum dynamic authorization queries in one guest invocation.
+pub const WASM_GUEST_MAX_AUTHORIZATION_CALLS: usize =
+    homekhelper_plugin_api::MAX_INVOCATION_AUTHORIZATION_REQUESTS;
 /// Maximum persistent entries per plugin and authenticated user.
 pub const WASM_GUEST_MAX_STATE_ENTRIES: usize = 64;
 /// Maximum combined value bytes per plugin and authenticated user.
@@ -44,6 +51,8 @@ pub const WASM_GUEST_IMPORT_MODULE: &str = "homekhelper";
 pub const WASM_GUEST_HOST_API_VERSION_IMPORT: &str = "host_api_version";
 /// Import exposed by the guest API to test an explicitly granted capability.
 pub const WASM_GUEST_CAPABILITY_GRANTED_IMPORT: &str = "capability_granted";
+/// Import that asks the current invocation's central authorizer about a resource/action pair.
+pub const WASM_GUEST_AUTHORIZATION_CAN_IMPORT: &str = "can";
 /// Import exposed for guests to negotiate the JSON request/result ABI.
 pub const WASM_GUEST_INVOCATION_ABI_VERSION_IMPORT: &str = "invocation_abi_version";
 /// A plugin instance currently needs only one linear memory and one table. Keeping these counts
@@ -213,6 +222,12 @@ struct HostState {
     limits: StoreLimits,
     capabilities: WasmCapabilities,
     plugin_state: Option<WasmPluginState>,
+    authorization: Option<tokio::sync::mpsc::Sender<AuthorizationQuery>>,
+}
+
+struct AuthorizationQuery {
+    request: InvocationAuthorizationRequest,
+    reply: std::sync::mpsc::SyncSender<i32>,
 }
 
 #[derive(Clone)]
@@ -493,7 +508,7 @@ impl Plugin for WasmPlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        self.invoke_guest(operation, input, None).await
+        self.invoke_guest(operation, input, None, None).await
     }
 
     async fn invoke_with_context(
@@ -533,7 +548,8 @@ impl Plugin for WasmPlugin {
         } else {
             None
         };
-        self.invoke_guest(operation, input, state).await
+        self.invoke_guest(operation, input, state, Some(context))
+            .await
     }
 }
 
@@ -543,6 +559,7 @@ impl WasmPlugin {
         operation: &str,
         input: serde_json::Value,
         state: Option<WasmPluginState>,
+        authorization_context: Option<homekhelper_plugin_api::InvocationContext>,
     ) -> Result<serde_json::Value> {
         if operation != "run" {
             bail!("unknown WASM plugin operation {operation}")
@@ -563,11 +580,10 @@ impl WasmPlugin {
             let module = Arc::clone(&self.module);
             let export = self.export.clone();
             let capabilities = self.capabilities.clone();
-            tokio::task::spawn_blocking(move || {
-                runtime.invoke_with_capabilities(&module, &export, &capabilities)
+            run_wasm_with_authorization(authorization_context, move |authorization| {
+                runtime.invoke_with_authorization(&module, &export, &capabilities, authorization)
             })
-            .await
-            .context("WASM invocation worker failed")??;
+            .await?;
             return Ok(serde_json::json!({"status":"completed"}));
         }
         let input = serde_json::to_vec(&input).context("serialize WASM operation input")?;
@@ -576,16 +592,18 @@ impl WasmPlugin {
                 .as_ref()
                 .map(component_plugin_state_seed)
                 .transpose()?;
-            let (result, mutations) = component_worker::invoke_with_state(
-                &self.module,
-                &input,
-                self.invocation_abi_version,
-                self.runtime.limits.fuel,
-                self.runtime.limits.max_memory_bytes,
-                self.capabilities.codes(),
-                seed,
-            )
-            .await?;
+            let (result, mutations) =
+                component_worker::invoke_with_state(component_worker::ComponentInvocation {
+                    component: &self.module,
+                    input: &input,
+                    invocation_abi_version: self.invocation_abi_version,
+                    fuel: self.runtime.limits.fuel,
+                    max_memory_bytes: self.runtime.limits.max_memory_bytes,
+                    capabilities: self.capabilities.codes(),
+                    plugin_state: seed,
+                    authorization: authorization_context.clone(),
+                })
+                .await?;
             if let Some(access) = &state {
                 let mutations = mutations
                     .as_deref()
@@ -607,12 +625,71 @@ impl WasmPlugin {
         let module = Arc::clone(&self.module);
         let export = self.export.clone();
         let capabilities = self.capabilities.clone();
-        let output = tokio::task::spawn_blocking(move || {
-            runtime.invoke_json_with_state(&module, &export, &input, &capabilities, state)
+        let output = run_wasm_with_authorization(authorization_context, move |authorization| {
+            runtime.invoke_json_with_state_and_authorization(
+                &module,
+                &export,
+                &input,
+                &capabilities,
+                state,
+                authorization,
+            )
         })
-        .await
-        .context("WASM invocation worker failed")??;
+        .await?;
         serde_json::from_slice(&output).context("WASM operation returned invalid JSON")
+    }
+}
+
+async fn run_wasm_with_authorization<T, F>(
+    context: Option<homekhelper_plugin_api::InvocationContext>,
+    invoke: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Option<tokio::sync::mpsc::Sender<AuthorizationQuery>>) -> Result<T> + Send + 'static,
+{
+    let (sender, mut requests) = tokio::sync::mpsc::channel(1);
+    let sender = context.as_ref().map(|_| sender);
+    let task = tokio::task::spawn_blocking(move || invoke(sender));
+    let Some(context) = context else {
+        return task.await.context("WASM invocation worker failed")?;
+    };
+    tokio::pin!(task);
+    let mut request_count = 0usize;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        tokio::select! {
+            result = &mut task => {
+                return result.context("WASM invocation worker failed")?;
+            }
+            request = requests.recv() => {
+                let Some(request) = request else {
+                    return task.await.context("WASM invocation worker failed")?;
+                };
+                request_count += 1;
+                if request_count > WASM_GUEST_MAX_AUTHORIZATION_CALLS
+                    || request.request.validate().is_err()
+                {
+                    let _ = request.reply.send(if request_count > WASM_GUEST_MAX_AUTHORIZATION_CALLS {
+                        -3
+                    } else {
+                        -1
+                    });
+                    continue;
+                }
+                let result = tokio::time::timeout_at(
+                    deadline,
+                    context.can(&request.request.resource, &request.request.action),
+                )
+                .await;
+                let status = match result {
+                    Ok(Ok(true)) => 1,
+                    Ok(Ok(false)) => 0,
+                    Ok(Err(_)) | Err(_) => -2,
+                };
+                let _ = request.reply.send(status);
+            }
+        }
     }
 }
 
@@ -839,6 +916,7 @@ fn component_plugin_state_commit(
 }
 
 mod component_worker {
+    use super::{InvocationAuthorizationRequest, WASM_GUEST_MAX_AUTHORIZATION_CALLS};
     use anyhow::{Context, Result, bail};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde::{Deserialize, Serialize};
@@ -849,6 +927,7 @@ mod component_worker {
     const MAX_RESPONSE_BYTES: usize = 256 * 1024;
     const SOCKET_PATH_ENV: &str = "HOMEKHELPER_WASM_COMPONENT_SOCKET";
     const DEFAULT_SOCKET_PATH: &str = "/run/homekhelper/wasm-component.sock";
+    const AUTHORIZATION_SOCKET_DIRECTORY: &str = "/run/homekhelper-wasm-auth";
 
     #[derive(Serialize)]
     struct Request<'a> {
@@ -865,6 +944,15 @@ mod component_worker {
         capabilities: &'a [i32],
         #[serde(skip_serializing_if = "Option::is_none")]
         plugin_state: Option<PluginStateSeed>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        authorization_rpc: Option<AuthorizationRpc>,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AuthorizationRpc {
+        socket_path: String,
+        token: String,
     }
 
     #[derive(Clone, Debug, Serialize)]
@@ -904,34 +992,17 @@ mod component_worker {
         pub(super) max_memory_bytes: usize,
         pub(super) capabilities: Vec<i32>,
         pub(super) plugin_state: Option<PluginStateSeed>,
+        pub(super) authorization: Option<homekhelper_plugin_api::InvocationContext>,
     }
 
     #[cfg(unix)]
     pub(super) async fn invoke_with_state(
-        component: &[u8],
-        input: &[u8],
-        invocation_abi_version: u32,
-        fuel: u64,
-        max_memory_bytes: usize,
-        capabilities: Vec<i32>,
-        plugin_state: Option<PluginStateSeed>,
+        invocation: ComponentInvocation<'_>,
     ) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
         let socket_path = std::env::var_os(SOCKET_PATH_ENV)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| DEFAULT_SOCKET_PATH.into());
-        invoke_at_with_state(
-            &socket_path,
-            ComponentInvocation {
-                component,
-                input,
-                invocation_abi_version,
-                fuel,
-                max_memory_bytes,
-                capabilities,
-                plugin_state,
-            },
-        )
-        .await
+        invoke_at_with_state(&socket_path, invocation).await
     }
 
     #[cfg(all(unix, test))]
@@ -957,6 +1028,7 @@ mod component_worker {
             max_memory_bytes,
             capabilities,
             plugin_state,
+            authorization,
         } = invocation;
         if component.is_empty() || component.len() > super::WASM_MAX_MODULE_BYTES {
             bail!("WASM component exceeds its byte limit")
@@ -967,6 +1039,8 @@ mod component_worker {
         let input: serde_json::Value =
             serde_json::from_slice(input).context("component input must be valid JSON")?;
         let request_has_state = plugin_state.is_some();
+        let (authorization_rpc, authorization_server, authorization_path) =
+            prepare_authorization_rpc(authorization).await?;
         let request = Request {
             component_base64: STANDARD.encode(component),
             invocation_abi_version,
@@ -983,6 +1057,7 @@ mod component_worker {
             max_hostcall_fuel: super::WASM_MAX_INVOCATION_BYTES,
             capabilities: &capabilities,
             plugin_state,
+            authorization_rpc,
         };
         let mut frame = serde_json::to_vec(&request).context("encode component request")?;
         if frame.len() > MAX_REQUEST_BYTES {
@@ -1020,9 +1095,12 @@ mod component_worker {
             response.pop();
             Ok::<_, anyhow::Error>(serde_json::from_slice::<Response>(&response)?)
         };
-        let response = tokio::time::timeout(Duration::from_secs(30), exchange)
+        let response_result = tokio::time::timeout(Duration::from_secs(30), exchange)
             .await
-            .map_err(|_| anyhow::anyhow!("component worker invocation timed out"))??;
+            .map_err(|_| anyhow::anyhow!("component worker invocation timed out"))?;
+        drop(authorization_server);
+        drop(authorization_path);
+        let response = response_result?;
         match (response.result, response.error) {
             (Some(result), None) if request_has_state => response
                 .plugin_state
@@ -1039,15 +1117,186 @@ mod component_worker {
 
     #[cfg(not(unix))]
     pub(super) async fn invoke_with_state(
-        _: &[u8],
-        _: &[u8],
-        _: u32,
-        _: u64,
-        _: usize,
-        _: Vec<i32>,
-        _: Option<PluginStateSeed>,
+        _: ComponentInvocation<'_>,
     ) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
         bail!("component worker transport is supported only on Unix systems")
+    }
+
+    #[cfg(unix)]
+    struct AuthorizationSocketPath(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for AuthorizationSocketPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    struct AuthorizationServer(tokio::task::JoinHandle<()>);
+
+    #[cfg(unix)]
+    impl Drop for AuthorizationServer {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct AuthorizationRequest {
+        token: String,
+        resource: String,
+        action: String,
+    }
+
+    #[cfg(unix)]
+    #[derive(Serialize)]
+    struct AuthorizationResponse {
+        allowed: Option<bool>,
+        error: Option<&'static str>,
+    }
+
+    #[cfg(unix)]
+    async fn prepare_authorization_rpc(
+        context: Option<homekhelper_plugin_api::InvocationContext>,
+    ) -> Result<(
+        Option<AuthorizationRpc>,
+        Option<AuthorizationServer>,
+        Option<AuthorizationSocketPath>,
+    )> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(context) = context else {
+            return Ok((None, None, None));
+        };
+        let token = uuid::Uuid::new_v4().to_string();
+        let path = std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY).join(format!(
+            "homekhelper-wasm-auth-{}.sock",
+            uuid::Uuid::new_v4()
+        ));
+        let listener = tokio::net::UnixListener::bind(&path)
+            .context("create invocation-scoped WASM authorizer socket")?;
+        let path_guard = AuthorizationSocketPath(path.clone());
+        // The systemd worker runs under a different UID and a separate PrivateTmp mount.
+        // This socket lives in the shared, daemon-owned /run directory; the dedicated group
+        // grants only the isolated worker access. The directory is setgid so the socket inherits
+        // that group before its mode is restricted here.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
+            .context("restrict invocation-scoped WASM authorizer socket")?;
+        let server_token = token.clone();
+        let server = tokio::spawn(async move {
+            let mut request_count = 0usize;
+            while let Ok((stream, _)) = listener.accept().await {
+                request_count += 1;
+                if request_count > WASM_GUEST_MAX_AUTHORIZATION_CALLS {
+                    let _ = write_authorization_response(
+                        stream,
+                        AuthorizationResponse {
+                            allowed: None,
+                            error: Some("too-many-requests"),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                if let Err(error) =
+                    handle_authorization_request(stream, &server_token, &context).await
+                {
+                    tracing::debug!(error = %error, "WASM guest authorization request failed");
+                }
+            }
+        });
+        Ok((
+            Some(AuthorizationRpc {
+                socket_path: path.to_string_lossy().into_owned(),
+                token,
+            }),
+            Some(AuthorizationServer(server)),
+            Some(path_guard),
+        ))
+    }
+
+    #[cfg(unix)]
+    async fn handle_authorization_request(
+        stream: tokio::net::UnixStream,
+        token: &str,
+        context: &homekhelper_plugin_api::InvocationContext,
+    ) -> Result<()> {
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let request_result =
+            tokio::time::timeout(Duration::from_secs(5), read_bounded_line(&mut read, 2048)).await;
+        let response = match request_result {
+            Ok(Ok(frame)) if frame.last() == Some(&b'\n') => {
+                match serde_json::from_slice::<AuthorizationRequest>(&frame[..frame.len() - 1]) {
+                    Ok(request) if request.token == token => {
+                        let policy_request = InvocationAuthorizationRequest {
+                            resource: request.resource,
+                            action: request.action,
+                        };
+                        if policy_request.validate().is_err() {
+                            AuthorizationResponse {
+                                allowed: None,
+                                error: Some("invalid"),
+                            }
+                        } else {
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                context.can(&policy_request.resource, &policy_request.action),
+                            )
+                            .await
+                            {
+                                Ok(Ok(allowed)) => AuthorizationResponse {
+                                    allowed: Some(allowed),
+                                    error: None,
+                                },
+                                Ok(Err(_)) | Err(_) => AuthorizationResponse {
+                                    allowed: None,
+                                    error: Some("unavailable"),
+                                },
+                            }
+                        }
+                    }
+                    _ => AuthorizationResponse {
+                        allowed: None,
+                        error: Some("invalid"),
+                    },
+                }
+            }
+            _ => AuthorizationResponse {
+                allowed: None,
+                error: Some("invalid"),
+            },
+        };
+        write_authorization_response_to(&mut write, response).await
+    }
+
+    #[cfg(unix)]
+    async fn write_authorization_response(
+        stream: tokio::net::UnixStream,
+        response: AuthorizationResponse,
+    ) -> Result<()> {
+        let (_, mut write) = stream.into_split();
+        write_authorization_response_to(&mut write, response).await
+    }
+
+    #[cfg(unix)]
+    async fn write_authorization_response_to(
+        write: &mut (impl tokio::io::AsyncWrite + Unpin),
+        response: AuthorizationResponse,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut frame = serde_json::to_vec(&response)?;
+        if frame.len() > 256 {
+            bail!("WASM authorization response exceeds its limit")
+        }
+        frame.push(b'\n');
+        write.write_all(&frame).await?;
+        write.flush().await?;
+        Ok(())
     }
 
     async fn read_bounded_line(
@@ -1104,7 +1353,18 @@ impl WasmRuntime {
         export: &str,
         capabilities: &WasmCapabilities,
     ) -> Result<()> {
-        let (mut store, instance) = self.instantiate(bytes, capabilities, None)?;
+        self.invoke_with_authorization(bytes, export, capabilities, None)
+    }
+
+    fn invoke_with_authorization(
+        &self,
+        bytes: &[u8],
+        export: &str,
+        capabilities: &WasmCapabilities,
+        authorization: Option<tokio::sync::mpsc::Sender<AuthorizationQuery>>,
+    ) -> Result<()> {
+        let (mut store, instance) =
+            self.instantiate_with_authorization(bytes, capabilities, None, authorization)?;
         let function = instance
             .get_func(&store, export)
             .with_context(|| format!("WASM export {export:?} does not exist"))?;
@@ -1136,12 +1396,32 @@ impl WasmRuntime {
         capabilities: &WasmCapabilities,
         plugin_state: Option<WasmPluginState>,
     ) -> Result<Vec<u8>> {
+        self.invoke_json_with_state_and_authorization(
+            bytes,
+            export,
+            input,
+            capabilities,
+            plugin_state,
+            None,
+        )
+    }
+
+    fn invoke_json_with_state_and_authorization(
+        &self,
+        bytes: &[u8],
+        export: &str,
+        input: &[u8],
+        capabilities: &WasmCapabilities,
+        plugin_state: Option<WasmPluginState>,
+        authorization: Option<tokio::sync::mpsc::Sender<AuthorizationQuery>>,
+    ) -> Result<Vec<u8>> {
         if input.len() > WASM_MAX_INVOCATION_BYTES {
             bail!("WASM operation input exceeds the 64 KiB limit")
         }
         serde_json::from_slice::<serde_json::Value>(input)
             .context("WASM operation input must be valid JSON")?;
-        let (mut store, instance) = self.instantiate(bytes, capabilities, plugin_state)?;
+        let (mut store, instance) =
+            self.instantiate_with_authorization(bytes, capabilities, plugin_state, authorization)?;
         let memory = instance
             .get_memory(&store, "memory")
             .context("WASM JSON guest must export linear memory as `memory`")?;
@@ -1181,11 +1461,12 @@ impl WasmRuntime {
         Ok(output)
     }
 
-    fn instantiate(
+    fn instantiate_with_authorization(
         &self,
         bytes: &[u8],
         capabilities: &WasmCapabilities,
         plugin_state: Option<WasmPluginState>,
+        authorization: Option<tokio::sync::mpsc::Sender<AuthorizationQuery>>,
     ) -> Result<(Store<HostState>, Instance)> {
         if bytes.len() > self.limits.max_module_bytes {
             bail!(
@@ -1211,6 +1492,7 @@ impl WasmRuntime {
                 limits,
                 capabilities: capabilities.clone(),
                 plugin_state,
+                authorization,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -1234,6 +1516,74 @@ impl WasmRuntime {
                 },
             )
             .context("define WASM capability host API")?;
+        linker
+            .func_wrap(
+                WASM_GUEST_IMPORT_MODULE,
+                WASM_GUEST_AUTHORIZATION_CAN_IMPORT,
+                |caller: wasmi::Caller<'_, HostState>,
+                 resource_pointer: i32,
+                 resource_length: i32,
+                 action_pointer: i32,
+                 action_length: i32|
+                 -> i32 {
+                    if resource_pointer < 0
+                        || !(1..=WASM_GUEST_MAX_AUTHORIZATION_RESOURCE_BYTES as i32)
+                            .contains(&resource_length)
+                        || action_pointer < 0
+                        || !(1..=WASM_GUEST_MAX_AUTHORIZATION_ACTION_BYTES as i32)
+                            .contains(&action_length)
+                    {
+                        return -1;
+                    }
+                    let Some(memory) = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                    else {
+                        return -1;
+                    };
+                    let mut resource_bytes = vec![0; resource_length as usize];
+                    let mut action_bytes = vec![0; action_length as usize];
+                    if memory
+                        .read(&caller, resource_pointer as usize, &mut resource_bytes)
+                        .is_err()
+                        || memory
+                            .read(&caller, action_pointer as usize, &mut action_bytes)
+                            .is_err()
+                    {
+                        return -1;
+                    }
+                    let (Ok(resource), Ok(action)) = (
+                        std::str::from_utf8(&resource_bytes),
+                        std::str::from_utf8(&action_bytes),
+                    ) else {
+                        return -1;
+                    };
+                    let request = InvocationAuthorizationRequest {
+                        resource: resource.to_owned(),
+                        action: action.to_owned(),
+                    };
+                    if request.validate().is_err() {
+                        return -1;
+                    }
+                    let Some(authorization) = caller.data().authorization.clone() else {
+                        return -2;
+                    };
+                    let (reply, result) = std::sync::mpsc::sync_channel(1);
+                    if authorization
+                        .blocking_send(AuthorizationQuery { request, reply })
+                        .is_err()
+                    {
+                        return -2;
+                    }
+                    match result.recv_timeout(std::time::Duration::from_secs(10)) {
+                        Ok(1) => 1,
+                        Ok(0) => 0,
+                        Ok(-3) => -3,
+                        _ => -2,
+                    }
+                },
+            )
+            .context("define invocation-scoped central authorizer host call")?;
         linker
             .func_wrap(
                 WASM_GUEST_IMPORT_MODULE,
@@ -1484,6 +1834,142 @@ mod tests {
         ] {
             assert!(wit.contains(import), "WIT contract is missing {import}");
         }
+    }
+
+    #[tokio::test]
+    async fn wasm_can_uses_invocation_authority_and_fails_closed_without_it() {
+        #[derive(Clone)]
+        struct TestAuthorizer {
+            answer: std::result::Result<bool, &'static str>,
+            calls: Arc<Mutex<Vec<(String, String)>>>,
+        }
+
+        #[async_trait]
+        impl homekhelper_plugin_api::InvocationAuthorizer for TestAuthorizer {
+            async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((resource.to_owned(), action.to_owned()));
+                match self.answer {
+                    Ok(answer) => Ok(answer),
+                    Err(error) => anyhow::bail!("policy provider failed: {error}"),
+                }
+            }
+        }
+
+        let plugin = WasmPlugin::new_with_options(
+            "example.central-can",
+            "Central authorization query",
+            "1.0.0",
+            wasm(
+                r#"(module
+                  (import "homekhelper" "can"
+                    (func $can (param i32 i32 i32 i32) (result i32)))
+                  (memory (export "memory") 1)
+                  (data (i32.const 0) "file:/private")
+                  (data (i32.const 32) "file.read")
+                  (data (i32.const 64) "true")
+                  (data (i32.const 80) "false")
+                  (func (export "alloc") (param i32) (result i32) i32.const 128)
+                  (func (export "run") (param i32 i32) (result i64)
+                    i32.const 0 i32.const 13 i32.const 32 i32.const 9 call $can
+                    i32.const 1 i32.eq
+                    if (result i64)
+                      i64.const 17179869248
+                    else
+                      i64.const 21474836560
+                    end))"#,
+            ),
+            "run",
+            WasmPluginOptions {
+                invocation_abi_version: 2,
+                ..WasmPluginOptions::default()
+            },
+        )
+        .unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut subject = homekhelper_auth::Subject::bootstrap_admin();
+        subject.username = "alice".into();
+        let invoke = |answer| {
+            let authorizer = Arc::new(TestAuthorizer {
+                answer,
+                calls: calls.clone(),
+            });
+            homekhelper_plugin_api::InvocationContext::new(subject.clone(), authorizer)
+        };
+        assert_eq!(
+            Plugin::invoke_with_context(&plugin, "run", serde_json::json!({}), invoke(Ok(true)),)
+                .await
+                .unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            Plugin::invoke_with_context(&plugin, "run", serde_json::json!({}), invoke(Ok(false)),)
+                .await
+                .unwrap(),
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            Plugin::invoke_with_context(
+                &plugin,
+                "run",
+                serde_json::json!({}),
+                invoke(Err("database offline")),
+            )
+            .await
+            .unwrap(),
+            serde_json::json!(false),
+            "authorizer errors must never become an allow"
+        );
+        assert_eq!(
+            plugin.invoke("run", serde_json::json!({})).await.unwrap(),
+            serde_json::json!(false),
+            "invocation without host authority must fail closed"
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[
+                ("file:/private".into(), "file.read".into()),
+                ("file:/private".into(), "file.read".into()),
+                ("file:/private".into(), "file.read".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn wasm_authorization_contract_is_bounded_and_does_not_accept_a_guest_subject() {
+        let request =
+            |resource: String, action: String| InvocationAuthorizationRequest { resource, action };
+        assert!(
+            request("file:/photos".into(), "file.read".into())
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            request(
+                "r".repeat(WASM_GUEST_MAX_AUTHORIZATION_RESOURCE_BYTES + 1),
+                "file.read".into()
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            request(
+                "file:/photos".into(),
+                "a".repeat(WASM_GUEST_MAX_AUTHORIZATION_ACTION_BYTES + 1)
+            )
+            .validate()
+            .is_err()
+        );
+        let wit = include_str!("../../homekhelper-wasm-sdk/wit/homekhelper-guest.wit");
+        assert!(wit.contains("can: func(target-resource: string, action: string)"));
+        assert!(!wit.contains("can: func(subject:"));
+        assert_eq!(
+            WASM_GUEST_MAX_AUTHORIZATION_CALLS,
+            homekhelper_plugin_api::MAX_INVOCATION_AUTHORIZATION_REQUESTS
+        );
     }
 
     #[test]
@@ -2364,6 +2850,7 @@ mod tests {
                 max_memory_bytes: 64 * 1024,
                 capabilities: vec![1, 2],
                 plugin_state: None,
+                authorization: None,
             },
         )
         .await

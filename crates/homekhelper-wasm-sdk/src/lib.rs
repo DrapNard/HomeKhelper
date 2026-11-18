@@ -72,6 +72,10 @@ pub const MAX_INVOCATION_BYTES: usize = 64 * 1024;
 pub const MAX_PLUGIN_STATE_KEY_BYTES: usize = 128;
 /// Maximum UTF-8 value length for persistent plugin state.
 pub const MAX_PLUGIN_STATE_VALUE_BYTES: usize = 4096;
+/// Maximum UTF-8 resource length accepted by a central authorization query.
+pub const MAX_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
+/// Maximum ASCII action length accepted by a central authorization query.
+pub const MAX_AUTHORIZATION_ACTION_BYTES: usize = 128;
 
 /// Packs a guest-memory pointer and length into the `i64` returned by an operation export.
 /// The low 32 bits hold the pointer and the high 32 bits hold the length.
@@ -130,6 +134,15 @@ pub enum HostStateError {
     HostFailure,
 }
 
+/// A rejected invocation-scoped query to the central HomeKhelper authorizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAuthorizationError {
+    IncompatibleHost,
+    InvalidRequest,
+    Unavailable,
+    TooManyRequests,
+}
+
 /// Maximum UTF-8 message length for a single host logging call.
 pub const MAX_HOST_LOG_BYTES: usize = 4096;
 
@@ -142,6 +155,14 @@ mod host {
 
         #[link_name = "capability_granted"]
         pub(super) fn capability_granted(capability: i32) -> i32;
+
+        #[link_name = "can"]
+        pub(super) fn can(
+            resource_pointer: i32,
+            resource_length: i32,
+            action_pointer: i32,
+            action_length: i32,
+        ) -> i32;
 
         #[link_name = "invocation_abi_version"]
         pub(super) fn invocation_abi_version() -> i32;
@@ -180,6 +201,10 @@ mod host {
 
     pub(super) unsafe fn capability_granted(_: i32) -> i32 {
         0
+    }
+
+    pub(super) unsafe fn can(_: i32, _: i32, _: i32, _: i32) -> i32 {
+        -2
     }
 
     pub(super) unsafe fn invocation_abi_version() -> i32 {
@@ -240,6 +265,53 @@ pub fn has_capability(capability: Capability) -> bool {
     // SAFETY: the runtime links this exact import with the documented `(i32) -> i32` signature.
     // Native builds use a local fail-closed stub instead.
     is_host_compatible() && unsafe { host::capability_granted(capability as i32) == 1 }
+}
+
+/// Ask the central authorizer whether the authenticated subject for this invocation may perform
+/// `action` on `resource`. The host binds the subject; guest code cannot choose it. Missing host
+/// authority, invalid requests, and policy failures are errors and never imply access.
+pub fn can(resource: &str, action: &str) -> Result<bool, HostAuthorizationError> {
+    if !is_host_compatible() {
+        return Err(HostAuthorizationError::IncompatibleHost);
+    }
+    validate_authorization_query(resource, action)?;
+    let resource_length =
+        i32::try_from(resource.len()).map_err(|_| HostAuthorizationError::InvalidRequest)?;
+    let action_length =
+        i32::try_from(action.len()).map_err(|_| HostAuthorizationError::InvalidRequest)?;
+    // SAFETY: immutable UTF-8 slices remain alive for this synchronous bounded callback. The
+    // runtime repeats memory-range and string validation before consulting the central policy.
+    match unsafe {
+        host::can(
+            resource.as_ptr() as usize as i32,
+            resource_length,
+            action.as_ptr() as usize as i32,
+            action_length,
+        )
+    } {
+        1 => Ok(true),
+        0 => Ok(false),
+        -1 => Err(HostAuthorizationError::InvalidRequest),
+        -3 => Err(HostAuthorizationError::TooManyRequests),
+        _ => Err(HostAuthorizationError::Unavailable),
+    }
+}
+
+fn validate_authorization_query(
+    resource: &str,
+    action: &str,
+) -> Result<(), HostAuthorizationError> {
+    if resource.is_empty()
+        || resource.len() > MAX_AUTHORIZATION_RESOURCE_BYTES
+        || resource.chars().any(char::is_control)
+        || action.is_empty()
+        || action.len() > MAX_AUTHORIZATION_ACTION_BYTES
+        || !action.is_ascii()
+        || action.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(HostAuthorizationError::InvalidRequest);
+    }
+    Ok(())
 }
 
 /// Send one bounded diagnostic message to HomeKhelper's tracing sink.
@@ -454,11 +526,13 @@ mod tests {
 
     use super::generated_operation_result::OperationResult;
     use super::{
-        Capability, GUEST_API_VERSION, HostLogError, HostStateError, INVOCATION_ABI_VERSION,
-        LogLevel, MAX_HOST_LOG_BYTES, MAX_INVOCATION_BYTES, MAX_PLUGIN_STATE_VALUE_BYTES,
-        decode_plugin_state_json, decode_state_get_result, encode_plugin_state_json,
-        has_capability, host_api_version, invocation_abi_version, is_host_compatible,
-        is_invocation_abi_compatible, log, pack_result, unpack_result,
+        Capability, GUEST_API_VERSION, HostAuthorizationError, HostLogError, HostStateError,
+        INVOCATION_ABI_VERSION, LogLevel, MAX_AUTHORIZATION_ACTION_BYTES,
+        MAX_AUTHORIZATION_RESOURCE_BYTES, MAX_HOST_LOG_BYTES, MAX_INVOCATION_BYTES,
+        MAX_PLUGIN_STATE_VALUE_BYTES, can, decode_plugin_state_json, decode_state_get_result,
+        encode_plugin_state_json, has_capability, host_api_version, invocation_abi_version,
+        is_host_compatible, is_invocation_abi_compatible, log, pack_result, unpack_result,
+        validate_authorization_query,
     };
 
     #[test]
@@ -471,6 +545,40 @@ mod tests {
         assert_eq!(
             log(LogLevel::Info, "guest initialized"),
             Err(HostLogError::IncompatibleHost)
+        );
+        assert_eq!(
+            can("file:/private", "file.read"),
+            Err(HostAuthorizationError::IncompatibleHost)
+        );
+    }
+
+    #[test]
+    fn authorization_resource_and_action_inputs_are_bounded_and_control_free() {
+        assert_eq!(
+            validate_authorization_query("file:/private", "file.read"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_authorization_query("", "file.read"),
+            Err(HostAuthorizationError::InvalidRequest)
+        );
+        assert_eq!(
+            validate_authorization_query(
+                &"r".repeat(MAX_AUTHORIZATION_RESOURCE_BYTES + 1),
+                "file.read"
+            ),
+            Err(HostAuthorizationError::InvalidRequest)
+        );
+        assert_eq!(
+            validate_authorization_query(
+                "file:/private",
+                &"a".repeat(MAX_AUTHORIZATION_ACTION_BYTES + 1)
+            ),
+            Err(HostAuthorizationError::InvalidRequest)
+        );
+        assert_eq!(
+            validate_authorization_query("file:/private", "file.read\n"),
+            Err(HostAuthorizationError::InvalidRequest)
         );
     }
 

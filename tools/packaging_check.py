@@ -73,7 +73,7 @@ def check_systemd() -> None:
 
 
 def check_component_worker_systemd() -> None:
-    parser = configparser.ConfigParser(interpolation=None)
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
     parser.optionxform = str
     parser.read(ROOT / "packaging/systemd/homekhelperd.service")
     daemon = parser["Service"]
@@ -86,12 +86,21 @@ def check_component_worker_systemd() -> None:
         "Environment", ""
     ):
         raise RuntimeError("daemon and component worker socket paths must match")
+    daemon_unit = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
+    if "PrivateTmp=yes" not in daemon_unit or "/run/homekhelper-wasm-auth" not in daemon_unit:
+        raise RuntimeError("WASM authorization must use a shared runtime path despite PrivateTmp")
+    if "ReadWritePaths=/run/homekhelper-wasm-auth" not in daemon_unit:
+        raise RuntimeError("daemon may write only to the dedicated WASM authorization directory")
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    if "groupadd --system homekhelper-wasm-auth" not in installer:
+        raise RuntimeError("installer must create the dedicated WASM authorization group")
 
     parser.read(ROOT / "packaging/systemd/homekhelper-wasm-component-worker.service")
     worker = parser["Service"]
     expected_worker = {
         "User": "homekhelper-wasm",
         "Group": "homekhelper-wasm",
+        "SupplementaryGroups": "homekhelper-wasm-auth",
         "ExecStart": "/usr/bin/homekhelper-wasm-component-worker --socket-worker",
         "MemoryDenyWriteExecute": "no",
         "MemoryMax": "512M",
@@ -103,6 +112,8 @@ def check_component_worker_systemd() -> None:
     for key, value in expected_worker.items():
         if worker.get(key) != value:
             raise RuntimeError(f"isolated component worker must set {key}={value}")
+    if worker.get("PrivateTmp") != "yes":
+        raise RuntimeError("component worker must retain PrivateTmp isolation")
 
     parser.read(ROOT / "packaging/systemd/homekhelper-wasm-component-worker.socket")
     socket = parser["Socket"]
@@ -112,6 +123,16 @@ def check_component_worker_systemd() -> None:
         raise RuntimeError("component worker socket must grant access only to the daemon group")
     if socket.get("Service") != "homekhelper-wasm-component-worker.service":
         raise RuntimeError("component socket must activate the isolated worker service")
+
+    parser.read(ROOT / "packaging/systemd/homekhelper-privileged.service")
+    helper = parser["Service"]
+    if helper.get("RuntimeDirectoryMode") != "0750":
+        raise RuntimeError("privileged runtime socket parent permissions must remain restricted")
+    if helper.get("ExecStartPre") != (
+        "+/usr/bin/install --directory --owner=homekhelper "
+        "--group=homekhelper-wasm-auth --mode=2750 /run/homekhelper-wasm-auth"
+    ):
+        raise RuntimeError("helper must provision the root-protected WASM authorization directory")
 
 
 def check_optional_builder_deployment() -> None:
@@ -665,6 +686,7 @@ def check_daemon_unit_in_isolated_root() -> None:
         mount_unit_path = root / "etc/systemd/system/mnt-homekhelper-storage.mount"
         resolver = root / "usr/bin/homekhelper-generation-resolver"
         helper = root / "usr/bin/homekhelper-privileged"
+        install = root / "usr/bin/install"
         buildd = root / "usr/bin/homekhelper-buildd"
         corec = root / "usr/bin/corec"
         mountpoint = root / "mnt/homekhelper/storage"
@@ -700,10 +722,12 @@ def check_daemon_unit_in_isolated_root() -> None:
         shutil.copy2(ROOT / "packaging/systemd/mnt-homekhelper-storage.mount", mount_unit_path)
         resolver.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        install.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         buildd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         corec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         resolver.chmod(0o755)
         helper.chmod(0o755)
+        install.chmod(0o755)
         buildd.chmod(0o755)
         corec.chmod(0o755)
         result = subprocess.run(

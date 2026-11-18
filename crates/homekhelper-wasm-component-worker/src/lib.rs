@@ -19,6 +19,10 @@ pub const MAX_PLUGIN_STATE_ENTRIES: usize = 64;
 pub const MAX_PLUGIN_STATE_KEY_BYTES: usize = 128;
 pub const MAX_PLUGIN_STATE_VALUE_BYTES: usize = 4096;
 pub const MAX_PLUGIN_STATE_TOTAL_BYTES: usize = 32 * 1024;
+pub const MAX_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
+pub const MAX_AUTHORIZATION_ACTION_BYTES: usize = 128;
+pub const MAX_AUTHORIZATION_CALLS: usize = 64;
+const AUTHORIZATION_SOCKET_DIRECTORY: &str = "/run/homekhelper-wasm-auth";
 /// Component-model adapters may require three core instances (guest and generated ABI adapters).
 /// Keep the count exact and small; plugins cannot choose a larger resource budget.
 pub const MAX_COMPONENT_INSTANCES: usize = 3;
@@ -66,6 +70,15 @@ pub struct Request {
     pub capabilities: Vec<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_state: Option<PluginStateSeed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_rpc: Option<AuthorizationRpc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizationRpc {
+    pub socket_path: String,
+    pub token: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,6 +111,10 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
             .iter()
             .enumerate()
             .any(|(index, code)| request.capabilities[..index].contains(code))
+        || request
+            .authorization_rpc
+            .as_ref()
+            .is_some_and(|rpc| !valid_authorization_rpc(rpc))
         || request.plugin_state.as_ref().is_some_and(|state| {
             !request.capabilities.contains(&1)
                 || state.entries.len() > MAX_PLUGIN_STATE_ENTRIES
@@ -136,6 +153,161 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
         bail!("component input exceeds its byte limit")
     }
     Ok(bytes)
+}
+
+fn valid_authorization_rpc(rpc: &AuthorizationRpc) -> bool {
+    valid_authorization_rpc_in(rpc, std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY))
+}
+
+fn authorization_rpc_path_is_confined(
+    rpc: &AuthorizationRpc,
+    expected_parent: &std::path::Path,
+) -> bool {
+    let path = std::path::Path::new(&rpc.socket_path);
+    let expected_name_prefix = "homekhelper-wasm-auth-";
+    let path_name = path.file_name().and_then(|name| name.to_str());
+    path.is_absolute()
+        && path.parent() == Some(expected_parent)
+        && rpc.socket_path.len() <= 100
+        && path_name
+            .is_some_and(|name| name.starts_with(expected_name_prefix) && name.ends_with(".sock"))
+        && valid_uuid_token(&rpc.token)
+}
+
+fn valid_authorization_rpc_in(rpc: &AuthorizationRpc, expected_parent: &std::path::Path) -> bool {
+    if !authorization_rpc_path_is_confined(rpc, expected_parent) {
+        return false;
+    }
+
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path = std::path::Path::new(&rpc.socket_path);
+    let (Ok(directory), Ok(socket)) = (
+        std::fs::symlink_metadata(expected_parent),
+        std::fs::symlink_metadata(path),
+    ) else {
+        return false;
+    };
+    directory.file_type().is_dir()
+        && directory.mode() & 0o7777 == 0o2750
+        && socket.file_type().is_socket()
+        && socket.mode() & 0o777 == 0o660
+        && socket.uid() == directory.uid()
+        && socket.gid() == directory.gid()
+}
+
+fn valid_uuid_token(token: &str) -> bool {
+    token.len() == 36
+        && token.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+#[cfg(feature = "worker")]
+fn valid_authorization_query(resource: &str, action: &str) -> bool {
+    !resource.is_empty()
+        && resource.len() <= MAX_AUTHORIZATION_RESOURCE_BYTES
+        && !resource.chars().any(char::is_control)
+        && !action.is_empty()
+        && action.len() <= MAX_AUTHORIZATION_ACTION_BYTES
+        && action.is_ascii()
+        && !action.bytes().any(|byte| byte.is_ascii_control())
+}
+
+#[cfg(feature = "worker")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorizationCallError {
+    Invalid,
+    Unavailable,
+    TooManyRequests,
+}
+
+#[cfg(feature = "worker")]
+#[derive(Serialize)]
+struct AuthorizationQuery<'a> {
+    token: &'a str,
+    resource: &'a str,
+    action: &'a str,
+}
+
+#[cfg(feature = "worker")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorizationReply {
+    allowed: Option<bool>,
+    error: Option<String>,
+}
+
+#[cfg(feature = "worker")]
+fn authorize_over_private_socket(
+    rpc: &AuthorizationRpc,
+    resource: &str,
+    action: &str,
+) -> std::result::Result<bool, AuthorizationCallError> {
+    authorize_over_private_socket_in(
+        rpc,
+        std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY),
+        resource,
+        action,
+    )
+}
+
+#[cfg(feature = "worker")]
+fn authorize_over_private_socket_in(
+    rpc: &AuthorizationRpc,
+    expected_parent: &std::path::Path,
+    resource: &str,
+    action: &str,
+) -> std::result::Result<bool, AuthorizationCallError> {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    if !valid_authorization_rpc_in(rpc, expected_parent)
+        || !valid_authorization_query(resource, action)
+    {
+        return Err(AuthorizationCallError::Invalid);
+    }
+    let mut stream =
+        UnixStream::connect(&rpc.socket_path).map_err(|_| AuthorizationCallError::Unavailable)?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| AuthorizationCallError::Unavailable)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| AuthorizationCallError::Unavailable)?;
+    let mut frame = serde_json::to_vec(&AuthorizationQuery {
+        token: &rpc.token,
+        resource,
+        action,
+    })
+    .map_err(|_| AuthorizationCallError::Invalid)?;
+    if frame.len() > 1024 {
+        return Err(AuthorizationCallError::Invalid);
+    }
+    frame.push(b'\n');
+    stream
+        .write_all(&frame)
+        .and_then(|()| stream.flush())
+        .map_err(|_| AuthorizationCallError::Unavailable)?;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut response = Vec::new();
+    reader
+        .by_ref()
+        .take(257)
+        .read_until(b'\n', &mut response)
+        .map_err(|_| AuthorizationCallError::Unavailable)?;
+    if response.len() > 256 || response.last() != Some(&b'\n') {
+        return Err(AuthorizationCallError::Unavailable);
+    }
+    let response: AuthorizationReply = serde_json::from_slice(&response[..response.len() - 1])
+        .map_err(|_| AuthorizationCallError::Unavailable)?;
+    match (response.allowed, response.error.as_deref()) {
+        (Some(allowed), None) => Ok(allowed),
+        (None, Some("invalid")) => Err(AuthorizationCallError::Invalid),
+        (None, Some("too-many-requests")) => Err(AuthorizationCallError::TooManyRequests),
+        _ => Err(AuthorizationCallError::Unavailable),
+    }
 }
 
 fn valid_state_key(key: &str) -> bool {
@@ -561,6 +733,7 @@ struct HostState {
     limits: wasmtime::StoreLimits,
     capabilities: std::collections::BTreeSet<i32>,
     plugin_state: Option<PluginStateSession>,
+    authorization_rpc: Option<AuthorizationRpc>,
 }
 
 #[cfg(feature = "worker")]
@@ -668,6 +841,23 @@ impl bindings::homekhelper::guest::host::Host for HostState {
         i32::from(self.capabilities.contains(&capability))
     }
 
+    fn can(
+        &mut self,
+        resource: String,
+        action: String,
+    ) -> Result<bool, bindings::homekhelper::guest::host::AuthorizationError> {
+        use bindings::homekhelper::guest::host::AuthorizationError as Error;
+        if !valid_authorization_query(&resource, &action) {
+            return Err(Error::Invalid);
+        }
+        let rpc = self.authorization_rpc.as_ref().ok_or(Error::Unavailable)?;
+        authorize_over_private_socket(rpc, &resource, &action).map_err(|error| match error {
+            AuthorizationCallError::Invalid => Error::Invalid,
+            AuthorizationCallError::Unavailable => Error::Unavailable,
+            AuthorizationCallError::TooManyRequests => Error::TooManyRequests,
+        })
+    }
+
     fn log(&mut self, level: u32, message: String) -> i32 {
         if !self.capabilities.contains(&3)
             || !(1..=4).contains(&level)
@@ -754,6 +944,23 @@ impl ui_bindings::homekhelper::guest::host::Host for HostState {
 
     fn capability_granted(&mut self, capability: i32) -> i32 {
         i32::from(self.capabilities.contains(&capability))
+    }
+
+    fn can(
+        &mut self,
+        resource: String,
+        action: String,
+    ) -> Result<bool, ui_bindings::homekhelper::guest::host::AuthorizationError> {
+        use ui_bindings::homekhelper::guest::host::AuthorizationError as Error;
+        if !valid_authorization_query(&resource, &action) {
+            return Err(Error::Invalid);
+        }
+        let rpc = self.authorization_rpc.as_ref().ok_or(Error::Unavailable)?;
+        authorize_over_private_socket(rpc, &resource, &action).map_err(|error| match error {
+            AuthorizationCallError::Invalid => Error::Invalid,
+            AuthorizationCallError::Unavailable => Error::Unavailable,
+            AuthorizationCallError::TooManyRequests => Error::TooManyRequests,
+        })
     }
 
     fn log(&mut self, level: u32, message: String) -> i32 {
@@ -1279,6 +1486,7 @@ pub fn execute_component_with_state(
             limits,
             capabilities: request.capabilities.iter().copied().collect(),
             plugin_state: request.plugin_state.clone().map(PluginStateSession::new),
+            authorization_rpc: request.authorization_rpc.clone(),
         },
     );
     store.limiter(|state| &mut state.limits);
@@ -1348,6 +1556,7 @@ fn execute_typed_ui_component(
             limits,
             capabilities: request.capabilities.iter().copied().collect(),
             plugin_state: request.plugin_state.clone().map(PluginStateSession::new),
+            authorization_rpc: request.authorization_rpc.clone(),
         },
     );
     store.limiter(|state| &mut state.limits);
@@ -1617,6 +1826,7 @@ mod tests {
             max_hostcall_fuel: MAX_INVOCATION_BYTES,
             capabilities: vec![1],
             plugin_state: None,
+            authorization_rpc: None,
         }
     }
 
@@ -2014,6 +2224,7 @@ mod tests {
             max_hostcall_fuel: MAX_INVOCATION_BYTES,
             capabilities: vec![],
             plugin_state: None,
+            authorization_rpc: None,
         };
         assert!(decode_request_component(&request).is_err());
         assert!(
@@ -2030,6 +2241,7 @@ mod tests {
                 max_hostcall_fuel: MAX_INVOCATION_BYTES,
                 capabilities: vec![],
                 plugin_state: None,
+                authorization_rpc: None,
             })
             .is_err()
         );
@@ -2097,6 +2309,7 @@ mod tests {
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             capabilities: std::collections::BTreeSet::new(),
             plugin_state: None,
+            authorization_rpc: None,
         };
         assert_ne!(state.log(3, "backup finished".into()), 0);
         state.capabilities.insert(3);
@@ -2104,6 +2317,143 @@ mod tests {
         assert_ne!(state.log(5, "bad level".into()), 0);
         assert_ne!(state.log(3, "\nforged record".into()), 0);
         assert_ne!(state.log(3, "x".repeat(4097)), 0);
+    }
+
+    #[test]
+    fn component_authorizer_is_unavailable_without_daemon_context() {
+        use crate::bindings::homekhelper::guest::host::AuthorizationError;
+
+        let mut state = HostState {
+            limits: wasmtime::StoreLimitsBuilder::new().build(),
+            capabilities: std::collections::BTreeSet::new(),
+            plugin_state: None,
+            authorization_rpc: None,
+        };
+        assert_eq!(
+            state.can("file:/private".into(), "file.read".into()),
+            Err(AuthorizationError::Unavailable)
+        );
+        assert_eq!(
+            state.can("".into(), "file.read".into()),
+            Err(AuthorizationError::Invalid)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn component_authorizer_rpc_returns_central_allow_deny_and_errors() {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let directory = std::env::temp_dir().join(format!("hkwa-{}", std::process::id()));
+        let worker_private_tmp = std::env::temp_dir().join(format!("hkwt-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::create_dir(&worker_private_tmp).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o2750)).unwrap();
+        let path = directory.join(format!(
+            "homekhelper-wasm-auth-test-{}.sock",
+            std::process::id()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let token = "12345678-1234-1234-1234-123456789012".to_owned();
+        let server_token = token.clone();
+        let server = std::thread::spawn(move || {
+            for expected in [Some(true), Some(false), None] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                std::io::BufReader::new(stream.try_clone().unwrap())
+                    .read_until(b'\n', &mut request)
+                    .unwrap();
+                let request: serde_json::Value =
+                    serde_json::from_slice(&request[..request.len() - 1]).unwrap();
+                assert_eq!(request["token"], server_token);
+                assert_eq!(request["resource"], "file:/private");
+                assert_eq!(request["action"], "file.read");
+                assert!(request.get("subject").is_none());
+                let response = match expected {
+                    Some(allowed) => serde_json::json!({"allowed":allowed,"error":null}),
+                    None => serde_json::json!({"allowed":null,"error":"unavailable"}),
+                };
+                let mut response = serde_json::to_vec(&response).unwrap();
+                response.push(b'\n');
+                stream.write_all(&response).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let rpc = AuthorizationRpc {
+            socket_path: path.to_string_lossy().into_owned(),
+            token,
+        };
+        assert!(valid_authorization_rpc_in(&rpc, &directory));
+        assert_ne!(
+            std::path::Path::new(&rpc.socket_path).parent(),
+            Some(worker_private_tmp.as_path())
+        );
+        assert_eq!(
+            authorize_over_private_socket_in(&rpc, &directory, "file:/private", "file.read",),
+            Ok(true)
+        );
+        assert_eq!(
+            authorize_over_private_socket_in(&rpc, &directory, "file:/private", "file.read",),
+            Ok(false)
+        );
+        assert_eq!(
+            authorize_over_private_socket_in(&rpc, &directory, "file:/private", "file.read",),
+            Err(AuthorizationCallError::Unavailable)
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!valid_authorization_rpc_in(&rpc, &directory));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let symlink_rpc = AuthorizationRpc {
+            socket_path: directory
+                .join(format!(
+                    "homekhelper-wasm-auth-link-{}.sock",
+                    std::process::id()
+                ))
+                .to_string_lossy()
+                .into_owned(),
+            ..rpc.clone()
+        };
+        std::os::unix::fs::symlink(&path, &symlink_rpc.socket_path).unwrap();
+        assert!(!valid_authorization_rpc_in(&symlink_rpc, &directory));
+        std::fs::remove_file(&symlink_rpc.socket_path).unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        std::fs::remove_dir(worker_private_tmp).unwrap();
+    }
+
+    #[test]
+    fn authorization_rpc_is_confined_to_the_shared_runtime_directory() {
+        let token = "12345678-1234-1234-1234-123456789012";
+        let rpc = AuthorizationRpc {
+            socket_path: format!(
+                "{AUTHORIZATION_SOCKET_DIRECTORY}/homekhelper-wasm-auth-{token}.sock"
+            ),
+            token: token.to_owned(),
+        };
+        assert!(!valid_authorization_rpc(&rpc));
+        assert!(authorization_rpc_path_is_confined(
+            &rpc,
+            std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY)
+        ));
+
+        let private_tmp_rpc = AuthorizationRpc {
+            socket_path: format!("/tmp/homekhelper-wasm-auth-{token}.sock"),
+            token: token.to_owned(),
+        };
+        assert!(!authorization_rpc_path_is_confined(
+            &private_tmp_rpc,
+            std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY)
+        ));
+
+        let malformed_token = AuthorizationRpc {
+            token: "a-----------------------------------".to_owned(),
+            ..rpc
+        };
+        assert!(!valid_authorization_rpc(&malformed_token));
     }
 
     #[test]

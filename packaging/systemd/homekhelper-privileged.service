@@ -11,6 +11,7 @@ Group=homekhelper
 UMask=0007
 RuntimeDirectory=homekhelper
 RuntimeDirectoryMode=0750
+ExecStartPre=+/usr/bin/install --directory --owner=homekhelper --group=homekhelper-wasm-auth --mode=2750 /run/homekhelper-wasm-auth
 ExecStart=/usr/bin/homekhelper-privileged serve --socket /run/homekhelper/privileged.sock --allowed-user homekhelper
 ExecStartPost=/usr/bin/homekhelper-privileged restore-startup-state
 Restart=on-failure
