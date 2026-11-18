@@ -7181,13 +7181,10 @@ function buildInstalledStackComposeDocument(stack, catalog) {
       networks[composeName] = {};
     }
     service.networks = composeNetworks;
-    const dependencies = deployment.depends_on || [];
-    if (!Array.isArray(dependencies)) {
-      throw new Error(`Dependency metadata for ${id} is invalid.`);
-    }
+    const dependencies = composeDependencyDefinitions(deployment);
     if (dependencies.length) {
-      service.depends_on = dependencies.map((dependencyId) => {
-        if (typeof dependencyId !== 'string' || !dependencyId.startsWith(prefix)) {
+      const rendered = dependencies.map(({ service: dependencyId, condition }) => {
+        if (!dependencyId.startsWith(prefix)) {
           throw new Error(
             `Dependency ${dependencyId} for ${id} is outside the ${stack.id} Compose stack.`,
           );
@@ -7196,8 +7193,15 @@ function buildInstalledStackComposeDocument(stack, catalog) {
         if (!services[dependencyName] && !stack.app_ids.includes(dependencyId)) {
           throw new Error(`Dependency ${dependencyId} is not a member of stack ${stack.id}.`);
         }
-        return dependencyName;
+        return { service: dependencyName, condition };
       });
+      if (rendered.every((dependency) => dependency.condition === 'service_started')) {
+        service.depends_on = rendered.map((dependency) => dependency.service);
+      } else {
+        service.depends_on = Object.fromEntries(
+          rendered.map(({ service: dependency, condition }) => [dependency, { condition }]),
+        );
+      }
     }
     service.ports = [];
     service.expose = [];
@@ -7273,6 +7277,132 @@ function orderComposeItemsByDependencies(items, dependenciesFor, reverse = false
     ordered.push(next);
   }
   return reverse ? ordered.reverse() : ordered;
+}
+
+function composeDependencyDefinitions(deployment) {
+  const serviceIds = deployment?.depends_on || [];
+  const configured = deployment?.dependency_conditions || [];
+  if (!Array.isArray(serviceIds) || !Array.isArray(configured)) {
+    throw new Error('Compose dependency metadata is invalid.');
+  }
+  const conditions = new Map();
+  for (const item of configured) {
+    if (
+      !item ||
+      typeof item.service !== 'string' ||
+      !['service_started', 'service_healthy', 'service_completed_successfully'].includes(
+        item.condition,
+      ) ||
+      conditions.has(item.service)
+    ) {
+      throw new Error('Compose dependency condition metadata is invalid.');
+    }
+    conditions.set(item.service, item.condition);
+  }
+  const seen = new Set();
+  return serviceIds.map((service) => {
+    if (typeof service !== 'string' || seen.has(service)) {
+      throw new Error('Compose dependency identifiers are invalid.');
+    }
+    seen.add(service);
+    return { service, condition: conditions.get(service) || 'service_started' };
+  });
+}
+
+function parseRuntimeInspection(result, workloadId) {
+  const output = typeof result?.output === 'string' ? result.output : '';
+  let record;
+  try {
+    record = JSON.parse(output);
+  } catch {
+    throw new Error(`Runtime inspection for ${workloadId} returned malformed JSON.`);
+  }
+  if (
+    !record ||
+    Array.isArray(record) ||
+    !['created', 'running', 'paused', 'restarting', 'exited', 'dead', 'removing'].includes(
+      record.state,
+    ) ||
+    !Number.isInteger(record.exit_code) ||
+    record.exit_code < 0 ||
+    record.exit_code > 255 ||
+    typeof record.has_healthcheck !== 'boolean' ||
+    !(
+      record.health_status === null ||
+      ['starting', 'healthy', 'unhealthy'].includes(record.health_status)
+    ) ||
+    (record.has_healthcheck && record.health_status === null) ||
+    (!record.has_healthcheck && record.health_status !== null)
+  ) {
+    throw new Error(`Runtime inspection for ${workloadId} returned invalid readiness fields.`);
+  }
+  return record;
+}
+
+async function waitForComposeDependency(
+  runtimePlugin,
+  workloadId,
+  condition,
+  timeoutOverrideMs,
+) {
+  const defaultTimeoutMs = condition === 'service_completed_successfully' ? 300_000 : 120_000;
+  const timeoutMs = timeoutOverrideMs ?? defaultTimeoutMs;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > defaultTimeoutMs) {
+    throw new Error('Compose dependency wait timeout is outside its allowed bound.');
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`${workloadId} did not satisfy ${condition} before the bounded wait expired.`);
+    }
+    let timeoutHandle;
+    const inspectRequest = pluginOperation(runtimePlugin, 'inspect', { id: workloadId });
+    const inspectionResult = await Promise.race([
+      inspectRequest,
+      new Promise((_, reject) => {
+        timeoutHandle = setTimeout(
+          () => reject(new Error(`Inspecting ${workloadId} exceeded its readiness wait budget.`)),
+          remainingMs,
+        );
+      }),
+    ]).finally(() => clearTimeout(timeoutHandle));
+    const inspection = parseRuntimeInspection(
+      inspectionResult,
+      workloadId,
+    );
+    if (condition === 'service_started' && inspection.state === 'running') return;
+    if (condition === 'service_healthy') {
+      if (!inspection.has_healthcheck) {
+        throw new Error(
+          `${workloadId} has no configured healthcheck; service_healthy cannot be satisfied.`,
+        );
+      }
+      if (inspection.state === 'exited' || inspection.state === 'dead') {
+        throw new Error(`${workloadId} stopped before becoming healthy.`);
+      }
+      if (inspection.health_status === 'healthy' && inspection.state === 'running') return;
+      if (inspection.health_status === 'unhealthy') {
+        throw new Error(`${workloadId} is unhealthy; service_healthy cannot be satisfied.`);
+      }
+    }
+    if (condition === 'service_completed_successfully') {
+      if (inspection.state === 'exited') {
+        if (inspection.exit_code === 0) return;
+        throw new Error(`${workloadId} completed with exit code ${inspection.exit_code}.`);
+      }
+      if (inspection.state === 'dead' || inspection.state === 'removing') {
+        throw new Error(`${workloadId} entered ${inspection.state} before successful completion.`);
+      }
+    }
+    if (condition === 'service_started' && ['exited', 'dead', 'removing'].includes(inspection.state)) {
+      throw new Error(`${workloadId} entered ${inspection.state} before it started.`);
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`${workloadId} did not satisfy ${condition} before the bounded wait expired.`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(1000, deadline - Date.now())));
+  }
 }
 
 function stackWorkloadRuntimeStatus(inventory, workloadId) {
@@ -8048,12 +8178,16 @@ async function applyCatalogDeploymentProxy(publications) {
 function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
-  const dependencies = deployment.depends_on || [];
-  const dependencyEntries = dependencies.map((id) =>
-    catalog.find((candidate) => candidate.id === id),
+  const dependencies = composeDependencyDefinitions(deployment);
+  const dependencyEntries = dependencies.map(({ service }) =>
+    catalog.find((candidate) => candidate.id === service),
   );
-  const missingDependencyDefinitions = dependencies.filter((_, index) => !dependencyEntries[index]);
-  const pendingDependencies = dependencies.filter((id) => !apps.some((app) => app.id === id));
+  const missingDependencyDefinitions = dependencies
+    .map(({ service }) => service)
+    .filter((_, index) => !dependencyEntries[index]);
+  const pendingDependencies = dependencies
+    .map(({ service }) => service)
+    .filter((id) => !apps.some((app) => app.id === id));
   const runtime = entry.runtime;
   const proxyProviders = [
     ['vpn.reverse-proxy.caddy', 'Caddy'],
@@ -8274,10 +8408,12 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
       await pluginOperation('apps.core', 'preflight_workload', { id: entry.id });
       if (dependencies.length) {
         const dependencyInventory = await pluginOperation(runtimePlugin, 'list', {});
-        for (const dependencyId of dependencies) {
-          if (parseRuntimeContainerState(dependencyInventory, dependencyId) !== 'running') {
-            throw new Error(`Start dependency ${dependencyId} before deploying ${entry.id}.`);
+        const dependencyNames = parseRuntimeContainerNames(dependencyInventory);
+        for (const { service: dependencyId, condition } of dependencies) {
+          if (!dependencyNames.includes(dependencyId)) {
+            throw new Error(`Deploy dependency ${dependencyId} before deploying ${entry.id}.`);
           }
+          await waitForComposeDependency(runtimePlugin, dependencyId, condition);
         }
       }
       if (fields.get('proxy_enabled') === 'on') {
@@ -10547,17 +10683,38 @@ function planComposeWorkloadChanges(
     });
   }
   for (const item of actions) {
-    const dependencies = item.next.package?.deployment?.depends_on || [];
-    const missing = dependencies.filter((dependencyId) => !ids.has(dependencyId));
+    const dependencies = composeDependencyDefinitions(item.next.package?.deployment);
+    const missing = dependencies
+      .map((dependency) => dependency.service)
+      .filter((dependencyId) => !ids.has(dependencyId));
     if (missing.length) {
       throw new Error(
         `${item.id} depends on ${missing.join(', ')}, which is absent from this Compose project.`,
       );
     }
+    for (const { service: dependencyId, condition } of dependencies) {
+      const dependency = actions.find((candidate) => candidate.id === dependencyId);
+      // New/replaced dependencies are started in topological order during reconciliation. A
+      // catalog-only or unchanged dependency is not started as a side effect, so fail before
+      // mutating anything when its current runtime state cannot satisfy service_started.
+      if (
+        dependency &&
+        condition === 'service_started' &&
+        ['catalog', 'unchanged'].includes(dependency.action) &&
+        dependency.runtimeState !== 'running'
+      ) {
+        throw new Error(
+          `${item.id} requires ${dependencyId} to be running (Compose service_started); start that workload and plan again.`,
+        );
+      }
+    }
   }
   const orderedActions = orderComposeItemsByDependencies(
     actions,
-    (item) => item.next.package?.deployment?.depends_on || [],
+    (item) =>
+      composeDependencyDefinitions(item.next.package?.deployment).map(
+        (dependency) => dependency.service,
+      ),
   );
   const nextStack = stack
     ? {
@@ -10621,7 +10778,10 @@ function planComposeWorkloadChanges(
           memberships,
         };
       }),
-    (item) => item.previous.package?.deployment?.depends_on || [],
+    (item) =>
+      composeDependencyDefinitions(item.previous.package?.deployment).map(
+        (dependency) => dependency.service,
+      ),
     true,
   );
   return {
@@ -11206,6 +11366,11 @@ async function reconcileComposeWorkloads(
           applied.push(item);
         }
         continue;
+      }
+      if (item.action === 'create' || item.action === 'update') {
+        for (const dependency of composeDependencyDefinitions(item.next.package?.deployment)) {
+          await waitForComposeDependency(runtimePlugin, dependency.service, dependency.condition);
+        }
       }
       if (item.action === 'update') {
         await updateCatalogWorkloadWithRollback(

@@ -311,6 +311,14 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({"id":"jellyfin"}),
             },
             PluginOperation {
+                id: "inspect".into(),
+                title: "Inspect workload readiness".into(),
+                description: "Read only bounded state, health, and exit fields used by Compose dependency conditions.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.view".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+            PluginOperation {
                 id: "pull_image".into(),
                 title: "Pull immutable image".into(),
                 description:
@@ -458,6 +466,7 @@ impl Plugin for DockerPlugin {
                 Ok("plugin:containers.docker".into())
             }
             "logs"
+            | "inspect"
             | "preflight_create"
             | "create"
             | "start"
@@ -562,6 +571,13 @@ impl DockerPlugin {
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
+        if operation == "inspect"
+            && input
+                .as_object()
+                .is_none_or(|object| object.len() != 1 || !object.contains_key("id"))
+        {
+            bail!("container inspection accepts only id")
+        }
         let image = input
             .get("image")
             .and_then(|value| value.as_str())
@@ -678,6 +694,18 @@ impl DockerPlugin {
             "logs" => {
                 self.call(
                     ContainerAction::Logs,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "inspect" => {
+                self.call(
+                    ContainerAction::Inspect,
                     id,
                     None,
                     Vec::new(),
@@ -967,6 +995,12 @@ mod tests {
         assert_eq!(
             plugin
                 .operation_resource("restart", &serde_json::json!({"id": "jellyfin-1"}))
+                .unwrap(),
+            "container:jellyfin-1"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("inspect", &serde_json::json!({"id": "jellyfin-1"}))
                 .unwrap(),
             "container:jellyfin-1"
         );

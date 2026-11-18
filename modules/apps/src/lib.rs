@@ -119,6 +119,10 @@ pub struct ContainerDeployment {
     /// access to the dependency's network, data, or authorization resources.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Typed readiness semantics for `depends_on`. Older packages without this field retain the
+    /// historical `service_started` ordering behavior.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_conditions: Vec<WorkloadDependency>,
     #[serde(default)]
     pub secret_environment: Vec<SecretEnvironment>,
     #[serde(default)]
@@ -279,9 +283,81 @@ pub struct ComposeService {
     pub container_name: Option<String>,
     pub networks: Vec<String>,
     pub depends_on: Vec<String>,
+    pub dependency_conditions: Vec<WorkloadDependency>,
     pub ports: Vec<PublishedPort>,
     pub volumes: Vec<ManagedVolume>,
     pub secret_environment: Vec<SecretEnvironment>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyCondition {
+    ServiceStarted,
+    ServiceHealthy,
+    ServiceCompletedSuccessfully,
+}
+
+impl Default for DependencyCondition {
+    fn default() -> Self {
+        Self::ServiceStarted
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadDependency {
+    pub service: String,
+    #[serde(default)]
+    pub condition: DependencyCondition,
+}
+
+/// Compose accepts both short list dependencies and long condition mappings. The app runtime
+/// currently guarantees only dependency startup ordering; it does not expose health or exit
+/// status across every supported provider. Preserve the syntax here so unsupported guarantees
+/// can be rejected with a useful error instead of silently degrading to ordering.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(untagged)]
+enum ComposeDependsOnInput {
+    #[default]
+    Empty,
+    Short(Vec<String>),
+    Long(BTreeMap<String, ComposeDependencyInput>),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComposeDependencyInput {
+    condition: DependencyCondition,
+}
+
+impl ComposeDependsOnInput {
+    fn service_names(&self) -> Result<Vec<String>> {
+        match self {
+            Self::Empty => Ok(Vec::new()),
+            Self::Short(names) => Ok(names.clone()),
+            Self::Long(dependencies) => Ok(dependencies.keys().cloned().collect()),
+        }
+    }
+
+    fn conditions(&self) -> Vec<WorkloadDependency> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Short(names) => names
+                .iter()
+                .map(|service| WorkloadDependency {
+                    service: service.clone(),
+                    condition: DependencyCondition::ServiceStarted,
+                })
+                .collect(),
+            Self::Long(dependencies) => dependencies
+                .iter()
+                .map(|(service, dependency)| WorkloadDependency {
+                    service: service.clone(),
+                    condition: dependency.condition.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -330,7 +406,7 @@ struct ComposeServiceInput {
     #[serde(default)]
     networks: Vec<String>,
     #[serde(default)]
-    depends_on: Vec<String>,
+    depends_on: ComposeDependsOnInput,
     #[serde(default)]
     ports: Vec<String>,
     #[serde(default)]
@@ -406,16 +482,16 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     let service_ids: BTreeSet<_> = parsed.services.keys().cloned().collect();
     let mut dependency_graph = BTreeMap::new();
     for (service_id, service) in &parsed.services {
-        if service.depends_on.len() > MAX_DEPLOYMENT_DEPENDENCIES
-            || service
-                .depends_on
+        let dependencies = service.depends_on.service_names()?;
+        if dependencies.len() > MAX_DEPLOYMENT_DEPENDENCIES
+            || dependencies
                 .iter()
                 .any(|dependency| dependency == service_id || !service_ids.contains(dependency))
-            || service.depends_on.iter().collect::<BTreeSet<_>>().len() != service.depends_on.len()
+            || dependencies.iter().collect::<BTreeSet<_>>().len() != dependencies.len()
         {
             bail!("Compose service dependency is missing, duplicated, or self-referential");
         }
-        dependency_graph.insert(service_id.clone(), service.depends_on.clone());
+        dependency_graph.insert(service_id.clone(), dependencies);
     }
     validate_dependency_graph(&dependency_graph)?;
     let mut services = Vec::with_capacity(parsed.services.len());
@@ -530,7 +606,8 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             image: service.image,
             container_name: service.container_name,
             networks: service.networks,
-            depends_on: service.depends_on,
+            depends_on: service.depends_on.service_names()?,
+            dependency_conditions: service.depends_on.conditions(),
             ports,
             volumes,
             secret_environment,
@@ -705,6 +782,14 @@ fn compose_catalog_entries(
                             .depends_on
                             .iter()
                             .map(|dependency| format!("{prefix}-{dependency}"))
+                            .collect(),
+                        dependency_conditions: service
+                            .dependency_conditions
+                            .iter()
+                            .map(|dependency| WorkloadDependency {
+                                service: format!("{prefix}-{}", dependency.service),
+                                condition: dependency.condition.clone(),
+                            })
                             .collect(),
                         secret_environment: service.secret_environment,
                         requested_capabilities: Vec::new(),
@@ -1232,6 +1317,7 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         || deployment.networks.len() > MAX_DEPLOYMENT_NETWORKS
         || deployment.secret_environment.len() > MAX_DEPLOYMENT_SECRETS
         || deployment.depends_on.len() > MAX_DEPLOYMENT_DEPENDENCIES
+        || deployment.dependency_conditions.len() > MAX_DEPLOYMENT_DEPENDENCIES
         || deployment.requested_capabilities.len() > MAX_REQUESTED_CAPABILITIES
         || deployment.privileged_access.len() > MAX_PRIVILEGED_ACCESS_REQUESTS
         || deployment.devices.len() > 16
@@ -1246,6 +1332,14 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
             != deployment.depends_on.len()
     {
         bail!("container deployment dependencies are invalid");
+    }
+    let mut conditional_dependencies = BTreeSet::new();
+    if deployment.dependency_conditions.iter().any(|dependency| {
+        !portable_identifier(&dependency.service)
+            || !deployment.depends_on.contains(&dependency.service)
+            || !conditional_dependencies.insert(&dependency.service)
+    }) {
+        bail!("container deployment dependency conditions are invalid");
     }
 
     let mut published_ports = BTreeSet::new();
@@ -1943,6 +2037,7 @@ mod tests {
                     volumes,
                     networks: Vec::new(),
                     depends_on: Vec::new(),
+                    dependency_conditions: Vec::new(),
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
@@ -2062,6 +2157,7 @@ mod tests {
                     exposure: NetworkExposure::Internal,
                 }],
                 depends_on: Vec::new(),
+                dependency_conditions: Vec::new(),
                 secret_environment: vec![SecretEnvironment {
                     environment: "DATABASE_PASSWORD".into(),
                     secret_ref: "app-db-password".into(),
@@ -2131,6 +2227,7 @@ mod tests {
                 volumes: Vec::new(),
                 networks: Vec::new(),
                 depends_on: Vec::new(),
+                dependency_conditions: Vec::new(),
                 secret_environment: Vec::new(),
                 requested_capabilities: Vec::new(),
                 privileged_access: Vec::new(),
@@ -2152,6 +2249,7 @@ mod tests {
             volumes: Vec::new(),
             networks: Vec::new(),
             depends_on: Vec::new(),
+            dependency_conditions: Vec::new(),
             secret_environment: Vec::new(),
             requested_capabilities: Vec::new(),
             privileged_access: Vec::new(),
@@ -2164,6 +2262,31 @@ mod tests {
             .push(PrivilegedContainerAccess::ManagedDeviceAccess);
         assert!(validate_container_deployment(&deployment).is_ok());
         deployment.devices[0].host_path = "/dev/../etc/passwd".into();
+        assert!(validate_container_deployment(&deployment).is_err());
+    }
+
+    #[test]
+    fn dependency_conditions_must_match_declared_dependencies() {
+        let mut deployment = ContainerDeployment {
+            ports: Vec::new(),
+            volumes: Vec::new(),
+            networks: Vec::new(),
+            depends_on: vec!["database".into()],
+            dependency_conditions: vec![WorkloadDependency {
+                service: "database".into(),
+                condition: DependencyCondition::ServiceHealthy,
+            }],
+            secret_environment: Vec::new(),
+            requested_capabilities: Vec::new(),
+            privileged_access: Vec::new(),
+            devices: Vec::new(),
+            launcher: None,
+        };
+        assert!(validate_container_deployment(&deployment).is_ok());
+        deployment.dependency_conditions[0].service = "other".into();
+        assert!(validate_container_deployment(&deployment).is_err());
+        deployment.dependency_conditions[0].service = "database".into();
+        deployment.dependency_conditions.push(deployment.dependency_conditions[0].clone());
         assert!(validate_container_deployment(&deployment).is_err());
     }
 
@@ -2217,6 +2340,7 @@ mod tests {
                     volumes,
                     networks: Vec::new(),
                     depends_on: Vec::new(),
+                    dependency_conditions: Vec::new(),
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
@@ -2773,6 +2897,7 @@ mod tests {
                     volumes: Vec::new(),
                     networks: Vec::new(),
                     depends_on: Vec::new(),
+                    dependency_conditions: Vec::new(),
                     secret_environment: Vec::new(),
                     requested_capabilities: Vec::new(),
                     privileged_access: Vec::new(),
@@ -2838,6 +2963,36 @@ mod tests {
         let import = parse_compose_subset(&dependent).unwrap();
         assert_eq!(import.services[1].id, "web");
         assert_eq!(import.services[1].depends_on, vec!["db"]);
+        let conditional = dependent.replace(
+            "depends_on: [db]",
+            "depends_on:\n      db:\n        condition: service_started",
+        );
+        let import = parse_compose_subset(&conditional).unwrap();
+        assert_eq!(import.services[1].depends_on, vec!["db"]);
+        assert_eq!(
+            import.services[1].dependency_conditions[0].condition,
+            DependencyCondition::ServiceStarted
+        );
+        for (condition, expected) in [
+            ("service_healthy", DependencyCondition::ServiceHealthy),
+            (
+                "service_completed_successfully",
+                DependencyCondition::ServiceCompletedSuccessfully,
+            ),
+        ] {
+            let conditional = dependent.replace(
+                "depends_on: [db]",
+                &format!("depends_on:\n      db:\n        condition: {condition}"),
+            );
+            let import = parse_compose_subset(&conditional).unwrap();
+            assert_eq!(import.services[1].depends_on, vec!["db"]);
+            assert_eq!(import.services[1].dependency_conditions[0].condition, expected);
+        }
+        let missing_condition = dependent.replace(
+            "depends_on: [db]",
+            "depends_on:\n      db: {}",
+        );
+        assert!(parse_compose_subset(&missing_condition).is_err());
         assert!(parse_compose_subset(&dependent.replace("[db]", "[missing]")).is_err());
         assert!(
             parse_compose_subset(&dependent.replace("depends_on: [db]", "depends_on: [db, web]"))
@@ -3034,6 +3189,27 @@ mod tests {
                 .unwrap()
                 .depends_on,
             vec!["media-db"]
+        );
+        let conditional = dependencies.replace(
+            "depends_on: [db]",
+            "depends_on:\n      db:\n        condition: service_healthy",
+        );
+        let conditional_entries = compose_catalog_entries("docker", "media", &conditional).unwrap();
+        let conditional_web = conditional_entries
+            .iter()
+            .find(|entry| entry.id == "media-web")
+            .unwrap();
+        assert_eq!(
+            conditional_web
+                .package
+                .as_ref()
+                .unwrap()
+                .deployment
+                .as_ref()
+                .unwrap()
+                .dependency_conditions[0]
+                .service,
+            "media-db"
         );
         let isolated = format!(
             "services:\n  web:\n    image: {image}\n  worker:\n    image: {image}\n    networks: [private]\nnetworks:\n  private: {{}}\n"

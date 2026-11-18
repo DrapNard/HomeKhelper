@@ -494,6 +494,7 @@ fn container_action_timeout(action: &ContainerAction) -> Duration {
         ContainerAction::Start | ContainerAction::Stop | ContainerAction::Restart => {
             Duration::from_secs(150)
         }
+        ContainerAction::Inspect => Duration::from_secs(30),
         ContainerAction::Remove
         | ContainerAction::Rename
         | ContainerAction::NetworkCreate
@@ -3465,6 +3466,18 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::NetworkList => {
                     command.args(["network", "ls", "--format", "{{json .}}"]);
+                }
+                ContainerAction::Inspect => {
+                    let id = id.expect("validated container id");
+                    let template = match runtime {
+                        ContainerRuntime::Docker => {
+                            r#"{"state":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"has_healthcheck":{{if .Config.Healthcheck}}{{if .Config.Healthcheck.Test}}{{if eq (index .Config.Healthcheck.Test 0) "NONE"}}false{{else}}true{{end}}{{else}}false{{end}}{{else}}false{{end}},"health_status":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}}"#
+                        }
+                        ContainerRuntime::Podman => {
+                            r#"{"state":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"has_healthcheck":{{if .Config.Healthcheck}}{{if .Config.Healthcheck.Test}}{{if eq (index .Config.Healthcheck.Test 0) "NONE"}}false{{else}}true{{end}}{{else}}false{{end}}{{else}}false{{end}},"health_status":{{if .State.Healthcheck}}{{json .State.Healthcheck.Status}}{{else}}null{{end}}}"#
+                        }
+                    };
+                    command.args(["inspect", "--format", template, id]);
                 }
                 ContainerAction::PullImage => {
                     command.args(["image", "pull", image.expect("validated container image")]);

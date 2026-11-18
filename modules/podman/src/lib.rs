@@ -395,6 +395,12 @@ async fn call_macos_podman(
             "200".into(),
             validated_id(id)?,
         ],
+        ContainerAction::Inspect => vec![
+            "inspect".into(),
+            "--format".into(),
+            r#"{"state":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"has_healthcheck":{{if .Config.Healthcheck}}{{if .Config.Healthcheck.Test}}{{if eq (index .Config.Healthcheck.Test 0) "NONE"}}false{{else}}true{{end}}{{else}}false{{end}}{{else}}false{{end}},"health_status":{{if .State.Healthcheck}}{{json .State.Healthcheck.Status}}{{else}}null{{end}}}"#.into(),
+            validated_id(id)?,
+        ],
         ContainerAction::NetworkCreate => {
             vec!["network".into(), "create".into(), validated_id(id)?]
         }
@@ -636,6 +642,13 @@ impl Plugin for PodmanPlugin {
                 "containers.logs.view",
             ),
             (
+                "inspect",
+                "Inspect workload readiness",
+                "Read only bounded state, health, and exit fields used by Compose dependency conditions.",
+                OperationKind::Query,
+                "containers.view",
+            ),
+            (
                 "ensure_network",
                 "Create isolated network",
                 "Create one named Podman network for an application stack.",
@@ -742,7 +755,7 @@ impl Plugin for PodmanPlugin {
                     serde_json::json!({"id":"media-private"})
                 } else if id == "create" {
                     serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
-                } else if matches!(id, "ensure_network" | "remove_network" | "logs") {
+                } else if matches!(id, "ensure_network" | "remove_network" | "logs" | "inspect") {
                     serde_json::json!({"id": "media-private"})
                 } else if id == "purge_managed_volumes" {
                     serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"})
@@ -768,6 +781,7 @@ impl Plugin for PodmanPlugin {
                 Ok("plugin:containers.podman".into())
             }
             "logs"
+            | "inspect"
             | "preflight_create"
             | "create"
             | "start"
@@ -878,6 +892,13 @@ impl PodmanPlugin {
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
+        if operation == "inspect"
+            && input
+                .as_object()
+                .is_none_or(|object| object.len() != 1 || !object.contains_key("id"))
+        {
+            bail!("container inspection accepts only id")
+        }
         let image = input
             .get("image")
             .and_then(|value| value.as_str())
@@ -1019,6 +1040,18 @@ impl PodmanPlugin {
             "logs" => {
                 self.call(
                     ContainerAction::Logs,
+                    id,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "inspect" => {
+                self.call(
+                    ContainerAction::Inspect,
                     id,
                     None,
                     Vec::new(),
@@ -1269,6 +1302,12 @@ mod tests {
         assert_eq!(
             plugin
                 .operation_resource("restart", &serde_json::json!({"id": "media-server"}))
+                .unwrap(),
+            "container:media-server"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("inspect", &serde_json::json!({"id": "media-server"}))
                 .unwrap(),
             "container:media-server"
         );

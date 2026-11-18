@@ -58,6 +58,26 @@ const catalog = [
 const generated = JSON.parse(context.buildInstalledStackComposeDocument(stack, catalog));
 assert.equal(generated.services.web.image, catalog[0].package.image);
 assert.deepEqual(Array.from(generated.services.web.depends_on), ['db']);
+const conditionalGenerated = JSON.parse(
+  context.buildInstalledStackComposeDocument(stack, [
+    {
+      ...catalog[0],
+      package: {
+        ...catalog[0].package,
+        deployment: {
+          ...catalog[0].package.deployment,
+          dependency_conditions: [{ service: 'media-db', condition: 'service_healthy' }],
+        },
+      },
+    },
+    catalog[1],
+  ]),
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(conditionalGenerated.services.web.depends_on)),
+  { db: { condition: 'service_healthy' } },
+  'Compose export preserves non-default dependency readiness conditions',
+);
 assert.deepEqual(Array.from(generated.services.web.ports), ['8080:80']);
 assert.deepEqual(Array.from(generated.services.web.networks), ['private']);
 assert.equal(generated.volumes['web-data']['x-homekhelper'].btrfs_compression, 'zstd');
@@ -769,6 +789,28 @@ assert.deepEqual(
   ['media-db', 'media-web'],
   'Compose action order follows service dependencies instead of YAML alphabetical order',
 );
+assert.throws(
+  () =>
+    runtimeContext.planComposeWorkloadChanges(
+      firstDeployEntries,
+      'docker',
+      firstDeployEntries.map((entry) =>
+        runtimeContext.composeReconciliationEntry(entry, entry, [firstDeployPlan.nextStack]),
+      ),
+      firstDeployEntries.map((entry) => ({ id: entry.id })),
+      {
+        output: JSON.stringify([
+          { Names: ['media-web'], State: 'running' },
+          { Names: ['media-db'], State: 'exited' },
+        ]),
+      },
+      [firstDeployPlan.nextStack],
+      'media',
+      { output: JSON.stringify([{ Name: 'media-default' }]) },
+    ),
+  /service_started.*start that workload/,
+  'Compose refuses to start a dependent when an unchanged dependency is stopped',
+);
 assert.deepEqual(
   JSON.parse(JSON.stringify(firstDeployPlan.nextStack)),
   {
@@ -1007,6 +1049,115 @@ assert.ok(
     'recoveryButton.onclick = async () => {\n    recoveryButton.disabled = true;\n    recoveryPanel.hidden = false;',
   ),
   'post-failure inspection results are revealed when the user requests them',
+);
+
+const readinessResponses = [];
+const readinessContext = vm.createContext({
+  setTimeout,
+  clearTimeout,
+  pluginOperation: async (plugin, operation, input) => {
+    assert.equal(plugin, 'containers.docker');
+    assert.equal(operation, 'inspect');
+    assert.equal(input.id, 'media-db');
+    const response = readinessResponses.shift();
+    return { output: response };
+  },
+});
+vm.runInContext(source.slice(orderingStart, orderingEnd), readinessContext);
+const inspection = (fields) => JSON.stringify(fields);
+readinessResponses.push(
+  inspection({
+    state: 'running',
+    exit_code: 0,
+    has_healthcheck: false,
+    health_status: null,
+  }),
+);
+await assert.rejects(
+  readinessContext.waitForComposeDependency(
+    'containers.docker',
+    'media-db',
+    'service_healthy',
+  ),
+  /no configured healthcheck/,
+  'service_healthy fails closed when the image has no probe',
+);
+readinessResponses.push(
+  inspection({
+    state: 'running',
+    exit_code: 0,
+    has_healthcheck: true,
+    health_status: 'starting',
+  }),
+  inspection({
+    state: 'running',
+    exit_code: 0,
+    has_healthcheck: true,
+    health_status: 'healthy',
+  }),
+);
+await readinessContext.waitForComposeDependency(
+  'containers.docker',
+  'media-db',
+  'service_healthy',
+);
+readinessResponses.push(
+  inspection({
+    state: 'running',
+    exit_code: 0,
+    has_healthcheck: true,
+    health_status: 'unhealthy',
+  }),
+);
+await assert.rejects(
+  readinessContext.waitForComposeDependency(
+    'containers.docker',
+    'media-db',
+    'service_healthy',
+  ),
+  /is unhealthy/,
+);
+readinessResponses.push(
+  inspection({
+    state: 'running',
+    exit_code: 0,
+    has_healthcheck: true,
+    health_status: 'starting',
+  }),
+);
+await assert.rejects(
+  readinessContext.waitForComposeDependency(
+    'containers.docker',
+    'media-db',
+    'service_healthy',
+    5,
+  ),
+  /bounded wait expired/,
+  'health probes that remain starting hit the configured wait deadline',
+);
+readinessResponses.push(
+  inspection({ state: 'exited', exit_code: 0, has_healthcheck: false, health_status: null }),
+);
+await readinessContext.waitForComposeDependency(
+  'containers.docker',
+  'media-db',
+  'service_completed_successfully',
+);
+readinessResponses.push(
+  inspection({ state: 'exited', exit_code: 2, has_healthcheck: false, health_status: null }),
+);
+await assert.rejects(
+  readinessContext.waitForComposeDependency(
+    'containers.docker',
+    'media-db',
+    'service_completed_successfully',
+  ),
+  /exit code 2/,
+);
+readinessResponses.push('not-json');
+await assert.rejects(
+  readinessContext.waitForComposeDependency('containers.docker', 'media-db', 'service_started'),
+  /malformed JSON/,
 );
 
 console.log(

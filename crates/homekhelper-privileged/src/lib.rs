@@ -203,6 +203,8 @@ pub enum ContainerAction {
     Create,
     /// Read a bounded recent log tail for one container.
     Logs,
+    /// Return only the bounded lifecycle, health, and exit fields used by Compose conditions.
+    Inspect,
     /// Create one isolated, named container network.
     NetworkCreate,
     /// Remove one isolated, named container network.
@@ -4259,6 +4261,7 @@ fn validate_container_request_with_new_id_and_confirmation(
         | ContainerAction::Restart
         | ContainerAction::Remove
         | ContainerAction::Logs
+        | ContainerAction::Inspect
             if image.is_none()
                 && devices.is_empty()
                 && ports.is_empty()
@@ -8107,6 +8110,32 @@ mod tests {
                 .is_err(),
                 "accepted unsafe container path component {invalid_container}"
             );
+        }
+    }
+
+    #[test]
+    fn container_inspection_is_a_read_only_typed_id_only_operation() {
+        assert!(validate_container_request(
+            &ContainerAction::Inspect,
+            Some("media-db"),
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+        )
+        .is_ok());
+        for invalid_id in ["../etc", "media;shutdown"] {
+            assert!(validate_container_request(
+                &ContainerAction::Inspect,
+                Some(invalid_id),
+                None,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .is_err());
         }
     }
 

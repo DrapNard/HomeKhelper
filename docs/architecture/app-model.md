@@ -85,11 +85,17 @@ managed volumes are intentionally per workload so they can be isolated and backe
 subvolumes; a Compose named volume shared across services is therefore refused rather than being
 silently split into unrelated directories.
 
-The subset supports list-form `depends_on` for services in the same imported project. Dependencies
-must exist, be unique, and form an acyclic graph. Compose reconciliation creates and starts them
-before dependents and removes dependents first; installing a catalog item individually requires
-its dependencies to be present and running. `service_healthy` readiness conditions are not
-implemented, so `depends_on` means startup ordering only.
+The subset supports list-form `depends_on` and long-form `condition` values `service_started`,
+`service_healthy`, and `service_completed_successfully` for services in the same imported project.
+Dependencies must exist, be unique, and form an acyclic graph.
+Compose reconciliation creates and starts them before dependents and removes dependents first.
+Docker and Podman expose a narrow typed inspect operation for state, configured healthcheck,
+health status, and exit code. HomeKhelper waits up to 120 seconds for startup/health and 300 seconds
+for successful completion; the inspect call itself is bounded by the remaining wait budget. A
+missing healthcheck or unhealthy result fails immediately, and a non-zero completion code fails
+the dependent deployment. Unchanged `service_started` dependencies must already be running before
+reconciliation. Installing a catalog item individually applies the same condition checks. Older
+catalog packages without explicit condition metadata retain `service_started` semantics.
 
 Docker and Podman Compose volumes may declare paired numeric `owner_uid` and `owner_gid` under
 `volumes.<name>.x-homekhelper`. The privileged helper applies the requested owner only when it
