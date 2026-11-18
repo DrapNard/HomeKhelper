@@ -113,10 +113,16 @@ def compose_browser_expression(
       const test = {encoded};
       const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
       const csrf = sessionStorage.getItem('homekhelper.csrf');
-      const request = (url, options = {{}}) => fetch(url, {{
-        ...options, credentials: 'same-origin',
-        headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
-      }});
+      const request = async (url, options = {{}}) => {{
+        try {{
+          return await fetch(url, {{
+            ...options, credentials: 'same-origin',
+            headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+          }});
+        }} catch (error) {{
+          throw new Error(`Compose ${{test.stage}} fetch failed for ${{url}}: ${{String(error?.message || error)}}`);
+        }}
+      }};
       const appId = `${{test.prefix}}-${{test.service}}`;
       const root = document.querySelector('#plugin-page');
       const waitFor = async (predicate, label) => {{

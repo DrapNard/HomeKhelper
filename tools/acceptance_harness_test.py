@@ -749,6 +749,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("verify_compose_caddy_route(compose_hostname, 28484)", UI_BROWSER)
         self.assertIn("Apps manager Import Compose action", UI_BROWSER)
         self.assertIn("page state: ${{JSON.stringify(pageState)}}", UI_BROWSER)
+        self.assertIn("Compose ${{test.stage}} fetch failed for ${{url}}", UI_BROWSER)
         home_return = UI_BROWSER.index("const homeNavigation = [...document.querySelectorAll('#nav button')]")
         apps_after_home = UI_BROWSER.index("const appsNavigationAfterHome = [...document.querySelectorAll('#nav button')]", home_return)
         self.assertLess(home_return, apps_after_home)
