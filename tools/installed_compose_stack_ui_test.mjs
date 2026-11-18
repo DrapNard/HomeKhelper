@@ -207,7 +207,10 @@ const postCheckEnd = source.indexOf(
   '\nasync function renderInstalledStackComposeEditor(',
   postCheckStart,
 );
+const proxySnapshotStart = source.indexOf('function composeProxyRouteSnapshot(');
+const proxySnapshotEnd = source.indexOf('\nasync function createComposeWorkload(', proxySnapshotStart);
 assert.ok(postCheckStart >= 0 && postCheckEnd > postCheckStart);
+assert.ok(proxySnapshotStart >= 0 && proxySnapshotEnd > proxySnapshotStart);
 const runtimeContext = vm.createContext({
   runtimePluginId: (runtime) => `containers.${runtime}`,
 });
@@ -217,6 +220,8 @@ vm.runInContext(
     source.slice(networkStart, networkEnd) +
     '\n' +
     source.slice(matchesStart, matchesEnd) +
+    '\n' +
+    source.slice(proxySnapshotStart, proxySnapshotEnd) +
     '\n' +
     source.slice(postCheckStart, postCheckEnd),
   runtimeContext,
@@ -296,6 +301,37 @@ const inventories = {
 };
 const invoke = async (plugin, operation) => inventories[`${plugin}/${operation}`];
 await runtimeContext.verifyComposeReconciliationApplied(plan, invoke);
+const reorderedRoutePublication = {
+  mode: 'vpn_only',
+  upstream_port: 8080,
+  provider_id: 'vpn.reverse-proxy.caddy',
+  id: 'media-web-vpn',
+  hostname: 'media.example.test',
+  app_id: 'media-web',
+  bind_address: '100.64.0.2',
+};
+await runtimeContext.verifyComposeReconciliationApplied(
+  plan,
+  async (plugin, operation) => {
+    if (plugin === 'vpn.reverse-proxy' && operation === 'list') {
+      return [reorderedRoutePublication];
+    }
+    return invoke(plugin, operation);
+  },
+);
+await assert.rejects(
+  runtimeContext.verifyComposeReconciliationApplied(
+    plan,
+    async (plugin, operation) => {
+      if (plugin === 'vpn.reverse-proxy' && operation === 'list') {
+        return [{ ...reorderedRoutePublication, provider_id: 'vpn.reverse-proxy.traefik' }];
+      }
+      return invoke(plugin, operation);
+    },
+  ),
+  /unexpected proxy route/,
+  'route verification accepts object key order changes while still checking provider ownership',
+);
 await assert.rejects(
   runtimeContext.verifyComposeReconciliationApplied(plan, async (plugin, operation) => {
     if (plugin === 'apps.core' && operation === 'list') return [];
@@ -1108,6 +1144,63 @@ assert.deepEqual(
   ['workload:next', 'proxy:8181', 'proxy:8080', 'workload:previous'],
   'a later stack-write failure restores the reverse-proxy upstream before rolling back the workload',
 );
+
+const createStackRollbackEvents = [];
+const createStackRollbackContext = vm.createContext({
+  runtimePluginId: () => 'containers.docker',
+  managedVolumeRootMigrations: () => [],
+  preflightComposeReconciliation: async () => ({ existingNetworks: [], missingNetworks: [] }),
+  composeStackAfterSelectedRemovals: (stack) => stack,
+  composeDependencyDefinitions: () => [],
+  waitForComposeDependency: async () => {},
+  validateComposeLauncherUrl: (url) => url,
+  createComposeWorkload: async () => createStackRollbackEvents.push('create-workload'),
+  applyComposeLauncherUpdate: async () => {},
+  verifyComposeLauncherUpdates: async () => {},
+  verifyComposeReconciliationApplied: async () => {
+    throw new Error('post-check rejected the created workload');
+  },
+  rollbackComposeCreateWorkload: async () => createStackRollbackEvents.push('rollback-workload'),
+  restoreComposeLauncherUpdate: async () => {},
+  compensateComposeStackWrite: async () => createStackRollbackEvents.push('compensate-stack'),
+  pluginOperation: async (plugin, operation) => {
+    createStackRollbackEvents.push(`${plugin}/${operation}`);
+    return {};
+  },
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(
+  source.slice(composeRollbackReconcileStart, composeRollbackReconcileEnd),
+  createStackRollbackContext,
+);
+await assert.rejects(
+  createStackRollbackContext.reconcileComposeWorkloads(
+    {
+      runtime: 'docker',
+      actions: [
+        {
+          action: 'create',
+          id: 'media-new',
+          next: { id: 'media-new', package: { deployment: { ports: [] } } },
+          previous: null,
+          app: null,
+        },
+      ],
+      removalCandidates: [],
+      previousStack: null,
+      nextStack: { id: 'media', app_ids: ['media-new'] },
+      networkSnapshot: [],
+    },
+    new Map([['media-new', 'https://media.example.test/']]),
+  ),
+  /post-check rejected the created workload/,
+);
+assert.deepEqual(createStackRollbackEvents, [
+  'create-workload',
+  'apps.core/upsert_stack',
+  'compensate-stack',
+  'rollback-workload',
+]);
 
 const managedMigrationsStart = source.indexOf('function managedVolumeRootMigrations(');
 const updateWorkloadStart = source.indexOf('async function updateCatalogWorkloadWithRollback(');

@@ -11605,7 +11605,11 @@ async function verifyComposeReconciliationApplied(
       throw new Error('Compose post-check found an invalid proxy inventory.');
     for (const route of routePlans) {
       const current = routes.find((candidate) => candidate?.id === route.id);
-      if (route.next && JSON.stringify(current) !== JSON.stringify(route.next)) {
+      if (
+        route.next &&
+        JSON.stringify(composeProxyRouteSnapshot(current)) !==
+          JSON.stringify(composeProxyRouteSnapshot(route.next))
+      ) {
         throw new Error(`Compose post-check found an unexpected proxy route for ${route.id}.`);
       }
       if (!route.next && current) {
@@ -11622,7 +11626,11 @@ async function verifyComposeReconciliationApplied(
     }
     for (const exposure of exposurePlans) {
       const current = exposures.find((candidate) => candidate?.id === exposure.id);
-      if (exposure.next && JSON.stringify(current) !== JSON.stringify(exposure.next)) {
+      if (
+        exposure.next &&
+        JSON.stringify(composeExposureSnapshot(current)) !==
+          JSON.stringify(composeExposureSnapshot(exposure.next))
+      ) {
         throw new Error(
           `Compose post-check found an unexpected external exposure for ${exposure.id}.`,
         );
@@ -11877,6 +11885,15 @@ async function reconcileComposeWorkloads(
     };
   } catch (error) {
     const rollbackErrors = [];
+    if (stackWriteAttempted) {
+      try {
+        await compensateComposeStackWrite(plan, pluginOperation);
+      } catch (rollbackError) {
+        rollbackErrors.push(
+          `stack ${plan.nextStack?.id || plan.previousStack?.id}: ${errorMessage(rollbackError, 'restore failed')}`,
+        );
+      }
+    }
     for (const item of [...applied].reverse()) {
       if (item.proxyPlanApplied && item.action === 'update') {
         try {
@@ -11925,15 +11942,6 @@ async function reconcileComposeWorkloads(
       } catch (rollbackError) {
         rollbackErrors.push(
           `${item.id} launcher: ${errorMessage(rollbackError, 'restore failed')}`,
-        );
-      }
-    }
-    if (stackWriteAttempted) {
-      try {
-        await compensateComposeStackWrite(plan, pluginOperation);
-      } catch (rollbackError) {
-        rollbackErrors.push(
-          `stack ${plan.nextStack?.id || plan.previousStack?.id}: ${errorMessage(rollbackError, 'restore failed')}`,
         );
       }
     }
