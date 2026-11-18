@@ -662,8 +662,9 @@ impl BackupS3Plugin {
             }
             let staging_to_publish = staging.clone();
             let target_to_publish = target.clone();
+            let parent_to_sync = root.clone();
             tokio::task::spawn_blocking(move || {
-                publish_no_replace(&staging_to_publish, &target_to_publish)
+                sync_and_publish_restore(&staging_to_publish, &target_to_publish, &parent_to_sync)
             })
             .await
             .map_err(|_| anyhow!("S3 restore publish worker terminated unexpectedly"))??;
@@ -1252,6 +1253,81 @@ fn publish_no_replace(source: &Path, destination: &Path) -> Result<()> {
         let _ = (source, destination);
         bail!("atomic no-replace restore publication is unsupported on this platform")
     }
+}
+
+fn sync_and_publish_restore(source: &Path, destination: &Path, parent: &Path) -> Result<()> {
+    sync_and_publish_restore_with(source, destination, parent, &mut sync_s3_restore_entry)
+}
+
+fn sync_s3_restore_entry(entry: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(entry)
+        .with_context(|| format!("inspect S3 restore entry {}", entry.display()))?;
+    if metadata.is_dir() {
+        #[cfg(unix)]
+        File::open(entry)
+            .with_context(|| {
+                format!(
+                    "open S3 restore directory {} for synchronization",
+                    entry.display()
+                )
+            })?
+            .sync_all()
+            .with_context(|| format!("synchronize S3 restore directory {}", entry.display()))?;
+        #[cfg(not(unix))]
+        let _ = entry;
+        return Ok(());
+    }
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        bail!("S3 restore entry is not a regular file or directory")
+    }
+    File::open(entry)
+        .with_context(|| {
+            format!(
+                "open S3 restore file {} for synchronization",
+                entry.display()
+            )
+        })?
+        .sync_all()
+        .with_context(|| format!("synchronize S3 restore file {}", entry.display()))
+}
+
+fn sync_and_publish_restore_with(
+    source: &Path,
+    destination: &Path,
+    parent: &Path,
+    sync_entry: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    sync_restore_tree_with(source, sync_entry)?;
+    publish_no_replace(source, destination)?;
+    sync_entry(parent)
+        .context("S3 restore was published, but its parent directory could not be synchronized")
+}
+
+fn sync_restore_tree_with(
+    path: &Path,
+    sync_entry: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(path).context("inspect S3 restore tree for synchronization")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("S3 restore synchronization root is not a real directory")
+    }
+    for entry in fs::read_dir(path).context("read S3 restore tree for synchronization")? {
+        let entry = entry.context("read S3 restore tree entry")?;
+        let child = entry.path();
+        let metadata = fs::symlink_metadata(&child).context("inspect S3 restore entry")?;
+        if metadata.file_type().is_symlink() {
+            bail!("S3 restore synchronization tree contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            sync_restore_tree_with(&child, sync_entry)?;
+        } else if metadata.is_file() {
+            sync_entry(&child)?;
+        } else {
+            bail!("S3 restore synchronization tree contains an unsupported entry")
+        }
+    }
+    sync_entry(path).with_context(|| format!("synchronize S3 restore directory {}", path.display()))
 }
 
 fn validate_object_key(key: &str) -> Result<()> {
@@ -2651,6 +2727,55 @@ mod tests {
                 0o700
             );
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_syncs_payload_before_publication_and_leaves_target_absent_on_sync_failure() {
+        let root = std::env::temp_dir().join(format!("homekhelper-s3-sync-{}", Uuid::new_v4()));
+        let staging = root.join("staging");
+        let target = root.join("target");
+        fs::create_dir_all(staging.join("nested")).unwrap();
+        fs::write(staging.join("nested/file.txt"), b"payload").unwrap();
+        let mut synchronized = Vec::new();
+
+        let result = sync_and_publish_restore_with(&staging, &target, &root, &mut |path| {
+            synchronized.push(path.to_path_buf());
+            if path.ends_with("file.txt") {
+                bail!("injected payload sync failure")
+            }
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(synchronized, [staging.join("nested/file.txt")]);
+        assert!(!target.exists());
+        assert!(staging.join("nested/file.txt").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restore_parent_sync_failure_reports_published_destination_without_deleting_it() {
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-s3-parent-sync-{}", Uuid::new_v4()));
+        let staging = root.join("staging");
+        let target = root.join("target");
+        fs::create_dir(&root).unwrap();
+        create_private_directory(&staging).unwrap();
+        fs::write(staging.join("verified.txt"), b"verified").unwrap();
+
+        let result = sync_and_publish_restore_with(&staging, &target, &root, &mut |path| {
+            if path == root {
+                bail!("injected parent sync failure")
+            }
+            File::open(path)?.sync_all()?;
+            Ok(())
+        });
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("was published"));
+        assert!(target.join("verified.txt").is_file());
+        assert!(!staging.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
