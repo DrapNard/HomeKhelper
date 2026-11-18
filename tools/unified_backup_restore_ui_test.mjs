@@ -64,6 +64,7 @@ let unavailableProvider = null;
 let unavailablePlanVersionsProvider = null;
 let failedRestoreProvider = null;
 let removableMountAvailable = true;
+let promptResponse = null;
 const context = vm.createContext({
   document: { createElement: (name) => new Element(name), createTextNode: (value) => value },
   visiblePluginIds: new Set(pluginIds),
@@ -72,6 +73,7 @@ const context = vm.createContext({
       confirmCount += 1;
       return true;
     },
+    prompt: () => promptResponse,
   },
   ui: {
     button(label, options = {}) {
@@ -101,6 +103,30 @@ const context = vm.createContext({
   },
   pluginOperation: async (plugin, operation, input) => {
     calls.push({ plugin, operation, input });
+    if (plugin === 'backup.core' && operation === 'list_staging') {
+      return [
+        { version: '00000000000000000001', verified: true },
+        { version: '00000000000000000002', verified: false },
+      ];
+    }
+    if (plugin === 'backup.core' && operation === 'recover_staging')
+      return { action: input.action };
+    if (plugin === 'backup.core' && operation === 'list_restore_staging') {
+      return [
+        {
+          restore_id: '0123456789abcdef0123456789abcdef',
+          version: 'version-1',
+          destination: input.destination,
+          staging_present: true,
+          staging_verified: false,
+          destination_present: false,
+          destination_verified: false,
+        },
+      ];
+    }
+    if (plugin === 'backup.core' && operation === 'recover_restore_staging') {
+      return { staging_removed: true };
+    }
     if (plugin === unavailableProvider && operation === 'list') {
       throw new Error('USB drive is disconnected');
     }
@@ -141,6 +167,13 @@ vm.runInContext(
 );
 vm.runInContext(
   between('function validS3RestoreDestination(', 'function s3DestinationEditor('),
+  context,
+);
+vm.runInContext(
+  between(
+    'async function renderBackupRecoveryWorkspace(',
+    'async function renderExternalExposureWorkspace(',
+  ),
   context,
 );
 const providerDescriptors = vm.runInContext('unifiedRestoreProviders', context);
@@ -253,6 +286,71 @@ for (const [index, provider] of pluginIds.entries()) {
     assert.equal(restoreCall.input.destination.includes('/'), false);
   }
 }
+
+const recoveryRoot = new Element('main');
+await context.renderBackupRecoveryWorkspace(recoveryRoot, { id: 'local-docs', name: 'Local docs' });
+const recoveryScan = descendants(recoveryRoot).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan interrupted work',
+);
+await recoveryScan.onclick();
+assert.ok(
+  calls.some((call) => call.plugin === 'backup.core' && call.operation === 'list_staging'),
+  'recovery UI inventories interrupted backups on demand',
+);
+const publish = descendants(recoveryRoot).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Publish verified version',
+);
+assert.ok(publish, 'only a verified staging entry offers publication');
+const discardButtons = descendants(recoveryRoot).filter(
+  (element) => element.tagName === 'button' && element.textContent === 'Discard staged data',
+);
+assert.equal(discardButtons.length, 2, 'verified and partial backup staging can be discarded');
+const expectedPublishConfirmation =
+  'RECOVER BACKUP local-docs VERSION 00000000000000000001 ACTION PUBLISH';
+promptResponse = expectedPublishConfirmation;
+await publish.onclick();
+assert.ok(
+  calls.some(
+    (call) =>
+      call.plugin === 'backup.core' &&
+      call.operation === 'recover_staging' &&
+      call.input.confirmation === expectedPublishConfirmation &&
+      call.input.action === 'publish',
+  ),
+  'verified backup publication sends the exact server confirmation phrase',
+);
+
+const destination = descendants(recoveryRoot).find(
+  (element) => element.tagName === 'input' && element.placeholder === 'files/restored-data',
+);
+destination.value = 'files/restored-copy';
+const restoreForm = descendants(recoveryRoot).find((element) => element.tagName === 'form');
+await restoreForm.onsubmit({ preventDefault() {} });
+assert.ok(
+  calls.some(
+    (call) =>
+      call.plugin === 'backup.core' &&
+      call.operation === 'list_restore_staging' &&
+      call.input.destination === 'files/restored-copy',
+  ),
+  'restore recovery queries only the explicitly selected managed destination',
+);
+const cleanup = descendants(recoveryRoot).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Clean up owned staging',
+);
+const expectedRestoreConfirmation =
+  'DISCARD BACKUP RESTORE local-docs 0123456789abcdef0123456789abcdef files/restored-copy';
+promptResponse = expectedRestoreConfirmation;
+await cleanup.onclick();
+assert.ok(
+  calls.some(
+    (call) =>
+      call.plugin === 'backup.core' &&
+      call.operation === 'recover_restore_staging' &&
+      call.input.confirmation === expectedRestoreConfirmation,
+  ),
+  'restore cleanup sends the exact receipt-scoped server confirmation phrase',
+);
 
 failedRestoreProvider = 'backup.smb';
 await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});

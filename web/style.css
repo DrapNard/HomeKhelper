@@ -494,6 +494,32 @@ textarea:focus-visible,
 .ui-field-control:hover {
   border-color: color-mix(in srgb, var(--accent), var(--border) 65%);
 }
+.ui-object-group,
+.ui-object-array {
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+}
+.ui-object-group > legend,
+.ui-object-array > legend {
+  padding: 0 5px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 700;
+}
+.ui-object-array-items {
+  display: grid;
+  gap: 10px;
+  margin: 2px 0 10px;
+}
+.ui-object-array-item {
+  background: color-mix(in srgb, var(--surface), transparent 25%);
+}
+.ui-object-array-item > legend button {
+  margin-left: 8px;
+}
 .ui-empty-state {
   display: grid;
   min-height: 160px;

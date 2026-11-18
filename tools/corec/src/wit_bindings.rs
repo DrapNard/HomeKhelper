@@ -2,7 +2,7 @@
 //!
 //! This is deliberately a parser for a small source subset, not a WebAssembly component parser.
 //! It extracts named WIT records composed of primitive fields, aliases, optional fields, lists of
-//! primitives or simple WIT enums, and bounded acyclic references to named WIT records.
+//! primitives, simple WIT enums or named records, and bounded acyclic record references.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -143,9 +143,44 @@ fn validate_ui_object_properties(
                     .and_then(Value::as_object)
                     .context("WIT array item cannot be represented by the declarative UI")?;
                 let item_type = item.get("type").and_then(Value::as_str);
-                if !matches!(item_type, Some("string" | "boolean" | "integer" | "number"))
-                    || property.contains_key("enum")
-                {
+                if property.contains_key("enum") {
+                    bail!("WIT array field {name:?} cannot be represented by the declarative UI")
+                }
+                if item_type == Some("object") {
+                    if object_depth >= homekhelper_plugin_api::MAX_OPERATION_INPUT_OBJECT_DEPTH
+                        || item.get("additionalProperties").and_then(Value::as_bool) != Some(false)
+                        || item.keys().any(|key| {
+                            !matches!(
+                                key.as_str(),
+                                "type"
+                                    | "title"
+                                    | "description"
+                                    | "additionalProperties"
+                                    | "required"
+                                    | "properties"
+                            )
+                        })
+                    {
+                        bail!("WIT array field {name:?} has an unsupported object item")
+                    }
+                    let nested = item
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .context("WIT array object item has no properties")?;
+                    let required = match item.get("required") {
+                        None => &[][..],
+                        Some(Value::Array(required)) => required.as_slice(),
+                        Some(_) => bail!("WIT array object item has an invalid required list"),
+                    };
+                    if required.iter().any(|field| {
+                        field
+                            .as_str()
+                            .is_none_or(|field| !nested.contains_key(field))
+                    }) {
+                        bail!("WIT array object item has an invalid required list")
+                    }
+                    validate_ui_object_properties(nested, object_depth + 1, total_fields)?;
+                } else if !matches!(item_type, Some("string" | "boolean" | "integer" | "number")) {
                     bail!("WIT array field {name:?} cannot be represented by the declarative UI")
                 }
                 if let Some(options) = item.get("enum") {
@@ -546,11 +581,8 @@ fn parse_field_type(
             aliases,
             resolving_aliases,
         )?;
-        if matches!(
-            item,
-            ValueType::Array(_) | ValueType::Optional(_) | ValueType::Record(_)
-        ) {
-            bail!("nested WIT lists and lists of records are not supported")
+        if matches!(item, ValueType::Array(_) | ValueType::Optional(_)) {
+            bail!("nested WIT lists and lists of optional values are not supported")
         }
         if tokens.get(next).map(String::as_str) != Some(">") {
             bail!("WIT list field is missing its closing angle bracket")
@@ -848,6 +880,23 @@ mod tests {
         let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
         assert_eq!(schema["properties"]["tags"]["items"]["type"], "string");
         assert_eq!(schema["properties"]["retries"]["type"], "integer");
+    }
+
+    #[test]
+    fn generates_bounded_record_array_bindings_and_schema() {
+        let wit = "package x:y; interface i { record endpoint { host: string, port: u16, } record input { endpoints: list<endpoint>, optional-endpoints: option<list<endpoint>>, } }";
+        let (rust, schema) = generate_record(wit, "input").unwrap();
+        assert!(rust.contains("pub struct EndpointsItem {"), "{rust}");
+        assert!(rust.contains("pub endpoints: Vec<EndpointsItem>"));
+        assert!(rust.contains("pub optional_endpoints: Option<Vec<OptionalEndpointsItem>>"));
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(schema["required"], serde_json::json!(["endpoints"]));
+        assert_eq!(schema["properties"]["endpoints"]["type"], "array");
+        assert_eq!(
+            schema["properties"]["endpoints"]["items"]["properties"]["port"]["format"],
+            "uint16"
+        );
+        validate_ui_input_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
     }
 
     #[test]

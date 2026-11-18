@@ -1951,8 +1951,13 @@ fn validate_input_property_schema(
                 .as_object()
                 .and_then(|value| value.get("type"))
                 .and_then(serde_json::Value::as_str);
-            if !matches!(item_type, Some("string" | "boolean" | "integer" | "number")) {
-                return Err(anyhow!("plugin input arrays must contain primitive values"));
+            if !matches!(
+                item_type,
+                Some("string" | "boolean" | "integer" | "number" | "object")
+            ) {
+                return Err(anyhow!(
+                    "plugin input arrays must contain primitive or closed object values"
+                ));
             }
             validate_input_property_schema(item, depth + 1, total_fields)?;
         }
@@ -3462,6 +3467,53 @@ mod tests {
             "properties":{"x":{"type":"string","description":"x".repeat(65_537)}}
         });
         assert!(validate_operation_input_schema(&oversized_schema).is_err());
+    }
+
+    #[test]
+    fn declared_operation_schema_supports_arrays_of_closed_objects() {
+        let schema = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "required":["endpoints"],
+            "properties":{
+                "endpoints":{
+                    "type":"array",
+                    "items":{
+                        "type":"object",
+                        "additionalProperties":false,
+                        "required":["host", "port"],
+                        "properties":{
+                            "host":{"type":"string"},
+                            "port":{"type":"integer", "format":"uint16"}
+                        }
+                    }
+                }
+            }
+        });
+        validate_operation_input_schema(&schema).unwrap();
+        validate_operation_input(
+            &schema,
+            &serde_json::json!({"endpoints":[{"host":"nas.local", "port":8443}]}),
+        )
+        .unwrap();
+        for invalid in [
+            serde_json::json!({"endpoints":[{"host":"nas.local"}]}),
+            serde_json::json!({"endpoints":[{"host":"nas.local", "port":8443, "admin":true}]}),
+        ] {
+            assert!(validate_operation_input(&schema, &invalid).is_err());
+        }
+
+        let open_item = serde_json::json!({
+            "type":"object",
+            "additionalProperties":true,
+            "properties":{"host":{"type":"string"}}
+        });
+        let open_array_schema = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{"endpoints":{"type":"array", "items":open_item}}
+        });
+        assert!(validate_operation_input_schema(&open_array_schema).is_err());
     }
 
     #[test]

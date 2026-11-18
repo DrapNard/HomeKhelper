@@ -250,11 +250,12 @@ field/variant collisions are errors rather than silently weakened types. Input s
 structure and bounded values; they do not replace plugin-specific semantic validation, capability
 checks, or authorization.
 
-The WIT generator accepts record fields composed of `string`, `bool`, `s64`, `f64`, simple named
-`enum` types, lists of primitive or enum values, and references to other named records. Named record
-references become closed nested JSON objects and generated no-std Rust structs; recursive or more
-than eight levels of nested records are rejected. A nested record may be optional, but lists of
-records and nested lists/options remain unsupported. An enum has 1–32 unique identifier values and
+The WIT generator accepts record fields composed of primitive scalar types, simple named `enum`
+types, lists of primitive, enum, or named-record values, and references to other named records.
+Named record references become closed nested JSON objects and generated no-std Rust structs;
+record arrays become bounded arrays of those closed objects. Recursive or more than four levels
+of nested records are rejected. A nested record may be optional; nested lists and lists of optional
+values remain unsupported. An enum has 1–32 unique identifier values and
 maps to a closed string enum in JSON Schema and a serde enum in Rust. `option<T>` fields become
 optional Rust `Option<T>` fields and are omitted from the JSON Schema `required` list; an absent
 field is accepted, while a JSON `null` is still rejected by the host schema validator. Narrower

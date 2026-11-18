@@ -24,10 +24,22 @@ class ElementFixture {
     this.listeners = new Map();
   }
   append(...nodes) {
+    for (const node of nodes) {
+      if (node && typeof node === 'object') node.parentNode = this;
+    }
     this.children.push(...nodes);
   }
   replaceChildren(...nodes) {
+    for (const node of nodes) {
+      if (node && typeof node === 'object') node.parentNode = this;
+    }
     this.children = nodes;
+  }
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.children = this.parentNode.children.filter((child) => child !== this);
+      this.parentNode = null;
+    }
   }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
@@ -66,9 +78,7 @@ const context = vm.createContext({
         ['string', 'number', 'boolean'].includes(typeof item) ||
         (Array.isArray(item) &&
           item.length <= 32 &&
-          item.every(
-            (entry) => entry === null || ['string', 'number', 'boolean'].includes(typeof entry),
-          )),
+          item.every((entry) => simpleOperationExample({ value: entry }))),
     ),
   humanizeField: (value) => value.replaceAll('_', ' '),
   errorMessage: (error, fallback) => error?.message || fallback,
@@ -340,6 +350,62 @@ tlsInclude.checked = false;
 await nestedForm.onsubmit({ preventDefault() {} });
 assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
   primary: { host: 'node.local' },
+});
+
+const endpointArraySchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['endpoints'],
+  properties: {
+    endpoints: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['host', 'port'],
+        properties: {
+          host: { type: 'string' },
+          port: { type: 'integer', format: 'uint16' },
+        },
+      },
+    },
+  },
+};
+const endpointDescriptors = context.pluginOperationSchemaFields(endpointArraySchema);
+assert.equal(endpointDescriptors[0].itemChildren.length, 2);
+const endpointForm = new ElementFixture('form');
+const endpointFeedback = new ElementFixture('div');
+context.renderSchemaOperationEditor(
+  'fixture.nodes',
+  { id: 'set_nodes', input_schema: endpointArraySchema },
+  new ElementFixture('section'),
+  endpointFeedback,
+  endpointForm,
+  new ElementFixture('button'),
+);
+const endpointGroup = endpointForm.children[0];
+const addEndpoint = endpointGroup.children.find(
+  (node) => node.tagName === 'BUTTON' && node.textContent.startsWith('Add'),
+);
+assert.ok(addEndpoint, 'arrays of records expose an Add action');
+addEndpoint.onclick();
+const endpointRow = endpointGroup.children
+  .find((node) => node.className === 'ui-object-array-items')
+  .children[0];
+const controls = [];
+const collectControls = (node) => {
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(node.tagName)) controls.push(node);
+  for (const child of node.children || []) {
+    if (child && typeof child === 'object') collectControls(child);
+  }
+};
+collectControls(endpointRow);
+assert.equal(controls.length, 2);
+controls[0].value = 'node.local';
+controls[1].value = '8443';
+await endpointForm.onsubmit({ preventDefault() {} });
+assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
+  endpoints: [{ host: 'node.local', port: 8443 }],
 });
 
 const objectAtDepth = (depth) =>

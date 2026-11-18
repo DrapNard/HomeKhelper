@@ -54,11 +54,16 @@ async function runRenderer({ operationResult, operationError }) {
       if (operationError) throw operationError;
       return operationResult;
     },
-    settingsLaunchButton: (label, callback) => ({
-      ...element('button'),
-      label,
-      onclick: callback,
-    }),
+    settingsLaunchButton: (label, callback) => {
+      const button = element('button');
+      button.label = label;
+      button.onclick = callback;
+      button.attributes = {};
+      button.setAttribute = (name, value) => {
+        button.attributes[name] = value;
+      };
+      return button;
+    },
     selectView() {},
     openAccessRuleForResource: (rule) => openedAccessRules.push(rule),
     errorMessage: (error, fallback) => error?.message || fallback,
@@ -88,9 +93,15 @@ assert.equal(
   adminNodes.some((node) => node.label === 'Access'),
   true,
 );
-const accessButton = admin.root.children.find((child) => child.className === 'setting-row')
-  .children[1];
+const managedRow = admin.root.children.find((child) => child.className === 'setting-row');
+const accessButton = managedRow.children[1];
+const openAccessButton = managedRow.children[2];
+assert.equal(accessButton.label, 'Access');
+assert.equal(accessButton.attributes['aria-label'], 'Manage launcher visibility for Offline dashboard');
 accessButton.onclick();
+assert.equal(openAccessButton.label, 'Open access');
+assert.equal(openAccessButton.attributes['aria-label'], 'Manage open access for Offline dashboard');
+openAccessButton.onclick();
 assert.equal(
   JSON.stringify(admin.openedAccessRules),
   JSON.stringify([
@@ -98,7 +109,13 @@ assert.equal(
       id: 'app-offline-dashboard',
       resource: 'app:offline-dashboard',
       action: 'app.view',
-      label: 'Offline dashboard',
+      label: 'Offline dashboard launcher visibility',
+    },
+    {
+      id: 'app-offline-dashboard-open',
+      resource: 'app:offline-dashboard',
+      action: 'app.open',
+      label: 'Offline dashboard launch access',
     },
   ]),
 );

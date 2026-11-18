@@ -2452,10 +2452,20 @@ async function renderServerApps(root) {
         id: `app-${app.id}`,
         resource: `app:${app.id}`,
         action: 'app.view',
-        label: app.name,
+        label: `${app.name} launcher visibility`,
       }),
     );
-    row.append(details, access, open);
+    access.setAttribute('aria-label', `Manage launcher visibility for ${app.name}`);
+    const appOpenAccess = settingsLaunchButton('Open access', () =>
+      openAccessRuleForResource({
+        id: `app-${app.id}-open`,
+        resource: `app:${app.id}`,
+        action: 'app.open',
+        label: `${app.name} launch access`,
+      }),
+    );
+    appOpenAccess.setAttribute('aria-label', `Manage open access for ${app.name}`);
+    row.append(details, access, appOpenAccess, open);
     root.append(row);
   }
 }
@@ -14850,6 +14860,11 @@ async function renderBackupsManager(root) {
       variant: 'ghost',
       onClick: () => backupVersionsEditor(root, job),
     });
+    const recovery = ui.button('Recovery', {
+      variant: 'ghost',
+      icon: 'refresh',
+      onClick: () => renderBackupRecoveryWorkspace(root, job),
+    });
     const remove = ui.button('Remove', { variant: 'danger' });
     remove.onclick = async () => {
       if (!window.confirm(`Remove ${job.name}? Existing backup versions are kept.`)) return;
@@ -14863,7 +14878,7 @@ async function renderBackupsManager(root) {
         remove.disabled = false;
       }
     };
-    controls.append(run, versions, edit, remove);
+    controls.append(run, versions, recovery, edit, remove);
     card.append(top, paths, controls);
     grid.append(card);
   }
@@ -14872,6 +14887,223 @@ async function renderBackupsManager(root) {
     await renderS3BackupDestinations(shell, root);
   }
   root.append(shell);
+}
+
+async function renderBackupRecoveryWorkspace(root, job) {
+  root.replaceChildren();
+  const shell = document.createElement('section');
+  shell.className = 'apps-manager ui-animate-in';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = `Recovery · ${job.name}`;
+  const back = ui.button('Back to backups', {
+    variant: 'ghost',
+    onClick: () => renderBackupsManager(root).catch((error) => renderPluginError(root, error)),
+  });
+  const scan = ui.button('Scan interrupted work', { variant: 'primary', icon: 'refresh' });
+  heading.append(title, back, scan);
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Inspect interrupted backup and restore work for this job. A verified backup can be published as a completed version; partial backup data can be discarded. Restore recovery only removes a staging folder with a valid HomeKhelper ownership receipt.';
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  const backupSection = ui.card([], { className: 'backup-recovery-section' });
+  const backupTitle = document.createElement('h3');
+  backupTitle.textContent = 'Interrupted backup';
+  const backupList = document.createElement('div');
+  backupList.className = 'apps-manager-grid';
+  const restoreSection = ui.card([], { className: 'backup-recovery-section' });
+  const restoreTitle = document.createElement('h3');
+  restoreTitle.textContent = 'Interrupted restore';
+  const restoreHelp = document.createElement('p');
+  restoreHelp.className = 'hint';
+  restoreHelp.textContent =
+    'Enter the destination path you selected for the restore. Only attempts owned by HomeKhelper at that destination are shown.';
+  const restoreForm = document.createElement('form');
+  restoreForm.className = 'manager-form';
+  const destinationLabel = document.createElement('label');
+  destinationLabel.className = 'ui-field';
+  destinationLabel.append(document.createTextNode('Restore destination'));
+  const destination = document.createElement('input');
+  destination.className = 'ui-field-control';
+  destination.required = true;
+  destination.maxLength = 512;
+  destination.placeholder = 'files/restored-data';
+  destinationLabel.append(destination);
+  const restoreScan = ui.button('Inspect restore attempts', { variant: 'ghost', type: 'submit' });
+  restoreForm.append(destinationLabel, restoreScan);
+  const restoreList = document.createElement('div');
+  restoreList.className = 'apps-manager-grid';
+  backupSection.append(backupTitle, backupList);
+  restoreSection.append(restoreTitle, restoreHelp, restoreForm, restoreList);
+  shell.append(heading, intro, status, backupSection, restoreSection);
+  root.append(shell);
+
+  const renderBackupStaging = async () => {
+    backupList.replaceChildren();
+    const attempts = await pluginOperation('backup.core', 'list_staging', { id: job.id });
+    if (!Array.isArray(attempts)) throw new Error('Backup recovery returned an invalid inventory.');
+    if (!attempts.length) {
+      backupList.append(
+        ui.emptyState(
+          'No interrupted backup was found',
+          'Completed versions remain available in the Versions view.',
+          { icon: 'archive' },
+        ),
+      );
+      return 0;
+    }
+    for (const attempt of attempts) {
+      const card = ui.card([], { className: 'backup-recovery-attempt' });
+      const label = document.createElement('strong');
+      label.textContent = `Version ${attempt.version}`;
+      const detail = document.createElement('p');
+      detail.className = 'hint';
+      detail.textContent = attempt.verified
+        ? 'All manifest entries and file hashes verify. This attempt can be published.'
+        : 'This attempt is incomplete or failed integrity verification. It can only be discarded.';
+      const actions = document.createElement('div');
+      actions.className = 'app-manager-controls';
+      const recover = async (action, button) => {
+        const actionWord = action.toUpperCase();
+        const confirmation = `RECOVER BACKUP ${job.id} VERSION ${attempt.version} ACTION ${actionWord}`;
+        const typed = window.prompt(
+          `Type this exact phrase to ${action} the staged backup:\n\n${confirmation}`,
+        );
+        if (typed !== confirmation) return;
+        button.disabled = true;
+        try {
+          await pluginOperation('backup.core', 'recover_staging', {
+            id: job.id,
+            version: attempt.version,
+            action,
+            confirmation,
+          });
+          toast(
+            action === 'publish' ? 'Interrupted backup published' : 'Interrupted backup discarded',
+          );
+          await renderBackupStaging();
+        } catch (error) {
+          status.textContent = errorMessage(error, 'Backup recovery failed.');
+        } finally {
+          button.disabled = false;
+        }
+      };
+      if (attempt.verified) {
+        const publish = ui.button('Publish verified version', { variant: 'primary' });
+        publish.onclick = () => recover('publish', publish);
+        actions.append(publish);
+      }
+      const discard = ui.button('Discard staged data', { variant: 'danger' });
+      discard.onclick = () => recover('discard', discard);
+      actions.append(discard);
+      card.append(label, detail, actions);
+      backupList.append(card);
+    }
+    return attempts.length;
+  };
+
+  const renderRestoreStaging = async (target) => {
+    const path = target.trim();
+    if (!path) {
+      destination.focus();
+      return 0;
+    }
+    restoreList.replaceChildren();
+    const attempts = await pluginOperation('backup.core', 'list_restore_staging', {
+      id: job.id,
+      destination: path,
+    });
+    if (!Array.isArray(attempts))
+      throw new Error('Restore recovery returned an invalid inventory.');
+    if (!attempts.length) {
+      restoreList.append(
+        ui.emptyState(
+          'No owned interrupted restore was found',
+          'Unmarked staging folders are intentionally hidden and cannot be removed here.',
+          { icon: 'archive' },
+        ),
+      );
+      return 0;
+    }
+    for (const attempt of attempts) {
+      const card = ui.card([], { className: 'backup-recovery-attempt' });
+      const label = document.createElement('strong');
+      label.textContent = `Restore ${attempt.restore_id}`;
+      const detail = document.createElement('p');
+      detail.className = 'hint';
+      const stageState = attempt.staging_present
+        ? attempt.staging_verified
+          ? 'staged data verified'
+          : 'staged data incomplete'
+        : 'staging data already absent';
+      const destinationState = attempt.destination_present
+        ? attempt.destination_verified
+          ? 'destination published and verified'
+          : 'destination exists but does not verify'
+        : 'destination not published';
+      detail.textContent = `Version ${attempt.version} · ${attempt.destination} · ${stageState} · ${destinationState}`;
+      const cleanup = ui.button('Clean up owned staging', { variant: 'danger' });
+      cleanup.onclick = async () => {
+        const confirmation = `DISCARD BACKUP RESTORE ${job.id} ${attempt.restore_id} ${path}`;
+        const typed = window.prompt(
+          `This removes only the recorded staging directory, never the destination. Type the exact phrase to continue:\n\n${confirmation}`,
+        );
+        if (typed !== confirmation) return;
+        cleanup.disabled = true;
+        try {
+          await pluginOperation('backup.core', 'recover_restore_staging', {
+            id: job.id,
+            destination: path,
+            restore_id: attempt.restore_id,
+            confirmation,
+          });
+          toast('Interrupted restore staging cleaned up');
+          await renderRestoreStaging(path);
+        } catch (error) {
+          status.textContent = errorMessage(error, 'Restore recovery failed.');
+        } finally {
+          cleanup.disabled = false;
+        }
+      };
+      card.append(label, detail, cleanup);
+      restoreList.append(card);
+    }
+    return attempts.length;
+  };
+
+  scan.onclick = async () => {
+    scan.disabled = true;
+    status.textContent = 'Inspecting interrupted backup attempts…';
+    try {
+      const count = await renderBackupStaging();
+      status.textContent = `${count} interrupted backup attempt(s) found.`;
+    } catch (error) {
+      status.textContent = errorMessage(
+        error,
+        'Interrupted backup attempts could not be inspected.',
+      );
+    } finally {
+      scan.disabled = false;
+    }
+  };
+  restoreForm.onsubmit = async (event) => {
+    event.preventDefault();
+    restoreScan.disabled = true;
+    status.textContent = 'Inspecting owned restore attempts…';
+    try {
+      const count = await renderRestoreStaging(destination.value);
+      status.textContent = `${count} interrupted restore attempt(s) found for this destination.`;
+    } catch (error) {
+      status.textContent = errorMessage(error, 'Restore attempts could not be inspected.');
+    } finally {
+      restoreScan.disabled = false;
+    }
+  };
 }
 
 async function renderExternalExposureWorkspace(root) {
@@ -16443,11 +16675,10 @@ function simpleOperationExample(value) {
   const simpleValue = (item, depth = 0) =>
     item === null ||
     ['string', 'number', 'boolean'].includes(typeof item) ||
-    (Array.isArray(item) &&
+    (depth < 4 &&
+      Array.isArray(item) &&
       item.length <= 32 &&
-      item.every(
-        (entry) => entry === null || ['string', 'number', 'boolean'].includes(typeof entry),
-      )) ||
+      item.every((entry) => simpleValue(entry, depth + 1))) ||
     (depth < 4 &&
       item !== null &&
       typeof item === 'object' &&
@@ -17013,6 +17244,7 @@ function pluginOperationSchemaFields(schema) {
       }
       let itemType = null;
       let itemOptions = null;
+      let itemChildren = null;
       let options = null;
       let children = null;
       if (type === 'object') {
@@ -17043,16 +17275,41 @@ function pluginOperationSchemaFields(schema) {
         if (
           !property.items ||
           typeof property.items !== 'object' ||
-          Object.keys(property.items).some((key) => !['type', 'enum'].includes(key))
+          Array.isArray(property.items)
         ) {
           throw new Error('This plugin declares an unsupported array item schema.');
         }
         itemType = property.items?.type;
-        if (!['string', 'boolean', 'integer', 'number'].includes(itemType)) {
-          throw new Error('This plugin declares an unsupported array field.');
-        }
         if (Object.hasOwn(property, 'enum')) {
           throw new Error('This plugin declares unsupported array enum values.');
+        }
+        if (itemType === 'object') {
+          if (
+            objectDepth >= 4 ||
+            property.items.additionalProperties !== false ||
+            !property.items.properties ||
+            typeof property.items.properties !== 'object' ||
+            Array.isArray(property.items.properties) ||
+            Object.keys(property.items).some(
+              (key) =>
+                ![
+                  'type',
+                  'title',
+                  'description',
+                  'additionalProperties',
+                  'required',
+                  'properties',
+                ].includes(key),
+            )
+          ) {
+            throw new Error('This plugin declares an unsupported array object item.');
+          }
+          itemChildren = parseProperties(property.items, objectDepth + 1);
+        } else if (
+          !['string', 'boolean', 'integer', 'number'].includes(itemType) ||
+          Object.keys(property.items).some((key) => !['type', 'enum'].includes(key))
+        ) {
+          throw new Error('This plugin declares an unsupported array field.');
         }
         if (Object.hasOwn(property.items, 'enum')) {
           itemOptions = property.items.enum;
@@ -17102,6 +17359,7 @@ function pluginOperationSchemaFields(schema) {
         type,
         itemType,
         itemOptions,
+        itemChildren,
         options,
         children,
         required: required.has(name),
@@ -17159,6 +17417,12 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
                 });
               if (item.includeInput) item.includeInput.disabled = disabled;
               if (item.fields) setDisabled(item.fields, disabled);
+              if (item.itemGroups) {
+                for (const entry of item.itemGroups) {
+                  entry.remove.disabled = disabled;
+                  setDisabled(entry.fields, disabled);
+                }
+              }
             }
           };
           setDisabled(nestedFields, !includeInput.checked);
@@ -17182,21 +17446,85 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
               : field.type === 'number'
                 ? typeof example === 'number' && Number.isFinite(example)
                 : Array.isArray(example) &&
-                  example.every((item) =>
-                    field.itemOptions
-                      ? typeof item === 'string' && field.itemOptions.includes(item)
-                      : field.itemType === 'string'
-                        ? typeof item === 'string'
-                        : field.itemType === 'boolean'
-                          ? typeof item === 'boolean'
-                          : field.itemType === 'integer'
-                            ? Number.isSafeInteger(item)
-                            : typeof item === 'number' && Number.isFinite(item),
-                  );
+                  (field.itemChildren
+                    ? example.every(
+                        (item) => item && typeof item === 'object' && !Array.isArray(item),
+                      )
+                    : example.every((item) =>
+                        field.itemOptions
+                          ? typeof item === 'string' && field.itemOptions.includes(item)
+                          : field.itemType === 'string'
+                            ? typeof item === 'string'
+                            : field.itemType === 'boolean'
+                              ? typeof item === 'boolean'
+                              : field.itemType === 'integer'
+                                ? Number.isSafeInteger(item)
+                                : typeof item === 'number' && Number.isFinite(item),
+                      ));
       const initial =
         Object.hasOwn(exampleObject, field.name) && validExample ? example : undefined;
       let input;
       let choiceInputs = null;
+      if (field.type === 'array' && field.itemChildren) {
+        const group = document.createElement('fieldset');
+        group.className = 'ui-field ui-object-array';
+        const legend = document.createElement('legend');
+        legend.textContent = humanizeField(field.name);
+        group.append(legend);
+        const rows = document.createElement('div');
+        rows.className = 'ui-object-array-items';
+        const itemGroups = [];
+        const addItem = (item = {}) => {
+          const row = document.createElement('fieldset');
+          row.className = 'ui-field ui-object-group ui-object-array-item';
+          const rowLegend = document.createElement('legend');
+          rowLegend.textContent = `${humanizeField(field.name)} ${itemGroups.length + 1}`;
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'button button-secondary button-small';
+          remove.textContent = 'Remove';
+          remove.setAttribute(
+            'aria-label',
+            `Remove ${humanizeField(field.name)} ${itemGroups.length + 1}`,
+          );
+          rowLegend.append(' ', remove);
+          row.append(rowLegend);
+          const itemFields = renderFields(field.itemChildren, item, row);
+          remove.onclick = () => {
+            const index = itemGroups.findIndex((entry) => entry.row === row);
+            if (index >= 0) itemGroups.splice(index, 1);
+            row.remove();
+            itemGroups.forEach((entry, itemIndex) => {
+              entry.legend.replaceChildren(
+                document.createTextNode(`${humanizeField(field.name)} ${itemIndex + 1} `),
+                entry.remove,
+              );
+              entry.remove.setAttribute(
+                'aria-label',
+                `Remove ${humanizeField(field.name)} ${itemIndex + 1}`,
+              );
+            });
+          };
+          rows.append(row);
+          itemGroups.push({ row, legend: rowLegend, remove, fields: itemFields });
+        };
+        if (Array.isArray(initial)) initial.forEach((item) => addItem(item));
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'button button-secondary button-small';
+        add.textContent = `Add ${humanizeField(field.name).replace(/s$/i, '')}`;
+        add.onclick = () => addItem();
+        group.append(rows, add);
+        if (field.description) {
+          const hint = document.createElement('span');
+          hint.className = 'hint';
+          hint.textContent = field.description;
+          group.append(hint);
+        }
+        parent.append(group);
+        fields.push({ ...field, input: add, itemGroups });
+        continue;
+      }
       if (field.type === 'array' && field.itemOptions) {
         input = document.createElement('fieldset');
         input.className = 'ui-field ui-enum-array';
@@ -17301,6 +17629,11 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
         if (field.type === 'object') {
           if (field.includeInput && !field.includeInput.checked) continue;
           values[field.name] = collectFields(field.fields);
+          continue;
+        }
+        if (field.type === 'array' && field.itemChildren) {
+          const value = field.itemGroups.map((item) => collectFields(item.fields));
+          if (field.required || value.length) values[field.name] = value;
           continue;
         }
         if (field.type === 'array' && field.itemOptions) {
