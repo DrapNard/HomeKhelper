@@ -6,19 +6,19 @@
 #[cfg(target_os = "linux")]
 mod container_supervision;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use ed25519_dalek::{Signature, VerifyingKey};
 use homekhelper_privileged::{
     ContainerAction, ContainerCommand, ContainerRuntime, ContainerVolume,
     ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths,
-    HostFilesystemArchiveRequest, HostFilesystemEntry, LibvirtFenceCommand, LibvirtFenceReceipt,
-    LuksBootUnlockProvisionCommand, LuksBootUnlockRevokeCommand, LuksCloseCommand,
-    LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksKeyMaterial, LuksOpenAndMountCommand,
-    LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
-    LuksRotateRecoveryKeyCommand, LuksStatusCommand, ManagedBackupSnapshotCleanup,
-    ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
+    HostFilesystemArchiveRequest, HostFilesystemEntry, LibvirtAuthorityCheckCommand,
+    LibvirtFenceCommand, LibvirtFenceReceipt, LuksBootUnlockProvisionCommand,
+    LuksBootUnlockRevokeCommand, LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand,
+    LuksKeyMaterial, LuksOpenAndMountCommand, LuksOpenCommand, LuksRemoveRecoveryKeyCommand,
+    LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand, LuksStatusCommand,
+    ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
     ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
     ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback,
     ManagedVolumeRetirement, ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand,
@@ -3430,6 +3430,7 @@ impl SystemActions for LinuxActions {
             ContainerRuntime::Podman => ("/usr/bin/podman", "Podman"),
         };
         let rollback_after_failure = matches!(action, ContainerAction::Create);
+        let container_id_for_rollback = id.map(str::to_owned);
         let command_timeout = container_action_timeout(action);
         let mut newly_created_volumes = Vec::new();
         let result = (|| -> Result<String> {
@@ -3700,15 +3701,32 @@ impl SystemActions for LinuxActions {
             String::from_utf8(stdout.bytes)
                 .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
         })();
-        if rollback_after_failure
-            && result.is_err()
-            && let Err(cleanup_error) =
+        if rollback_after_failure && result.is_err() {
+            // A failed/lost runtime response does not prove that `create` failed. Query the fixed
+            // runtime before deleting fresh subvolumes; if the workload exists or its state
+            // cannot be inspected, retain its data and return an explicit ambiguous outcome.
+            let absence_confirmed =
+                container_id_for_rollback
+                    .as_deref()
+                    .is_some_and(|container_id| {
+                        container_absence_allows_volume_rollback(container_runtime_has_id(
+                            binary,
+                            container_id,
+                        ))
+                    });
+            if !absence_confirmed {
+                return Err(result.expect_err("checked failed container operation").context(
+                    "managed volumes were retained because container creation may have succeeded; inspect the runtime before retrying",
+                ));
+            }
+            if let Err(cleanup_error) =
                 rollback_newly_created_managed_volumes(&newly_created_volumes)
-        {
-            let operation_error = result.expect_err("checked failed container operation");
-            return Err(operation_error.context(format!(
-                "cleanup of newly created managed volumes also failed: {cleanup_error:#}"
-            )));
+            {
+                let operation_error = result.expect_err("checked failed container operation");
+                return Err(operation_error.context(format!(
+                    "cleanup of newly created managed volumes also failed: {cleanup_error:#}"
+                )));
+            }
         }
         result
     }
@@ -4126,6 +4144,20 @@ impl SystemActions for LinuxActions {
             now_unix_seconds: unix_time_seconds()?,
         };
         verify_libvirt_fence_with(command, &backend)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_libvirt_authority(&self, command: &LibvirtAuthorityCheckCommand) -> Result<()> {
+        let backend = LibvirtFenceBackend {
+            config_path: Path::new(LIBVIRT_FENCING_CONFIG_FILE),
+            ledger_path: Path::new(LIBVIRT_FENCING_RECEIPTS_FILE),
+            lock_path: Path::new(LIBVIRT_FENCING_LOCK_FILE),
+            trust_path: Path::new(LIBVIRT_FENCING_TRUST_FILE),
+            virsh: Path::new(LIBVIRT_VIRSH_PATH),
+            owner_uid: 0,
+            now_unix_seconds: unix_time_seconds()?,
+        };
+        check_libvirt_authority_with(command, &backend)
     }
 
     fn run_generation_job(&self, job_id: uuid::Uuid) -> Result<()> {
@@ -5526,6 +5558,49 @@ fn verify_libvirt_fence_with(
         authority_epoch: command.authority_epoch,
         operation_id: command.operation_id.clone(),
     })
+}
+
+#[cfg(target_os = "linux")]
+fn check_libvirt_authority_with(
+    command: &LibvirtAuthorityCheckCommand,
+    backend: &LibvirtFenceBackend<'_>,
+) -> Result<()> {
+    use homekhelper_privileged::validate_libvirt_authority_check;
+
+    validate_libvirt_authority_check(command)?;
+    let _lock = acquire_libvirt_fence_lock(backend.lock_path, backend.owner_uid)?;
+    let config = read_secure_libvirt_config_owned_by(backend.config_path, backend.owner_uid)?;
+    let domain_uuid = config
+        .clusters
+        .get(&command.cluster_id)
+        .and_then(|nodes| nodes.get(&command.node_id))
+        .context("requested node is not in the local libvirt fencing allowlist")?;
+    let ledger = read_libvirt_fence_ledger_owned_by(backend.ledger_path, backend.owner_uid)?;
+    if ledger
+        .fences
+        .contains_key(&format!("{}:{}", command.cluster_id, command.node_id))
+    {
+        bail!("node has a durable libvirt fence record and requires explicit re-enrollment")
+    }
+
+    let state = libvirt_command(backend.virsh, &["domstate", "--domain", domain_uuid])?;
+    if state.trim() != "running" {
+        bail!("allowlisted libvirt domain is not running")
+    }
+    let info = libvirt_command(backend.virsh, &["dominfo", "--domain", domain_uuid])?;
+    let autostart = info
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("Autostart")
+                .then_some(value.trim())
+        })
+        .ok_or_else(|| anyhow!("libvirt did not report domain autostart state"))?;
+    if !autostart.eq_ignore_ascii_case("enable") {
+        bail!("allowlisted libvirt domain does not have persistent autostart enabled")
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -9879,6 +9954,13 @@ fn rollback_newly_created_managed_volumes(volumes: &[NewlyCreatedManagedVolume])
     })
 }
 
+/// A failed runtime command only permits deleting newly allocated data after a fresh inventory
+/// proves that the requested workload is absent. Runtime inspection errors are ambiguous and
+/// must preserve the subvolumes.
+fn container_absence_allows_volume_rollback(container_exists: Result<bool>) -> bool {
+    matches!(container_exists, Ok(false))
+}
+
 fn rollback_newly_created_managed_volumes_with(
     volumes: &[NewlyCreatedManagedVolume],
     mut remove: impl FnMut(&NewlyCreatedManagedVolume) -> Result<()>,
@@ -12238,7 +12320,8 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&action)?);
                 }
                 response @ (PrivilegedResponse::LibvirtNodeFenced { .. }
-                | PrivilegedResponse::LibvirtFenceVerified { .. }) => {
+                | PrivilegedResponse::LibvirtFenceVerified { .. }
+                | PrivilegedResponse::LibvirtAuthorityValid { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 PrivilegedResponse::GenerationJobStarted { job_id } => println!("{job_id}"),
@@ -12447,7 +12530,7 @@ mod tests {
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
         write_test_fence_trust(&trust, &signing_key);
         fs::write(&state, "running\n").unwrap();
-        fs::write(&autostart, "enabled\n").unwrap();
+        fs::write(&autostart, "enable\n").unwrap();
         let script = format!(
             "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = --connect ] && [ \"$2\" = qemu:///system ]\nshift 2\ncase \"$1\" in\n  autostart) [ \"$2\" = --disable ] && [ \"$3\" = '{domain_uuid}' ]; echo disable > '{}' ;;\n  domstate) [ \"$3\" = '{domain_uuid}' ]; cat '{}' ;;\n  destroy) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; echo 'shut off' > '{}' ;;\n  dominfo) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; printf 'Name: test\\nUUID: {domain_uuid}\\nAutostart: '; cat '{}' ;;\n  *) exit 23 ;;\nesac\n",
             log.display(),
@@ -12470,6 +12553,14 @@ mod tests {
             now_unix_seconds: 1_100,
         };
 
+        let authority_check = LibvirtAuthorityCheckCommand {
+            cluster_id: "cluster-a".into(),
+            node_id: "node-old".into(),
+            authority_epoch: 2,
+        };
+        check_libvirt_authority_with(&authority_check, &backend)
+            .expect("running, autostart-enabled unfenced local VM may hold authority");
+
         let receipt = fence_libvirt_domain_with(&command, &backend).unwrap();
         assert_eq!(receipt.domain_uuid, domain_uuid);
         assert_eq!(fs::read_to_string(&state).unwrap().trim(), "shut off");
@@ -12479,6 +12570,7 @@ mod tests {
             verify_libvirt_fence_with(&command, &backend).unwrap(),
             receipt
         );
+        assert!(check_libvirt_authority_with(&authority_check, &backend).is_err());
         let calls = fs::read_to_string(&log).unwrap();
         assert!(calls.contains("--connect qemu:///system autostart --disable"));
         assert!(calls.contains("--connect qemu:///system destroy --domain"));
@@ -15184,6 +15276,15 @@ mod tests {
         fs::write(&path, "not a socket").unwrap();
         assert!(bind_socket(&path, 0).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_create_only_rolls_back_new_volume_when_runtime_confirms_absence() {
+        assert!(container_absence_allows_volume_rollback(Ok(false)));
+        assert!(!container_absence_allows_volume_rollback(Ok(true)));
+        assert!(!container_absence_allows_volume_rollback(Err(
+            anyhow::anyhow!("runtime inventory unavailable")
+        )));
     }
 
     #[test]

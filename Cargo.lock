@@ -1617,6 +1617,7 @@ dependencies = [
  "homekhelper-plugin-api",
  "homekhelper-privileged",
  "homekhelper-state",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
@@ -1729,6 +1730,7 @@ dependencies = [
  "homekhelper-core",
  "homekhelper-events",
  "homekhelper-plugin-api",
+ "homekhelper-privileged",
  "homekhelper-secrets",
  "homekhelper-state",
  "reqwest",
@@ -2237,6 +2239,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "rusqlite",
+ "tokio",
 ]
 
 [[package]]

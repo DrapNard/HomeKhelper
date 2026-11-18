@@ -489,6 +489,17 @@ pub struct LibvirtFenceReceipt {
     pub operation_id: String,
 }
 
+/// Local-only check used by the Nodes policy guard. The helper resolves the VM from its
+/// root-owned allowlist and denies authority if any durable fence record exists or the VM is not
+/// actively running with autostart enabled. It never accepts a libvirt URI or domain identifier.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LibvirtAuthorityCheckCommand {
+    pub cluster_id: String,
+    pub node_id: String,
+    pub authority_epoch: u64,
+}
+
 /// Base64 wire representation for transient credential bytes. Debug output is redacted and the
 /// in-memory encoding is zeroized when dropped; callers cannot pass filenames or command args.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -1947,6 +1958,11 @@ pub enum PrivilegedRequest {
     VerifyLibvirtFence {
         command: LibvirtFenceCommand,
     },
+    /// Verify that an allowlisted local VM is eligible to hold authority and has no durable
+    /// fencing record. Unknown/remote nodes fail closed.
+    CheckLibvirtAuthority {
+        command: LibvirtAuthorityCheckCommand,
+    },
     /// Start the fixed systemd generation worker for an opaque job identifier. The worker owns
     /// all artifact paths and invokes only fixed corec subcommands.
     RunGenerationJob {
@@ -2117,6 +2133,11 @@ pub enum PrivilegedResponse {
     },
     LibvirtFenceVerified {
         receipt: LibvirtFenceReceipt,
+    },
+    LibvirtAuthorityValid {
+        cluster_id: String,
+        node_id: String,
+        authority_epoch: u64,
     },
     GenerationJobStarted {
         job_id: Uuid,
@@ -2531,6 +2552,9 @@ pub trait SystemActions {
     }
     fn verify_libvirt_fence(&self, _: &LibvirtFenceCommand) -> Result<LibvirtFenceReceipt> {
         bail!("libvirt VM fencing verification is unavailable")
+    }
+    fn check_libvirt_authority(&self, _: &LibvirtAuthorityCheckCommand) -> Result<()> {
+        bail!("libvirt authority validation is unavailable")
     }
     fn run_generation_job(&self, _: Uuid) -> Result<()> {
         bail!("generation deployment is unavailable")
@@ -3536,6 +3560,23 @@ pub fn handle_request(
                 },
             }
         }
+        PrivilegedRequest::CheckLibvirtAuthority { command } => {
+            match validate_libvirt_authority_check(command) {
+                Ok(()) => match actions.check_libvirt_authority(command) {
+                    Ok(()) => PrivilegedResponse::LibvirtAuthorityValid {
+                        cluster_id: command.cluster_id.clone(),
+                        node_id: command.node_id.clone(),
+                        authority_epoch: command.authority_epoch,
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::RunGenerationJob { job_id } => match actions.run_generation_job(*job_id)
         {
             Ok(()) => PrivilegedResponse::GenerationJobStarted { job_id: *job_id },
@@ -3615,6 +3656,21 @@ pub fn validate_libvirt_fence_command(command: &LibvirtFenceCommand) -> Result<(
         {
             bail!("libvirt fencing grant signature is malformed")
         }
+    }
+    Ok(())
+}
+
+pub fn validate_libvirt_authority_check(command: &LibvirtAuthorityCheckCommand) -> Result<()> {
+    let valid_id = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    if !valid_id(&command.cluster_id) || !valid_id(&command.node_id) || command.authority_epoch == 0
+    {
+        bail!("libvirt authority check identity or epoch is invalid")
     }
     Ok(())
 }

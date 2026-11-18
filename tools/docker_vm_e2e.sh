@@ -250,6 +250,25 @@ invoke() {
   printf '%s' "$response"
 }
 
+assert_supervised_container_state() {
+  local id=$1
+  local expected=$2
+  local unit="homekhelper-container-${id}.service"
+  local actual
+  actual=$(systemctl show --property=ActiveState --value "$unit")
+  if [ "$actual" != "$expected" ]; then
+    printf 'Expected %s to be %s, found %s\n' "$unit" "$expected" "$actual" >&2
+    systemctl status --no-pager "$unit" >&2 || true
+    return 1
+  fi
+  if [ "$expected" = active ]; then
+    systemctl cat "$unit" | grep --fixed-strings --quiet \
+      "ExecStart=/usr/bin/docker start $id"
+    systemctl cat "$unit" | grep --fixed-strings --quiet \
+      "ExecStop=/usr/bin/docker stop --time 10 $id"
+  fi
+}
+
 invoke_apps() {
   local response
   if ! response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
@@ -472,10 +491,12 @@ if [ -n "$btrfs_vm_device" ]; then
   # remains a Btrfs subvolume and the marker remains visible after the runtime reattaches it.
   invoke start "{\"id\":\"$volume_container_name\"}" >/dev/null
   test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+  assert_supervised_container_state "$volume_container_name" active
   docker exec "$volume_container_name" sh -c 'printf %s btrfs-live-mount > /var/lib/app/live-mount-marker'
   live_marker_sha256=$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')
   invoke restart "{\"id\":\"$volume_container_name\"}" >/dev/null
   test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+  assert_supervised_container_state "$volume_container_name" active
   test "$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')" = "$live_marker_sha256"
 
   # Simulate a missing managed mount while the stopped container still declares this bind.
@@ -493,12 +514,18 @@ if [ -n "$btrfs_vm_device" ]; then
     exit 1
   fi
   test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = false
+  assert_supervised_container_state "$volume_container_name" inactive
   test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
   mount -t btrfs -o nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
   managed_volume_mount_temporarily_removed=false
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
   btrfs subvolume show "$volume_path" >/dev/null
   test "$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')" = "$live_marker_sha256"
+  invoke start "{\"id\":\"$volume_container_name\"}" >/dev/null
+  test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+  assert_supervised_container_state "$volume_container_name" active
+  invoke stop "{\"id\":\"$volume_container_name\"}" >/dev/null
+  assert_supervised_container_state "$volume_container_name" inactive
 fi
 dd if=/dev/zero of="$volume_path/recompress-fixture" bs=1M count=2 status=none
 fixture_sha256=$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')

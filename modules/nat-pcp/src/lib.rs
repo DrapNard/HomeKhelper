@@ -940,7 +940,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_short_gateway_lease_can_be_renewed_with_its_stable_nonce() {
+    async fn an_expired_gateway_lease_can_be_renewed_with_its_stable_nonce() {
         let gateway = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = gateway.local_addr().unwrap();
         let worker = tokio::spawn(async move {
@@ -965,10 +965,17 @@ mod tests {
         assert_eq!(first_status[0].exposure_id, "media");
         assert_eq!(first_status[0].state, NatLeaseState::Active);
         let first_expiration = first_status[0].expires_at_unix.unwrap();
-        // The gateway may grant less than the requested hour. Wait beyond this fixture's
-        // two-second lease so the next explicit apply exercises recovery after expiry, not just
-        // an immediate renewal of an active mapping.
-        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        // Set a stale confirmed expiry directly so this exercises renewal after expiry without
+        // a wall-clock sleep or timing-sensitive test behavior.
+        provider
+            .store_lease_records(&std::collections::BTreeMap::from([(
+                "media".to_owned(),
+                PcpLeaseRecord {
+                    expires_at_unix: Some(unix_time_seconds().saturating_sub(1)),
+                    renewal_pending: false,
+                },
+            )]))
+            .unwrap();
         assert_eq!(
             provider.lease_status().unwrap()[0].state,
             NatLeaseState::RenewalRequired

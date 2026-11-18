@@ -622,6 +622,55 @@ assert.deepEqual(proxyEvents, [
   'rollback',
 ]);
 
+proxyEvents.length = 0;
+const coordinatedExposure = {
+  id: 'media-external',
+  publication_id: 'media-web-external',
+  hostname: 'media.example.test',
+  public_address: '203.0.113.10',
+  proxy_address: '192.168.1.10',
+  external_port: 443,
+  proxy_port: 443,
+  protocol: 'tcp',
+};
+const externalRoutePublication = {
+  ...routePublication,
+  id: 'media-web-external',
+  bind_address: '192.168.1.10',
+};
+let stateReplacementInput;
+proxyContext.pluginOperation = async (plugin, operation, input) => {
+  proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
+  if (operation === 'replace_compose_state') stateReplacementInput = input;
+  return {};
+};
+await proxyContext.applyComposeProxyPlan([externalRoutePublication], [coordinatedExposure]);
+assert.deepEqual(proxyEvents, ['network.external-exposure/replace_compose_state:']);
+assert.equal(stateReplacementInput.expected_publications.length, 0);
+assert.equal(stateReplacementInput.expected_exposures.length, 0);
+assert.equal(
+  JSON.stringify(stateReplacementInput.publications),
+  JSON.stringify([externalRoutePublication]),
+);
+assert.equal(
+  JSON.stringify(stateReplacementInput.exposures),
+  JSON.stringify([coordinatedExposure]),
+);
+
+proxyEvents.length = 0;
+proxyContext.pluginOperation = async (plugin, operation, input) => {
+  proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
+  if (plugin === 'network.external-exposure' && operation === 'replace_compose_state') {
+    throw new Error('provider apply failed and coordinator compensation was incomplete');
+  }
+  return {};
+};
+await assert.rejects(
+  proxyContext.applyComposeProxyPlan([externalRoutePublication], [coordinatedExposure]),
+  /coordinator compensation was incomplete/,
+);
+assert.deepEqual(proxyEvents, ['network.external-exposure/replace_compose_state:']);
+
 const composeEntryStart = source.indexOf('function composeReconciliationEntry(');
 const composeEntryEnd = source.indexOf('\nfunction composeLauncherUpdate(', composeEntryStart);
 assert.ok(composeEntryStart >= 0 && composeEntryEnd > composeEntryStart);

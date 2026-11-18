@@ -1,15 +1,61 @@
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::{
+    cell::RefCell,
     fs,
+    future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+tokio::task_local! {
+    static HELD_OPERATION_COORDINATORS: RefCell<Vec<Arc<()>>>;
+}
+
+/// A per-StateStore asynchronous mutation gate shared by every plugin using that store.
+/// Nested provider calls in the same task inherit the lease instead of deadlocking, while
+/// independent API invocations wait until the complete provider reconciliation finishes.
+#[derive(Clone)]
+pub struct OperationCoordinator {
+    identity: Arc<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for OperationCoordinator {
+    fn default() -> Self {
+        Self {
+            identity: Arc::new(()),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+impl OperationCoordinator {
+    pub async fn run_exclusive<T>(&self, operation: impl Future<Output = T>) -> T {
+        let inherited = HELD_OPERATION_COORDINATORS
+            .try_with(|held| held.borrow().clone())
+            .unwrap_or_default();
+        if inherited
+            .iter()
+            .any(|identity| Arc::ptr_eq(identity, &self.identity))
+        {
+            return operation.await;
+        }
+
+        let _guard = Arc::clone(&self.gate).lock_owned().await;
+        let mut held = inherited;
+        held.push(Arc::clone(&self.identity));
+        HELD_OPERATION_COORDINATORS
+            .scope(RefCell::new(held), operation)
+            .await
+    }
+}
 
 #[derive(Clone)]
 pub struct StateStore {
     inner: Arc<Mutex<Connection>>,
     path: Option<Arc<PathBuf>>,
+    operations: OperationCoordinator,
 }
 
 impl StateStore {
@@ -40,6 +86,7 @@ impl StateStore {
         let store = Self {
             inner: Arc::new(Mutex::new(conn)),
             path: on_disk_path.map(Arc::new),
+            operations: OperationCoordinator::default(),
         };
         store.harden_file_permissions()?;
         Ok(store)
@@ -142,6 +189,10 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn operation_coordinator(&self) -> OperationCoordinator {
+        self.operations.clone()
+    }
+
     fn harden_file_permissions(&self) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
@@ -199,6 +250,62 @@ fn harden_file_permissions(_: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn clones_share_exclusive_and_nested_operation_leases() {
+        let store = StateStore::open(":memory:").unwrap();
+        let first = store.operation_coordinator();
+        let nested = store.clone().operation_coordinator();
+        let second = store.operation_coordinator();
+        let first_entered = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let second_entered = Arc::new(tokio::sync::Notify::new());
+
+        let first_task = tokio::spawn({
+            let first_entered = Arc::clone(&first_entered);
+            let release_first = Arc::clone(&release_first);
+            async move {
+                first
+                    .run_exclusive(async move {
+                        nested
+                            .run_exclusive(async {
+                                first_entered.notify_one();
+                                release_first.notified().await;
+                            })
+                            .await;
+                    })
+                    .await;
+            }
+        });
+        first_entered.notified().await;
+
+        let second_task = tokio::spawn({
+            let second_entered = Arc::clone(&second_entered);
+            async move {
+                second
+                    .run_exclusive(async move {
+                        second_entered.notify_one();
+                    })
+                    .await;
+            }
+        });
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                second_entered.notified()
+            )
+            .await
+            .is_err(),
+            "another request entered while the provider lease was held"
+        );
+        release_first.notify_one();
+        first_task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), second_entered.notified())
+            .await
+            .expect("waiting invocation did not resume");
+        second_task.await.unwrap();
+    }
 
     fn temporary_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

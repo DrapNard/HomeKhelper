@@ -253,6 +253,15 @@ try:
             response_id = response[1:5]
             status_code = struct.unpack('>I', response[5:9])[0] if len(response) >= 9 else -1
             path = stage_path(request)
+            if fault_mode == 'mkdir-response-loss' and request_id == response_id and status_code == 0 and path is not None:
+                # The remote directory now exists, but the client never receives its successful
+                # MKDIR acknowledgement. The durable ownership journal must let restart recovery
+                # remove this exact empty stage, without guessing based on a shared prefix.
+                with open(trace_path, 'a', encoding='ascii') as trace:
+                    trace.write(f'injected=1 mkdir={path!r} response=success-suppressed channel=closed\n')
+                server.kill()
+                server.wait(timeout=10)
+                os._exit(75)
             if fault_mode == 'mkdir-permission' and request_id == response_id and status_code == 0 and path is not None:
                 # This process runs as the temporary SFTP account that owns the new directory.
                 # The marker makes the adapter's empty-stage cleanup fail; the test trap removes
@@ -696,6 +705,88 @@ if find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name '.homekhelper-stagi
     exit 1
 fi
 
+# Lose the successful response to a real MKDIR before any payload transfer starts. Recovery on
+# the next daemon start must clean the exact UUID-owned empty stage and leave an unrelated stage
+# with a sentinel untouched. The retry then publishes one new immutable version.
+printf 'fourth transfer must recover after mkdir\n' > "$files_root/$SOURCE/payload.txt"
+chown homekhelper:homekhelper "$files_root/$SOURCE/payload.txt"
+rm -f -- "$fault_trace"
+printf 'mkdir-response-loss\n' > "$fault_marker"
+failure_response=$(mktemp)
+failure_status=$(curl --silent --show-error --max-time 45 --output "$failure_response" \
+    --write-out '%{http_code}' --cookie "$jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' \
+    --data "$(python3 - "$PLAN" "files/$SOURCE" <<'PY'
+import json, sys
+print(json.dumps({'id': sys.argv[1], 'source': sys.argv[2], 'max_bytes': 1048576}))
+PY
+)" "http://127.0.0.1:$DAEMON_PORT/api/v1/plugins/backup.sftp/operations/run")
+if ! grep --quiet '^injected=1 mkdir=.*response=success-suppressed channel=closed$' "$fault_trace"; then
+    printf 'mkdir acknowledgement-loss injector did not fire (HTTP %s)\n' \
+        "$failure_status" >&2
+    cat "$failure_response" >&2
+    cat "$fault_trace" >&2
+    exit 1
+fi
+rm -f -- "$fault_marker"
+if [ "$failure_status" != 400 ]; then
+    printf 'mkdir-response-loss transfer returned HTTP %s: ' "$failure_status" >&2
+    cat "$failure_response" >&2
+    exit 1
+fi
+failure_body=$(cat "$failure_response")
+rm -f -- "$failure_response"
+failure_response=''
+test "$(find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name 'version-*' | wc -l)" -eq 3
+status=$(post 'backup.sftp/operations/staging_status' "$(python3 - "$PLAN" <<'PY'
+import json, sys
+print(json.dumps({'id': sys.argv[1]}))
+PY
+)")
+printf '%s' "$status" | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert len(rows)==1 and rows[0]["status"]=="recovery_pending", rows'
+mkdir_pending_version=$(printf '%s' "$status" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["version_id"])')
+mkdir_stage_uuid=$(python3 - "$mkdir_pending_version" <<'PY'
+import sys
+version = sys.argv[1]
+parts = version.split('-', 2)
+assert len(parts) == 3 and parts[0] == 'version' and parts[1].isdigit(), version
+print(parts[2])
+PY
+)
+mkdir_stage_path="$upload_root/.homekhelper-staging-$mkdir_stage_uuid"
+test -d "$mkdir_stage_path"
+test -z "$(find "$mkdir_stage_path" -mindepth 1 -print -quit)"
+test ! -e "$upload_root/$mkdir_pending_version"
+unowned_stage="$upload_root/.homekhelper-staging-f0000000-0000-4000-8000-000000000001"
+install --directory --owner="$ACCOUNT" --group="$ACCOUNT" --mode=0700 "$unowned_stage"
+printf 'must remain untouched by recovery\n' > "$unowned_stage/sentinel.txt"
+chown "$ACCOUNT:$ACCOUNT" "$unowned_stage/sentinel.txt"
+
+# Recovery removes the journal-owned empty stage, proceeds with a fresh upload, and leaves the
+# deliberately unowned sibling unchanged. This catches prefix-based cleanup that could erase a
+# different transfer's directory.
+restart_daemon KILL
+recovered=$(post 'backup.sftp/operations/run' "$(python3 - "$PLAN" "files/$SOURCE" <<'PY'
+import json, sys
+print(json.dumps({'id': sys.argv[1], 'source': sys.argv[2], 'max_bytes': 1048576}))
+PY
+)")
+mkdir_retry_path=$(printf '%s' "$recovered" | python3 -c 'import json,sys; print(json.load(sys.stdin)["remote_path"])')
+mkdir_retry_version=${mkdir_retry_path##*/}
+test "$mkdir_retry_version" != "$mkdir_pending_version"
+test ! -e "$mkdir_stage_path"
+test -d "$unowned_stage"
+test "$(cat "$unowned_stage/sentinel.txt")" = 'must remain untouched by recovery'
+test "$(find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name '.homekhelper-staging-*' | wc -l)" -eq 1
+test "$(find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name 'version-*' | wc -l)" -eq 4
+test "$(cat "$mkdir_retry_path/payload/payload.txt")" = 'fourth transfer must recover after mkdir'
+test "$(post 'backup.sftp/operations/staging_status' "$(python3 - "$PLAN" <<'PY'
+import json, sys
+print(json.dumps({'id': sys.argv[1]}))
+PY
+)")" = '[]'
+rm -rf -- "$unowned_stage"
+
 post 'backup.sftp/operations/remove' "$(python3 - "$PLAN" <<'PY'
 import json,sys
 print(json.dumps({'id':sys.argv[1]}))
@@ -703,4 +794,4 @@ PY
 )" >/dev/null
 REMOTE
 
-printf '%s\n' 'SFTP VM publication, rename-response-loss recovery after daemon restart, and permission-failure tests passed.'
+printf '%s\n' 'SFTP VM publication, mkdir/rename-response-loss recovery after daemon restart, and permission-failure tests passed.'

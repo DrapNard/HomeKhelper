@@ -1,30 +1,30 @@
-//! Optional Consul KV primitives for a future nodes quorum adapter.
+//! Optional Consul KV primitives for nodes primary-secondary coordination.
 //!
-//! This module deliberately does not implement or register [`super::PrimaryQuorumLeaseProvider`].
-//! A Consul CAS record can serialize durable epoch updates, but does not prove cluster activation,
-//! rollout, or that every policy writer honors lease expiry. Nodes persists a primary-signed
-//! membership revision and administrator-provisioned cluster/key anchor in local SQLite. Peer
-//! additions, enrollment acceptance, revocation, and removal update the peer row, signed revision,
-//! and local high-water mark in one SQLite transaction. This is local consistency only: restoring
-//! an older copy of the complete SQLite database can roll back both the revision and its
-//! high-water mark. The signed Consul transfer contract below is not yet wired to these revisions
-//! or registered as a `PrimaryQuorumLeaseProvider`, so it cannot establish distributed current
-//! membership or enable crash failover; transfer readiness remains disabled.
+//! The Consul lease adapter below provides an explicitly bounded quorum-backed lease view and
+//! monotonic local high-water checks. It deliberately does not claim cluster activation, fencing,
+//! or crash-failover readiness. Every node that enforces policy must refresh this adapter from a
+//! linearizable Consul read; stale or unavailable cache state denies mutations. A separately
+//! registered cluster-activation provider and a fencing provider are still required before a
+//! leadership transfer can be enabled.
 //!
 //! Lease expiry is checked against a local wall clock with a five-second margin. The in-process
 //! guard detects clock steps relative to monotonic time, but the repository has no durable trusted
 //! time/anti-rollback source across daemon restart. A provider cannot claim crash-safe leases until
 //! trusted time, external anti-rollback/fencing, and integration with the signed membership
 //! high-water mark are supplied.
-//! Consul CAS preserves revision order only within the retained KV history. This adapter does not
-//! yet compare Consul state with the local signed membership high-water mark, so restoring older
-//! Consul KV history is not detected by the provider.
+//! Consul CAS preserves revision order only within retained KV history. The local high-water
+//! record detects a restored Consul snapshot only while the HomeKhelper state containing that
+//! high-water record is retained. Restoring both stores together is not detected; production
+//! crash-failover must additionally use an independent rollback-resistant activation/fencing
+//! provider. No automatic failover is enabled by this adapter.
 
 use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use homekhelper_secrets::SecretStore;
 use reqwest::{Client, StatusCode, Url, header::HeaderValue};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -37,8 +37,62 @@ use zeroize::Zeroizing;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const CONSUL_TOKEN_NAMESPACE: &str = "nodes.quorum.consul";
+const CONSUL_HIGH_WATER_NAMESPACE: &str = "nodes.consul-quorum-high-water";
+const CONSUL_HIGH_WATER_KEY_PREFIX: &str = "cluster.";
 const EPOCH_TRANSITION_CLOCK_SKEW_SECONDS: u64 = 5;
 const MAX_TRANSFER_RECEIPT_AGE_SECONDS: u64 = 120;
+const DEFAULT_AUTHORITY_LEASE_SECONDS: u64 = 30;
+const MAX_AUTHORITY_CACHE_AGE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ConsulAuthorityHighWater {
+    version: u32,
+    cluster_id: String,
+    authority_epoch: u64,
+    consul_modify_index: u64,
+    primary_node_id: String,
+    lease_expires_at_unix_seconds: u64,
+    membership: ConsulMembershipRevision,
+}
+
+#[derive(Clone)]
+struct CachedConsulAuthority {
+    record: ConsulAuthorityRecord,
+    modify_index: u64,
+    membership_revision: u64,
+    membership_digest: String,
+    observed_at: Instant,
+}
+
+/// Registered by `nodes.core` when an administrator has provisioned a Consul endpoint, a
+/// SecretStore token reference, the cluster signing key, and a signed membership trust anchor.
+/// It never enables crash failover by itself: its cached lease is only a bounded read view, and
+/// the registry still requires independent activation and fencing providers.
+pub struct ConsulPrimaryQuorumProvider {
+    client: Arc<ConsulQuorumKvClient>,
+    state: homekhelper_state::StateStore,
+    cluster_id: String,
+    local_node_id: String,
+    trusted_membership_public_key: String,
+    membership_anchor: ConsulMembershipRevision,
+    initial_authority_epoch: u64,
+    signing_key: Option<SigningKey>,
+    verifying_key: VerifyingKey,
+    cache: Mutex<Option<CachedConsulAuthority>>,
+    refresh_gate: tokio::sync::Mutex<()>,
+}
+
+/// Explicit, administrator-provisioned trust inputs shared by enforcing and observer-only
+/// Consul providers. The private signing key remains a separate constructor argument and is
+/// omitted entirely for read-only observers.
+pub struct ConsulPrimaryQuorumSettings {
+    pub cluster_id: String,
+    pub local_node_id: String,
+    pub trusted_membership_public_key: String,
+    pub membership_anchor: ConsulMembershipRevision,
+    pub initial_authority_epoch: u64,
+}
 
 #[derive(Clone, Copy)]
 struct ClockSample {
@@ -630,7 +684,7 @@ pub struct ConsulKvRecord<T> {
 }
 
 /// Typed, bounded Consul KV client. It implements consistent reads and compare-and-swap only;
-/// no background refresh, failover, fencing, or readiness registration is performed.
+/// background refresh, fencing, and readiness registration belong to their own adapters.
 pub struct ConsulQuorumKvClient {
     config: ConsulQuorumConfig,
     secrets: Arc<dyn SecretStore>,
@@ -771,6 +825,46 @@ impl ConsulQuorumKvClient {
             }
             _ => bail!("Consul authority epoch is stale, overlapping, skipped, or not monotonic"),
         }
+    }
+
+    /// Renew the same primary at the same epoch using a Consul linearizable read and ModifyIndex
+    /// CAS. A provider cannot use this to promote a replacement or skip an expired epoch.
+    pub async fn renew_authority(
+        &self,
+        record: &ConsulAuthorityRecord,
+        expected_epoch: u64,
+        verifying_key: &VerifyingKey,
+    ) -> Result<bool> {
+        record.verify(&record.cluster_id, verifying_key)?;
+        let now = self.clock.now_unix_seconds()?;
+        if record.lease_expires_at_unix_seconds
+            <= now.saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
+            || record.lease_expires_at_unix_seconds
+                > now.saturating_add(DEFAULT_AUTHORITY_LEASE_SECONDS * 4)
+        {
+            bail!("renewed Consul lease is outside the bounded future window")
+        }
+        let Some(current) = self
+            .read_authority(&record.cluster_id, verifying_key)
+            .await?
+        else {
+            bail!("cannot renew a missing Consul authority lease")
+        };
+        if current.value.authority_epoch != expected_epoch
+            || record.authority_epoch != expected_epoch
+            || record.primary_node_id != current.value.primary_node_id
+            || current.value.lease_expires_at_unix_seconds
+                <= now.saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
+            || record.lease_expires_at_unix_seconds <= current.value.lease_expires_at_unix_seconds
+        {
+            bail!("Consul authority renewal does not extend the current primary's live lease")
+        }
+        self.compare_and_swap(
+            &self.kv_key(&format!("authority/{}", record.cluster_id)),
+            current.modify_index,
+            record,
+        )
+        .await
     }
 
     /// Read the current signed membership revision from Consul with a linearizable Consul KV
@@ -1017,6 +1111,388 @@ impl ConsulQuorumKvClient {
     }
 }
 
+impl ConsulPrimaryQuorumProvider {
+    /// Construct a lease verifier from administrator-approved trust material. The configured
+    /// initial epoch is an explicit enrollment anchor for a node joining an already-running
+    /// cluster; it is never inferred from an arbitrary Consul snapshot. `membership_anchor` must
+    /// be provisioned independently and its signing key must already be trusted locally.
+    pub fn new(
+        client: Arc<ConsulQuorumKvClient>,
+        state: homekhelper_state::StateStore,
+        settings: ConsulPrimaryQuorumSettings,
+        signing_key: SigningKey,
+    ) -> Result<Self> {
+        let verifying_key = signing_key.verifying_key();
+        Self::new_inner(client, state, settings, Some(signing_key), verifying_key)
+    }
+
+    /// Construct a read-only quorum observer using a separately provisioned authority public key.
+    /// This node can refresh and verify lease observations but has no private signing capability
+    /// and cannot renew, transfer, or promote authority.
+    pub fn new_observer(
+        client: Arc<ConsulQuorumKvClient>,
+        state: homekhelper_state::StateStore,
+        settings: ConsulPrimaryQuorumSettings,
+        authority_verifying_key: VerifyingKey,
+    ) -> Result<Self> {
+        Self::new_inner(client, state, settings, None, authority_verifying_key)
+    }
+
+    fn new_inner(
+        client: Arc<ConsulQuorumKvClient>,
+        state: homekhelper_state::StateStore,
+        settings: ConsulPrimaryQuorumSettings,
+        signing_key: Option<SigningKey>,
+        verifying_key: VerifyingKey,
+    ) -> Result<Self> {
+        let ConsulPrimaryQuorumSettings {
+            cluster_id,
+            local_node_id,
+            trusted_membership_public_key,
+            membership_anchor,
+            initial_authority_epoch,
+        } = settings;
+        super::validate_node_id(&cluster_id)?;
+        super::validate_node_id(&local_node_id)?;
+        if initial_authority_epoch == 0 {
+            bail!("Consul initial authority epoch must be administrator-provisioned and nonzero")
+        }
+        membership_anchor.verify(
+            &cluster_id,
+            &membership_anchor.authority_node_id,
+            &trusted_membership_public_key,
+        )?;
+        if membership_anchor.members.len() < 2 {
+            bail!("Consul membership anchor must contain at least two enrolled nodes")
+        }
+        if !membership_anchor
+            .members
+            .iter()
+            .any(|member| member.node_id == local_node_id)
+        {
+            bail!("local node is absent from the administrator-approved Consul membership anchor")
+        }
+        Ok(Self {
+            client,
+            state,
+            cluster_id,
+            local_node_id,
+            trusted_membership_public_key,
+            membership_anchor,
+            initial_authority_epoch,
+            signing_key,
+            verifying_key,
+            cache: Mutex::new(None),
+            refresh_gate: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Fetch the current authority and membership with Consul's linearizable `consistent` read,
+    /// validate them against administrator-provisioned trust, update the local anti-regression
+    /// high-water mark, and refresh the short-lived synchronous policy cache. Call this from the
+    /// nodes runtime's event-driven refresh path; there is intentionally no polling task here.
+    pub async fn refresh(&self) -> Result<super::PolicyAuthorityState> {
+        let _refresh = self.refresh_gate.lock().await;
+        let authority = self
+            .client
+            .read_authority(&self.cluster_id, &self.verifying_key)
+            .await?
+            .ok_or_else(|| anyhow!("Consul has no authority lease for this cluster"))?;
+        let record = authority.value;
+        let policy_state = record.to_policy_authority_state(
+            &self.cluster_id,
+            &self.verifying_key,
+            &self.client.clock,
+        )?;
+        if record.lease_expires_at_unix_seconds
+            > self
+                .client
+                .clock
+                .now_unix_seconds()?
+                .saturating_add(DEFAULT_AUTHORITY_LEASE_SECONDS * 4)
+        {
+            bail!("Consul authority lease exceeds the bounded four-interval horizon")
+        }
+        let membership = self
+            .client
+            .read_membership_revision(
+                &self.cluster_id,
+                &self.membership_anchor.authority_node_id,
+                &self.trusted_membership_public_key,
+            )
+            .await?
+            .ok_or_else(|| anyhow!("Consul has no signed membership revision"))?;
+        self.validate_membership_successor(&membership.value)
+            .await?;
+        if !membership
+            .value
+            .members
+            .iter()
+            .any(|member| member.node_id == record.primary_node_id)
+        {
+            bail!("Consul authority refers to a primary outside the anchored membership")
+        }
+        let high_water = ConsulAuthorityHighWater {
+            version: 1,
+            cluster_id: self.cluster_id.clone(),
+            authority_epoch: record.authority_epoch,
+            consul_modify_index: authority.modify_index,
+            primary_node_id: record.primary_node_id.clone(),
+            lease_expires_at_unix_seconds: record.lease_expires_at_unix_seconds,
+            membership: membership.value,
+        };
+        self.persist_high_water(&high_water)?;
+        let observed_at = Instant::now();
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("Consul authority cache lock poisoned"))?;
+        *cache = Some(CachedConsulAuthority {
+            record,
+            modify_index: authority.modify_index,
+            membership_revision: high_water.membership.revision,
+            membership_digest: high_water.membership.membership_digest,
+            observed_at,
+        });
+        Ok(policy_state)
+    }
+
+    /// Extend the currently cached local primary lease by a short fixed interval. This is only
+    /// an ordinary same-primary renewal; it cannot change epochs or promote a secondary.
+    pub async fn renew_current_authority(&self) -> Result<super::PolicyAuthorityState> {
+        let cached = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("Consul authority cache lock poisoned"))?
+            .clone()
+            .ok_or_else(|| {
+                anyhow!("Consul authority cache is empty; perform a linearizable refresh")
+            })?;
+        if !Self::cache_is_fresh(&cached) {
+            bail!("Consul authority cache is stale; refuse to renew")
+        }
+        if cached.record.primary_node_id != self.local_node_id {
+            bail!("only the currently leased primary may renew authority")
+        }
+        let now = self.client.clock.now_unix_seconds()?;
+        let new_expiry = now.saturating_add(DEFAULT_AUTHORITY_LEASE_SECONDS);
+        if new_expiry <= cached.record.lease_expires_at_unix_seconds {
+            return self.refresh().await;
+        }
+        let signing_key = self
+            .signing_key
+            .as_ref()
+            .ok_or_else(|| anyhow!("read-only Consul observer cannot renew authority"))?;
+        let next = ConsulAuthorityRecord::sign(
+            self.cluster_id.clone(),
+            self.local_node_id.clone(),
+            cached.record.authority_epoch,
+            new_expiry,
+            signing_key,
+        )?;
+        if !self
+            .client
+            .renew_authority(&next, cached.record.authority_epoch, &self.verifying_key)
+            .await?
+        {
+            bail!("Consul authority renewal lost its compare-and-swap")
+        }
+        self.refresh().await
+    }
+
+    async fn validate_membership_successor(
+        &self,
+        observed: &ConsulMembershipRevision,
+    ) -> Result<()> {
+        observed.verify(
+            &self.cluster_id,
+            &self.membership_anchor.authority_node_id,
+            &self.trusted_membership_public_key,
+        )?;
+        let previous = self
+            .state
+            .get(
+                CONSUL_HIGH_WATER_NAMESPACE,
+                &format!("{}{}", CONSUL_HIGH_WATER_KEY_PREFIX, self.cluster_id),
+            )?
+            .map(|value| serde_json::from_str::<ConsulAuthorityHighWater>(&value))
+            .transpose()?;
+        let previous = match previous {
+            Some(stored) => {
+                if stored.version != 1 || stored.cluster_id != self.cluster_id {
+                    bail!("Consul local high-water record has invalid membership identity")
+                }
+                stored.membership
+            }
+            None => self.membership_anchor.clone(),
+        };
+        previous.verify(
+            &self.cluster_id,
+            &self.membership_anchor.authority_node_id,
+            &self.trusted_membership_public_key,
+        )?;
+        if observed.revision == previous.revision
+            && observed.membership_digest == previous.membership_digest
+        {
+            return Ok(());
+        }
+        if observed.revision != previous.revision.saturating_add(1) {
+            bail!("Consul membership revision is stale, skipped, or rolled back")
+        }
+        observed.verify_successor(&previous, &self.trusted_membership_public_key)
+    }
+
+    fn persist_high_water(&self, next: &ConsulAuthorityHighWater) -> Result<()> {
+        let key = format!("{}{}", CONSUL_HIGH_WATER_KEY_PREFIX, self.cluster_id);
+        let serialized = serde_json::to_string(next)?;
+        self.state.transaction(|transaction| {
+            let existing = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (CONSUL_HIGH_WATER_NAMESPACE, &key),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                let previous: ConsulAuthorityHighWater = serde_json::from_str(&existing)?;
+                if previous.version != 1 || previous.cluster_id != self.cluster_id {
+                    bail!("Consul local high-water record has invalid identity")
+                }
+                if next.authority_epoch < previous.authority_epoch
+                    || next.consul_modify_index < previous.consul_modify_index
+                    || next.membership.revision < previous.membership.revision
+                    || (next.authority_epoch == previous.authority_epoch
+                        && next.primary_node_id != previous.primary_node_id)
+                    || (next.authority_epoch == previous.authority_epoch
+                        && next.lease_expires_at_unix_seconds
+                            < previous.lease_expires_at_unix_seconds)
+                    || (next.membership.revision == previous.membership.revision
+                        && next.membership.membership_digest
+                            != previous.membership.membership_digest)
+                {
+                    bail!("Consul authority or membership state regressed below local high-water")
+                }
+                if next.authority_epoch != previous.authority_epoch {
+                    bail!("Consul authority epoch changes require a separately verified activation and fencing provider")
+                }
+                if next.membership.revision > previous.membership.revision.saturating_add(1) {
+                    bail!("Consul membership high-water skipped a signed revision")
+                }
+            } else if next.authority_epoch != self.initial_authority_epoch
+                || next.membership.revision != self.membership_anchor.revision
+                    && next.membership.revision
+                        != self.membership_anchor.revision.saturating_add(1)
+            {
+                bail!("first Consul observation does not match the administrator-approved epoch and membership anchor")
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (CONSUL_HIGH_WATER_NAMESPACE, &key, &serialized),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn cached_authority(
+        &self,
+        lease: &super::PolicyAuthorityState,
+    ) -> Result<CachedConsulAuthority> {
+        let record = ConsulAuthorityRecord::from_policy_authority_state(lease)?;
+        record.verify(&self.cluster_id, &self.verifying_key)?;
+        if lease.provider_id != "quorum.consul" {
+            bail!("policy authority lease is not issued by this Consul provider")
+        }
+        let cache = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("Consul authority cache lock poisoned"))?;
+        let observed = cache
+            .as_ref()
+            .filter(|cached| cached.record == record)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!("policy authority lease is not the current Consul observation")
+            })?;
+        let high_water_key = format!("{}{}", CONSUL_HIGH_WATER_KEY_PREFIX, self.cluster_id);
+        let high_water: ConsulAuthorityHighWater = self
+            .state
+            .get(CONSUL_HIGH_WATER_NAMESPACE, &high_water_key)?
+            .ok_or_else(|| anyhow!("Consul local authority high-water record is missing"))
+            .and_then(|value| serde_json::from_str(&value).context("decode Consul high-water"))?;
+        if high_water.version != 1
+            || high_water.cluster_id != self.cluster_id
+            || high_water.authority_epoch != observed.record.authority_epoch
+            || high_water.consul_modify_index != observed.modify_index
+            || high_water.primary_node_id != observed.record.primary_node_id
+            || high_water.lease_expires_at_unix_seconds
+                != observed.record.lease_expires_at_unix_seconds
+            || high_water.membership.revision != observed.membership_revision
+            || high_water.membership.membership_digest != observed.membership_digest
+        {
+            bail!("Consul cache and local authority high-water do not match")
+        }
+        high_water.membership.verify(
+            &self.cluster_id,
+            &self.membership_anchor.authority_node_id,
+            &self.trusted_membership_public_key,
+        )?;
+        record.to_policy_authority_state(
+            &self.cluster_id,
+            &self.verifying_key,
+            &self.client.clock,
+        )?;
+        Ok(observed)
+    }
+
+    fn cache_is_fresh(cached: &CachedConsulAuthority) -> bool {
+        cached.observed_at.elapsed() <= MAX_AUTHORITY_CACHE_AGE
+    }
+}
+
+#[async_trait]
+impl super::PrimaryQuorumLeaseProvider for ConsulPrimaryQuorumProvider {
+    fn provider_id(&self) -> &str {
+        "quorum.consul"
+    }
+
+    async fn refresh_observation(&self) -> Result<super::PolicyAuthorityState> {
+        self.refresh().await
+    }
+
+    fn verify_lease(&self, lease: &super::PolicyAuthorityState) -> Result<()> {
+        self.cached_authority(lease)?;
+        Ok(())
+    }
+
+    fn ensure_current_quorum_lease(&self, lease: &super::PolicyAuthorityState) -> Result<()> {
+        let cached = self.cached_authority(lease)?;
+        if !Self::cache_is_fresh(&cached) {
+            bail!("Consul quorum observation is stale; refresh from the linearizable API")
+        }
+        Ok(())
+    }
+
+    fn quorum_available(&self, cluster_id: &str) -> Result<bool> {
+        if cluster_id != self.cluster_id {
+            return Ok(false);
+        }
+        let cache = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("Consul authority cache lock poisoned"))?;
+        let Some(cached) = cache.as_ref() else {
+            return Ok(false);
+        };
+        if !Self::cache_is_fresh(cached) {
+            return Ok(false);
+        }
+        cached
+            .record
+            .to_policy_authority_state(&self.cluster_id, &self.verifying_key, &self.client.clock)
+            .map(|_| true)
+    }
+}
+
 #[derive(Deserialize)]
 struct ConsulWireEntry {
     #[serde(rename = "Key")]
@@ -1092,6 +1568,7 @@ fn unix_time_seconds() -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PrimaryQuorumLeaseProvider;
     use async_trait::async_trait;
     use homekhelper_secrets::SecretBackendKind;
     use tokio::{
@@ -1127,6 +1604,286 @@ mod tests {
             key_prefix: "homekhelper/authority/v1".into(),
             bearer_secret_key: "test-token".into(),
         }
+    }
+
+    fn test_membership_anchor(
+        primary: &SigningKey,
+        secondary: &SigningKey,
+    ) -> ConsulMembershipRevision {
+        ConsulMembershipRevision::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            1,
+            vec![
+                ConsulMembershipMember {
+                    node_id: "node-a".into(),
+                    identity_public_key: encode_hex(&primary.verifying_key().to_bytes()),
+                },
+                ConsulMembershipMember {
+                    node_id: "node-b".into(),
+                    identity_public_key: encode_hex(&secondary.verifying_key().to_bytes()),
+                },
+            ],
+            primary,
+        )
+        .expect("sign membership anchor")
+    }
+
+    fn test_quorum_provider(
+        signing_key: SigningKey,
+        anchor: ConsulMembershipRevision,
+        initial_authority_epoch: u64,
+    ) -> ConsulPrimaryQuorumProvider {
+        let trusted_membership_public_key = anchor
+            .members
+            .iter()
+            .find(|member| member.node_id == anchor.authority_node_id)
+            .expect("membership anchor contains its authority")
+            .identity_public_key
+            .clone();
+        let client = ConsulQuorumKvClient::for_test_loopback(
+            test_config("http://127.0.0.1:9".into()),
+            Arc::new(FixtureSecrets),
+        )
+        .expect("build loopback Consul client");
+        ConsulPrimaryQuorumProvider::new(
+            Arc::new(client),
+            homekhelper_state::StateStore::open(":memory:").expect("open fixture state"),
+            ConsulPrimaryQuorumSettings {
+                cluster_id: "cluster-a".into(),
+                local_node_id: "node-a".into(),
+                trusted_membership_public_key,
+                membership_anchor: anchor,
+                initial_authority_epoch,
+            },
+            signing_key,
+        )
+        .expect("build fixture Consul quorum provider")
+    }
+
+    #[tokio::test]
+    async fn read_only_observer_cannot_renew_a_primary_lease() {
+        let primary = SigningKey::from_bytes(&[101; 32]);
+        let secondary = SigningKey::from_bytes(&[102; 32]);
+        let anchor = test_membership_anchor(&primary, &secondary);
+        let trusted_membership_public_key = anchor
+            .members
+            .iter()
+            .find(|member| member.node_id == anchor.authority_node_id)
+            .expect("anchor authority exists")
+            .identity_public_key
+            .clone();
+        let client = Arc::new(
+            ConsulQuorumKvClient::for_test_loopback(
+                test_config("http://127.0.0.1:8500".into()),
+                Arc::new(FixtureSecrets),
+            )
+            .expect("loopback test client"),
+        );
+        let provider = ConsulPrimaryQuorumProvider::new_observer(
+            client,
+            homekhelper_state::StateStore::open(":memory:").expect("state store"),
+            ConsulPrimaryQuorumSettings {
+                cluster_id: "cluster-a".into(),
+                local_node_id: "node-a".into(),
+                trusted_membership_public_key,
+                membership_anchor: anchor.clone(),
+                initial_authority_epoch: 1,
+            },
+            primary.verifying_key(),
+        )
+        .expect("read-only observer");
+        assert!(provider.signing_key.is_none());
+        let now = unix_time_seconds().expect("system clock");
+        let record =
+            ConsulAuthorityRecord::sign("cluster-a".into(), "node-a".into(), 1, now + 5, &primary)
+                .expect("authority record");
+        *provider.cache.lock().expect("cache lock") = Some(CachedConsulAuthority {
+            record,
+            modify_index: 1,
+            membership_revision: anchor.revision,
+            membership_digest: anchor.membership_digest,
+            observed_at: Instant::now(),
+        });
+        let error = provider
+            .renew_current_authority()
+            .await
+            .expect_err("observer has no authority signing key");
+        assert!(error.to_string().contains("read-only"));
+    }
+
+    #[test]
+    fn consul_local_high_water_accepts_same_epoch_renewal_but_rejects_epoch_promotion() {
+        let cluster_signing_key = SigningKey::from_bytes(&[61; 32]);
+        let secondary_signing_key = SigningKey::from_bytes(&[62; 32]);
+        let provider_signing_key = SigningKey::from_bytes(&[63; 32]);
+        let anchor = test_membership_anchor(&cluster_signing_key, &secondary_signing_key);
+        let provider = test_quorum_provider(provider_signing_key, anchor.clone(), 7);
+        let key_record = ConsulAuthorityHighWater {
+            version: 1,
+            cluster_id: "cluster-a".into(),
+            authority_epoch: 7,
+            consul_modify_index: 41,
+            primary_node_id: "node-a".into(),
+            lease_expires_at_unix_seconds: 4_000_000_000,
+            membership: anchor.clone(),
+        };
+        provider
+            .persist_high_water(&key_record)
+            .expect("persist administrator-anchored epoch");
+
+        let renewed = ConsulAuthorityHighWater {
+            consul_modify_index: 42,
+            lease_expires_at_unix_seconds: 4_000_000_030,
+            ..key_record.clone()
+        };
+        provider
+            .persist_high_water(&renewed)
+            .expect("accept a monotonic same-primary lease renewal");
+
+        let promoted = ConsulAuthorityHighWater {
+            authority_epoch: 8,
+            primary_node_id: "node-b".into(),
+            consul_modify_index: 43,
+            lease_expires_at_unix_seconds: 4_000_000_060,
+            ..renewed
+        };
+        assert!(
+            provider
+                .persist_high_water(&promoted)
+                .unwrap_err()
+                .to_string()
+                .contains("activation and fencing")
+        );
+
+        let rolled_back = ConsulAuthorityHighWater {
+            authority_epoch: 6,
+            consul_modify_index: 40,
+            ..key_record
+        };
+        assert!(provider.persist_high_water(&rolled_back).is_err());
+    }
+
+    #[tokio::test]
+    async fn consul_quorum_provider_refreshes_only_signed_linearizable_state() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback Consul fixture");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let primary = SigningKey::from_bytes(&[71; 32]);
+        let secondary = SigningKey::from_bytes(&[72; 32]);
+        let provider_key = SigningKey::from_bytes(&[73; 32]);
+        let anchor = test_membership_anchor(&primary, &secondary);
+        let now = unix_time_seconds().expect("clock");
+        let authority = ConsulAuthorityRecord::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            7,
+            now + 60,
+            &provider_key,
+        )
+        .expect("sign authority");
+        let authority_entry = serde_json::json!([{
+            "Key": "homekhelper/authority/v1/authority/cluster-a",
+            "Value": BASE64.encode(serde_json::to_vec(&authority).expect("serialize authority")),
+            "ModifyIndex": 41
+        }]);
+        let membership_entry = serde_json::json!([{
+            "Key": "homekhelper/authority/v1/membership/cluster-a",
+            "Value": BASE64.encode(serde_json::to_vec(&anchor).expect("serialize membership")),
+            "ModifyIndex": 9
+        }]);
+        let server = tokio::spawn(async move {
+            for (expected_path, value) in [
+                (
+                    "/v1/kv/homekhelper/authority/v1/authority/cluster-a?consistent",
+                    authority_entry,
+                ),
+                (
+                    "/v1/kv/homekhelper/authority/v1/membership/cluster-a?consistent",
+                    membership_entry,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.expect("accept consistent read");
+                let (headers, _) = fixture_request_from_stream(&mut stream).await;
+                assert!(headers.starts_with(&format!("GET {expected_path} ")));
+                respond(&mut stream, "200 OK", value.to_string().as_bytes()).await;
+            }
+        });
+        let client =
+            ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
+                .expect("build loopback-only Consul client");
+        let provider = ConsulPrimaryQuorumProvider::new(
+            Arc::new(client),
+            homekhelper_state::StateStore::open(":memory:").expect("open fixture state"),
+            ConsulPrimaryQuorumSettings {
+                cluster_id: "cluster-a".into(),
+                local_node_id: "node-a".into(),
+                trusted_membership_public_key: encode_hex(&primary.verifying_key().to_bytes()),
+                membership_anchor: anchor,
+                initial_authority_epoch: 7,
+            },
+            provider_key,
+        )
+        .expect("build provider from pinned membership and authority epoch");
+        let lease = provider
+            .refresh()
+            .await
+            .expect("refresh signed Consul lease");
+        server.await.expect("fixture server completes");
+        assert_eq!(lease.authority_epoch, 7);
+        assert_eq!(lease.local_node_id, "node-a");
+        provider.verify_lease(&lease).expect("verify cached lease");
+        provider
+            .ensure_current_quorum_lease(&lease)
+            .expect("fresh linearizable observation is current");
+        assert!(provider.quorum_available("cluster-a").unwrap());
+        assert!(!provider.quorum_available("cluster-other").unwrap());
+    }
+
+    #[test]
+    fn consul_quorum_cache_rejects_observations_older_than_the_short_window() {
+        let cluster_signing_key = SigningKey::from_bytes(&[64; 32]);
+        let secondary_signing_key = SigningKey::from_bytes(&[65; 32]);
+        let provider = test_quorum_provider(
+            SigningKey::from_bytes(&[66; 32]),
+            test_membership_anchor(&cluster_signing_key, &secondary_signing_key),
+            1,
+        );
+        let record = ConsulAuthorityRecord::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            1,
+            unix_time_seconds().unwrap() + 60,
+            provider
+                .signing_key
+                .as_ref()
+                .expect("test authority provider has a signing key"),
+        )
+        .expect("sign lease");
+        let policy_state = record
+            .to_policy_authority_state("cluster-a", &provider.verifying_key, &provider.client.clock)
+            .expect("validate current lease");
+        provider
+            .persist_high_water(&ConsulAuthorityHighWater {
+                version: 1,
+                cluster_id: "cluster-a".into(),
+                authority_epoch: 1,
+                consul_modify_index: 3,
+                primary_node_id: "node-a".into(),
+                lease_expires_at_unix_seconds: record.lease_expires_at_unix_seconds,
+                membership: provider.membership_anchor.clone(),
+            })
+            .expect("persist the current authority high-water");
+        *provider.cache.lock().unwrap() = Some(CachedConsulAuthority {
+            record,
+            modify_index: 3,
+            membership_revision: provider.membership_anchor.revision,
+            membership_digest: provider.membership_anchor.membership_digest.clone(),
+            observed_at: Instant::now() - MAX_AUTHORITY_CACHE_AGE - Duration::from_millis(1),
+        });
+        assert!(provider.ensure_current_quorum_lease(&policy_state).is_err());
+        assert!(!provider.quorum_available("cluster-a").unwrap());
     }
 
     async fn respond(stream: &mut tokio::net::TcpStream, status: &str, body: &[u8]) {
@@ -1484,8 +2241,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn transfer_receipt_rejects_binding_replay_and_duplicate_acknowledgements() {
+    #[tokio::test]
+    async fn transfer_receipt_rejects_binding_replay_and_duplicate_acknowledgements() {
         let key = SigningKey::from_bytes(&[9; 32]);
         let member_a = SigningKey::from_bytes(&[11; 32]);
         let member_b = SigningKey::from_bytes(&[12; 32]);
@@ -1650,6 +2407,86 @@ mod tests {
                 )
                 .is_err()
         );
+
+        // The immutable Consul key records one planned transfer. A consistent read verifies
+        // what was committed, and CAS index zero rejects a second attempt with the same ID.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let expected_body = serde_json::to_vec(&receipt).expect("serialize signed receipt");
+        let encoded_receipt = BASE64.encode(&expected_body);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept initial CAS");
+            let (headers, body) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "PUT /v1/kv/homekhelper/authority/v1/transfers/cluster-a/transfer-21?cas=0 "
+            ));
+            assert_eq!(body, expected_body);
+            respond(&mut stream, "200 OK", b"true").await;
+
+            let (mut stream, _) = listener.accept().await.expect("accept consistent read");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/transfers/cluster-a/transfer-21?consistent "
+            ));
+            let value = serde_json::json!([{
+                "Key": "homekhelper/authority/v1/transfers/cluster-a/transfer-21",
+                "Value": encoded_receipt,
+                "ModifyIndex": 23
+            }]);
+            respond(&mut stream, "200 OK", value.to_string().as_bytes()).await;
+
+            let (mut stream, _) = listener.accept().await.expect("accept replay CAS");
+            let (headers, body) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "PUT /v1/kv/homekhelper/authority/v1/transfers/cluster-a/transfer-21?cas=0 "
+            ));
+            assert_eq!(body, expected_body);
+            respond(&mut stream, "200 OK", b"false").await;
+        });
+        let client =
+            ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
+                .expect("build loopback-only fixture client");
+        assert!(
+            client
+                .persist_transfer_receipt(
+                    &receipt,
+                    &request,
+                    &membership,
+                    &trusted_primary_key,
+                    &key.verifying_key(),
+                )
+                .await
+                .expect("persist one-use transfer receipt")
+        );
+        let persisted = client
+            .read_transfer_receipt(
+                "cluster-a",
+                "transfer-21",
+                &request,
+                &membership,
+                &trusted_primary_key,
+                &key.verifying_key(),
+            )
+            .await
+            .expect("consistent read verifies receipt")
+            .expect("receipt exists");
+        assert_eq!(persisted.modify_index, 23);
+        assert_eq!(persisted.value, receipt);
+        assert!(
+            !client
+                .persist_transfer_receipt(
+                    &receipt,
+                    &request,
+                    &membership,
+                    &trusted_primary_key,
+                    &key.verifying_key(),
+                )
+                .await
+                .expect("replay CAS response")
+        );
+        server.await.expect("fixture completes");
     }
 
     #[test]

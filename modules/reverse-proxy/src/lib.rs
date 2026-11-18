@@ -190,33 +190,39 @@ impl Plugin for ReverseProxyPlugin {
         }
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        match operation {
-            "preflight_upsert" => {
-                let p: Publication = serde_json::from_value(input.clone())?;
-                validate(&p)?;
-                Ok(serde_json::json!({"authorized":true,"id":p.id}))
-            }
-            "list" => Ok(serde_json::to_value(self.list()?)?),
-            "upsert" => {
-                let p: Publication = serde_json::from_value(input)?;
-                validate(&p)?;
-                self.store()?
-                    .put(NAMESPACE, &p.id, &serde_json::to_string(&p)?)?;
-                Ok(serde_json::to_value(p)?)
-            }
-            "remove" => {
-                let id = input
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("id is required"))?;
-                if !portable_id(id) {
-                    bail!("proxy publication identifier is invalid")
-                };
-                self.store()?.delete(NAMESPACE, id)?;
-                Ok(serde_json::json!({"removed":id}))
-            }
-            _ => bail!("unknown proxy operation"),
-        }
+        let store = self.store()?;
+        store
+            .operation_coordinator()
+            .run_exclusive(async {
+                match operation {
+                    "preflight_upsert" => {
+                        let p: Publication = serde_json::from_value(input.clone())?;
+                        validate(&p)?;
+                        Ok(serde_json::json!({"authorized":true,"id":p.id}))
+                    }
+                    "list" => Ok(serde_json::to_value(self.list()?)?),
+                    "upsert" => {
+                        let p: Publication = serde_json::from_value(input)?;
+                        validate(&p)?;
+                        self.store()?
+                            .put(NAMESPACE, &p.id, &serde_json::to_string(&p)?)?;
+                        Ok(serde_json::to_value(p)?)
+                    }
+                    "remove" => {
+                        let id = input
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("id is required"))?;
+                        if !portable_id(id) {
+                            bail!("proxy publication identifier is invalid")
+                        };
+                        self.store()?.delete(NAMESPACE, id)?;
+                        Ok(serde_json::json!({"removed":id}))
+                    }
+                    _ => bail!("unknown proxy operation"),
+                }
+            })
+            .await
     }
 }
 

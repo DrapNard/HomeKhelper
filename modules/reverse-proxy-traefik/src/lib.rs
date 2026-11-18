@@ -170,8 +170,19 @@ impl Plugin for TraefikPlugin {
         if operation != "apply" || input != serde_json::json!({}) {
             bail!("unknown Traefik operation")
         };
-        self.applier.apply(self.publications()?).await?;
-        Ok(serde_json::json!({"applied":true}))
+        let state = self
+            .state
+            .read()
+            .map_err(|_| anyhow!("Traefik state lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("Traefik plugin is not initialized"))?;
+        state
+            .operation_coordinator()
+            .run_exclusive(async {
+                self.applier.apply(self.publications()?).await?;
+                Ok(serde_json::json!({"applied":true}))
+            })
+            .await
     }
 }
 pub fn traefik_available() -> bool {

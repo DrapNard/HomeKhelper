@@ -99,9 +99,11 @@ authority lease, current quorum, and fence state before evaluating ACL rules, th
 check after asynchronous identity enrichment. A missing/expired lease, unavailable quorum,
 partial provider configuration, or fenced authority denies the central policy decision. Version 2
 snapshots bind an optional provider-authenticated authority lease and epoch into the primary
-signature. No concrete quorum/fencing providers are registered, so automatic/crash failover remains
-unsupported. The voluntary handover rejects clusters with these provider leases configured rather
-than mixing authority models.
+signature. An optional Consul observer can now be registered for explicit, read-only lease
+inspection, but it is kept separate from the enforcement provider registry. No production
+quorum/fencing or cluster-activation provider is registered, so automatic/crash failover remains
+unsupported. The voluntary handover rejects clusters with enforcing provider leases configured
+rather than mixing authority models.
 
 The primary-secondary status response keeps `crash_failover_supported` and `transfer_supported`
 false and includes `crash_failover_blockers` so the UI/API names the missing safety conditions.
@@ -132,14 +134,29 @@ local applications are also not universally guarded. A former primary could ther
 dispatch check or continue serving local applications. This is a fail-closed improvement at the API
 command boundary, not proof of cluster-wide fencing or failover safety.
 
-`modules/nodes/src/consul_quorum.rs` now contains a bounded, HTTPS-only Consul KV client that reads
+`modules/nodes/src/consul_quorum.rs` contains a bounded, HTTPS-only Consul KV client that reads
 signed authority records consistently, advances epochs with `ModifyIndex` CAS, and stores transfer
-receipts containing enrolled-member acknowledgements. The bearer is fetched from SecretStore; test
-transport accepts HTTP only on loopback. This is a low-level provider building block, not a registered
-`PrimaryQuorumLeaseProvider`: its caller must supply the exact enrolled membership keys, the policy
-lease must be checked for expiry before use, and its receipt is not yet convertible to the helper's
-root-trusted libvirt fencing grant. The five focused loopback/config tests pass, but no cross-node
-Consul service or crash-failover path is enabled.
+receipts containing enrolled-member acknowledgements. An administrator may enable a read-only
+observer with the complete `HOMEKHELPER_NODES_CONSUL_*` environment settings. It requires an
+owner-controlled JSON membership-anchor file (no symlinks, at most 64 KiB, not group/world
+writable), independently pinned membership and authority public keys, a nonzero initial authority
+epoch, and a SecretStore reference for the Consul bearer. The `refresh_quorum_observation` operation
+performs one explicit linearizable HTTPS read and reports the signed lease; it does not persist an
+ACL authority lease, renew or promote a primary, or register the provider for policy enforcement.
+The read-only instance contains no authority signing key. Restoring the Consul history and this
+node's SQLite high-water together is still not detected. The provider receipt is not yet convertible
+to the helper's root-trusted libvirt fencing grant. No cross-node Consul service or crash-failover
+path is enabled.
+
+The required settings are `HOMEKHELPER_NODES_CONSUL_API_ORIGIN` (bare HTTPS origin),
+`HOMEKHELPER_NODES_CONSUL_KEY_PREFIX`, `HOMEKHELPER_NODES_CONSUL_TOKEN_SECRET_KEY`,
+`HOMEKHELPER_NODES_CONSUL_CLUSTER_ID`, `HOMEKHELPER_NODES_CONSUL_LOCAL_NODE_ID`,
+`HOMEKHELPER_NODES_CONSUL_AUTHORITY_PUBLIC_KEY`,
+`HOMEKHELPER_NODES_CONSUL_MEMBERSHIP_PUBLIC_KEY`,
+`HOMEKHELPER_NODES_CONSUL_MEMBERSHIP_ANCHOR_FILE`, and
+`HOMEKHELPER_NODES_CONSUL_INITIAL_AUTHORITY_EPOCH`. The bearer value must already exist under
+SecretStore namespace `nodes.quorum.consul` and the configured key. Any partial set is rejected at
+startup; `HOMEKHELPER_NODES_ENABLED=true` is required as well.
 
 A purely software quorum protocol could replace physical fencing only for a deliberately narrower
 service whose complete state and effects are all mediated by an epoch-enforcing resource gateway. It

@@ -156,9 +156,20 @@ impl Plugin for CaddyPlugin {
         if operation != "apply" || input != serde_json::json!({}) {
             bail!("unknown Caddy operation")
         };
-        let publications = self.publications()?;
-        self.applier.apply(publications).await?;
-        Ok(serde_json::json!({"applied":true}))
+        let state = self
+            .state
+            .read()
+            .map_err(|_| anyhow!("Caddy state lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("Caddy plugin is not initialized"))?;
+        state
+            .operation_coordinator()
+            .run_exclusive(async {
+                let publications = self.publications()?;
+                self.applier.apply(publications).await?;
+                Ok(serde_json::json!({"applied":true}))
+            })
+            .await
     }
 }
 

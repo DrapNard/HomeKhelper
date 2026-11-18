@@ -607,9 +607,14 @@ impl Plugin for CloudflareDnsPlugin {
         if operation != "apply" || input != serde_json::json!({}) {
             bail!("unknown Cloudflare DNS operation")
         }
-        let token = self.token(&context).await?;
-        let applied = self.apply(&token).await?;
-        Ok(serde_json::json!({"applied":applied,"zone":self.config.zone_name}))
+        self.state()?
+            .operation_coordinator()
+            .run_exclusive(async {
+                let token = self.token(&context).await?;
+                let applied = self.apply(&token).await?;
+                Ok(serde_json::json!({"applied":applied,"zone":self.config.zone_name}))
+            })
+            .await
     }
 }
 

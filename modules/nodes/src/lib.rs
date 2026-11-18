@@ -28,8 +28,12 @@ use std::{
 
 pub mod consul_quorum;
 mod handover;
+#[cfg(target_os = "linux")]
+mod libvirt_fencing;
 use consul_quorum::{ConsulMembershipMember, ConsulMembershipRevision};
 use handover::{Commit as GracefulHandoverCommit, Prepare as GracefulHandoverPrepare};
+#[cfg(target_os = "linux")]
+pub use libvirt_fencing::{LibvirtFenceGrantSource, LibvirtPrimaryFencingProvider};
 
 pub const CONFIG_NAMESPACE: &str = "nodes.config";
 const PEERS_NAMESPACE: &str = "nodes.peers";
@@ -1084,6 +1088,13 @@ pub trait PrimaryFencingProvider: Send + Sync {
 pub trait PrimaryQuorumLeaseProvider: Send + Sync {
     fn provider_id(&self) -> &str;
 
+    /// Refresh a bounded, linearizable observation for diagnostics or an explicit operator
+    /// request. This does not persist an authority lease or make the provider eligible for policy
+    /// enforcement; the provider must be separately registered as an enforcing quorum provider.
+    async fn refresh_observation(&self) -> Result<PolicyAuthorityState> {
+        bail!("quorum provider does not support explicit observation refresh")
+    }
+
     fn verify_lease(&self, lease: &PolicyAuthorityState) -> Result<()>;
 
     fn ensure_current_quorum_lease(&self, lease: &PolicyAuthorityState) -> Result<()>;
@@ -1125,6 +1136,9 @@ pub trait PrimaryQuorumLeaseProvider: Send + Sync {
 pub struct PrimaryAuthorityReadiness {
     pub fencing_provider_id: Option<String>,
     pub quorum_provider_id: Option<String>,
+    /// Read-only observations do not participate in ACL enforcement or enable failover.
+    pub quorum_observer_id: Option<String>,
+    pub activation_provider_id: Option<String>,
     pub mutation_guard_ready: bool,
     /// Cluster-wide authority activation is not implemented; registered providers alone never
     /// make a leadership transfer ready.
@@ -1160,6 +1174,8 @@ pub struct PrimaryRecoveryStatus {
 pub struct PrimaryAuthorityRegistry {
     fencing_provider: RwLock<Option<Arc<dyn PrimaryFencingProvider>>>,
     quorum_provider: RwLock<Option<Arc<dyn PrimaryQuorumLeaseProvider>>>,
+    quorum_observer: RwLock<Option<Arc<dyn PrimaryQuorumLeaseProvider>>>,
+    activation_provider: RwLock<Option<Arc<dyn PrimaryClusterActivationProvider>>>,
 }
 
 impl PrimaryAuthorityRegistry {
@@ -1195,6 +1211,109 @@ impl PrimaryAuthorityRegistry {
         Ok(())
     }
 
+    /// Register a quorum provider for explicit, read-only observation. It is deliberately kept
+    /// separate from the enforcement provider so merely configuring Consul cannot disable local
+    /// ACL writes or be mistaken for crash-failover readiness.
+    pub fn register_quorum_observer(
+        &self,
+        provider: Arc<dyn PrimaryQuorumLeaseProvider>,
+    ) -> Result<()> {
+        validate_provider_id(provider.provider_id())?;
+        let mut current = self
+            .quorum_observer
+            .write()
+            .map_err(|_| anyhow!("primary quorum observer registry lock poisoned"))?;
+        if current.is_some() {
+            bail!("a primary quorum observer is already registered")
+        }
+        *current = Some(provider);
+        Ok(())
+    }
+
+    /// Perform one bounded, administrator-triggered refresh. The result is diagnostic only and
+    /// is not written into the policy authority lease store.
+    pub async fn refresh_quorum_observation(&self) -> Result<PolicyAuthorityState> {
+        let provider = self
+            .quorum_observer
+            .read()
+            .map_err(|_| anyhow!("primary quorum observer registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("primary quorum observation provider is not registered"))?;
+        provider.refresh_observation().await
+    }
+
+    /// Register the external authority that durably activates a cluster and rolls the exact
+    /// activation out to every member. Registration is deliberately independent from readiness:
+    /// the provider must still be combined with quorum and fencing before a transfer can run.
+    pub fn register_activation_provider(
+        &self,
+        provider: Arc<dyn PrimaryClusterActivationProvider>,
+    ) -> Result<()> {
+        validate_provider_id(provider.provider_id())?;
+        let mut current = self
+            .activation_provider
+            .write()
+            .map_err(|_| anyhow!("primary activation registry lock poisoned"))?;
+        if current.is_some() {
+            bail!("a primary cluster activation provider is already registered")
+        }
+        *current = Some(provider);
+        Ok(())
+    }
+
+    /// Validate and publish a planned cluster activation without promoting a primary.
+    ///
+    /// This is the safe first step toward planned transfer: it requires a verified acknowledgement
+    /// from every member in the immutable membership proposal, persists through the registered
+    /// provider, verifies the provider receipt, then checks that this node observes that exact
+    /// activation as current. The method does not grant an authority lease or claim that the old
+    /// primary is fenced.
+    pub async fn activate_planned_cluster(
+        &self,
+        proposal: &PrimaryClusterActivationProposal,
+        acknowledgements: &[PrimaryClusterActivationAcknowledgement],
+        enrolled_member_keys: &BTreeMap<String, String>,
+        local_node_id: &str,
+        now: u64,
+    ) -> Result<PrimaryClusterActivationReceipt> {
+        validate_node_id(local_node_id)?;
+        if !proposal
+            .active_member_ids
+            .iter()
+            .any(|member| member == local_node_id)
+        {
+            bail!("local node is not part of the proposed cluster activation")
+        }
+        validate_primary_cluster_activation_acknowledgements(
+            proposal,
+            acknowledgements,
+            enrolled_member_keys,
+            now,
+        )?;
+        let provider = self
+            .activation_provider
+            .read()
+            .map_err(|_| anyhow!("primary activation registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("primary cluster activation provider is not registered"))?;
+        let receipt = provider
+            .activate_and_roll_out(proposal, acknowledgements)
+            .await?;
+        receipt.validate_binding(proposal, provider.provider_id())?;
+        provider
+            .verify_activation_receipt(proposal, &receipt)
+            .await?;
+        provider.validate_current_activation(
+            &proposal.cluster_id,
+            &receipt.activation_id,
+            receipt.activation_epoch,
+            proposal.membership_revision,
+            &proposal.membership_digest,
+            local_node_id,
+        )?;
+        Ok(receipt)
+    }
+
     pub fn install_policy_guard(self: &Arc<Self>, policy: &PolicyEngine) -> Result<()> {
         policy.register_mutation_authority_guard(
             Arc::clone(self) as Arc<dyn PolicyMutationAuthorityGuard>
@@ -1217,11 +1336,27 @@ impl PrimaryAuthorityRegistry {
             .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?
             .as_ref()
             .map(|provider| provider.provider_id().to_owned());
+        let quorum_observer_id = self
+            .quorum_observer
+            .read()
+            .map_err(|_| anyhow!("primary quorum observer registry lock poisoned"))?
+            .as_ref()
+            .map(|provider| provider.provider_id().to_owned());
+        let activation_provider_id = self
+            .activation_provider
+            .read()
+            .map_err(|_| anyhow!("primary activation registry lock poisoned"))?
+            .as_ref()
+            .map(|provider| provider.provider_id().to_owned());
         let mutation_guard_ready = fencing_provider_id.is_some() && quorum_provider_id.is_some();
         let (transfer_state, reason) = match (
             fencing_provider_id.is_some(),
             quorum_provider_id.is_some(),
         ) {
+            (true, true) if activation_provider_id.is_some() => (
+                "blocked_transfer_commit_path_missing",
+                "activation provider is registered, but the runtime still lacks a verified transfer commit path that combines persistent quorum, fencing, and activation checks at every policy boundary",
+            ),
             (true, true) => (
                 "blocked_cluster_activation_missing",
                 "quorum and fencing providers are registered, but no external rollback-resistant cluster activation and member-rollout provider is wired",
@@ -1239,21 +1374,33 @@ impl PrimaryAuthorityRegistry {
                 "quorum and fencing providers are not configured",
             ),
         };
+        let reason = if quorum_observer_id.is_some()
+            && quorum_provider_id.is_none()
+            && fencing_provider_id.is_none()
+        {
+            "a read-only quorum observer is configured; it is not an enforcing lease provider and cannot authorize transfers or failover"
+        } else {
+            reason
+        };
         Ok(PrimaryAuthorityReadiness {
             fencing_provider_id,
             quorum_provider_id,
+            quorum_observer_id,
+            activation_provider_id,
             mutation_guard_ready,
             transfer_supported: false,
             transfer_state: transfer_state.to_owned(),
             reason: reason.to_owned(),
             crash_failover_blockers: vec![
-                "Typed all-member acknowledgements are checked, but no external rollback-resistant provider persists and verifies activation/member rollout."
+                "Typed all-member acknowledgements and a registered activation contract do not prove that production nodes persist and verify activation/member rollout."
                     .to_owned(),
                 "No registered provider proves a majority-backed lease with rollback-resistant expiry across daemon restarts."
                     .to_owned(),
                 "The Nodes runtime has no adapter that invokes and verifies the privileged persistent fence before promotion."
                     .to_owned(),
                 "Consul KV CAS primitives are not a quorum lease provider and do not detect restored Consul history."
+                    .to_owned(),
+                "Policy enforcement has no runtime-wired current-activation check on every node, so a promoted or stale primary cannot yet be safely excluded."
                     .to_owned(),
             ],
         })
@@ -1591,6 +1738,70 @@ pub enum PrimaryTransferState {
 mod primary_transfer_contract_tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestActivationProvider {
+        activation_calls: Arc<AtomicUsize>,
+        current_checks: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PrimaryClusterActivationProvider for TestActivationProvider {
+        fn provider_id(&self) -> &str {
+            "activation.test"
+        }
+
+        async fn activate_and_roll_out(
+            &self,
+            proposal: &PrimaryClusterActivationProposal,
+            _acknowledgements: &[PrimaryClusterActivationAcknowledgement],
+        ) -> Result<PrimaryClusterActivationReceipt> {
+            self.activation_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(PrimaryClusterActivationReceipt {
+                version: 1,
+                provider_id: self.provider_id().into(),
+                cluster_id: proposal.cluster_id.clone(),
+                activation_id: proposal.activation_id.clone(),
+                activation_epoch: 4,
+                primary_node_id: proposal.primary_node_id.clone(),
+                membership_revision: proposal.membership_revision,
+                membership_digest: proposal.membership_digest.clone(),
+                active_member_ids: proposal.active_member_ids.clone(),
+                issued_at_unix_seconds: 1_900_000_000,
+                provider_proof: "test-provider-proof".into(),
+            })
+        }
+
+        async fn verify_activation_receipt(
+            &self,
+            proposal: &PrimaryClusterActivationProposal,
+            receipt: &PrimaryClusterActivationReceipt,
+        ) -> Result<()> {
+            receipt.validate_binding(proposal, self.provider_id())
+        }
+
+        fn validate_current_activation(
+            &self,
+            cluster_id: &str,
+            activation_id: &str,
+            activation_epoch: u64,
+            membership_revision: u64,
+            membership_digest: &str,
+            local_node_id: &str,
+        ) -> Result<()> {
+            if cluster_id != "family-home"
+                || activation_id != "activation-3"
+                || activation_epoch != 4
+                || membership_revision != 3
+                || membership_digest != "ab".repeat(32)
+                || !["node-a", "node-b", "node-c"].contains(&local_node_id)
+            {
+                bail!("test activation is not current for this member")
+            }
+            self.current_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     struct TestFenceProvider {
         fenced: bool,
@@ -1739,6 +1950,25 @@ mod primary_transfer_contract_tests {
             .check_policy_mutation(&policy_context(None))
             .unwrap();
         let readiness = registry.readiness().unwrap();
+        assert!(!readiness.mutation_guard_ready);
+        assert!(!readiness.transfer_supported);
+    }
+
+    #[test]
+    fn read_only_quorum_observer_does_not_enter_policy_enforcement() {
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .register_quorum_observer(Arc::new(TestQuorumProvider {
+                current_epoch: 1,
+                available: true,
+            }))
+            .unwrap();
+        registry
+            .check_policy_mutation(&policy_context(None))
+            .expect("read-only observation must preserve local ACL administration");
+        let readiness = registry.readiness().unwrap();
+        assert_eq!(readiness.quorum_provider_id, None);
+        assert_eq!(readiness.quorum_observer_id.as_deref(), Some("quorum.test"));
         assert!(!readiness.mutation_guard_ready);
         assert!(!readiness.transfer_supported);
     }
@@ -2299,6 +2529,18 @@ mod primary_transfer_contract_tests {
         )
         .unwrap();
 
+        let providers_only = PrimaryAuthorityRegistry::default();
+        providers_only
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+        providers_only
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+        assert!(!providers_only.readiness().unwrap().transfer_supported);
+
         assert!(
             validate_primary_cluster_activation_acknowledgements(
                 &proposal,
@@ -2344,6 +2586,90 @@ mod primary_transfer_contract_tests {
                 now,
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_runs_planned_activation_only_after_all_acknowledgements_and_keeps_failover_off()
+     {
+        let proposal = activation_proposal();
+        let keys = [
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+            SigningKey::from_bytes(&[3; 32]),
+        ];
+        let member_keys = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| {
+                (
+                    node_id.to_owned(),
+                    hex_encode(&key.verifying_key().to_bytes()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let now = 1_900_000_000;
+        let acknowledgements = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| activation_acknowledgement(&proposal, node_id, key, now))
+            .collect::<Vec<_>>();
+        let activation_calls = Arc::new(AtomicUsize::new(0));
+        let current_checks = Arc::new(AtomicUsize::new(0));
+        let registry = PrimaryAuthorityRegistry::default();
+        registry
+            .register_activation_provider(Arc::new(TestActivationProvider {
+                activation_calls: Arc::clone(&activation_calls),
+                current_checks: Arc::clone(&current_checks),
+            }))
+            .unwrap();
+        registry
+            .register_quorum_provider(Arc::new(TestQuorumProvider {
+                current_epoch: 7,
+                available: true,
+            }))
+            .unwrap();
+        registry
+            .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
+            .unwrap();
+
+        assert!(
+            registry
+                .activate_planned_cluster(
+                    &proposal,
+                    &acknowledgements[..2],
+                    &member_keys,
+                    "node-a",
+                    now,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(activation_calls.load(Ordering::SeqCst), 0);
+
+        let receipt = registry
+            .activate_planned_cluster(&proposal, &acknowledgements, &member_keys, "node-a", now)
+            .await
+            .unwrap();
+        assert_eq!(receipt.activation_epoch, 4);
+        assert_eq!(activation_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(current_checks.load(Ordering::SeqCst), 1);
+
+        let readiness = registry.readiness().unwrap();
+        assert_eq!(
+            readiness.activation_provider_id.as_deref(),
+            Some("activation.test")
+        );
+        assert_eq!(
+            readiness.transfer_state,
+            "blocked_transfer_commit_path_missing"
+        );
+        assert!(!readiness.transfer_supported);
+        assert!(
+            readiness
+                .crash_failover_blockers
+                .iter()
+                .any(|item| item.contains("privileged persistent fence"))
         );
     }
 

@@ -3549,7 +3549,7 @@ const externalOperation = async (plugin, operation, input) => {
   if (plugin === 'network.external-exposure') {
     if (operation === 'list') return structuredClone(externalIntents);
     if (operation === 'upsert') externalIntents.push(structuredClone(input));
-    if (operation === 'apply' && failExternalSaga) {
+    if (operation === 'replace_compose_state' && failExternalSaga) {
       failExternalSaga = false;
       throw new Error('injected external DNS/proxy saga failure');
     }
@@ -3660,7 +3660,8 @@ const externalCreateIndex = externalComposeEvents.findIndex(
   (event) => event.plugin === 'containers.docker' && event.operation === 'create',
 );
 const externalApplyIndex = externalComposeEvents.findIndex(
-  (event) => event.plugin === 'network.external-exposure' && event.operation === 'apply',
+  (event) =>
+    event.plugin === 'network.external-exposure' && event.operation === 'replace_compose_state',
 );
 assert.ok(
   externalPreflightIndex >= 0 && externalPreflightIndex < externalCreateIndex,

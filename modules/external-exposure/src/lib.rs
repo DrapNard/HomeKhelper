@@ -7,13 +7,17 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_module_reverse_proxy::{ExposureMode, Publication, load_publications};
+use homekhelper_module_reverse_proxy::{
+    ExposureMode, NAMESPACE as PROXY_NAMESPACE, Publication, load_publications,
+    validate as validate_publication,
+};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginOperationScheduleRequest, PluginTier, ScheduledPluginOperationStatus, UiContribution,
 };
 use homekhelper_privileged::{ExternalFirewallBinding, PrivilegedRequest, PrivilegedResponse};
 use homekhelper_state::StateStore;
+use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{
     net::IpAddr,
@@ -26,6 +30,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub const NAMESPACE: &str = "network.external-exposures";
 const DNS_SNAPSHOT_NAMESPACE: &str = "network.external-exposures.dns-snapshots";
 const PCP_AUTO_RENEW_NAMESPACE: &str = "network.external-exposures.pcp-auto-renew";
+const COMPOSE_RECOVERY_NAMESPACE: &str = "network.external-exposures.compose-recovery";
+const COMPOSE_RECOVERY_KEY: &str = "pending";
 const MAX_EXPOSURES: usize = 128;
 const PCP_AUTO_RENEW_VERSION: u32 = 1;
 const MIN_PCP_AUTO_RENEW_CONSENT_SECONDS: u64 = 3_600;
@@ -49,6 +55,10 @@ pub trait ExternalExposureIntegration: Send + Sync {
         _: Vec<ExternalFirewallBinding>,
         _: InvocationContext,
     ) -> Result<()> {
+        bail!("external proxy and DNS providers are not installed and configured")
+    }
+    /// Reapply a selected proxy provider after a conditional Compose rollback.
+    async fn apply_proxy_provider(&self, _: &str, _: InvocationContext) -> Result<()> {
         bail!("external proxy and DNS providers are not installed and configured")
     }
     async fn apply(
@@ -134,11 +144,341 @@ pub struct ExternalExposure {
     pub protocol: TransportProtocol,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ExternalExposurePreflight {
     exposure: ExternalExposure,
     publication: Publication,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeProxyStateReplacement {
+    app_id: String,
+    expected_publications: Vec<Publication>,
+    publications: Vec<Publication>,
+    expected_exposures: Vec<ExternalExposure>,
+    exposures: Vec<ExternalExposure>,
+}
+
+/// Durable write-ahead record for the one cross-provider Compose reconciliation that may be in
+/// flight at a time. It is written before state or provider mutation. After a daemon crash, the
+/// operation remains visible and blocks further exposure mutations until an administrator asks
+/// the plugin to compensate it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeRecoveryRecord {
+    version: u32,
+    phase: String,
+    request: ComposeProxyStateReplacement,
+}
+
+fn load_compose_recovery(state: &StateStore) -> Result<Option<ComposeRecoveryRecord>> {
+    let mut record = state
+        .get(COMPOSE_RECOVERY_NAMESPACE, COMPOSE_RECOVERY_KEY)?
+        .map(|value| {
+            serde_json::from_str::<ComposeRecoveryRecord>(&value)
+                .context("invalid Compose recovery journal")
+        })
+        .transpose()?;
+    if let Some(record) = &mut record {
+        let valid_phase = matches!(
+            record.phase.as_str(),
+            "prepared"
+                | "state_saved"
+                | "provider_apply_started"
+                | "compensating"
+                | "state_rolled_back"
+                | "providers_applied"
+                | "needs_recovery"
+                | "recovering"
+                | "needs_operator_review_state_changed"
+        ) || record
+            .phase
+            .strip_prefix("applying:")
+            .is_some_and(portable_id);
+        if record.version != 1 || !valid_phase {
+            bail!("Compose recovery journal version or phase is unsupported")
+        }
+        validate_compose_proxy_state_replacement(&mut record.request)
+            .context("invalid Compose request in recovery journal")?;
+    }
+    Ok(record)
+}
+
+fn write_compose_recovery(state: &StateStore, record: &ComposeRecoveryRecord) -> Result<()> {
+    state.transaction(|transaction| {
+        let active: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+            (COMPOSE_RECOVERY_NAMESPACE, COMPOSE_RECOVERY_KEY),
+            |row| row.get(0),
+        )?;
+        if active {
+            bail!("an unresolved Compose provider operation requires recovery first")
+        }
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+            (
+                COMPOSE_RECOVERY_NAMESPACE,
+                COMPOSE_RECOVERY_KEY,
+                serde_json::to_string(record)?,
+            ),
+        )?;
+        Ok(())
+    })
+}
+
+fn update_compose_recovery(state: &StateStore, phase: &str) -> Result<()> {
+    let mut record = load_compose_recovery(state)?
+        .ok_or_else(|| anyhow!("Compose recovery journal disappeared during provider apply"))?;
+    record.phase = phase.to_owned();
+    state.put(
+        COMPOSE_RECOVERY_NAMESPACE,
+        COMPOSE_RECOVERY_KEY,
+        &serde_json::to_string(&record)?,
+    )
+}
+
+fn clear_compose_recovery(state: &StateStore, expected: &ComposeRecoveryRecord) -> Result<()> {
+    state.transaction(|transaction| {
+        let stored: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (COMPOSE_RECOVERY_NAMESPACE, COMPOSE_RECOVERY_KEY),
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+        let current: ComposeRecoveryRecord = serde_json::from_str(&stored)?;
+        if current.request != expected.request {
+            bail!("Compose recovery journal changed before it could be cleared")
+        }
+        transaction.execute(
+            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+            (COMPOSE_RECOVERY_NAMESPACE, COMPOSE_RECOVERY_KEY),
+        )?;
+        Ok(())
+    })
+}
+
+fn validate_compose_proxy_state_replacement(
+    request: &mut ComposeProxyStateReplacement,
+) -> Result<()> {
+    if !portable_id(&request.app_id) {
+        bail!("Compose application identifier is invalid")
+    }
+    if request.expected_publications.len() > MAX_EXPOSURES
+        || request.publications.len() > MAX_EXPOSURES
+        || request.expected_exposures.len() > MAX_EXPOSURES
+        || request.exposures.len() > MAX_EXPOSURES
+    {
+        bail!("Compose proxy reconciliation exceeds 128 route or exposure records")
+    }
+
+    for publications in [
+        &mut request.expected_publications,
+        &mut request.publications,
+    ] {
+        publications.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut previous_id: Option<&str> = None;
+        for publication in publications.iter() {
+            validate_publication(publication)?;
+            if publication.app_id != request.app_id {
+                bail!("Compose proxy reconciliation contains a route owned by another application")
+            }
+            if previous_id == Some(publication.id.as_str()) {
+                bail!("Compose proxy reconciliation contains a duplicate route identifier")
+            }
+            previous_id = Some(&publication.id);
+        }
+    }
+
+    for (exposures, publications) in [
+        (
+            &mut request.expected_exposures,
+            &request.expected_publications,
+        ),
+        (&mut request.exposures, &request.publications),
+    ] {
+        exposures.sort_by(|left, right| left.id.cmp(&right.id));
+        let mut previous_id: Option<&str> = None;
+        for exposure in exposures.iter() {
+            validate(exposure)?;
+            if previous_id == Some(exposure.id.as_str()) {
+                bail!("Compose proxy reconciliation contains a duplicate exposure identifier")
+            }
+            previous_id = Some(&exposure.id);
+            let publication = publications
+                .iter()
+                .find(|publication| publication.id == exposure.publication_id)
+                .ok_or_else(|| {
+                    anyhow!("Compose exposure does not reference a route in its snapshot")
+                })?;
+            if publication.hostname != exposure.hostname
+                || !publication_binding_matches(exposure, publication)?
+            {
+                bail!("Compose external exposure does not match its proxy route binding")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_publications_in_transaction(
+    transaction: &Transaction<'_>,
+) -> Result<Vec<(String, Publication)>> {
+    let mut statement =
+        transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+    let rows = statement.query_map([PROXY_NAMESPACE], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut publications = Vec::new();
+    for row in rows {
+        let (key, value) = row?;
+        let publication: Publication = serde_json::from_str(&value)?;
+        validate_publication(&publication)?;
+        if key != publication.id {
+            bail!("stored proxy publication key does not match its identifier")
+        }
+        publications.push((key, publication));
+    }
+    Ok(publications)
+}
+
+fn read_exposures_in_transaction(
+    transaction: &Transaction<'_>,
+) -> Result<Vec<(String, ExternalExposure)>> {
+    let mut statement =
+        transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+    let rows = statement.query_map([NAMESPACE], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut exposures = Vec::new();
+    for row in rows {
+        let (key, value) = row?;
+        let exposure: ExternalExposure = serde_json::from_str(&value)?;
+        validate(&exposure)?;
+        if key != exposure.id {
+            bail!("stored external exposure key does not match its identifier")
+        }
+        exposures.push((key, exposure));
+    }
+    Ok(exposures)
+}
+
+fn replace_compose_proxy_state_transaction(
+    state: &StateStore,
+    app_id: &str,
+    expected_publications: &[Publication],
+    publications: &[Publication],
+    expected_exposures: &[ExternalExposure],
+    exposures: &[ExternalExposure],
+) -> Result<()> {
+    state.transaction(|transaction| {
+        let stored_publications = read_publications_in_transaction(transaction)?;
+        let app_publications = stored_publications
+            .iter()
+            .filter(|(_, publication)| publication.app_id == app_id)
+            .map(|(_, publication)| publication.clone())
+            .collect::<Vec<_>>();
+        if app_publications != expected_publications {
+            bail!("Compose reverse-proxy route set changed before commit")
+        }
+
+        let scoped_publication_ids = expected_publications
+            .iter()
+            .chain(publications)
+            .map(|publication| publication.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let stored_exposures = read_exposures_in_transaction(transaction)?;
+        if stored_exposures.iter().any(|(_, exposure)| {
+            !stored_publications
+                .iter()
+                .any(|(_, publication)| publication.id == exposure.publication_id)
+        }) {
+            bail!("external exposure state contains an orphaned publication reference")
+        }
+        let app_exposures = stored_exposures
+            .iter()
+            .filter(|(_, exposure)| {
+                scoped_publication_ids.contains(exposure.publication_id.as_str())
+            })
+            .map(|(_, exposure)| exposure.clone())
+            .collect::<Vec<_>>();
+        if app_exposures != expected_exposures {
+            bail!("Compose external-exposure set changed before commit")
+        }
+
+        for (key, publication) in &stored_publications {
+            if publication.app_id != app_id
+                && publications.iter().any(|next| next.id == publication.id)
+            {
+                bail!("Compose proxy route identifier belongs to another application")
+            }
+            if publication.app_id == app_id {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (PROXY_NAMESPACE, key),
+                )?;
+            }
+        }
+        for publication in publications {
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (
+                    PROXY_NAMESPACE,
+                    &publication.id,
+                    serde_json::to_string(publication)?,
+                ),
+            )?;
+        }
+
+        let app_exposure_ids = app_exposures
+            .iter()
+            .map(|exposure| exposure.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for (key, exposure) in &stored_exposures {
+            if app_exposure_ids.contains(key.as_str()) {
+                let changed = exposures.iter().find(|next| next.id == exposure.id) != Some(exposure);
+                if changed {
+                    let active_dns_snapshot: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                        (DNS_SNAPSHOT_NAMESPACE, key),
+                        |row| row.get(0),
+                    )?;
+                    let active_pcp_consent: bool = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                        (PCP_AUTO_RENEW_NAMESPACE, key),
+                        |row| row.get(0),
+                    )?;
+                    if active_dns_snapshot || active_pcp_consent {
+                        bail!("disable the active external exposure and revoke PCP consent before changing it")
+                    }
+                }
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (NAMESPACE, key),
+                )?;
+            }
+        }
+        for exposure in exposures {
+            let id_conflict: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                (NAMESPACE, &exposure.id),
+                |row| row.get(0),
+            )?;
+            if id_conflict {
+                bail!("external exposure identifier is already owned by unrelated state")
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (NAMESPACE, &exposure.id, serde_json::to_string(exposure)?),
+            )?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -916,6 +1256,402 @@ impl ExternalExposurePlugin {
         Ok((request.exposure, request.publication))
     }
 
+    async fn replace_compose_proxy_state(
+        &self,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let mut request: ComposeProxyStateReplacement = serde_json::from_value(input)?;
+        validate_compose_proxy_state_replacement(&mut request)?;
+
+        // One operation resource is checked by the API dispatcher. Recheck every route and
+        // exposure in the batch here so the atomic state transaction never broadens ACLs from
+        // one authorized route to its siblings.
+        let _operation_guard = self.operation_gate.lock().await;
+        let route_ids = request
+            .expected_publications
+            .iter()
+            .chain(&request.publications)
+            .map(|publication| publication.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in route_ids {
+            if !context
+                .revalidate(&format!("proxy:{id}"), "proxy.manage")
+                .await?
+            {
+                bail!("proxy route {id} is not authorized for Compose reconciliation")
+            }
+        }
+        let exposure_ids = request
+            .expected_exposures
+            .iter()
+            .chain(&request.exposures)
+            .map(|exposure| exposure.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in exposure_ids {
+            if !context
+                .revalidate(
+                    &format!("external-exposure:{id}"),
+                    "network.exposure.manage",
+                )
+                .await?
+            {
+                bail!("external exposure {id} is not authorized for Compose reconciliation")
+            }
+        }
+
+        if !request.expected_publications.is_empty() || !request.expected_exposures.is_empty() {
+            bail!(
+                "Compose provider coordinator currently accepts only new application publications"
+            )
+        }
+        if request.exposures.is_empty() {
+            bail!("Compose provider coordinator requires at least one external exposure")
+        }
+        let exposure_publications = request
+            .exposures
+            .iter()
+            .map(|exposure| exposure.publication_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let route_providers = request
+            .publications
+            .iter()
+            .map(|publication| {
+                publication
+                    .provider_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Compose route must name its proxy provider"))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let exposure_providers = request
+            .publications
+            .iter()
+            .filter(|publication| exposure_publications.contains(publication.id.as_str()))
+            .map(|publication| {
+                publication
+                    .provider_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Compose exposure route must name its proxy provider"))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        if route_providers != exposure_providers {
+            bail!(
+                "each Compose proxy provider must own at least one external exposure in this coordinated apply"
+            )
+        }
+        if request
+            .publications
+            .iter()
+            .any(|publication| publication.mode != ExposureMode::VpnOnly)
+        {
+            bail!("new Compose routes must start VPN-only before provider activation")
+        }
+
+        let state = self.store()?;
+        let recovery = ComposeRecoveryRecord {
+            version: 1,
+            phase: "prepared".into(),
+            request: request.clone(),
+        };
+        // Write ahead before the route/exposure state transaction. If the daemon exits at any
+        // subsequent point, the next administrator session can inspect and compensate the exact
+        // request instead of assuming the providers and SQLite committed together.
+        write_compose_recovery(&state, &recovery)?;
+        replace_compose_proxy_state_transaction(
+            &state,
+            &request.app_id,
+            &request.expected_publications,
+            &request.publications,
+            &request.expected_exposures,
+            &request.exposures,
+        )?;
+        update_compose_recovery(&state, "state_saved")?;
+
+        // Build one plan for the entire exposure set, then validate every provider against that
+        // same plan before the first external side effect. The stored routes are still VPN-only.
+        let external_exposure_ids = request
+            .exposures
+            .iter()
+            .map(|exposure| exposure.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let preflight = async {
+            let (desired_forwards, desired_firewall) =
+                self.provider_plan_with_enabled_exposures(&external_exposure_ids)?;
+            self.firewall.preflight(&desired_firewall).await?;
+            for exposure in &request.exposures {
+                let publication = request
+                    .publications
+                    .iter()
+                    .find(|publication| publication.id == exposure.publication_id)
+                    .ok_or_else(|| {
+                        anyhow!("Compose exposure does not reference a requested route")
+                    })?;
+                let desired_publication = external_publication(exposure, publication);
+                self.integration
+                    .preflight(
+                        exposure,
+                        &desired_publication,
+                        desired_forwards.clone(),
+                        desired_firewall.clone(),
+                        context.clone(),
+                    )
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>((desired_forwards, desired_firewall))
+        }
+        .await;
+        let (desired_forwards, desired_firewall) = match preflight {
+            Ok(plan) => plan,
+            Err(preflight_error) => {
+                if let Err(rollback_error) = replace_compose_proxy_state_transaction(
+                    &state,
+                    &request.app_id,
+                    &request.publications,
+                    &request.expected_publications,
+                    &request.exposures,
+                    &request.expected_exposures,
+                ) {
+                    let _ = update_compose_recovery(&state, "needs_recovery");
+                    bail!(
+                        "Compose provider preflight failed: {preflight_error:#}; conditional state rollback failed: {rollback_error:#}"
+                    )
+                }
+                clear_compose_recovery(&state, &recovery)?;
+                return Err(preflight_error);
+            }
+        };
+
+        update_compose_recovery(&state, "provider_apply_started")?;
+        let mut attempted = Vec::new();
+        let mut apply_error = None;
+        for exposure in &request.exposures {
+            update_compose_recovery(&state, &format!("applying:{}", exposure.id))?;
+            attempted.push(exposure.clone());
+            let result = async {
+                let previous_forwards = self.nat_forwards(None)?;
+                let previous_firewall = self.plan()?.firewall_bindings;
+                self.integration
+                    .apply(
+                        exposure,
+                        previous_forwards,
+                        desired_forwards.clone(),
+                        previous_firewall,
+                        desired_firewall.clone(),
+                        context.clone(),
+                    )
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                apply_error = Some(error);
+                break;
+            }
+        }
+
+        if let Some(apply_error) = apply_error {
+            update_compose_recovery(&state, "compensating")?;
+            let mut rollback_errors = Vec::new();
+            for exposure in attempted.iter().rev() {
+                let result = async {
+                    let previous_forwards = self.nat_forwards(None)?;
+                    let previous_firewall = self.plan()?.firewall_bindings;
+                    let desired_forwards = self.nat_forwards(Some((exposure, false)))?;
+                    let desired_firewall = self.firewall_bindings_with_override(exposure, false)?;
+                    self.integration
+                        .disable(
+                            exposure,
+                            previous_forwards,
+                            desired_forwards,
+                            previous_firewall,
+                            desired_firewall,
+                            context.clone(),
+                        )
+                        .await
+                }
+                .await;
+                if let Err(error) = result {
+                    rollback_errors.push(format!("disable {}: {error:#}", exposure.id));
+                }
+            }
+            if rollback_errors.is_empty() {
+                if let Err(error) = replace_compose_proxy_state_transaction(
+                    &state,
+                    &request.app_id,
+                    &request.publications,
+                    &request.expected_publications,
+                    &request.exposures,
+                    &request.expected_exposures,
+                ) {
+                    rollback_errors.push(format!("conditional state rollback: {error:#}"));
+                } else if let Err(error) = update_compose_recovery(&state, "state_rolled_back") {
+                    rollback_errors.push(format!("journal state update: {error:#}"));
+                }
+            }
+            if rollback_errors.is_empty() {
+                for provider in route_providers {
+                    if let Err(error) = self
+                        .integration
+                        .apply_proxy_provider(provider, context.clone())
+                        .await
+                    {
+                        rollback_errors.push(format!("restore provider {provider}: {error:#}"));
+                    }
+                }
+            }
+            if rollback_errors.is_empty() {
+                clear_compose_recovery(&state, &recovery)?;
+                return Err(apply_error);
+            }
+            let _ = update_compose_recovery(&state, "needs_recovery");
+            bail!(
+                "Compose provider apply failed: {apply_error:#}; compensation incomplete: {}",
+                rollback_errors.join("; ")
+            )
+        }
+
+        let active_publications = load_publications(&state)?
+            .into_iter()
+            .filter(|publication| publication.app_id == request.app_id)
+            .collect::<Vec<_>>();
+        update_compose_recovery(&state, "providers_applied")?;
+        clear_compose_recovery(&state, &recovery)?;
+        Ok(serde_json::json!({
+            "app_id": request.app_id,
+            "publications": active_publications,
+            "exposures": request.exposures,
+            "providers_applied": true,
+        }))
+    }
+
+    async fn recover_compose_proxy_state(
+        &self,
+        context: &InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let _operation_guard = self.operation_gate.lock().await;
+        let state = self.store()?;
+        let mut recovery = load_compose_recovery(&state)?
+            .ok_or_else(|| anyhow!("there is no pending Compose provider recovery"))?;
+        for id in recovery
+            .request
+            .expected_publications
+            .iter()
+            .chain(&recovery.request.publications)
+            .map(|publication| publication.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if !context
+                .revalidate(&format!("proxy:{id}"), "proxy.manage")
+                .await?
+            {
+                bail!("proxy route {id} is not authorized for Compose recovery")
+            }
+        }
+        for id in recovery
+            .request
+            .expected_exposures
+            .iter()
+            .chain(&recovery.request.exposures)
+            .map(|exposure| exposure.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if !context
+                .revalidate(
+                    &format!("external-exposure:{id}"),
+                    "network.exposure.manage",
+                )
+                .await?
+            {
+                bail!("external exposure {id} is not authorized for Compose recovery")
+            }
+        }
+
+        let current_publications = load_publications(&state)?
+            .into_iter()
+            .filter(|publication| publication.app_id == recovery.request.app_id)
+            .collect::<Vec<_>>();
+        let scoped_publication_ids = recovery
+            .request
+            .publications
+            .iter()
+            .chain(&recovery.request.expected_publications)
+            .map(|publication| publication.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let current_exposures = self
+            .list()?
+            .into_iter()
+            .filter(|exposure| scoped_publication_ids.contains(exposure.publication_id.as_str()))
+            .collect::<Vec<_>>();
+        let desired_state_is_current = current_publications == recovery.request.publications
+            && current_exposures == recovery.request.exposures;
+        let previous_state_is_current = current_publications
+            == recovery.request.expected_publications
+            && current_exposures == recovery.request.expected_exposures;
+        if !desired_state_is_current && !previous_state_is_current {
+            recovery.phase = "needs_operator_review_state_changed".into();
+            state.put(
+                COMPOSE_RECOVERY_NAMESPACE,
+                COMPOSE_RECOVERY_KEY,
+                &serde_json::to_string(&recovery)?,
+            )?;
+            bail!(
+                "Compose recovery is blocked because routes or exposures changed after the journal was written"
+            )
+        }
+
+        recovery.phase = "recovering".into();
+        state.put(
+            COMPOSE_RECOVERY_NAMESPACE,
+            COMPOSE_RECOVERY_KEY,
+            &serde_json::to_string(&recovery)?,
+        )?;
+        if desired_state_is_current {
+            for exposure in recovery.request.exposures.iter().rev() {
+                let previous_forwards = self.nat_forwards(None)?;
+                let previous_firewall = self.plan()?.firewall_bindings;
+                let desired_forwards = self.nat_forwards(Some((exposure, false)))?;
+                let desired_firewall = self.firewall_bindings_with_override(exposure, false)?;
+                self.integration
+                    .disable(
+                        exposure,
+                        previous_forwards,
+                        desired_forwards,
+                        previous_firewall,
+                        desired_firewall,
+                        context.clone(),
+                    )
+                    .await?;
+            }
+            replace_compose_proxy_state_transaction(
+                &state,
+                &recovery.request.app_id,
+                &recovery.request.publications,
+                &recovery.request.expected_publications,
+                &recovery.request.exposures,
+                &recovery.request.expected_exposures,
+            )?;
+        }
+
+        let providers = recovery
+            .request
+            .publications
+            .iter()
+            .chain(&recovery.request.expected_publications)
+            .filter_map(|publication| publication.provider_id.as_deref())
+            .collect::<std::collections::BTreeSet<_>>();
+        for provider in providers {
+            self.integration
+                .apply_proxy_provider(provider, context.clone())
+                .await?;
+        }
+        clear_compose_recovery(&state, &recovery)?;
+        Ok(serde_json::json!({
+            "app_id": recovery.request.app_id,
+            "recovered": true,
+            "phase": recovery.phase,
+            "state_restored": desired_state_is_current,
+        }))
+    }
+
     fn nat_forwards(
         &self,
         override_exposure: Option<(&ExternalExposure, bool)>,
@@ -1138,6 +1874,54 @@ impl ExternalExposurePlugin {
         homekhelper_privileged::validate_external_firewall_bindings(&bindings)?;
         Ok(bindings)
     }
+
+    fn provider_plan_with_enabled_exposures(
+        &self,
+        enabled_exposure_ids: &std::collections::BTreeSet<&str>,
+    ) -> Result<(Vec<PortForward>, Vec<ExternalFirewallBinding>)> {
+        let exposures = self.list()?;
+        let publications = load_publications(&self.store()?)?;
+        let mut forwards = Vec::new();
+        let mut firewall_bindings = Vec::new();
+        for exposure in exposures {
+            let publication = publications
+                .iter()
+                .find(|publication| publication.id == exposure.publication_id)
+                .ok_or_else(|| {
+                    anyhow!("external exposure references a missing proxy publication")
+                })?;
+            let enabled = enabled_exposure_ids.contains(exposure.id.as_str())
+                || publication.mode == ExposureMode::ExternalTls;
+            if !enabled {
+                continue;
+            }
+            let effective_publication = if enabled_exposure_ids.contains(exposure.id.as_str()) {
+                external_publication(&exposure, publication)
+            } else {
+                publication.clone()
+            };
+            validate_matches(&exposure, &effective_publication)?;
+            firewall_bindings.push(ExternalFirewallBinding {
+                exposure_id: exposure.id.clone(),
+                address: exposure.proxy_address,
+                port: exposure.proxy_port,
+            });
+            if exposure.public_address.is_ipv4() {
+                forwards.push(PortForward {
+                    exposure_id: exposure.id,
+                    protocol: exposure.protocol,
+                    public_address: exposure.public_address,
+                    external_port: exposure.external_port,
+                    internal_address: exposure.proxy_address,
+                    internal_port: exposure.proxy_port,
+                });
+            }
+        }
+        forwards.sort_by(|left, right| left.exposure_id.cmp(&right.exposure_id));
+        firewall_bindings.sort_by(|left, right| left.exposure_id.cmp(&right.exposure_id));
+        homekhelper_privileged::validate_external_firewall_bindings(&firewall_bindings)?;
+        Ok((forwards, firewall_bindings))
+    }
 }
 
 fn portable_id(value: &str) -> bool {
@@ -1307,6 +2091,9 @@ impl Plugin for ExternalExposurePlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         vec![
             PluginOperation { id: "list".into(), title: "List external exposures".into(), description: "List reviewed external HTTPS exposure intents.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "list_compose_recoveries".into(), title: "Inspect interrupted Compose changes".into(), description: "Show any provider reconciliation left incomplete by a daemon restart. Pending changes block further external-access mutations until recovered.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "recover_compose_state".into(), title: "Recover interrupted Compose change".into(), description: "Revalidate route and exposure ACLs, disable the recorded external publication, restore the prior route set, and reapply its proxy provider.".into(), kind: OperationKind::Command, capability: "proxy.manage".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "replace_compose_state".into(), title: "Create and publish Compose routes".into(), description: "For a new app only, atomically save its routes and exposure intents, apply the proxy, DNS, NAT and firewall providers, and conditionally compensate on failure.".into(), kind: OperationKind::Command, capability: "proxy.manage".into(), input_example: serde_json::json!({"app_id":"photos","expected_publications":[],"publications":[{"id":"photos-public","app_id":"photos","provider_id":"vpn.reverse-proxy.caddy","hostname":"photos.example.net","bind_address":"192.168.1.10","upstream_port":2283,"mode":"vpn_only"}],"expected_exposures":[],"exposures":[{"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","vpn_bind_address":null,"external_port":443,"proxy_port":443,"protocol":"tcp"}]}) },
             PluginOperation { id: "upsert".into(), title: "Configure external exposure".into(), description: "Save an IPv4 router-forward or direct IPv6 HTTPS exposure. IPv6 requires its exact proxy address and a separate VPN fallback bind.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","vpn_bind_address":null,"external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"2606:4700::20","proxy_address":"2606:4700::20","vpn_bind_address":"fd00::10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "remove".into(), title: "Remove external exposure".into(), description: "Remove one exposure intent.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
@@ -1328,6 +2115,31 @@ impl Plugin for ExternalExposurePlugin {
                 if input == &serde_json::json!({}) =>
             {
                 Ok("plugin:network.external-exposure".into())
+            }
+            "list_compose_recoveries" if input == &serde_json::json!({}) => {
+                Ok("plugin:network.external-exposure".into())
+            }
+            "recover_compose_state" if input == &serde_json::json!({}) => {
+                let recovery = load_compose_recovery(&self.store()?)?
+                    .ok_or_else(|| anyhow!("there is no pending Compose provider recovery"))?;
+                recovery
+                    .request
+                    .publications
+                    .first()
+                    .or_else(|| recovery.request.expected_publications.first())
+                    .map(|publication| format!("proxy:{}", publication.id))
+                    .ok_or_else(|| anyhow!("Compose recovery journal contains no proxy route"))
+            }
+            "replace_compose_state" => {
+                let mut request: ComposeProxyStateReplacement =
+                    serde_json::from_value(input.clone())?;
+                validate_compose_proxy_state_replacement(&mut request)?;
+                request
+                    .expected_publications
+                    .first()
+                    .or_else(|| request.publications.first())
+                    .map(|publication| format!("proxy:{}", publication.id))
+                    .ok_or_else(|| anyhow!("Compose proxy reconciliation must include at least one current or desired route"))
             }
             "enable_pcp_auto_renew" => {
                 let request: PcpAutoRenewRequest = serde_json::from_value(input.clone())?;
@@ -1414,6 +2226,22 @@ impl Plugin for ExternalExposurePlugin {
         }
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        let coordinator = self.store()?.operation_coordinator();
+        coordinator
+            .run_exclusive(async move {
+                if load_compose_recovery(&self.store()?)?.is_some()
+                    && operation != "list"
+                    && operation != "plan"
+                    && operation != "list_compose_recoveries"
+                {
+                    bail!("an interrupted Compose provider change must be inspected and recovered before other mutations")
+                }
+                if operation == "recover_compose_state" {
+                    bail!("Compose recovery requires the central invocation context")
+                }
+                if operation == "replace_compose_state" {
+                    bail!("Compose proxy reconciliation requires the central invocation context")
+                }
         let _operation_guard = match operation {
             "upsert"
             | "remove"
@@ -1427,6 +2255,11 @@ impl Plugin for ExternalExposurePlugin {
         };
         match operation {
             "list" if input == serde_json::json!({}) => Ok(serde_json::to_value(self.list()?)?),
+            "list_compose_recoveries" if input == serde_json::json!({}) => Ok(
+                serde_json::json!({
+                    "pending": load_compose_recovery(&self.store()?)?,
+                }),
+            ),
             "plan" if input == serde_json::json!({}) => Ok(serde_json::to_value(self.plan()?)?),
             "apply_nat" if input == serde_json::json!({}) => {
                 if self.has_auto_renew_consents()? {
@@ -1489,6 +2322,8 @@ impl Plugin for ExternalExposurePlugin {
             }
             _ => bail!("unknown external exposure operation"),
         }
+            })
+            .await
     }
 
     async fn invoke_with_context(
@@ -1497,92 +2332,131 @@ impl Plugin for ExternalExposurePlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
-        if operation == "plan" && input == serde_json::json!({}) {
-            let _operation_guard = self.operation_gate.lock().await;
-            return Ok(serde_json::to_value(
-                self.plan_with_context(&context).await?,
-            )?);
-        }
-        if operation == "enable_pcp_auto_renew" {
-            let _operation_guard = self.operation_gate.lock().await;
-            return self.enable_pcp_auto_renew(input, &context).await;
-        }
-        if operation == "disable_pcp_auto_renew" {
-            let _operation_guard = self.operation_gate.lock().await;
-            return self.disable_pcp_auto_renew(input, &context).await;
-        }
-        if operation == "renew_pcp" {
-            let _operation_guard = self.operation_gate.lock().await;
-            return self.renew_pcp(input, &context).await;
-        }
-        if operation == "preflight_apply" {
-            let (exposure, publication) = self.preflight_target(&input)?;
-            let id = exposure.id.as_str();
-            let desired_forwards =
-                self.nat_forwards_with_publication(Some((&exposure, true)), Some(&publication))?;
-            let firewall_bindings = self.firewall_bindings_with_override(&exposure, true)?;
-            self.firewall.preflight(&firewall_bindings).await?;
-            self.integration
-                .preflight(
-                    &exposure,
-                    &publication,
-                    desired_forwards,
-                    firewall_bindings,
-                    context,
-                )
-                .await?;
-            return Ok(serde_json::json!({"ready":true,"id":id}));
-        }
-        if operation != "apply" && operation != "disable" {
-            return self.invoke(operation, input).await;
-        }
-        let _operation_guard = self.operation_gate.lock().await;
-        let id = input
-            .get("id")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| anyhow!("id is required"))?;
-        if !portable_id(id) || input.as_object().is_none_or(|object| object.len() != 1) {
-            bail!("external exposure identifier is invalid")
-        }
-        let exposure = self
-            .list()?
-            .into_iter()
-            .find(|item| item.id == id)
-            .ok_or_else(|| anyhow!("external exposure does not exist"))?;
-        if self.auto_renew_consent(id)?.is_some() {
-            bail!("revoke PCP auto-renew consent before changing this publication")
-        }
-        let previous_forwards = self.nat_forwards(None)?;
-        let previous_firewall = self.plan()?.firewall_bindings;
-        if operation == "apply" {
-            let desired_forwards = self.nat_forwards(Some((&exposure, true)))?;
-            let desired_firewall = self.firewall_bindings_with_override(&exposure, true)?;
-            self.integration
-                .apply(
-                    &exposure,
-                    previous_forwards,
-                    desired_forwards,
-                    previous_firewall,
-                    desired_firewall,
-                    context,
-                )
-                .await?;
-            Ok(serde_json::json!({"applied":true,"id":id}))
-        } else {
-            let desired_forwards = self.nat_forwards(Some((&exposure, false)))?;
-            let desired_firewall = self.firewall_bindings_with_override(&exposure, false)?;
-            self.integration
-                .disable(
-                    &exposure,
-                    previous_forwards,
-                    desired_forwards,
-                    previous_firewall,
-                    desired_firewall,
-                    context,
-                )
-                .await?;
-            Ok(serde_json::json!({"disabled":true,"id":id}))
-        }
+        let coordinator = self.store()?.operation_coordinator();
+        coordinator
+            .run_exclusive(async move {
+                if load_compose_recovery(&self.store()?)?.is_some()
+                    && !matches!(
+                        operation,
+                        "list"
+                            | "plan"
+                            | "preflight_apply"
+                            | "preflight_upsert"
+                            | "list_compose_recoveries"
+                            | "recover_compose_state"
+                    )
+                {
+                    bail!("an interrupted Compose provider change must be inspected and recovered before other mutations")
+                }
+                if operation == "list_compose_recoveries" {
+                    if input != serde_json::json!({}) {
+                        bail!("Compose recovery listing takes no input")
+                    }
+                    return Ok(serde_json::json!({
+                        "pending": load_compose_recovery(&self.store()?)?,
+                    }));
+                }
+                if operation == "recover_compose_state" {
+                    if input != serde_json::json!({}) {
+                        bail!("Compose recovery takes no input")
+                    }
+                    return self.recover_compose_proxy_state(&context).await;
+                }
+                if operation == "replace_compose_state" {
+                    return self.replace_compose_proxy_state(input, context).await;
+                }
+                if operation == "plan" && input == serde_json::json!({}) {
+                    let _operation_guard = self.operation_gate.lock().await;
+                    return Ok(serde_json::to_value(
+                        self.plan_with_context(&context).await?,
+                    )?);
+                }
+                if operation == "enable_pcp_auto_renew" {
+                    let _operation_guard = self.operation_gate.lock().await;
+                    return self.enable_pcp_auto_renew(input, &context).await;
+                }
+                if operation == "disable_pcp_auto_renew" {
+                    let _operation_guard = self.operation_gate.lock().await;
+                    return self.disable_pcp_auto_renew(input, &context).await;
+                }
+                if operation == "renew_pcp" {
+                    let _operation_guard = self.operation_gate.lock().await;
+                    return self.renew_pcp(input, &context).await;
+                }
+                if operation == "preflight_apply" {
+                    let (exposure, publication) = self.preflight_target(&input)?;
+                    let id = exposure.id.as_str();
+                    let desired_forwards = self.nat_forwards_with_publication(
+                        Some((&exposure, true)),
+                        Some(&publication),
+                    )?;
+                    let firewall_bindings =
+                        self.firewall_bindings_with_override(&exposure, true)?;
+                    self.firewall.preflight(&firewall_bindings).await?;
+                    self.integration
+                        .preflight(
+                            &exposure,
+                            &publication,
+                            desired_forwards,
+                            firewall_bindings,
+                            context,
+                        )
+                        .await?;
+                    return Ok(serde_json::json!({"ready":true,"id":id}));
+                }
+                if operation != "apply" && operation != "disable" {
+                    return self.invoke(operation, input).await;
+                }
+                let _operation_guard = self.operation_gate.lock().await;
+                let id = input
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow!("id is required"))?;
+                if !portable_id(id) || input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("external exposure identifier is invalid")
+                }
+                let exposure = self
+                    .list()?
+                    .into_iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| anyhow!("external exposure does not exist"))?;
+                if self.auto_renew_consent(id)?.is_some() {
+                    bail!("revoke PCP auto-renew consent before changing this publication")
+                }
+                let previous_forwards = self.nat_forwards(None)?;
+                let previous_firewall = self.plan()?.firewall_bindings;
+                if operation == "apply" {
+                    let desired_forwards = self.nat_forwards(Some((&exposure, true)))?;
+                    let desired_firewall = self.firewall_bindings_with_override(&exposure, true)?;
+                    self.integration
+                        .apply(
+                            &exposure,
+                            previous_forwards,
+                            desired_forwards,
+                            previous_firewall,
+                            desired_firewall,
+                            context,
+                        )
+                        .await?;
+                    Ok(serde_json::json!({"applied":true,"id":id}))
+                } else {
+                    let desired_forwards = self.nat_forwards(Some((&exposure, false)))?;
+                    let desired_firewall =
+                        self.firewall_bindings_with_override(&exposure, false)?;
+                    self.integration
+                        .disable(
+                            &exposure,
+                            previous_forwards,
+                            desired_forwards,
+                            previous_firewall,
+                            desired_firewall,
+                            context,
+                        )
+                        .await?;
+                    Ok(serde_json::json!({"disabled":true,"id":id}))
+                }
+            })
+            .await
     }
 
     fn allows_scheduled_operation(&self, operation: &str) -> bool {
@@ -1603,6 +2477,7 @@ mod tests {
     use homekhelper_core::Core;
     use homekhelper_events::EventBus;
     use homekhelper_module_reverse_proxy::ReverseProxyPlugin;
+    use homekhelper_plugin_api::InvocationAuthorizer;
     use std::{
         sync::Mutex,
         time::{SystemTime, UNIX_EPOCH},
@@ -1885,6 +2760,246 @@ mod tests {
             proxy_port: 443,
             protocol: TransportProtocol::Tcp,
         }
+    }
+
+    fn compose_publication(upstream_port: u16) -> Publication {
+        Publication {
+            id: "photos-public".into(),
+            app_id: "photos".into(),
+            provider_id: Some("vpn.reverse-proxy.caddy".into()),
+            hostname: "photos.example.net".into(),
+            bind_address: "192.168.1.10".into(),
+            upstream_port,
+            mode: ExposureMode::ExternalTls,
+        }
+    }
+
+    #[test]
+    fn compose_recovery_journal_survives_restart_and_blocks_overlapping_intents() {
+        let state = StateStore::open(":memory:").unwrap();
+        let mut publication = compose_publication(2283);
+        publication.mode = ExposureMode::VpnOnly;
+        let request = ComposeProxyStateReplacement {
+            app_id: "photos".into(),
+            expected_publications: Vec::new(),
+            publications: vec![publication],
+            expected_exposures: Vec::new(),
+            exposures: vec![exposure()],
+        };
+        let record = ComposeRecoveryRecord {
+            version: 1,
+            phase: "prepared".into(),
+            request,
+        };
+
+        write_compose_recovery(&state, &record).unwrap();
+        assert_eq!(load_compose_recovery(&state).unwrap(), Some(record.clone()));
+        assert!(write_compose_recovery(&state, &record).is_err());
+        update_compose_recovery(&state, "applying:photos-public").unwrap();
+
+        let persisted = load_compose_recovery(&state).unwrap().unwrap();
+        assert_eq!(persisted.phase, "applying:photos-public");
+        assert_eq!(persisted.request, record.request);
+        clear_compose_recovery(&state, &record).unwrap();
+        assert!(load_compose_recovery(&state).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn compose_route_and_exposure_replacement_is_cas_and_transactional() {
+        use homekhelper_auth::Subject;
+
+        struct DenyExposure;
+        #[async_trait]
+        impl InvocationAuthorizer for DenyExposure {
+            async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+                Ok(
+                    !(resource == "external-exposure:photos"
+                        && action == "network.exposure.manage"),
+                )
+            }
+        }
+
+        let state = StateStore::open(":memory:").unwrap();
+        let old_publication = compose_publication(2283);
+        let old_exposure = exposure();
+        state
+            .put(
+                PROXY_NAMESPACE,
+                &old_publication.id,
+                &serde_json::to_string(&old_publication).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                NAMESPACE,
+                &old_exposure.id,
+                &serde_json::to_string(&old_exposure).unwrap(),
+            )
+            .unwrap();
+        let plugin = ExternalExposurePlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        // A competing route edit after the browser's snapshot must reject the complete batch.
+        state
+            .put(
+                PROXY_NAMESPACE,
+                "photos-public",
+                &serde_json::to_string(&compose_publication(3000)).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            replace_compose_proxy_state_transaction(
+                &state,
+                "photos",
+                std::slice::from_ref(&old_publication),
+                &[compose_publication(9000)],
+                std::slice::from_ref(&old_exposure),
+                &[exposure()],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("route set changed")
+        );
+        assert_eq!(
+            serde_json::from_str::<Publication>(
+                &state
+                    .get(PROXY_NAMESPACE, "photos-public")
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+            .upstream_port,
+            3000
+        );
+
+        let denied_request = serde_json::json!({
+            "app_id":"photos",
+            "expected_publications":[compose_publication(3000)],
+            "publications":[compose_publication(4000)],
+            "expected_exposures":[exposure()],
+            "exposures":[exposure()]
+        });
+        let denied_context =
+            InvocationContext::new(Subject::bootstrap_admin(), Arc::new(DenyExposure));
+        assert!(
+            plugin
+                .invoke_with_context("replace_compose_state", denied_request, denied_context)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not authorized")
+        );
+        assert_eq!(
+            serde_json::from_str::<Publication>(
+                &state
+                    .get(PROXY_NAMESPACE, "photos-public")
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+            .upstream_port,
+            3000
+        );
+
+        // Conditional compensation must not overwrite an edit made after the forward batch.
+        replace_compose_proxy_state_transaction(
+            &state,
+            "photos",
+            &[compose_publication(3000)],
+            &[compose_publication(9000)],
+            &[exposure()],
+            &[exposure()],
+        )
+        .unwrap();
+        state
+            .put(
+                PROXY_NAMESPACE,
+                "photos-public",
+                &serde_json::to_string(&compose_publication(8000)).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            replace_compose_proxy_state_transaction(
+                &state,
+                "photos",
+                &[compose_publication(9000)],
+                &[compose_publication(3000)],
+                &[exposure()],
+                &[exposure()],
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("route set changed")
+        );
+        assert_eq!(
+            serde_json::from_str::<Publication>(
+                &state
+                    .get(PROXY_NAMESPACE, "photos-public")
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+            .upstream_port,
+            8000
+        );
+
+        // Restore the test's expected baseline before fault-injecting the exposure write below.
+        state
+            .put(
+                PROXY_NAMESPACE,
+                "photos-public",
+                &serde_json::to_string(&compose_publication(3000)).unwrap(),
+            )
+            .unwrap();
+
+        // If either namespace fails during commit, SQLite rolls back both route and exposure
+        // writes. This fixture aborts the exposure insert after the route rows were replaced.
+        state
+            .transaction(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_compose_exposure_insert \
+                     BEFORE INSERT ON kv \
+                     WHEN NEW.namespace = 'network.external-exposures' \
+                     BEGIN SELECT RAISE(ABORT, 'fixture exposure insert failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let current_publication = compose_publication(3000);
+        assert!(
+            replace_compose_proxy_state_transaction(
+                &state,
+                "photos",
+                &[current_publication],
+                &[compose_publication(9000)],
+                &[exposure()],
+                &[exposure()],
+            )
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::from_str::<Publication>(
+                &state
+                    .get(PROXY_NAMESPACE, "photos-public")
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+            .upstream_port,
+            3000
+        );
+        assert_eq!(
+            serde_json::from_str::<ExternalExposure>(
+                &state.get(NAMESPACE, "photos").unwrap().unwrap()
+            )
+            .unwrap(),
+            exposure()
+        );
     }
 
     #[tokio::test]
@@ -2214,6 +3329,9 @@ mod tests {
             operation_ids,
             [
                 "list",
+                "list_compose_recoveries",
+                "recover_compose_state",
+                "replace_compose_state",
                 "upsert",
                 "preflight_upsert",
                 "remove",

@@ -44,6 +44,10 @@ pub struct Config {
     /// Optional PEM private CA for explicitly configured node HTTPS peers. It augments normal
     /// certificate validation; nodes never support an insecure TLS mode.
     pub nodes_transport_ca_certificate: Option<PathBuf>,
+    /// Optional read-only Consul lease observer. The signed membership anchor is loaded from an
+    /// administrator-owned file and all credentials remain in SecretStore.
+    #[serde(default)]
+    pub nodes_consul_quorum: Option<NodesConsulQuorumSettings>,
     /// WireGuard discovery is optional and only reads secret-free local status views.
     pub wireguard_runtime: bool,
     /// Absolute local OpenVPN management socket. Its presence enables the status-only provider.
@@ -130,6 +134,21 @@ pub struct WebauthnSettings {
     pub rp_name: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NodesConsulQuorumSettings {
+    pub api_origin: String,
+    pub key_prefix: String,
+    pub bearer_secret_key: String,
+    pub cluster_id: String,
+    pub local_node_id: String,
+    /// The authority record verification key, provisioned independently of the node identity.
+    pub authority_public_key: String,
+    pub trusted_membership_public_key: String,
+    pub membership_anchor_file: PathBuf,
+    pub initial_authority_epoch: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpenVsCodeSettings {
     pub origin_suffix: String,
@@ -161,6 +180,7 @@ impl Default for Config {
             ups_target: None,
             nodes_enabled: false,
             nodes_transport_ca_certificate: None,
+            nodes_consul_quorum: None,
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
@@ -257,6 +277,7 @@ impl Config {
             }
             config.nodes_transport_ca_certificate = Some(PathBuf::from(path));
         }
+        config.nodes_consul_quorum = nodes_consul_quorum_from_environment()?;
         if let Ok(enabled) = std::env::var("HOMEKHELPER_WIREGUARD_RUNTIME") {
             config.wireguard_runtime = parse_bool("HOMEKHELPER_WIREGUARD_RUNTIME", &enabled)?;
         }
@@ -364,6 +385,128 @@ impl Config {
         validate_security(&config)?;
         Ok(config)
     }
+}
+
+fn nodes_consul_quorum_from_environment() -> Result<Option<NodesConsulQuorumSettings>> {
+    const NAMES: [&str; 9] = [
+        "HOMEKHELPER_NODES_CONSUL_API_ORIGIN",
+        "HOMEKHELPER_NODES_CONSUL_KEY_PREFIX",
+        "HOMEKHELPER_NODES_CONSUL_TOKEN_SECRET_KEY",
+        "HOMEKHELPER_NODES_CONSUL_CLUSTER_ID",
+        "HOMEKHELPER_NODES_CONSUL_LOCAL_NODE_ID",
+        "HOMEKHELPER_NODES_CONSUL_AUTHORITY_PUBLIC_KEY",
+        "HOMEKHELPER_NODES_CONSUL_MEMBERSHIP_PUBLIC_KEY",
+        "HOMEKHELPER_NODES_CONSUL_MEMBERSHIP_ANCHOR_FILE",
+        "HOMEKHELPER_NODES_CONSUL_INITIAL_AUTHORITY_EPOCH",
+    ];
+    let mut values = Vec::with_capacity(NAMES.len());
+    for name in NAMES {
+        let value = match std::env::var(name) {
+            Ok(value) if !value.trim().is_empty() => Some(value),
+            Ok(_) => bail!("{name} cannot be empty"),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(error).with_context(|| format!("read {name}")),
+        };
+        values.push(value);
+    }
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    if values.iter().any(Option::is_none) {
+        bail!("Consul observation requires all HOMEKHELPER_NODES_CONSUL_* settings")
+    }
+    let take = |index: usize| values[index].as_ref().expect("all values checked").clone();
+    let settings = NodesConsulQuorumSettings {
+        api_origin: take(0),
+        key_prefix: take(1),
+        bearer_secret_key: take(2),
+        cluster_id: take(3),
+        local_node_id: take(4),
+        authority_public_key: take(5),
+        trusted_membership_public_key: take(6),
+        membership_anchor_file: PathBuf::from(take(7)),
+        initial_authority_epoch: take(8).parse().context(
+            "HOMEKHELPER_NODES_CONSUL_INITIAL_AUTHORITY_EPOCH must be a nonzero integer",
+        )?,
+    };
+    validate_nodes_consul_quorum_settings(&settings)?;
+    Ok(Some(settings))
+}
+
+fn validate_nodes_consul_quorum_settings(settings: &NodesConsulQuorumSettings) -> Result<()> {
+    let origin = url::Url::parse(&settings.api_origin)
+        .context("HOMEKHELPER_NODES_CONSUL_API_ORIGIN must be a URL")?;
+    if origin.scheme() != "https"
+        || origin.host_str().is_none()
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || origin.path() != "/"
+    {
+        bail!("HOMEKHELPER_NODES_CONSUL_API_ORIGIN must be a bare HTTPS origin")
+    }
+    if settings.key_prefix.is_empty()
+        || settings.key_prefix.len() > 256
+        || settings.key_prefix.starts_with('/')
+        || settings.key_prefix.ends_with('/')
+        || settings.key_prefix.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        })
+    {
+        bail!("HOMEKHELPER_NODES_CONSUL_KEY_PREFIX is invalid")
+    }
+    if settings.bearer_secret_key.is_empty()
+        || settings.bearer_secret_key.len() > 128
+        || !settings
+            .bearer_secret_key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("HOMEKHELPER_NODES_CONSUL_TOKEN_SECRET_KEY is invalid")
+    }
+    for (value, name) in [
+        (&settings.cluster_id, "HOMEKHELPER_NODES_CONSUL_CLUSTER_ID"),
+        (
+            &settings.local_node_id,
+            "HOMEKHELPER_NODES_CONSUL_LOCAL_NODE_ID",
+        ),
+    ] {
+        if value.is_empty()
+            || value.len() > 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("{name} is invalid")
+        }
+    }
+    for (value, name) in [
+        (
+            &settings.authority_public_key,
+            "HOMEKHELPER_NODES_CONSUL_AUTHORITY_PUBLIC_KEY",
+        ),
+        (
+            &settings.trusted_membership_public_key,
+            "HOMEKHELPER_NODES_CONSUL_MEMBERSHIP_PUBLIC_KEY",
+        ),
+    ] {
+        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("{name} must be a 32-byte hexadecimal public key")
+        }
+    }
+    if settings.initial_authority_epoch == 0 {
+        bail!("HOMEKHELPER_NODES_CONSUL_INITIAL_AUTHORITY_EPOCH must be nonzero")
+    }
+    if !settings.membership_anchor_file.is_absolute() {
+        bail!("HOMEKHELPER_NODES_CONSUL_MEMBERSHIP_ANCHOR_FILE must be absolute")
+    }
+    Ok(())
 }
 
 fn parse_trusted_proxy_ips(value: &str) -> Result<Vec<IpAddr>> {
@@ -497,6 +640,12 @@ fn oidc_provider_from_environment() -> Result<Option<OidcProviderSettings>> {
 }
 
 fn validate_security(config: &Config) -> Result<()> {
+    if let Some(consul) = &config.nodes_consul_quorum {
+        validate_nodes_consul_quorum_settings(consul)?;
+        if !config.nodes_enabled {
+            bail!("Consul quorum observation requires HOMEKHELPER_NODES_ENABLED=true")
+        }
+    }
     match (
         config.plugin_builder_url.as_deref(),
         config.plugin_builder_public_key.as_ref(),
@@ -780,6 +929,7 @@ mod tests {
             ups_target: None,
             nodes_enabled: false,
             nodes_transport_ca_certificate: None,
+            nodes_consul_quorum: None,
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
@@ -832,6 +982,7 @@ mod tests {
             ups_target: None,
             nodes_enabled: false,
             nodes_transport_ca_certificate: None,
+            nodes_consul_quorum: None,
             wireguard_runtime: false,
             openvpn_management_socket: None,
             kvm_runtime: false,
@@ -1198,6 +1349,40 @@ mod tests {
         config.nodes_transport_ca_certificate =
             Some(PathBuf::from("/etc/homekhelper/nodes-ca.pem"));
         assert!(validate_security(&config).is_ok());
+    }
+
+    #[test]
+    fn consul_quorum_observer_requires_complete_explicit_trust_settings() {
+        let settings = NodesConsulQuorumSettings {
+            api_origin: "https://consul.home.example:8501".into(),
+            key_prefix: "homekhelper/authority/v1".into(),
+            bearer_secret_key: "consul-token".into(),
+            cluster_id: "home-cluster".into(),
+            local_node_id: "node-a".into(),
+            authority_public_key: "a".repeat(64),
+            trusted_membership_public_key: "b".repeat(64),
+            membership_anchor_file: PathBuf::from("/etc/homekhelper/consul-membership.json"),
+            initial_authority_epoch: 1,
+        };
+        assert!(validate_nodes_consul_quorum_settings(&settings).is_ok());
+
+        let mut config = Config {
+            nodes_consul_quorum: Some(settings.clone()),
+            ..Default::default()
+        };
+        assert!(validate_security(&config).is_err());
+        config.nodes_enabled = true;
+        assert!(validate_security(&config).is_ok());
+
+        let mut invalid = settings.clone();
+        invalid.api_origin = "http://consul.home.example:8500".into();
+        assert!(validate_nodes_consul_quorum_settings(&invalid).is_err());
+        invalid = settings.clone();
+        invalid.membership_anchor_file = PathBuf::from("relative-anchor.json");
+        assert!(validate_nodes_consul_quorum_settings(&invalid).is_err());
+        invalid = settings;
+        invalid.authority_public_key = "not-a-key".into();
+        assert!(validate_nodes_consul_quorum_settings(&invalid).is_err());
     }
 
     #[test]

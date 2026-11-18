@@ -53,6 +53,8 @@ impl NodesPrimarySecondaryPlugin {
             "fencing_provider_contract": "PrimaryFencingProvider",
             "fencing_provider_id": readiness.fencing_provider_id.clone(),
             "quorum_provider_id": readiness.quorum_provider_id.clone(),
+            "quorum_observer_id": readiness.quorum_observer_id.clone(),
+            "activation_provider_id": readiness.activation_provider_id.clone(),
             "policy_mutation_guard_ready": readiness.mutation_guard_ready,
             "requires_all_member_acknowledgements": true,
             "quorum": if readiness.quorum_provider_id.is_some() { "registered" } else { "unavailable" },
@@ -120,17 +122,29 @@ impl Plugin for NodesPrimarySecondaryPlugin {
         }]
     }
     fn operations(&self) -> Vec<PluginOperation> {
-        vec![PluginOperation {
-            id: "status".into(),
-            title: "Primary-secondary status".into(),
-            description: "Show policy authority and transfer readiness. Online unanimous handover is available but has a crash-recovery window; crash failover remains disabled until durable quorum, fencing, and member activation exist.".into(),
-            kind: OperationKind::Query,
-            capability: "nodes.view".into(),
-            input_example: serde_json::json!({}),
-        }]
+        vec![
+            PluginOperation {
+                id: "status".into(),
+                title: "Primary-secondary status".into(),
+                description: "Show policy authority and transfer readiness. Online unanimous handover is available but has a crash-recovery window; crash failover remains disabled until durable quorum, fencing, and member activation exist.".into(),
+                kind: OperationKind::Query,
+                capability: "nodes.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "refresh_quorum_observation".into(),
+                title: "Refresh quorum observation".into(),
+                description: "Perform one explicit Consul lease observation for diagnostics. This read-only refresh does not install an enforcing quorum provider, persist policy authority, authorize a transfer, or enable failover.".into(),
+                kind: OperationKind::Query,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({}),
+            },
+        ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
-        if operation == "status" && input == &serde_json::json!({}) {
+        if matches!(operation, "status" | "refresh_quorum_observation")
+            && input == &serde_json::json!({})
+        {
             Ok("plugin:nodes.primary-secondary".into())
         } else {
             bail!("unknown primary-secondary operation")
@@ -139,6 +153,18 @@ impl Plugin for NodesPrimarySecondaryPlugin {
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         if operation == "status" && input == serde_json::json!({}) {
             self.status()
+        } else if operation == "refresh_quorum_observation" && input == serde_json::json!({}) {
+            let lease = self.authority_registry.refresh_quorum_observation().await?;
+            Ok(serde_json::json!({
+                "provider_id": lease.provider_id,
+                "cluster_id": lease.cluster_id,
+                "primary_node_id": lease.local_node_id,
+                "authority_epoch": lease.authority_epoch,
+                "lease_expires_at_unix_seconds": lease.lease_expires_at_unix_seconds,
+                "observation_only": true,
+                "transfer_supported": false,
+                "failover_enabled": false
+            }))
         } else {
             bail!("unknown primary-secondary operation")
         }
@@ -214,7 +240,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            4
+            5
         );
         assert_eq!(
             status["leadership"]["transfer_state"],
@@ -274,6 +300,20 @@ mod tests {
     impl homekhelper_module_nodes::PrimaryQuorumLeaseProvider for RegisteredQuorumProvider {
         fn provider_id(&self) -> &str {
             "quorum.test"
+        }
+
+        async fn refresh_observation(
+            &self,
+        ) -> Result<homekhelper_module_nodes::PolicyAuthorityState> {
+            Ok(homekhelper_module_nodes::PolicyAuthorityState {
+                version: 1,
+                cluster_id: "cluster-test".into(),
+                local_node_id: "node-a".into(),
+                authority_epoch: 3,
+                lease_expires_at_unix_seconds: 1_900_000_030,
+                provider_id: self.provider_id().into(),
+                provider_proof: "read-only-test-observation".into(),
+            })
         }
 
         fn verify_lease(
@@ -346,12 +386,6 @@ mod tests {
             status["leadership"]["transfer_state"],
             "blocked_cluster_activation_missing"
         );
-        assert!(
-            status["leadership"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("member rollout")
-        );
         let blockers = status["leadership"]["crash_failover_blockers"]
             .as_array()
             .unwrap();
@@ -377,5 +411,40 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn read_only_quorum_observer_is_reported_without_becoming_enforcing() {
+        let state = StateStore::open(":memory:").unwrap();
+        let registry = std::sync::Arc::new(PrimaryAuthorityRegistry::default());
+        registry
+            .register_quorum_observer(std::sync::Arc::new(RegisteredQuorumProvider))
+            .unwrap();
+        let plugin = NodesPrimarySecondaryPlugin::with_authority_registry(registry);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+        let status = plugin
+            .invoke("status", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            status["leadership"]["quorum_provider_id"],
+            serde_json::Value::Null
+        );
+        assert_eq!(status["leadership"]["quorum_observer_id"], "quorum.test");
+        assert_eq!(status["leadership"]["policy_mutation_guard_ready"], false);
+        assert_eq!(status["leadership"]["transfer_supported"], false);
+        let refresh = plugin
+            .invoke("refresh_quorum_observation", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(refresh["observation_only"], true);
+        assert_eq!(refresh["failover_enabled"], false);
+        assert_eq!(refresh["authority_epoch"], 3);
     }
 }

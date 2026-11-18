@@ -187,33 +187,42 @@ impl Plugin for DnsCorePlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        match operation {
-            "list" => Ok(serde_json::to_value(self.list()?)?),
-            "upsert" => {
-                let record: DnsRecord = serde_json::from_value(input)?;
-                validate_record(&record)?;
-                if self.list()?.len() >= MAX_RECORDS
-                    && self.store()?.get(NAMESPACE, &record.id)?.is_none()
-                {
-                    bail!("DNS record limit reached")
+        let state = self.store()?;
+        state
+            .operation_coordinator()
+            .run_exclusive(async move {
+                match operation {
+                    "list" => Ok(serde_json::to_value(self.list()?)?),
+                    "upsert" => {
+                        let record: DnsRecord = serde_json::from_value(input)?;
+                        validate_record(&record)?;
+                        if self.list()?.len() >= MAX_RECORDS
+                            && self.store()?.get(NAMESPACE, &record.id)?.is_none()
+                        {
+                            bail!("DNS record limit reached")
+                        }
+                        self.store()?.put(
+                            NAMESPACE,
+                            &record.id,
+                            &serde_json::to_string(&record)?,
+                        )?;
+                        Ok(serde_json::to_value(record)?)
+                    }
+                    "remove" => {
+                        let id = input
+                            .get("id")
+                            .and_then(|value| value.as_str())
+                            .ok_or_else(|| anyhow!("id is required"))?;
+                        if !valid_id(id) {
+                            bail!("DNS record identifier is invalid")
+                        }
+                        self.store()?.delete(NAMESPACE, id)?;
+                        Ok(serde_json::json!({"removed": id}))
+                    }
+                    _ => bail!("unknown DNS operation"),
                 }
-                self.store()?
-                    .put(NAMESPACE, &record.id, &serde_json::to_string(&record)?)?;
-                Ok(serde_json::to_value(record)?)
-            }
-            "remove" => {
-                let id = input
-                    .get("id")
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| anyhow!("id is required"))?;
-                if !valid_id(id) {
-                    bail!("DNS record identifier is invalid")
-                }
-                self.store()?.delete(NAMESPACE, id)?;
-                Ok(serde_json::json!({"removed": id}))
-            }
-            _ => bail!("unknown DNS operation"),
-        }
+            })
+            .await
     }
 }
 

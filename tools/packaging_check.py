@@ -197,6 +197,44 @@ def check_optional_builder_deployment() -> None:
         if expected not in builder_unit:
             raise RuntimeError(f"remote builder service path is missing: {expected}")
 
+    # Parse the shipped unit with systemd's own verifier in an isolated temporary root. A tiny
+    # executable placeholder satisfies systemd's ExecStart path check; the fixture never runs it.
+    # This catches syntax/deprecation problems that configparser cannot detect, without requiring
+    # root, changing the host service manager, or installing the project binary into /usr/bin.
+    systemd_analyze = shutil.which("systemd-analyze")
+    if systemd_analyze:
+        with tempfile.TemporaryDirectory(prefix="homekhelper-builder-unit-") as temporary:
+            isolated_root = Path(temporary)
+            unit_directory = isolated_root / "etc/systemd/system"
+            unit_directory.mkdir(parents=True)
+            (unit_directory / "homekhelper-builder.service").write_text(builder_unit)
+
+            executable = isolated_root / "usr/bin/corec"
+            executable.parent.mkdir(parents=True)
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+
+            target = isolated_root / "usr/lib/systemd/system/network-online.target"
+            target.parent.mkdir(parents=True)
+            target.write_text("[Unit]\nDescription=Fixture network online target\n")
+
+            result = subprocess.run(
+                [
+                    systemd_analyze,
+                    f"--root={isolated_root}",
+                    "verify",
+                    "homekhelper-builder.service",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode:
+                raise RuntimeError(
+                    "systemd rejected the optional builder unit: "
+                    + (result.stderr.strip() or result.stdout.strip())
+                )
+
     installer = (ROOT / "packaging/install-debian.sh").read_text()
     for required in (
         "groupadd --system homekhelper-builder",
@@ -342,7 +380,18 @@ def check_optional_builder_deployment() -> None:
         if required not in compiler_docs:
             raise RuntimeError(f"core compiler documentation is missing {required}")
     proxy = (ROOT / "packaging/reverse-proxy/nginx/homekhelper-builder.conf").read_text()
-    for required in ("listen 443 ssl", "allow 203.0.113.10/32", "deny all", "127.0.0.1:9444"):
+    for required in (
+        "listen 443 ssl",
+        "allow 203.0.113.10/32",
+        "deny all",
+        "127.0.0.1:9444",
+        "limit_req_zone $binary_remote_addr",
+        "if ($request_method != POST)",
+        "limit_conn_zone $binary_remote_addr",
+        "limit_conn homekhelper_builder_conn 2",
+        "limit_conn_status 429",
+        "client_max_body_size 16k",
+    ):
         if required not in proxy:
             raise RuntimeError(f"builder HTTPS example is missing {required}")
     client = (ROOT / "crates/homekhelper-daemon/src/plugin_builder.rs").read_text()

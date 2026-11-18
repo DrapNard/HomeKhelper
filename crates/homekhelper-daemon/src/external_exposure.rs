@@ -417,6 +417,19 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         Ok(())
     }
 
+    async fn apply_proxy_provider(
+        &self,
+        provider_id: &str,
+        context: InvocationContext,
+    ) -> Result<()> {
+        if !matches!(provider_id, CADDY_PLUGIN | TRAEFIK_PLUGIN) {
+            bail!("unsupported reverse-proxy provider {provider_id}")
+        }
+        self.invoke(provider_id, "apply", json!({}), &context)
+            .await?;
+        Ok(())
+    }
+
     async fn apply(
         &self,
         exposure: &ExternalExposure,

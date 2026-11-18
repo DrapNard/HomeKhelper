@@ -62,6 +62,10 @@ use homekhelper_module_monitoring::MonitoringPlugin;
 use homekhelper_module_nat_pcp::{PcpConfig, PcpNatProvider};
 #[cfg(target_os = "linux")]
 use homekhelper_module_network::NetworkPlugin;
+use homekhelper_module_nodes::consul_quorum::{
+    ConsulMembershipRevision, ConsulPrimaryQuorumProvider, ConsulPrimaryQuorumSettings,
+    ConsulQuorumConfig, ConsulQuorumKvClient,
+};
 use homekhelper_module_nodes::{HttpsNodeTransport, NodesPlugin, PrimaryAuthorityRegistry};
 use homekhelper_module_nodes_mesh::NodesMeshPlugin;
 use homekhelper_module_nodes_primary_secondary::NodesPrimarySecondaryPlugin;
@@ -1937,6 +1941,72 @@ fn optional_utf8_environment(name: &str) -> Result<Option<String>> {
         .transpose()
 }
 
+const MAX_CONSUL_MEMBERSHIP_ANCHOR_BYTES: u64 = 64 * 1024;
+
+#[cfg(unix)]
+fn read_consul_membership_anchor(path: &Path) -> Result<ConsulMembershipRevision> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| format!("open Consul membership trust anchor {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_CONSUL_MEMBERSHIP_ANCHOR_BYTES {
+        anyhow::bail!("Consul membership trust anchor must be a bounded regular file")
+    }
+    // SAFETY: geteuid has no preconditions and only reads the process credentials.
+    let daemon_uid = unsafe { libc::geteuid() };
+    if metadata.uid() != 0 && metadata.uid() != daemon_uid {
+        anyhow::bail!("Consul membership trust anchor must be owned by root or the daemon user")
+    }
+    if metadata.permissions().mode() & 0o022 != 0 {
+        anyhow::bail!("Consul membership trust anchor cannot be group or world writable")
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_CONSUL_MEMBERSHIP_ANCHOR_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONSUL_MEMBERSHIP_ANCHOR_BYTES {
+        anyhow::bail!("Consul membership trust anchor exceeds its size limit")
+    }
+    serde_json::from_slice(&bytes).context("decode signed Consul membership trust anchor")
+}
+
+#[cfg(not(unix))]
+fn read_consul_membership_anchor(path: &Path) -> Result<ConsulMembershipRevision> {
+    use std::io::Read;
+
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_CONSUL_MEMBERSHIP_ANCHOR_BYTES
+    {
+        anyhow::bail!("Consul membership trust anchor must be a bounded regular file")
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    fs::File::open(path)?
+        .take(MAX_CONSUL_MEMBERSHIP_ANCHOR_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONSUL_MEMBERSHIP_ANCHOR_BYTES {
+        anyhow::bail!("Consul membership trust anchor exceeds its size limit")
+    }
+    serde_json::from_slice(&bytes).context("decode signed Consul membership trust anchor")
+}
+
+fn decode_consul_public_key(value: &str) -> Result<VerifyingKey> {
+    if value.len() != 64 || !value.is_ascii() {
+        anyhow::bail!("Consul authority public key must be 32-byte hexadecimal")
+    }
+    let mut bytes = [0_u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .context("decode Consul authority public key")?;
+    }
+    VerifyingKey::from_bytes(&bytes).context("parse Consul authority public key")
+}
+
 fn cloudflare_dns_configuration_from_environment() -> Result<Option<CloudflareConfig>> {
     let zone_id = optional_utf8_environment("HOMEKHELPER_DNS_CLOUDFLARE_ZONE_ID")?;
     let zone_name = optional_utf8_environment("HOMEKHELPER_DNS_CLOUDFLARE_ZONE_NAME")?;
@@ -2226,10 +2296,36 @@ async fn main() -> Result<()> {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("secrets");
+        let nodes_secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
+        if let Some(consul) = &config.nodes_consul_quorum {
+            let membership_anchor = read_consul_membership_anchor(&consul.membership_anchor_file)?;
+            let authority_verifying_key = decode_consul_public_key(&consul.authority_public_key)?;
+            let client = Arc::new(ConsulQuorumKvClient::new(
+                ConsulQuorumConfig {
+                    api_origin: consul.api_origin.clone(),
+                    key_prefix: consul.key_prefix.clone(),
+                    bearer_secret_key: consul.bearer_secret_key.clone(),
+                },
+                Arc::clone(&nodes_secrets),
+            )?);
+            let observer = ConsulPrimaryQuorumProvider::new_observer(
+                client,
+                core.state.clone(),
+                ConsulPrimaryQuorumSettings {
+                    cluster_id: consul.cluster_id.clone(),
+                    local_node_id: consul.local_node_id.clone(),
+                    trusted_membership_public_key: consul.trusted_membership_public_key.clone(),
+                    membership_anchor,
+                    initial_authority_epoch: consul.initial_authority_epoch,
+                },
+                authority_verifying_key,
+            )?;
+            primary_authority.register_quorum_observer(Arc::new(observer))?;
+        }
         core.plugins
             .register(Arc::new(
                 NodesPlugin::with_secret_store_and_transport(
-                    Arc::from(platform_default(secrets_root)),
+                    nodes_secrets,
                     Arc::new(HttpsNodeTransport::new_with_custom_ca(
                         config.nodes_transport_ca_certificate.as_deref(),
                     )?),

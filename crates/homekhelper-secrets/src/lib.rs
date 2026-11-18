@@ -3471,6 +3471,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tpm_loss_recovery_export_and_replacement_tpm_restore_round_trip() {
+        #[derive(Clone)]
+        struct TestTpmProvider([u8; 32]);
+
+        impl TpmCredentialProvider for TestTpmProvider {
+            fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+                seal_recovery_data(&self.0, b"replacement-tpm-test-v1", plaintext)
+            }
+
+            fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+                open_recovery_data(&self.0, b"replacement-tpm-test-v1", ciphertext)
+            }
+        }
+
+        let root = temporary_vault_root();
+        create_private_directory(&root).unwrap();
+        let source_tpm: Arc<dyn TpmCredentialProvider> = Arc::new(TestTpmProvider([0x31; 32]));
+        let replacement_tpm: Arc<dyn TpmCredentialProvider> = Arc::new(TestTpmProvider([0x32; 32]));
+        let initial_recovery_key = [0x41; 32];
+        let rotated_recovery_key = [0x42; 32];
+        let source_root = root.join("source-vault");
+        let source = RecoverableTpmVaultStore::initialize_with_tpm_provider(
+            &source_root,
+            &initial_recovery_key,
+            Some(Arc::clone(&source_tpm)),
+        )
+        .unwrap();
+        source
+            .put("oidc", "client-secret", b"recover-me-after-host-loss")
+            .await
+            .unwrap();
+
+        // Simulate losing access to the old TPM wrapper. Rotation and export must depend only on
+        // the independent recovery key, then restoration must bind the same vault key to the
+        // replacement TPM before the staged directory is published.
+        let host_wrapper = source_root
+            .join(RecoverableTpmVaultStore::DIRECTORY)
+            .join(RecoverableTpmVaultStore::HOST_STORE)
+            .join(RecoverableTpmVaultStore::HOST_NAMESPACE)
+            .join(format!("{}.cred", RecoverableTpmVaultStore::HOST_KEY));
+        let unavailable_wrapper = root.join("old-tpm-wrapper.unavailable");
+        std::fs::rename(&host_wrapper, &unavailable_wrapper).unwrap();
+        assert!(
+            RecoverableTpmVaultStore::open_with_tpm_provider(
+                &source_root,
+                Some(Arc::clone(&source_tpm))
+            )
+            .is_err()
+        );
+
+        RecoverableTpmVaultStore::rotate_recovery_key(
+            &source_root,
+            &initial_recovery_key,
+            &rotated_recovery_key,
+        )
+        .unwrap();
+        assert!(
+            RecoverableTpmVaultStore::open_with_recovery_key(&source_root, &initial_recovery_key)
+                .is_err()
+        );
+        let recovered_source =
+            RecoverableTpmVaultStore::open_with_recovery_key(&source_root, &rotated_recovery_key)
+                .unwrap();
+        let package = root.join("portable-recovery");
+        assert_eq!(
+            recovered_source
+                .export_recovery_package(&package, &rotated_recovery_key)
+                .unwrap(),
+            1
+        );
+
+        let restored_root = root.join("replacement-vault");
+        assert_eq!(
+            RecoverableTpmVaultStore::restore_from_package_with_tpm_provider(
+                &package,
+                &restored_root,
+                &rotated_recovery_key,
+                Some(Arc::clone(&replacement_tpm)),
+            )
+            .unwrap(),
+            1
+        );
+        let restored = RecoverableTpmVaultStore::open_with_tpm_provider(
+            &restored_root,
+            Some(Arc::clone(&replacement_tpm)),
+        )
+        .unwrap();
+        assert_eq!(
+            restored
+                .get("oidc", "client-secret")
+                .await
+                .unwrap()
+                .unwrap(),
+            b"recover-me-after-host-loss"
+        );
+        assert!(
+            RecoverableTpmVaultStore::open_with_tpm_provider(&restored_root, Some(source_tpm),)
+                .is_err()
+        );
+        assert_eq!(
+            RecoverableTpmVaultStore::open_with_recovery_key(
+                &restored_root,
+                &rotated_recovery_key,
+            )
+            .unwrap()
+            .get("oidc", "client-secret")
+            .await
+            .unwrap()
+            .unwrap(),
+            b"recover-me-after-host-loss"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn recoverable_tpm_vault_rejects_a_corrupt_recovery_wrapper_without_publishing_export() {
         const TEST_HOST_KEY: [u8; 32] = [0x51; 32];
         fn fake_host_wrapper(root: &Path, key: &[u8; 32]) -> Result<()> {

@@ -315,6 +315,9 @@ impl ShareApplier for UnixSocketShareApplier {
                 | PrivilegedResponse::LibvirtFenceVerified { .. } => {
                     bail!("privileged share helper returned an unexpected fencing response")
                 }
+                PrivilegedResponse::LibvirtAuthorityValid { .. } => {
+                    bail!("privileged share helper returned an unexpected authority response")
+                }
                 PrivilegedResponse::TpmCredential { .. } => {
                     bail!("privileged share helper returned an unexpected TPM response")
                 }

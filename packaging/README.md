@@ -157,9 +157,11 @@ The builder process itself is plain HTTP on loopback only. For remote access, co
 operator's HTTPS reverse proxy with a valid certificate, exact client address allowlist, request
 rate limit and a strict route to `/api/v1/plugins/build`. A hardened Nginx example is included at
 `packaging/reverse-proxy/nginx/homekhelper-builder.conf`; it denies all clients until its reserved
-documentation address is replaced. Do not expose port 9444 directly or forward client-supplied
-identity headers. The daemon uses HTTPS with redirects disabled, optional private-CA pinning,
-constant-time bearer-token authentication, and Ed25519 verification of each returned generation
+documentation address is replaced. The example accepts only `POST`, bounds request rate and
+concurrent connections per client, and keeps the body limit small because builds are selected by
+signed package metadata rather than source uploads. Do not expose port 9444 directly or forward
+client-supplied identity headers. The daemon uses HTTPS with redirects disabled, optional private-CA
+pinning, constant-time bearer-token authentication, and Ed25519 verification of each returned generation
 before it reaches the install pipeline. This transport token is independent of the signed request
 and response data.
 

@@ -11815,14 +11815,32 @@ async function applyComposeProxyPlan(publications = [], exposures = []) {
   if (!publications.length && !exposures.length) return;
   const attemptedPublications = [];
   const attemptedExposures = [];
+  const coordinated = exposures.length > 0;
+  const appId = publications[0]?.app_id;
+  if (coordinated && (!appId || publications.some((publication) => publication.app_id !== appId))) {
+    throw new Error('A Compose proxy reconciliation must target exactly one application.');
+  }
   try {
-    for (const publication of publications) {
-      attemptedPublications.push(publication);
-      await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
+    if (coordinated) {
+      await pluginOperation('network.external-exposure', 'replace_compose_state', {
+        app_id: appId,
+        expected_publications: [],
+        publications,
+        expected_exposures: [],
+        exposures,
+      });
+      return;
+    } else {
+      for (const publication of publications) {
+        attemptedPublications.push(publication);
+        await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
+      }
     }
     for (const exposure of exposures) {
-      attemptedExposures.push(exposure);
-      await pluginOperation('network.external-exposure', 'upsert', exposure);
+      if (!coordinated) {
+        attemptedExposures.push(exposure);
+        await pluginOperation('network.external-exposure', 'upsert', exposure);
+      }
       await pluginOperation('network.external-exposure', 'apply', { id: exposure.id });
     }
     const exposureProviderIds = new Set(
@@ -11838,6 +11856,7 @@ async function applyComposeProxyPlan(publications = [], exposures = []) {
       if (!exposureProviderIds.has(providerId)) await pluginOperation(providerId, 'apply', {});
     }
   } catch (error) {
+    if (coordinated) throw error;
     try {
       await removeComposeProxyPublications(attemptedPublications, attemptedExposures);
     } catch (rollbackError) {
