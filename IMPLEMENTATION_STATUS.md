@@ -24,10 +24,27 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Compose catalog updates now authorize APFS volume allocation creation and resize with the same
   per-volume `storage.manage` check as other managed storage policies. Refused changes leave the
   prior catalog unchanged.
-- Verification on this Linux worktree: `make check` and `make test` pass with Cargo limited to one
-  job and one pinned CPU; targeted tests include the WASM component worker feature. The tests did
-  not use the Btrfs integration gate, a VM, or a real disk. Current-source signed VM acceptance,
-  node crash failover, and macOS tests remain unverified/off.
+- Compose long-form `depends_on` now preserves and enforces `service_started`, `service_healthy`,
+  and `service_completed_successfully`. A typed privileged Docker/Podman inspect returns only
+  bounded state, health, and exit-code fields; health/completion waits have explicit deadlines and
+  fail closed on malformed results, absent probes, unhealthy containers, or nonzero task exits.
+  Apps 39/39, Docker 7/7, Podman 6/6, privileged helper 107/107, Compose UI, JavaScript syntax and
+  targeted strict Clippy passed with one Cargo job pinned to one CPU.
+- Nodes primary-secondary status now lists the four concrete blockers to crash failover. Nodes
+  tests passed 79/79 and primary-secondary status tests 2/2. Crash failover remains disabled; this
+  diagnostic does not add quorum or fencing.
+- A Debian 13 disposable VM attached a dedicated scratch QCOW as `/dev/vdb`, distinct from its
+  `/dev/vda1` root. `SnapshotFS` created, restored, and deleted a real Btrfs subvolume snapshot
+  there. No host block device was formatted or mounted.
+- The ephemeral Ed25519-signed candidate for commit `97d5e8c` passed the verified Debian installer
+  VM gate: install, same-payload upgrade, tamper rejection, failed-upgrade rollback, and interrupted
+  transaction recovery all restored a healthy daemon. The installer VM used ext4, so that gate does
+  not provide SnapshotFS guarantees. The acceptance harness now stages its large archives under
+  guest `/var/tmp`, because the guest `/tmp` tmpfs is only 988 MiB. The current pushed HEAD adds
+  this test-harness-only adjustment after the signed candidate commit.
+- The earlier `make check` and `make test` results remain evidence for their recorded source state,
+  not for every byte of the current HEAD. The current pass covers the targeted checks above; the
+  full candidate-wide release matrix, crash failover, and macOS validation remain unverified/off.
 
 ## Focused integration follow-up — 2026-11-17
 
