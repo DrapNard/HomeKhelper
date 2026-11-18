@@ -677,6 +677,8 @@ pub struct OpenVsCodeSession {
 struct SessionEntry {
     subject: String,
     selected_file: String,
+    authorizer: Arc<dyn InvocationAuthorizer>,
+    trusted_policy_context: TrustedPolicyContext,
     container_id: String,
     origin: String,
     launch_token: Option<String>,
@@ -730,8 +732,8 @@ impl OpenVsCodeSessions {
         &self,
         subject: &str,
         selected_file: &str,
-        authorizer: &dyn InvocationAuthorizer,
-        context: &TrustedPolicyContext,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
     ) -> Result<OpenVsCodeSession> {
         validate_managed_path(selected_file)?;
         if subject.is_empty() || subject.len() > 256 {
@@ -740,7 +742,7 @@ impl OpenVsCodeSessions {
         let resource = format!("file:/{selected_file}");
         for action in ["file.read", "file.write"] {
             if !authorizer
-                .can_with_context(&resource, action, context)
+                .can_with_context(&resource, action, &context)
                 .await
                 .with_context(|| format!("authorize editor workspace {action}"))?
             {
@@ -819,6 +821,8 @@ impl OpenVsCodeSessions {
             SessionEntry {
                 subject: subject.to_owned(),
                 selected_file: selected_file.to_owned(),
+                authorizer,
+                trusted_policy_context: context,
                 container_id,
                 origin: origin.clone(),
                 launch_token: Some(launch_token.clone()),
@@ -945,6 +949,36 @@ impl OpenVsCodeSessions {
         origin: &str,
         cookie: &str,
     ) -> Option<SocketAddr> {
+        let (resource, authorizer, context) = {
+            let sessions = self.sessions.lock().await;
+            let entry = sessions.get(&id)?;
+            let expected_host = entry.origin.strip_prefix("https://")?;
+            if host != expected_host
+                || origin != entry.origin
+                || Instant::now() >= entry.expires_at
+                || entry.container_removed
+                || !entry.proxy_cookie.as_deref().is_some_and(|expected| {
+                    constant_time_eq(cookie.as_bytes(), expected.as_bytes())
+                })
+            {
+                return None;
+            }
+            (
+                format!("file:/{}", entry.selected_file),
+                Arc::clone(&entry.authorizer),
+                entry.trusted_policy_context.clone(),
+            )
+        };
+        let permitted = match authorizer
+            .can_with_context(&resource, "file.read", &context)
+            .await
+        {
+            Ok(true) => authorizer
+                .can_with_context(&resource, "file.write", &context)
+                .await
+                .unwrap_or(false),
+            Ok(false) | Err(_) => false,
+        };
         let mut sessions = self.sessions.lock().await;
         let entry = sessions.get_mut(&id)?;
         let expected_host = entry.origin.strip_prefix("https://")?;
@@ -957,6 +991,12 @@ impl OpenVsCodeSessions {
                 .as_deref()
                 .is_some_and(|expected| constant_time_eq(cookie.as_bytes(), expected.as_bytes()))
         {
+            return None;
+        }
+        if !permitted {
+            // Revoke the live editor session as soon as its current file ACL no longer permits
+            // the editor. This stops the container and discards the private working copy.
+            let _ = self.stop_locked(&mut sessions, id).await;
             return None;
         }
         *entry
@@ -983,6 +1023,59 @@ impl OpenVsCodeSessions {
             .collect::<Vec<_>>();
         for id in expired {
             let _ = self.stop_locked(sessions, id).await;
+        }
+    }
+
+    /// Recheck live editor grants periodically, including sessions whose WebSocket is already
+    /// open. The gateway validates every request and handshake, but an established WebSocket no
+    /// longer produces requests that pass through that check. Revocation stops the private
+    /// container and removes its staged workspace; closing the upstream container connection
+    /// terminates any active editor sockets. The reaper cadence bounds this revocation window.
+    async fn reap_and_revalidate(&self) {
+        let candidates = {
+            let mut sessions = self.sessions.lock().await;
+            self.reap_expired_locked(&mut sessions).await;
+            sessions
+                .iter()
+                .map(|(id, entry)| {
+                    (
+                        *id,
+                        format!("file:/{}", entry.selected_file),
+                        Arc::clone(&entry.authorizer),
+                        entry.trusted_policy_context.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut denied = Vec::new();
+        for (id, resource, authorizer, context) in candidates {
+            let mut permitted = true;
+            for action in ["file.read", "file.write"] {
+                match authorizer
+                    .can_with_context(&resource, action, &context)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        permitted = false;
+                        break;
+                    }
+                }
+            }
+            if !permitted {
+                denied.push(id);
+            }
+        }
+
+        if denied.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.lock().await;
+        for id in denied {
+            if sessions.contains_key(&id) {
+                let _ = self.stop_locked(&mut sessions, id).await;
+            }
         }
     }
 
@@ -1015,8 +1108,7 @@ impl OpenVsCodeSessions {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             loop {
                 interval.tick().await;
-                let mut live = sessions.sessions.lock().await;
-                sessions.reap_expired_locked(&mut live).await;
+                sessions.reap_and_revalidate().await;
             }
         })
     }
@@ -1167,7 +1259,7 @@ fn opaque_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     async fn fake_http_upstream(
         status: &'static str,
@@ -1202,6 +1294,15 @@ mod tests {
     impl InvocationAuthorizer for DenyWrite {
         async fn can(&self, _resource: &str, action: &str) -> Result<bool> {
             Ok(action != "file.write")
+        }
+    }
+
+    struct RevocableFileAccess(AtomicBool);
+
+    #[async_trait]
+    impl InvocationAuthorizer for RevocableFileAccess {
+        async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
+            Ok(self.0.load(Ordering::SeqCst))
         }
     }
 
@@ -1468,8 +1569,8 @@ mod tests {
             .start(
                 "user-1",
                 "docs/readme.md",
-                &AllowAll,
-                &TrustedPolicyContext::default(),
+                Arc::new(AllowAll),
+                TrustedPolicyContext::default(),
             )
             .await
             .unwrap_err();
@@ -1509,8 +1610,8 @@ mod tests {
                 .start(
                     "user-1",
                     "docs/readme.md",
-                    &AllowAll,
-                    &TrustedPolicyContext::default(),
+                    Arc::new(AllowAll),
+                    TrustedPolicyContext::default(),
                 )
                 .await
                 .is_err()
@@ -1547,8 +1648,8 @@ mod tests {
                 .start(
                     "user-1",
                     "docs/readme.md",
-                    &DenyWrite,
-                    &TrustedPolicyContext::default(),
+                    Arc::new(DenyWrite),
+                    TrustedPolicyContext::default(),
                 )
                 .await
                 .is_err(),
@@ -1559,8 +1660,8 @@ mod tests {
             .start(
                 "user-1",
                 "docs/readme.md",
-                &AllowAll,
-                &TrustedPolicyContext::default(),
+                Arc::new(AllowAll),
+                TrustedPolicyContext::default(),
             )
             .await
             .unwrap();
@@ -1569,8 +1670,8 @@ mod tests {
                 .start(
                     "user-1",
                     "docs/readme.md",
-                    &AllowAll,
-                    &TrustedPolicyContext::default(),
+                    Arc::new(AllowAll),
+                    TrustedPolicyContext::default(),
                 )
                 .await
                 .is_err(),
@@ -1671,6 +1772,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_revokes_editor_session_when_file_acl_is_removed() {
+        let workspace_root =
+            std::env::temp_dir().join(format!("homekhelper-editor-acl-revoke-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        let provider = Arc::new(Provider {
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+        });
+        let workspaces = Arc::new(Workspaces {
+            root: workspace_root.clone(),
+            removes: AtomicUsize::new(0),
+        });
+        let manager = OpenVsCodeSessions::new(
+            provider.clone(),
+            workspaces.clone(),
+            "ghcr.io/linuxserver/openvscode-server@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "editor.homekhelper.example",
+            8443,
+        )
+        .unwrap();
+        let access = Arc::new(RevocableFileAccess(AtomicBool::new(true)));
+        let session = manager
+            .start(
+                "user-1",
+                "docs/readme.md",
+                access.clone(),
+                TrustedPolicyContext::default(),
+            )
+            .await
+            .unwrap();
+        let host = format!("{}.editor.homekhelper.example:8443", session.id);
+        let (cookie, _) = manager
+            .exchange_proxy_ticket(session.id, &host, &session.origin, &session.launch_token)
+            .await
+            .expect("one-use editor ticket is exchanged");
+        assert!(
+            manager
+                .authorize_proxy(session.id, &host, &session.origin, &cookie)
+                .await
+                .is_some()
+        );
+        let socket_lease =
+            crate::openvscode_gateway::OpenVsCodeGatewaySessions::lease_proxy_websocket(
+                &manager, session.id,
+            )
+            .await
+            .expect("authorized editor websocket holds its runtime lease");
+
+        access.0.store(false, Ordering::SeqCst);
+        manager.reap_and_revalidate().await;
+        assert!(!manager.sessions.lock().await.contains_key(&session.id));
+        drop(socket_lease);
+        assert_eq!(provider.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(workspaces.removes.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(workspace_root).unwrap();
+    }
+
+    #[tokio::test]
     async fn graceful_shutdown_removes_every_live_editor_runtime() {
         let workspace_root =
             std::env::temp_dir().join(format!("homekhelper-editor-shutdown-{}", Uuid::new_v4()));
@@ -1695,8 +1854,8 @@ mod tests {
             .start(
                 "user-1",
                 "docs/readme.md",
-                &AllowAll,
-                &TrustedPolicyContext::default(),
+                Arc::new(AllowAll),
+                TrustedPolicyContext::default(),
             )
             .await
             .unwrap();

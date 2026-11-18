@@ -4711,6 +4711,15 @@ async function hostFileOperation(operation, input) {
   });
 }
 
+function hostFilesystemElevationRejected(error) {
+  if (error?.status !== 403) {
+    return /unlock protected host filesystem access first/i.test(error?.message || '');
+  }
+  return /administrator elevation token required|valid administrator elevation required|administrator elevation belongs to a different session|invalid or expired host filesystem elevation token/i.test(
+    error?.message || '',
+  );
+}
+
 function hostFileBreadcrumb(root, path) {
   const nav = document.createElement('nav');
   nav.className = 'file-breadcrumb';
@@ -4817,7 +4826,16 @@ async function renderHostFileBrowser(root) {
   }
   const list = document.createElement('section');
   list.className = 'file-list';
-  const result = await hostFileOperation('list', { path: hostFileBrowserPath });
+  let result;
+  try {
+    result = await hostFileOperation('list', { path: hostFileBrowserPath });
+  } catch (error) {
+    if (!hostFilesystemElevationRejected(error)) throw error;
+    clearHostFilesystemElevation();
+    toast('Protected host access expired. Confirm your password again to continue.');
+    await renderHostFileBrowser(root);
+    return;
+  }
   const entries = result.entries || [];
   entries.sort((left, right) => {
     if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1;
@@ -5544,10 +5562,25 @@ async function openFileProperties(path, entry) {
       remove.className = 'link-button';
       remove.textContent = 'Remove';
       remove.onclick = async () => {
-        await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
-        dialog.close();
-        await openFileProperties(path, entry);
-        toast('Permission rule removed');
+        remove.disabled = true;
+        try {
+          await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, {
+            method: 'DELETE',
+          });
+          dialog.close();
+          await openFileProperties(path, entry);
+          toast('Permission rule removed');
+        } catch (error) {
+          remove.disabled = false;
+          const feedback = document.createElement('p');
+          feedback.className = 'ui-alert ui-alert--danger';
+          feedback.setAttribute('role', 'alert');
+          feedback.tabIndex = -1;
+          feedback.textContent = errorMessage(error, 'Permission rule could not be removed.');
+          root.append(feedback);
+          feedback.focus();
+          toast(feedback.textContent);
+        }
       };
       row.append(text, remove);
       root.append(row);
@@ -14316,9 +14349,7 @@ async function renderExternalExposureWorkspace(root) {
     vpnBindAddressInput.hidden = !ipv6;
     vpnBindAddressInput.required = ipv6;
     if (ipv6 && !vpnBindAddressInput.value) {
-      const selected = intentData.publications.find(
-        (item) => item.id === publicationSelect.value,
-      );
+      const selected = intentData.publications.find((item) => item.id === publicationSelect.value);
       const vpnPublication = intentData.publications.find(
         (item) =>
           item.mode === 'vpn_only' &&

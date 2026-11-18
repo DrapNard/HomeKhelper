@@ -167,7 +167,7 @@ impl OpenVsCodeApiController for OpenVsCodeApiAdapter {
     ) -> Result<OpenVsCodeApiSession> {
         let session = self
             .sessions
-            .start(subject, selected_file, authorizer.as_ref(), &context)
+            .start(subject, selected_file, authorizer, context)
             .await?;
         Ok(OpenVsCodeApiSession {
             id: session.id.to_string(),

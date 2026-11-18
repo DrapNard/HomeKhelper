@@ -35,6 +35,13 @@ the exact session host, origin, and cookie; the gateway strips browser cookies a
 headers before proxying to the loopback-only upstream. Dashboard content is not served from the
 editor origin.
 
+The daemon rechecks `file.read` and `file.write` for every live editor session about every 30
+seconds, including while a WebSocket is already open. A denial or policy-check error fails closed:
+the daemon stops and removes the editor runtime, then removes its staged workspace. Stopping the
+upstream runtime closes its active editor connections. Revocation is therefore bounded by the
+revalidation interval plus runtime-stop time; publishing changes also performs its own fresh ACL
+check.
+
 ## Configuration and operational boundary
 
 Enabling the runtime requires Linux, `HOMEKHELPER_PRIVILEGED_SOCKET`, Docker or Podman, external
@@ -96,11 +103,13 @@ the server-side file authorization checks are exercised at each boundary. Run it
 `tools/container_caddy_route_vm_e2e.sh`; do not launch its VM concurrently with another VM gate.
 
 The VM harness defaults to `HOMEKHELPER_VM_IMAGE_MODE=offline`. Offline provisioning requires a
-self-contained Debian 13 cloud QCOW2 at `HOMEKHELPER_VM_BASE_IMAGE` and its exact SHA-256 in
-`HOMEKHELPER_VM_BASE_IMAGE_SHA256`. The guest base image must already contain the packages and
-images required by the test (Docker, Podman, Caddy, Chromium, `acl`, `iptables`, `docker-registry`,
-the pinned OpenVSCode image, and the pinned Nginx fixture images). Preflight stops before package
-installation or image pulls if any are missing. Offline QEMU uses `-nic user,restrict=on,...`;
+self-contained Debian 13 cloud QCOW2 of at least 8 GiB at `HOMEKHELPER_VM_BASE_IMAGE` and its
+exact SHA-256 in `HOMEKHELPER_VM_BASE_IMAGE_SHA256`. Host preflight rejects non-QCOW2 images,
+images with a backing file, and undersized virtual disks before creating a VM. The guest base image
+must already contain the packages and images required by the test (Docker, Podman, Caddy,
+Chromium, `acl`, `iptables`, `docker-registry`, the pinned OpenVSCode image, and the pinned Nginx
+fixture images). Preflight stops before package installation or image pulls if any are missing.
+Offline QEMU uses `-nic user,restrict=on,...`;
 the only host forwarding is the SSH port explicitly bound to `127.0.0.1`. The runner inspects the
 active QEMU process arguments before guest package installation and again after HomeKhelper
 installation; it fails closed if the NIC, forward, disk, or pidfile differs from the expected

@@ -5,6 +5,19 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+function functionSource(name) {
+  const signature = `function ${name}(`;
+  const start = source.indexOf(signature);
+  assert.ok(start >= 0, `${name} must be present in the browser shell`);
+  const open = source.indexOf('{', start + signature.length);
+  let depth = 0;
+  for (let index = open; index < source.length; index += 1) {
+    if (source[index] === '{') depth += 1;
+    if (source[index] === '}') depth -= 1;
+    if (depth === 0) return source.slice(start, index + 1);
+  }
+  assert.fail(`${name} must be complete`);
+}
 const start = source.indexOf("document.querySelector('#host-access-form').onsubmit = async");
 const end = source.indexOf('\n\nfunction renderServerUsers', start);
 assert.ok(start >= 0 && end > start, 'host-access form handler must remain present in the shell');
@@ -263,5 +276,37 @@ await expiredSession.root.children[0].children[1].onclick();
 assert.equal(expiredSession.storage.get('homekhelper.host-access-token'), 'active-elevation-token');
 assert.match(expiredSession.notices.at(-1), /invalid or expired session/i);
 assert.equal(expiredSession.root.children[0].children[1].textContent, 'Lock now');
+
+const elevationErrorContext = vm.createContext({ RegExp });
+vm.runInContext(
+  `${functionSource('hostFilesystemElevationRejected')}\nthis.isRejected = hostFilesystemElevationRejected;`,
+  elevationErrorContext,
+);
+assert.equal(
+  elevationErrorContext.isRejected(new Error('Unlock protected host filesystem access first.')),
+  true,
+  'a locally expired elevation must return to the locked browser state',
+);
+assert.equal(
+  elevationErrorContext.isRejected(
+    Object.assign(new Error('valid administrator elevation required for protected operation'), {
+      status: 403,
+    }),
+  ),
+  true,
+  'a server-rejected elevation must return to the locked browser state',
+);
+assert.equal(
+  elevationErrorContext.isRejected(
+    Object.assign(new Error('Access denied by filesystem ACL.'), { status: 403 }),
+  ),
+  false,
+  'an ACL denial must remain an authorization error, not prompt for elevation',
+);
+const fileBrowserStart = source.indexOf('async function renderHostFileBrowser(');
+const fileBrowserEnd = source.indexOf('\nfunction hostTextFileCreationForm(', fileBrowserStart);
+const fileBrowserSource = source.slice(fileBrowserStart, fileBrowserEnd);
+assert.match(fileBrowserSource, /hostFilesystemElevationRejected\(error\)/);
+assert.match(fileBrowserSource, /await renderHostFileBrowser\(root\);/);
 
 console.log('Browser protected-access password+passkey and server lock UI flows passed.');

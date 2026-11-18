@@ -1636,6 +1636,69 @@ async function filePermissionRulesHaveIndependentIds() {
   assert.equal(seeds[0].action, 'files.read');
 }
 
+async function filePermissionDeleteFailureStaysInProperties() {
+  const dialog = { opened: false, closed: false, showModal() { this.opened = true; }, close() { this.closed = true; } };
+  const title = new ElementStub('h2');
+  const path = new ElementStub('p');
+  const rulesRoot = new ElementStub('section');
+  const rule = {
+    id: 'family-shared-read',
+    subject: { group: 'family' },
+    resource: 'file:/shared',
+    action: 'files.read',
+    effect: 'allow',
+  };
+  const notices = [];
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        return {
+          '#file-properties-dialog': dialog,
+          '#file-properties-title': title,
+          '#file-properties-path': path,
+          '#file-properties-rules': rulesRoot,
+        }[selector];
+      },
+      createElement: (tag) => new ElementStub(tag),
+    },
+    json: async (url, options = {}) => {
+      if (options.method === 'DELETE') {
+        throw Object.assign(new Error('Only an administrator can change access rules.'), {
+          status: 403,
+        });
+      }
+      assert.equal(url, '/api/v1/policy/rules');
+      return [rule];
+    },
+    filePolicyRuleApplies: () => true,
+    subjectLabel: (subject) => `group:${subject.group}`,
+    displayBytes: () => '12 B',
+    errorMessage: (error, fallback) => error.message || fallback,
+    toast: (message) => notices.push(message),
+  });
+  vm.runInContext(
+    `${asyncFunctionSource('openFileProperties')}\nthis.open = openFileProperties;`,
+    context,
+  );
+
+  await context.open('shared/report.txt', {
+    name: 'report.txt',
+    directory: false,
+    bytes: 12,
+    modified_unix: 1,
+  });
+  const ruleRow = rulesRoot.children[0];
+  const remove = ruleRow.children[1];
+  await remove.onclick();
+
+  assert.equal(remove.disabled, false, 'the failed action becomes retryable');
+  assert.equal(dialog.closed, false, 'a denied change leaves file properties open');
+  assert.equal(rulesRoot.children[0], ruleRow, 'the rule remains visible after a denied change');
+  assert.equal(rulesRoot.children.at(-1).attributes.role, 'alert');
+  assert.match(rulesRoot.children.at(-1).textContent, /Only an administrator/);
+  assert.deepEqual(notices, ['Only an administrator can change access rules.']);
+}
+
 async function sftpWorkspaceShowsLoadingState() {
   const root = new ElementStub();
   let resolvePlans;
@@ -1696,6 +1759,7 @@ await singleSessionGroupAppFilePermissionJourney();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();
+await filePermissionDeleteFailureStaysInProperties();
 await aclRuleRemovalFlow();
 await sftpWorkspaceShowsLoadingState();
 
