@@ -19,7 +19,7 @@ use homekhelper_auth::HostAccessPolicy;
 use homekhelper_backup_source::AppVolumeSnapshotManager;
 #[cfg(target_os = "linux")]
 use homekhelper_backup_source::unix_helper::UnixSocketAppVolumeSnapshotManager;
-use homekhelper_config::Config;
+use homekhelper_config::{Config, NodesConsulQuorumSettings};
 use homekhelper_core::Core;
 #[cfg(target_os = "macos")]
 use homekhelper_module_apple_container::AppleContainerPlugin;
@@ -2297,31 +2297,12 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("secrets");
         let nodes_secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
-        if let Some(consul) = &config.nodes_consul_quorum {
-            let membership_anchor = read_consul_membership_anchor(&consul.membership_anchor_file)?;
-            let authority_verifying_key = decode_consul_public_key(&consul.authority_public_key)?;
-            let client = Arc::new(ConsulQuorumKvClient::new(
-                ConsulQuorumConfig {
-                    api_origin: consul.api_origin.clone(),
-                    key_prefix: consul.key_prefix.clone(),
-                    bearer_secret_key: consul.bearer_secret_key.clone(),
-                },
-                Arc::clone(&nodes_secrets),
-            )?);
-            let observer = ConsulPrimaryQuorumProvider::new_observer(
-                client,
-                core.state.clone(),
-                ConsulPrimaryQuorumSettings {
-                    cluster_id: consul.cluster_id.clone(),
-                    local_node_id: consul.local_node_id.clone(),
-                    trusted_membership_public_key: consul.trusted_membership_public_key.clone(),
-                    membership_anchor,
-                    initial_authority_epoch: consul.initial_authority_epoch,
-                },
-                authority_verifying_key,
-            )?;
-            primary_authority.register_quorum_observer(Arc::new(observer))?;
-        }
+        register_configured_consul_observer(
+            &config,
+            core.state.clone(),
+            Arc::clone(&nodes_secrets),
+            &primary_authority,
+        )?;
         core.plugins
             .register(Arc::new(
                 NodesPlugin::with_secret_store_and_transport(
@@ -2896,6 +2877,50 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Register only a read-only Consul observer from the current daemon configuration.
+///
+/// The configuration contains no private quorum key, activation provider, or cross-host fence
+/// grant, so it must never register Consul as an enforcing authority provider. Keeping this in a
+/// small function makes the runtime selection explicit and testable.
+fn register_configured_consul_observer(
+    config: &Config,
+    state: homekhelper_state::StateStore,
+    secrets: Arc<dyn SecretStore>,
+    registry: &PrimaryAuthorityRegistry,
+) -> Result<bool> {
+    let Some(consul) = config.nodes_consul_quorum.as_ref() else {
+        return Ok(false);
+    };
+    if !config.nodes_enabled {
+        anyhow::bail!("Consul quorum observation requires nodes.core to be enabled")
+    }
+
+    let membership_anchor = read_consul_membership_anchor(&consul.membership_anchor_file)?;
+    let authority_verifying_key = decode_consul_public_key(&consul.authority_public_key)?;
+    let client = Arc::new(ConsulQuorumKvClient::new(
+        ConsulQuorumConfig {
+            api_origin: consul.api_origin.clone(),
+            key_prefix: consul.key_prefix.clone(),
+            bearer_secret_key: consul.bearer_secret_key.clone(),
+        },
+        secrets,
+    )?);
+    let observer = ConsulPrimaryQuorumProvider::new_observer(
+        client,
+        state,
+        ConsulPrimaryQuorumSettings {
+            cluster_id: consul.cluster_id.clone(),
+            local_node_id: consul.local_node_id.clone(),
+            trusted_membership_public_key: consul.trusted_membership_public_key.clone(),
+            membership_anchor,
+            initial_authority_epoch: consul.initial_authority_epoch,
+        },
+        authority_verifying_key,
+    )?;
+    registry.register_quorum_observer(Arc::new(observer))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2961,6 +2986,115 @@ mod tests {
             },
         };
         (root, generation)
+    }
+
+    struct NoopSecretStore;
+
+    #[async_trait::async_trait]
+    impl SecretStore for NoopSecretStore {
+        fn kind(&self) -> homekhelper_secrets::SecretBackendKind {
+            homekhelper_secrets::SecretBackendKind::Unavailable
+        }
+
+        async fn put(&self, _namespace: &str, _key: &str, _secret: &[u8]) -> Result<()> {
+            anyhow::bail!("test SecretStore is read-only")
+        }
+
+        async fn get(&self, _namespace: &str, _key: &str) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _namespace: &str, _key: &str) -> Result<()> {
+            anyhow::bail!("test SecretStore is read-only")
+        }
+    }
+
+    #[test]
+    fn consul_quorum_registration_selects_only_an_observer_after_explicit_setup() {
+        use homekhelper_module_nodes::consul_quorum::{
+            ConsulMembershipMember, ConsulMembershipRevision,
+        };
+
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let primary = SigningKey::from_bytes(&[141; 32]);
+        let secondary = SigningKey::from_bytes(&[142; 32]);
+        let primary_public_key = hex(&primary.verifying_key().to_bytes());
+        let anchor = ConsulMembershipRevision::sign(
+            "cluster-a".into(),
+            "node-a".into(),
+            1,
+            vec![
+                ConsulMembershipMember {
+                    node_id: "node-a".into(),
+                    identity_public_key: primary_public_key.clone(),
+                },
+                ConsulMembershipMember {
+                    node_id: "node-b".into(),
+                    identity_public_key: hex(&secondary.verifying_key().to_bytes()),
+                },
+            ],
+            &primary,
+        )
+        .unwrap();
+        let anchor_path = root.join("membership.json");
+        fs::write(&anchor_path, serde_json::to_vec(&anchor).unwrap()).unwrap();
+        let config = Config {
+            nodes_enabled: true,
+            nodes_consul_quorum: Some(NodesConsulQuorumSettings {
+                api_origin: "https://consul.example.test:8501".into(),
+                key_prefix: "homekhelper/authority/v1".into(),
+                bearer_secret_key: "consul-token".into(),
+                cluster_id: "cluster-a".into(),
+                local_node_id: "node-a".into(),
+                authority_public_key: primary_public_key.clone(),
+                trusted_membership_public_key: primary_public_key,
+                membership_anchor_file: anchor_path,
+                initial_authority_epoch: 1,
+            }),
+            ..Default::default()
+        };
+        let registry = PrimaryAuthorityRegistry::default();
+        let secrets: Arc<dyn SecretStore> = Arc::new(NoopSecretStore);
+        let state = || homekhelper_state::StateStore::open(":memory:").unwrap();
+
+        assert!(
+            !register_configured_consul_observer(
+                &Config::default(),
+                state(),
+                Arc::clone(&secrets),
+                &registry,
+            )
+            .unwrap()
+        );
+        let absent = registry.readiness().unwrap();
+        assert_eq!(absent.quorum_observer_id, None);
+        assert_eq!(absent.quorum_provider_id, None);
+        assert!(!absent.transfer_supported);
+
+        assert!(
+            register_configured_consul_observer(&config, state(), Arc::clone(&secrets), &registry,)
+                .unwrap()
+        );
+        let configured = registry.readiness().unwrap();
+        assert_eq!(
+            configured.quorum_observer_id.as_deref(),
+            Some("quorum.consul")
+        );
+        assert_eq!(configured.quorum_provider_id, None);
+        assert_eq!(configured.fencing_provider_id, None);
+        assert_eq!(configured.activation_provider_id, None);
+        assert!(!configured.mutation_guard_ready);
+        assert!(!configured.transfer_supported);
+
+        let mut invalid = config;
+        invalid.nodes_enabled = false;
+        let untouched = PrimaryAuthorityRegistry::default();
+        assert!(
+            register_configured_consul_observer(&invalid, state(), secrets, &untouched,).is_err()
+        );
+        assert_eq!(untouched.readiness().unwrap().quorum_observer_id, None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn signed_generation_fixture(
