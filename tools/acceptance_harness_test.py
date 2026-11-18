@@ -747,6 +747,12 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("test.stage === 'remove' && routes.some", UI_BROWSER)
         self.assertIn("verify_compose_caddy_route(compose_hostname, 28483)", UI_BROWSER)
         self.assertIn("verify_compose_caddy_route(compose_hostname, 28484)", UI_BROWSER)
+        self.assertIn("Apps manager Import Compose action", UI_BROWSER)
+        self.assertIn("page state: ${{JSON.stringify(pageState)}}", UI_BROWSER)
+        home_return = UI_BROWSER.index("const homeNavigation = [...document.querySelectorAll('#nav button')]")
+        apps_after_home = UI_BROWSER.index("const appsNavigationAfterHome = [...document.querySelectorAll('#nav button')]", home_return)
+        self.assertLess(home_return, apps_after_home)
+        self.assertIn("Apps manager did not render after returning Home", UI_BROWSER[apps_after_home:])
         compose_expression = UI_BROWSER[
             UI_BROWSER.index("def compose_browser_expression(") :
             UI_BROWSER.index("def cleanup_compose_browser_expression(")

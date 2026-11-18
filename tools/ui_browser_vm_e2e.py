@@ -125,12 +125,24 @@ def compose_browser_expression(
           if (value) return value;
           await delay(100);
         }}
-        throw new Error(`Timed out waiting for ${{label}}`);
+        const pageState = {{
+          title: document.querySelector('#page-title')?.textContent.trim() || null,
+          pluginPageHidden: root.hidden,
+          pluginPageClass: root.className,
+          appsManagerRendered: Boolean(root.querySelector('.apps-manager')),
+          buttons: [...root.querySelectorAll('button')]
+            .map(button => button.textContent.trim())
+            .filter(Boolean)
+            .slice(0, 20),
+        }};
+        throw new Error(`Timed out waiting for ${{label}}; page state: ${{JSON.stringify(pageState)}}`);
       }};
       const chooseCompose = async () => {{
-        const button = [...document.querySelectorAll('#plugin-page button')]
-          .find(candidate => candidate.textContent.trim() === 'Import Compose');
-        if (!button) throw new Error('Compose import action did not render');
+        const button = await waitFor(
+          () => [...root.querySelectorAll('button')]
+            .find(candidate => candidate.textContent.trim() === 'Import Compose'),
+          'Apps manager Import Compose action',
+        );
         button.click();
         await waitFor(() => root.querySelector('input[type="file"]'), 'Compose file input');
         const form = root.querySelector('form.manager-form');
@@ -3962,8 +3974,17 @@ def main() -> None:
                           .find(button => button.getAttribute('aria-label') === 'Home');
                         homeNavigation?.click();
                         await delay(100);
-                        appsNavigation.click();
-                        await delay(350);
+                        const appsNavigationAfterHome = [...document.querySelectorAll('#nav button')]
+                          .find(button => button.getAttribute('aria-label') === 'Apps');
+                        if (!appsNavigationAfterHome) throw new Error('Apps navigation did not render after returning Home');
+                        appsNavigationAfterHome.click();
+                        for (let attempt = 0; attempt < 50; attempt += 1) {{
+                          if (document.querySelector('#plugin-page .apps-manager')) break;
+                          await delay(100);
+                        }}
+                        if (!document.querySelector('#plugin-page .apps-manager')) {{
+                          throw new Error(`Apps manager did not render after returning Home (title=${{document.querySelector('#page-title')?.textContent.trim() || 'unknown'}})`);
+                        }}
                         const exposureCard = [...document.querySelectorAll('#plugin-page .app-manager-card')]
                           .find(card => card.textContent.includes('Browser UI external exposure'));
                         const exposureDeploy = exposureCard
