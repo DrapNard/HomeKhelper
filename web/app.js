@@ -7447,12 +7447,7 @@ function parseRuntimeInspection(result, workloadId) {
   return record;
 }
 
-async function waitForComposeDependency(
-  runtimePlugin,
-  workloadId,
-  condition,
-  timeoutOverrideMs,
-) {
+async function waitForComposeDependency(runtimePlugin, workloadId, condition, timeoutOverrideMs) {
   const defaultTimeoutMs = condition === 'service_completed_successfully' ? 300_000 : 120_000;
   const timeoutMs = timeoutOverrideMs ?? defaultTimeoutMs;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > defaultTimeoutMs) {
@@ -7462,7 +7457,9 @@ async function waitForComposeDependency(
   while (true) {
     const remainingMs = deadline - Date.now();
     if (remainingMs <= 0) {
-      throw new Error(`${workloadId} did not satisfy ${condition} before the bounded wait expired.`);
+      throw new Error(
+        `${workloadId} did not satisfy ${condition} before the bounded wait expired.`,
+      );
     }
     let timeoutHandle;
     const inspectRequest = pluginOperation(runtimePlugin, 'inspect', { id: workloadId });
@@ -7475,10 +7472,7 @@ async function waitForComposeDependency(
         );
       }),
     ]).finally(() => clearTimeout(timeoutHandle));
-    const inspection = parseRuntimeInspection(
-      inspectionResult,
-      workloadId,
-    );
+    const inspection = parseRuntimeInspection(inspectionResult, workloadId);
     if (condition === 'service_started' && inspection.state === 'running') return;
     if (condition === 'service_healthy') {
       if (!inspection.has_healthcheck) {
@@ -7503,11 +7497,16 @@ async function waitForComposeDependency(
         throw new Error(`${workloadId} entered ${inspection.state} before successful completion.`);
       }
     }
-    if (condition === 'service_started' && ['exited', 'dead', 'removing'].includes(inspection.state)) {
+    if (
+      condition === 'service_started' &&
+      ['exited', 'dead', 'removing'].includes(inspection.state)
+    ) {
       throw new Error(`${workloadId} entered ${inspection.state} before it started.`);
     }
     if (Date.now() >= deadline) {
-      throw new Error(`${workloadId} did not satisfy ${condition} before the bounded wait expired.`);
+      throw new Error(
+        `${workloadId} did not satisfy ${condition} before the bounded wait expired.`,
+      );
     }
     await new Promise((resolve) => setTimeout(resolve, Math.min(1000, deadline - Date.now())));
   }
@@ -10817,12 +10816,10 @@ function planComposeWorkloadChanges(
       }
     }
   }
-  const orderedActions = orderComposeItemsByDependencies(
-    actions,
-    (item) =>
-      composeDependencyDefinitions(item.next.package?.deployment).map(
-        (dependency) => dependency.service,
-      ),
+  const orderedActions = orderComposeItemsByDependencies(actions, (item) =>
+    composeDependencyDefinitions(item.next.package?.deployment).map(
+      (dependency) => dependency.service,
+    ),
   );
   const nextStack = stack
     ? {
