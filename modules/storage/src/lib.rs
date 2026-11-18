@@ -816,7 +816,7 @@ impl Plugin for StoragePlugin {
                 PluginOperation {
                     id: "retire_managed_volume".into(),
                     title: "Retire the old application volume".into(),
-                    description: "Remove exactly the old source Btrfs subvolume only when the destination UUID still matches the copy receipt. The workload must be stopped or removed; the target copy is never deleted. This is irreversible and requires the full confirmation phrase.".into(),
+                    description: "Remove exactly the old source Btrfs subvolume only when the destination UUID still matches the copy receipt. A live workload may remain running only when the helper verifies it no longer mounts the old source. The target copy is never deleted; this irreversible action requires the full confirmation phrase.".into(),
                     kind: OperationKind::Command,
                     capability: "storage.manage".into(),
                     input_example: serde_json::json!({

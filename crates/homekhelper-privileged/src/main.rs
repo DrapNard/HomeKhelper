@@ -10820,10 +10820,6 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
     };
-    if container_runtime_has_id(binary, &retirement.container)? {
-        bail!("remove the workload before retiring its old managed volume")
-    }
-
     with_container_volume_registry_lock(|| {
         let source_root = managed_volume_root(Some(&retirement.source_root))?;
         let target_root = managed_volume_root(Some(&retirement.target_root))?;
@@ -10874,6 +10870,15 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
             .context("old managed volume exists without a managed container root")?;
         validate_existing_managed_subvolume(&source, source_container)?;
         ensure_no_nested_btrfs_subvolumes(&source)?;
+        let runtime_present = container_runtime_has_id(binary, &retirement.container)?;
+        let runtime_mounts = runtime_present
+            .then(|| container_runtime_inspect(binary, "{{json .Mounts}}", &retirement.container))
+            .transpose()?;
+        validate_managed_volume_retirement_mount_state(
+            runtime_present,
+            runtime_mounts.as_deref(),
+            &source,
+        )?;
         retire_verified_managed_volume_source(
             &source,
             &target,
@@ -10886,6 +10891,25 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
         sync_directory(&source_root)?;
         Ok(())
     })
+}
+
+/// The app may continue running on the verified destination after a migration. Retiring the old
+/// source is safe when the runtime no longer bind-mounts that exact subvolume; requiring the
+/// entire container to be absent made the supported cleanup path unusable for live workloads.
+fn validate_managed_volume_retirement_mount_state(
+    workload_present: bool,
+    mounts_output: Option<&str>,
+    source: &Path,
+) -> Result<()> {
+    if !workload_present {
+        return Ok(());
+    }
+    let mounts_output = mounts_output
+        .context("managed-volume retirement could not inspect the running workload's mounts")?;
+    if container_runtime_mounts_include_source(mounts_output, source)? {
+        bail!("workload still mounts the old managed volume selected for retirement")
+    }
+    Ok(())
 }
 
 fn complete_idempotent_managed_volume_retirement(
@@ -13702,6 +13726,41 @@ mod tests {
         assert!(parse_container_runtime_running_state("true\n").unwrap());
         assert!(!parse_container_runtime_running_state("false\n").unwrap());
         assert!(parse_container_runtime_running_state("unknown").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_retirement_allows_a_live_workload_only_after_it_leaves_the_source() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-retirement-mount-check-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("old-root/app/config");
+        let target = root.join("new-root/app/config");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let target_only = serde_json::json!([{"Source":target.to_string_lossy()}]).to_string();
+        assert!(
+            validate_managed_volume_retirement_mount_state(true, Some(&target_only), &source,)
+                .is_ok()
+        );
+
+        let still_on_source = serde_json::json!([{"Source":source.to_string_lossy()}]).to_string();
+        let error =
+            validate_managed_volume_retirement_mount_state(true, Some(&still_on_source), &source)
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("still mounts the old managed volume")
+        );
+
+        assert!(validate_managed_volume_retirement_mount_state(false, None, &source).is_ok());
+        assert!(validate_managed_volume_retirement_mount_state(true, None, &source).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

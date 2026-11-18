@@ -1847,7 +1847,8 @@ pub enum PrivilegedRequest {
         rollback: ManagedVolumeCopyRollback,
     },
     /// Delete one old source only after an identical named volume exists at a different Btrfs
-    /// root. The workload must be stopped and a separate exact confirmation is required.
+    /// root. If the workload still exists, the helper verifies it no longer mounts the old
+    /// source; a separate exact confirmation is required.
     RetireManagedVolume {
         retirement: ManagedVolumeRetirement,
     },
