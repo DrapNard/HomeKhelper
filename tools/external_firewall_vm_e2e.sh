@@ -59,9 +59,10 @@ scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" root@127.0.0.1 \
-    "bash -s -- '$guest_binary'" <<'REMOTE'
+    "bash -s -- '$guest_binary' '$offline_mode'" <<'REMOTE'
 set -euo pipefail
 readonly helper="$1"
+readonly offline_mode="$2"
 readonly exposure_id="edge-e2e-$$"
 applied=0
 

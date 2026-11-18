@@ -3415,6 +3415,30 @@ def main() -> None:
                         let rollbackVerified = false;
                         const nextImage = {json.dumps(CONTAINER_UPDATE_IMAGE)};
                         const rollbackImage = {json.dumps(CONTAINER_ROLLBACK_IMAGE)};
+                        const previewConfirmAndSubmit = async (form, image) => {{
+                          form.elements.image.value = image;
+                          form.elements.image.dispatchEvent(new Event('input', {{bubbles: true}}));
+                          const previewButton = [...form.querySelectorAll('button')]
+                            .find(button => button.textContent.trim() === 'Preview update');
+                          if (!previewButton) throw new Error('Image update preview action did not render');
+                          previewButton.click();
+                          const preview = form.querySelector('.manager-update-preview');
+                          for (let attempt = 0; attempt < 100; attempt += 1) {{
+                            if (preview && !preview.hidden && !previewButton.disabled) break;
+                            await delay(250);
+                          }}
+                          if (!preview || preview.hidden) throw new Error('Image update preview did not complete');
+                          const reviewed = preview.querySelector('input[type="checkbox"]');
+                          const confirmation = form.elements.namedItem('update-confirmation');
+                          const submit = form.querySelector('button[type="submit"]');
+                          if (!reviewed || !confirmation || !submit) throw new Error('Image update confirmation controls did not render');
+                          reviewed.checked = true;
+                          reviewed.dispatchEvent(new Event('change', {{bubbles: true}}));
+                          confirmation.value = `UPDATE APP ${{appId}}`;
+                          confirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
+                          if (submit.disabled) throw new Error('Exact image update confirmation was not accepted');
+                          form.requestSubmit();
+                        }};
                         if (nextImage) {{
                           const appCards = [...document.querySelectorAll('#plugin-page .app-manager-card')]
                             .filter(card => card.textContent.includes('Browser UI container E2E'));
@@ -3474,8 +3498,7 @@ def main() -> None:
                             if (rejectedBeforeMutation) break;
                           }}
                           if (!rejectedBeforeMutation) throw new Error('Invalid image update changed catalog or workload state');
-                          updateForm.elements.image.value = nextImage;
-                          updateForm.requestSubmit();
+                          await previewConfirmAndSubmit(updateForm, nextImage);
                           console.log('HK_UI_E2E: valid image update submitted');
                           let imageUpdateObservation = null;
                           for (let attempt = 0; attempt < 100; attempt += 1) {{
@@ -3673,8 +3696,7 @@ def main() -> None:
                           await delay(100);
                           const rollbackForm = document.querySelector('#plugin-page form.manager-form');
                           if (!rollbackForm?.elements.image) throw new Error('Rollback image update form did not render');
-                          rollbackForm.elements.image.value = rollbackImage;
-                          rollbackForm.requestSubmit();
+                          await previewConfirmAndSubmit(rollbackForm, rollbackImage);
                           let rollbackObservation = null;
                           for (let attempt = 0; attempt < 100; attempt += 1) {{
                             await delay(250);

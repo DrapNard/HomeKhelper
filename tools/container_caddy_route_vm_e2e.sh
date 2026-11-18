@@ -217,7 +217,7 @@ tar --extract --file "$candidate_directory_absolute/candidate-artifact.tar" \
 }
 
 verify_qemu_network_argv() {
-  local stage=$1 guest_pid arg next index nic_count=0 nic_value='' hostfwd_count=0 expected_nic
+  local stage=$1 guest_pid qemu_executable arg next index nic_count=0 nic_value='' hostfwd_count=0 expected_nic
   local drive_count=0 pidfile_count=0
   local -a qemu_argv=()
 
@@ -230,7 +230,11 @@ verify_qemu_network_argv() {
     printf 'Refusing to continue: QEMU pid is invalid before %s.\n' "$stage" >&2
     return 1
   }
-  [[ $(<"/proc/$guest_pid/comm") == qemu-system-x86_64 ]] || {
+  qemu_executable=$(readlink -- "/proc/$guest_pid/exe") || {
+    printf 'Refusing to continue: cannot resolve QEMU executable before %s.\n' "$stage" >&2
+    return 1
+  }
+  [[ ${qemu_executable##*/} == qemu-system-x86_64 ]] || {
     printf 'Refusing to continue: pid in qemu.pid is not qemu-system-x86_64 before %s.\n' "$stage" >&2
     return 1
   }

@@ -284,8 +284,18 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('Offline OpenVSCode E2E requires the pinned image preloaded', OPENVSCODE_FULL_GATE)
         self.assertIn('Offline OpenVSCode runtime E2E requires the nginx base image preloaded', OPENVSCODE_RUNTIME_GATE)
 
+    def test_online_external_firewall_guest_receives_offline_policy_explicitly(self) -> None:
+        remote = EXTERNAL_FIREWALL_GATE[
+            EXTERNAL_FIREWALL_GATE.index('<<\'REMOTE\''):
+        ]
+        self.assertIn('bash -s -- \'$guest_binary\' \'$offline_mode\'', EXTERNAL_FIREWALL_GATE)
+        self.assertIn('readonly offline_mode="$2"', remote)
+
     def test_openvscode_vm_runner_verifies_live_qemu_network_before_guest_mutations(self) -> None:
         verifier = OPENVSCODE_VM_DRIVER[OPENVSCODE_VM_DRIVER.index('verify_qemu_network_argv()'):]
+        self.assertIn('qemu_executable=$(readlink -- "/proc/$guest_pid/exe")', verifier)
+        self.assertIn('${qemu_executable##*/} == qemu-system-x86_64', verifier)
+        self.assertNotIn('"/proc/$guest_pid/comm"', verifier)
         self.assertIn('mapfile -d \'\' -t qemu_argv < "/proc/$guest_pid/cmdline"', verifier)
         self.assertIn('[[ $nic_value == "$expected_nic" ]]', verifier)
         self.assertIn('readonly expected_restrict=\'restrict=on\'', OPENVSCODE_VM_DRIVER)
