@@ -18,7 +18,9 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@$ssh_host}"
 readonly known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
-readonly remote_root="/tmp/homekhelper-verified-install-e2e-$RANDOM-$$"
+# The disposable guest mounts /tmp as a small tmpfs. A signed candidate plus the broken and
+# upgrade fixtures can exceed that limit, so stage the large test archives on guest /var/tmp.
+readonly remote_root="/var/tmp/homekhelper-verified-install-e2e-$RANDOM-$$"
 readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-verified-install-e2e.XXXXXXXX")
 readonly version="0.0.0-e2e.$(date -u +%Y%m%d%H%M%S)"
 readonly upgrade_version="$version.upgrade"
