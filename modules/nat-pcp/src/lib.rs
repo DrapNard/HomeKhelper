@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_module_external_exposure::{
     NatLeaseState, NatLeaseStatus, NatProvider, PortForward, TransportProtocol,
+    is_public_unicast_ipv4,
 };
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
@@ -450,13 +451,7 @@ fn validate_forward(forward: &PortForward, client: Ipv4Addr) -> Result<()> {
     let IpAddr::V4(public_address) = forward.public_address else {
         bail!("PCP requires an exact public IPv4 address")
     };
-    if public_address.is_private()
-        || public_address.is_loopback()
-        || public_address.is_link_local()
-        || public_address.is_unspecified()
-        || public_address.is_multicast()
-        || public_address == Ipv4Addr::BROADCAST
-    {
+    if !is_public_unicast_ipv4(public_address) {
         bail!("PCP requires a usable public IPv4 address")
     }
     if forward.protocol != TransportProtocol::Tcp
@@ -565,7 +560,7 @@ mod tests {
         PortForward {
             exposure_id: id.into(),
             protocol: TransportProtocol::Tcp,
-            public_address: "203.0.113.10".parse().unwrap(),
+            public_address: "8.8.8.8".parse().unwrap(),
             external_port: 443,
             internal_address: Ipv4Addr::LOCALHOST.into(),
             internal_port: 443,
@@ -779,6 +774,12 @@ mod tests {
         invalid = forward("private-public-address");
         invalid.public_address = "192.168.1.10".parse().unwrap();
         assert!(provider.apply(vec![invalid]).await.is_err());
+        invalid = forward("shared-address-space");
+        invalid.public_address = "100.64.1.2".parse().unwrap();
+        assert!(provider.apply(vec![invalid]).await.is_err());
+        invalid = forward("documentation-address");
+        invalid.public_address = "203.0.113.10".parse().unwrap();
+        assert!(provider.apply(vec![invalid]).await.is_err());
         let excessive = (0..=MAX_MANAGED_MAPPINGS)
             .map(|index| forward(&format!("exposure-{index}")))
             .collect::<Vec<_>>();
@@ -802,7 +803,7 @@ mod tests {
         assert_eq!(&packets[0][24..36], &packets[1][24..36]);
         assert_eq!(
             &packets[0][44..60],
-            &ipv4_mapped("203.0.113.10".parse().unwrap())
+            &ipv4_mapped("8.8.8.8".parse().unwrap())
         );
         assert_eq!(&packets[1][44..60], &[0; 16]);
         assert_eq!(
@@ -825,7 +826,7 @@ mod tests {
                 requests.push(request);
                 if index == 1 {
                     let response =
-                        response_for(&request, "203.0.113.10".parse().unwrap(), LEASE_SECONDS);
+                        response_for(&request, "8.8.8.8".parse().unwrap(), LEASE_SECONDS);
                     gateway.send_to(&response, peer).await.unwrap();
                 }
             }
@@ -951,7 +952,7 @@ mod tests {
                 assert_eq!(length, REQUEST_LEN);
                 requests.push(request);
                 let lifetime = if index == 0 { 2 } else { LEASE_SECONDS };
-                let response = response_for(&request, "203.0.113.10".parse().unwrap(), lifetime);
+                let response = response_for(&request, "8.8.8.8".parse().unwrap(), lifetime);
                 gateway.send_to(&response, peer).await.unwrap();
             }
             requests
@@ -1009,20 +1010,12 @@ mod tests {
         response[36] = 6;
         response[40..42].copy_from_slice(&443u16.to_be_bytes());
         response[42..44].copy_from_slice(&443u16.to_be_bytes());
-        response[44..60].copy_from_slice(&ipv4_mapped("203.0.113.10".parse().unwrap()));
-        assert!(
-            validate_response(&response, [7; 12], "203.0.113.10".parse().unwrap(), false).is_ok()
-        );
-        assert!(
-            validate_response(&response, [8; 12], "203.0.113.10".parse().unwrap(), false).is_err()
-        );
-        assert!(
-            validate_response(&response, [7; 12], "203.0.113.11".parse().unwrap(), false).is_err()
-        );
+        response[44..60].copy_from_slice(&ipv4_mapped("8.8.8.8".parse().unwrap()));
+        assert!(validate_response(&response, [7; 12], "8.8.8.8".parse().unwrap(), false).is_ok());
+        assert!(validate_response(&response, [8; 12], "8.8.8.8".parse().unwrap(), false).is_err());
+        assert!(validate_response(&response, [7; 12], "8.8.4.4".parse().unwrap(), false).is_err());
         response[4..8].copy_from_slice(&(LEASE_SECONDS + 1).to_be_bytes());
-        assert!(
-            validate_response(&response, [7; 12], "203.0.113.10".parse().unwrap(), false).is_err()
-        );
+        assert!(validate_response(&response, [7; 12], "8.8.8.8".parse().unwrap(), false).is_err());
     }
 
     #[test]

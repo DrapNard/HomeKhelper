@@ -1309,4 +1309,102 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn http_errors_never_echo_provider_response_bodies() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let echoed_secret = "fixture-token-that-must-not-appear-in-errors";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&buffer[..read]);
+                assert!(request.len() <= MAX_RESPONSE_BYTES);
+            }
+            let response = format!(
+                r#"{{"success":false,"errors":[{{"message":"rejected token: {echoed_secret}"}}]}}"#
+            );
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+
+        let api = HttpCloudflareApi::with_test_origin(format!("http://{address}"));
+        let response = api
+            .client
+            .get(api.record_url("0123456789abcdef0123456789abcdef", None))
+            .bearer_auth(echoed_secret)
+            .send()
+            .await
+            .unwrap();
+        let error = HttpCloudflareApi::decode::<serde_json::Value>(response)
+            .await
+            .unwrap_err()
+            .to_string();
+        let request = server.await.unwrap();
+
+        assert!(
+            request.contains(echoed_secret),
+            "fixture must exercise an echoed token"
+        );
+        assert!(error.contains("HTTP 401"));
+        assert!(
+            !error.contains(echoed_secret),
+            "provider response body must not be included in API errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_adapter_bounds_chunked_responses_without_content_length() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&buffer[..read]);
+                assert!(request.len() <= MAX_RESPONSE_BYTES);
+            }
+
+            let oversized_chunk = vec![b'x'; MAX_RESPONSE_BYTES + 1];
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                oversized_chunk.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(&oversized_chunk).await.unwrap();
+            socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        });
+
+        let api = HttpCloudflareApi::with_test_origin(format!("http://{address}"));
+        let response = api
+            .client
+            .get(api.record_url("0123456789abcdef0123456789abcdef", None))
+            .send()
+            .await
+            .unwrap();
+        let error = HttpCloudflareApi::decode::<serde_json::Value>(response)
+            .await
+            .unwrap_err()
+            .to_string();
+        server.await.unwrap();
+
+        assert!(error.contains("exceeds 1 MiB"));
+    }
 }

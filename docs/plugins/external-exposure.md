@@ -41,3 +41,8 @@ Applying requires `network.exposure.apply` for the exposure, `dns.manage` for th
 `dns.public.publish` for the selected public DNS adapter, and the relevant `proxy.manage` and
 `proxy.apply` grants. The UI requests fresh administrator elevation for preflight, apply, disable,
 and explicit firewall operations. No public DNS provider is contacted during plan or preflight.
+
+IPv4 exposure validation excludes non-routable and special-purpose ranges, including shared
+100.64.0.0/10, documentation, benchmarking, and reserved address space. Configure the actual
+public IPv4 address assigned to the router; an address behind carrier-grade NAT cannot be made
+reachable through a local PCP mapping.

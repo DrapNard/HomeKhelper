@@ -77,6 +77,9 @@ const MAX_MANAGED_VOLUME_COPY_RECEIPTS: usize = 4096;
 /// Root-owned records for transient mounts created by the optional storage.mount provider.
 const STORAGE_MOUNTS_FILE: &str = "/etc/homekhelper/storage-mounts.json";
 const STORAGE_MOUNT_ROOT: &str = "/mnt/homekhelper/storage";
+// The installer creates this root as root:homekhelper mode 0750 so the unprivileged daemon can
+// traverse it. Individual mount targets and managed data directories remain root-controlled.
+const STORAGE_MOUNT_ROOT_MODE: u32 = 0o750;
 /// Encrypted per-volume systemd credentials and their root-owned, secret-free inventory.
 /// The directory is deliberately separate from daemon state and never writable by the daemon.
 const LUKS_BOOT_DIRECTORY: &str = "/var/lib/homekhelper-privileged/luks-boot";
@@ -328,6 +331,25 @@ struct LibvirtFenceRecord {
     domain_uuid: String,
     authority_epoch: u64,
     operation_id: String,
+    /// A pending record is written and synced before changing hypervisor state. It blocks
+    /// authority after a crash in the stop/disable window, and a retry may complete only the
+    /// exact same operation. Records written before this field existed were committed only
+    /// after fencing, so they deserialize as `Fenced`.
+    #[serde(default = "default_libvirt_fence_record_state")]
+    state: LibvirtFenceRecordState,
+}
+
+#[cfg(target_os = "linux")]
+fn default_libvirt_fence_record_state() -> LibvirtFenceRecordState {
+    LibvirtFenceRecordState::Fenced
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum LibvirtFenceRecordState {
+    Pending,
+    Fenced,
 }
 
 #[cfg(target_os = "linux")]
@@ -3594,12 +3616,12 @@ impl SystemActions for LinuxActions {
                     if container_action_already_satisfied(action, exists, running) {
                         return Ok(String::new());
                     }
-                    if exists {
-                        let mount_units = managed_container_supervisor_mount_units(binary, id)?;
-                        if !mount_units.is_empty() {
-                            start_supervised_container(id, runtime, &mount_units)?;
-                            return Ok(String::new());
-                        }
+                    if exists
+                        && let Some(mount_units) =
+                            managed_container_supervisor_mount_units(binary, id)?
+                    {
+                        start_supervised_container(id, runtime, &mount_units)?;
+                        return Ok(String::new());
                     }
                     command.args(["start", id]);
                 }
@@ -3626,12 +3648,12 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::Restart => {
                     let id = id.expect("validated container id");
-                    if container_runtime_has_id(binary, id)? {
-                        let mount_units = managed_container_supervisor_mount_units(binary, id)?;
-                        if !mount_units.is_empty() {
-                            start_supervised_container(id, runtime, &mount_units)?;
-                            return Ok(String::new());
-                        }
+                    if container_runtime_has_id(binary, id)?
+                        && let Some(mount_units) =
+                            managed_container_supervisor_mount_units(binary, id)?
+                    {
+                        start_supervised_container(id, runtime, &mount_units)?;
+                        return Ok(String::new());
                     }
                     command.args(["restart", "--time", "10", id]);
                 }
@@ -4879,6 +4901,13 @@ fn ensure_root_owned_directory(path: &Path, final_mode: u32) -> Result<()> {
                 {
                     bail!("created storage mount directory has unsafe ownership or permissions")
                 }
+                if current == path {
+                    // DirBuilder's mode is filtered through the helper's systemd UMask=0007.
+                    // Apply the already-validated exact mode after creation so secure 0755
+                    // systemd drop-in directories do not become stranded at 0750.
+                    fs::set_permissions(&current, fs::Permissions::from_mode(final_mode))
+                        .context("set managed directory permissions")?;
+                }
             }
             Err(error) => return Err(error).context("inspect storage mount directory"),
         }
@@ -5492,6 +5521,24 @@ fn fence_libvirt_domain_with(
             bail!("libvirt fence epoch is already bound to another operation")
         }
     }
+
+    // Persist intent before the first libvirt mutation. If the helper or host stops between
+    // disabling autostart and writing the completed receipt, the pending record still blocks
+    // this VM from holding policy authority after restart. Repeating the same signed operation
+    // is safe: the fixed libvirt operations below are idempotent and the epoch/operation binding
+    // above rejects a conflicting retry.
+    let record = LibvirtFenceRecord {
+        cluster_id: command.cluster_id.clone(),
+        node_id: command.node_id.clone(),
+        domain_uuid: domain_uuid.clone(),
+        authority_epoch: command.authority_epoch,
+        operation_id: command.operation_id.clone(),
+        state: LibvirtFenceRecordState::Pending,
+    };
+    ledger.fences.insert(ledger_key.clone(), record.clone());
+    write_libvirt_fence_ledger_owned_by(backend.ledger_path, &ledger, backend.owner_uid)
+        .context("durably record pending libvirt fence before stopping VM")?;
+
     if let Err(error) = libvirt_command(backend.virsh, &["autostart", "--disable", &domain_uuid]) {
         return Err(error).context("disable persistent libvirt autostart");
     }
@@ -5502,13 +5549,8 @@ fn fence_libvirt_domain_with(
     }
     validate_libvirt_persistent_off(backend.virsh, &domain_uuid)?;
 
-    let record = LibvirtFenceRecord {
-        cluster_id: command.cluster_id.clone(),
-        node_id: command.node_id.clone(),
-        domain_uuid: domain_uuid.clone(),
-        authority_epoch: command.authority_epoch,
-        operation_id: command.operation_id.clone(),
-    };
+    let mut record = record;
+    record.state = LibvirtFenceRecordState::Fenced;
     ledger.fences.insert(ledger_key, record);
     write_libvirt_fence_ledger_owned_by(backend.ledger_path, &ledger, backend.owner_uid)
         .context("durably record persistent libvirt fence")?;
@@ -5549,8 +5591,9 @@ fn verify_libvirt_fence_with(
         || record.domain_uuid != *domain_uuid
         || record.authority_epoch != command.authority_epoch
         || record.operation_id != command.operation_id
+        || record.state != LibvirtFenceRecordState::Fenced
     {
-        bail!("durable libvirt fencing record does not match the request")
+        bail!("durable libvirt fencing record is incomplete or does not match the request")
     }
     validate_libvirt_persistent_off(backend.virsh, domain_uuid)?;
     Ok(LibvirtFenceReceipt {
@@ -6711,7 +6754,7 @@ fn run_systemd_mount_command(args: &[&str]) -> Result<()> {
 fn mount_managed_storage(command: &StorageMountCommand) -> Result<PathBuf> {
     command.validate()?;
     let target = managed_storage_mount_path(&command.id)?;
-    ensure_root_owned_directory(Path::new(STORAGE_MOUNT_ROOT), 0o700)?;
+    ensure_root_owned_directory(Path::new(STORAGE_MOUNT_ROOT), STORAGE_MOUNT_ROOT_MODE)?;
     with_storage_mount_registry_lock(|| {
         let mut mounts = read_storage_mount_registry()?;
         if let Some(record) = mounts.get(&command.id) {
@@ -6892,7 +6935,7 @@ fn recover_managed_storage_mount(
         ensure_storage_recovery_target_unoccupied(&record.mount_path, occupied_mount.as_ref())?;
         let properties = systemd_mount_properties(&record.mount_path)?;
         validate_inactive_storage_mount_unit(record, &properties)?;
-        ensure_root_owned_directory(Path::new(STORAGE_MOUNT_ROOT), 0o700)?;
+        ensure_root_owned_directory(Path::new(STORAGE_MOUNT_ROOT), STORAGE_MOUNT_ROOT_MODE)?;
         ensure_root_owned_directory(&record.mount_path, 0o700)?;
         if fs::read_dir(&record.mount_path)?.next().is_some() {
             bail!("storage recovery target is not empty")
@@ -8139,9 +8182,10 @@ fn managed_container_mount_paths_for_start(
     output: &str,
     roots: &BTreeMap<String, PathBuf>,
     mut validate: impl FnMut(&str, &Path) -> Result<()>,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let mounts: Option<Vec<ContainerRuntimeMount>> =
         serde_json::from_str(output).context("parse workload mount inventory before start")?;
+    let mut used_roots = BTreeSet::new();
     for mount in mounts.unwrap_or_default() {
         match mount.mount_type.as_deref() {
             Some("bind") => {}
@@ -8159,25 +8203,27 @@ fn managed_container_mount_paths_for_start(
             .max_by_key(|(_, root)| root.components().count());
         if let Some((root_id, _)) = matching_root {
             validate(root_id, &source)?;
+            used_roots.insert(root_id.to_owned());
         }
     }
-    Ok(())
+    Ok(used_roots)
 }
 
 /// Before starting a previously-created workload, revalidate every HomeKhelper managed bind
 /// mount against the live storage root. This prevents a stopped container from starting against
 /// an ordinary directory underneath an absent removable Btrfs mount after reboot or unplug.
-fn managed_container_supervisor_mount_units(binary: &str, id: &str) -> Result<BTreeSet<String>> {
+fn managed_container_supervisor_mount_units(
+    binary: &str,
+    id: &str,
+) -> Result<Option<BTreeSet<String>>> {
     let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
     let roots = configured_managed_volume_roots()?;
-    let mut used_roots = BTreeSet::new();
-    managed_container_mount_paths_for_start(&output, &roots, |root_id, source| {
-        validate_live_managed_container_mount(root_id, source)?;
-        used_roots.insert(root_id.to_owned());
-        Ok(())
-    })?;
+    let used_roots =
+        managed_container_mount_paths_for_start(&output, &roots, |root_id, source| {
+            validate_live_managed_container_mount(root_id, source)
+        })?;
     if used_roots.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(None);
     }
 
     let registry = read_storage_mount_registry()?;
@@ -8198,7 +8244,7 @@ fn managed_container_supervisor_mount_units(binary: &str, id: &str) -> Result<BT
         }
         units.insert(storage_mount_unit(&record.mount_path)?);
     }
-    Ok(units)
+    Ok(Some(units))
 }
 
 #[cfg(target_os = "linux")]
@@ -8260,7 +8306,21 @@ impl container_supervision::FileStore for ContainerSupervisorFileStore {
             bail!("container unit content is invalid")
         }
         let parent = path.parent().context("container unit file has no parent")?;
-        ensure_root_owned_directory(parent, 0o755)?;
+        let parent_mode = match fs::symlink_metadata(parent) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.uid() == 0
+                    && metadata.mode() & 0o022 == 0
+                    && matches!(metadata.mode() & 0o777, 0o750 | 0o755) =>
+            {
+                metadata.mode() & 0o777
+            }
+            Ok(_) => 0o755,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o755,
+            Err(error) => return Err(error).context("inspect container supervision directory"),
+        };
+        ensure_root_owned_directory(parent, parent_mode)?;
         write_root_owned_atomic(path, bytes, 0o600)
     }
 
@@ -12591,7 +12651,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn libvirt_fencing_disables_autostart_records_durable_receipt_and_rechecks_state() {
+    fn legacy_libvirt_fence_receipts_restore_as_completed() {
+        let ledger: LibvirtFenceLedger = serde_json::from_str(
+            r#"{"fences":{"cluster-a:node-old":{"cluster_id":"cluster-a","node_id":"node-old","domain_uuid":"12345678-abcd-90ef-1234-567890abcdef","authority_epoch":4,"operation_id":"transfer-4"}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ledger.fences["cluster-a:node-old"].state,
+            LibvirtFenceRecordState::Fenced
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libvirt_fencing_recovers_pending_durable_intent_after_interrupted_stop() {
         use std::os::unix::fs::PermissionsExt;
 
         let nonce = SystemTime::now()
@@ -12609,6 +12683,7 @@ mod tests {
         let state = root.join("domain-state");
         let autostart = root.join("autostart-state");
         let log = root.join("virsh.log");
+        let fail_once = root.join("fail-once");
         let domain_uuid = "12345678-abcd-90ef-1234-567890abcdef";
         let node_config =
             format!("{{\"clusters\":{{\"cluster-a\":{{\"node-old\":\"{domain_uuid}\"}}}}}}");
@@ -12619,9 +12694,11 @@ mod tests {
         fs::write(&state, "running\n").unwrap();
         fs::write(&autostart, "enable\n").unwrap();
         let script = format!(
-            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = --connect ] && [ \"$2\" = qemu:///system ]\nshift 2\ncase \"$1\" in\n  autostart) [ \"$2\" = --disable ] && [ \"$3\" = '{domain_uuid}' ]; echo disable > '{}' ;;\n  domstate) [ \"$3\" = '{domain_uuid}' ]; cat '{}' ;;\n  destroy) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; echo 'shut off' > '{}' ;;\n  dominfo) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; printf 'Name: test\\nUUID: {domain_uuid}\\nAutostart: '; cat '{}' ;;\n  *) exit 23 ;;\nesac\n",
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1\" = --connect ] && [ \"$2\" = qemu:///system ]\nshift 2\ncase \"$1\" in\n  autostart) [ \"$2\" = --disable ] && [ \"$3\" = '{domain_uuid}' ]; echo disable > '{}' ;;\n  domstate) [ \"$3\" = '{domain_uuid}' ]; if [ -e '{}' ]; then rm '{}'; exit 24; fi; cat '{}' ;;\n  destroy) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; echo 'shut off' > '{}' ;;\n  dominfo) [ \"$2\" = --domain ] && [ \"$3\" = '{domain_uuid}' ]; printf 'Name: test\\nUUID: {domain_uuid}\\nAutostart: '; cat '{}' ;;\n  *) exit 23 ;;\nesac\n",
             log.display(),
             autostart.display(),
+            fail_once.display(),
+            fail_once.display(),
             state.display(),
             state.display(),
             autostart.display()
@@ -12647,12 +12724,39 @@ mod tests {
         };
         check_libvirt_authority_with(&authority_check, &backend)
             .expect("running, autostart-enabled unfenced local VM may hold authority");
+        fs::write(&fail_once, "fail next domstate query\n").unwrap();
 
+        assert!(fence_libvirt_domain_with(&command, &backend).is_err());
+        let pending_ledger: LibvirtFenceLedger =
+            serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            pending_ledger
+                .fences
+                .get("cluster-a:node-old")
+                .unwrap()
+                .state,
+            LibvirtFenceRecordState::Pending
+        );
+        assert!(verify_libvirt_fence_with(&command, &backend).is_err());
+        assert!(check_libvirt_authority_with(&authority_check, &backend).is_err());
+
+        // Retrying the exact signed operation completes the idempotent stop and advances the
+        // already durable intent to a verified fence receipt.
         let receipt = fence_libvirt_domain_with(&command, &backend).unwrap();
         assert_eq!(receipt.domain_uuid, domain_uuid);
         assert_eq!(fs::read_to_string(&state).unwrap().trim(), "shut off");
         assert_eq!(fs::read_to_string(&autostart).unwrap().trim(), "disable");
         assert!(ledger.exists());
+        let committed_ledger: LibvirtFenceLedger =
+            serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            committed_ledger
+                .fences
+                .get("cluster-a:node-old")
+                .unwrap()
+                .state,
+            LibvirtFenceRecordState::Fenced
+        );
         assert_eq!(
             verify_libvirt_fence_with(&command, &backend).unwrap(),
             receipt
@@ -13603,7 +13707,7 @@ mod tests {
 
     #[test]
     fn workload_start_revalidates_only_managed_bind_mounts() {
-        let default_root = PathBuf::from("/var/lib/homekhelper/privileged/containers");
+        let default_root = PathBuf::from(DEFAULT_CONTAINER_VOLUME_ROOT);
         let removable_root = PathBuf::from("/mnt/archive/.homekhelper/containers");
         let roots = BTreeMap::from([
             ("default".to_owned(), default_root.clone()),
@@ -13624,15 +13728,20 @@ mod tests {
             }
         ]);
         let mut checked = Vec::new();
-        managed_container_mount_paths_for_start(&output.to_string(), &roots, |root_id, source| {
-            let root = roots.get(root_id).expect("registered managed root");
-            checked.push((
-                root_id.to_owned(),
-                managed_volume_mount_identity(root, source)?,
-            ));
-            Ok(())
-        })
+        let used_roots = managed_container_mount_paths_for_start(
+            &output.to_string(),
+            &roots,
+            |root_id, source| {
+                let root = roots.get(root_id).expect("registered managed root");
+                checked.push((
+                    root_id.to_owned(),
+                    managed_volume_mount_identity(root, source)?,
+                ));
+                Ok(())
+            },
+        )
         .unwrap();
+        assert_eq!(used_roots, BTreeSet::from(["archive".to_owned()]));
         assert_eq!(
             checked,
             [("archive".to_owned(), ("media".into(), "library".into()))]
@@ -13653,6 +13762,22 @@ mod tests {
                 .map(|_| ())
             )
             .is_err()
+        );
+
+        let default_mount = serde_json::json!([{
+            "Type": "bind",
+            "Source": default_root.join("media").join("config").to_string_lossy()
+        }]);
+        assert_eq!(
+            managed_container_mount_paths_for_start(
+                &default_mount.to_string(),
+                &roots,
+                |root_id, source| {
+                    managed_volume_mount_identity(roots.get(root_id).unwrap(), source).map(|_| ())
+                }
+            )
+            .unwrap(),
+            BTreeSet::from(["default".to_owned()])
         );
 
         let unknown_mount_type = serde_json::json!([{

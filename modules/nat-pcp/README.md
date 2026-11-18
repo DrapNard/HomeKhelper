@@ -29,13 +29,15 @@ There is no gateway discovery. The provider binds to the configured client addre
 PCP v2 to UDP 5351 on the configured gateway. It refuses anything except HomeKhelper exposure
 IDs mapped as TCP 443 to TCP 443 on that exact client address. It never requests a port range or
 maps a different service. The requested and returned public IPv4 address must exactly match the
-address that HomeKhelper will publish in DNS. A mismatched gateway response is rejected and the
-provider attempts to delete that mapping immediately; failed cleanup remains recorded for the
-next reconciliation. Each exposure has a stable PCP nonce, and each explicit apply renews mappings
-with a requested lease of one hour (the gateway may grant a shorter lease). There is no background
-renewal loop: a mapping can expire while HomeKhelper is idle, is stopped, or cannot reach the
-gateway. Reapply the external exposure plan to renew or recreate an expired mapping. Removing an
-exposure sends a PCP lifetime-0 delete for only its recorded HomeKhelper mapping.
+address that HomeKhelper will publish in DNS; shared carrier-grade NAT, documentation,
+benchmarking, and other non-routable IPv4 ranges are rejected before sending a request. A
+mismatched gateway response is rejected and the provider attempts to delete that mapping
+immediately; failed cleanup remains recorded for the next reconciliation. Each exposure has a
+stable PCP nonce, and each explicit apply renews mappings with a requested lease of one hour (the
+gateway may grant a shorter lease). There is no background renewal loop: a mapping can expire
+while HomeKhelper is idle, is stopped, or cannot reach the gateway. Reapply the external exposure
+plan to renew or recreate an expired mapping. Removing an exposure sends a PCP lifetime-0 delete
+for only its recorded HomeKhelper mapping.
 
 The provider retries one timed-out MAP request with the exact same nonce and tuple. If both replies
 are lost, it keeps the mapping in durable reconciliation state and reports an ambiguous outcome;

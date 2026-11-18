@@ -61,6 +61,9 @@ pub trait ExternalExposureIntegration: Send + Sync {
     async fn apply_proxy_provider(&self, _: &str, _: InvocationContext) -> Result<()> {
         bail!("external proxy and DNS providers are not installed and configured")
     }
+    async fn preflight_proxy_provider(&self, _: &str, _: InvocationContext) -> Result<()> {
+        bail!("external proxy provider preflight is unavailable")
+    }
     async fn apply(
         &self,
         exposure: &ExternalExposure,
@@ -1305,9 +1308,7 @@ impl ExternalExposurePlugin {
                 "Compose provider coordinator currently accepts only new application publications"
             )
         }
-        if request.exposures.is_empty() {
-            bail!("Compose provider coordinator requires at least one external exposure")
-        }
+        let vpn_only_routes = request.exposures.is_empty();
         let exposure_publications = request
             .exposures
             .iter()
@@ -1334,7 +1335,7 @@ impl ExternalExposurePlugin {
                     .ok_or_else(|| anyhow!("Compose exposure route must name its proxy provider"))
             })
             .collect::<Result<std::collections::BTreeSet<_>>>()?;
-        if route_providers != exposure_providers {
+        if !vpn_only_routes && route_providers != exposure_providers {
             bail!(
                 "each Compose proxy provider must own at least one external exposure in this coordinated apply"
             )
@@ -1375,6 +1376,14 @@ impl ExternalExposurePlugin {
             .map(|exposure| exposure.id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
         let preflight = async {
+            if vpn_only_routes {
+                for provider in &route_providers {
+                    self.integration
+                        .preflight_proxy_provider(provider, context.clone())
+                        .await?;
+                }
+                return Ok::<_, anyhow::Error>((Vec::new(), Vec::new()));
+            }
             let (desired_forwards, desired_firewall) =
                 self.provider_plan_with_enabled_exposures(&external_exposure_ids)?;
             self.firewall.preflight(&desired_firewall).await?;
@@ -1424,27 +1433,41 @@ impl ExternalExposurePlugin {
         update_compose_recovery(&state, "provider_apply_started")?;
         let mut attempted = Vec::new();
         let mut apply_error = None;
-        for exposure in &request.exposures {
-            update_compose_recovery(&state, &format!("applying:{}", exposure.id))?;
-            attempted.push(exposure.clone());
-            let result = async {
-                let previous_forwards = self.nat_forwards(None)?;
-                let previous_firewall = self.plan()?.firewall_bindings;
-                self.integration
-                    .apply(
-                        exposure,
-                        previous_forwards,
-                        desired_forwards.clone(),
-                        previous_firewall,
-                        desired_firewall.clone(),
-                        context.clone(),
-                    )
-                    .await
+        if vpn_only_routes {
+            for provider in &route_providers {
+                update_compose_recovery(&state, &format!("applying:{provider}"))?;
+                let result = self
+                    .integration
+                    .apply_proxy_provider(provider, context.clone())
+                    .await;
+                if let Err(error) = result {
+                    apply_error = Some(error);
+                    break;
+                }
             }
-            .await;
-            if let Err(error) = result {
-                apply_error = Some(error);
-                break;
+        } else {
+            for exposure in &request.exposures {
+                update_compose_recovery(&state, &format!("applying:{}", exposure.id))?;
+                attempted.push(exposure.clone());
+                let result = async {
+                    let previous_forwards = self.nat_forwards(None)?;
+                    let previous_firewall = self.plan()?.firewall_bindings;
+                    self.integration
+                        .apply(
+                            exposure,
+                            previous_forwards,
+                            desired_forwards.clone(),
+                            previous_firewall,
+                            desired_firewall.clone(),
+                            context.clone(),
+                        )
+                        .await
+                }
+                .await;
+                if let Err(error) = result {
+                    apply_error = Some(error);
+                    break;
+                }
             }
         }
 
@@ -1963,12 +1986,7 @@ pub fn validate(exposure: &ExternalExposure) -> Result<()> {
     }
     let valid_public = match exposure.public_address {
         IpAddr::V4(ip) => {
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_private()
-                && !ip.is_link_local()
-                && ip != std::net::Ipv4Addr::BROADCAST
+            is_public_unicast_ipv4(ip)
                 && exposure.proxy_address.is_ipv4()
                 && is_private_unicast(exposure.proxy_address)
         }
@@ -2006,6 +2024,35 @@ fn is_global_unicast_ipv6(address: std::net::Ipv6Addr) -> bool {
         && !address.is_multicast()
         && !address.is_unicast_link_local()
         && !address.is_unique_local()
+}
+
+/// IPv4 ranges that are syntactically unicast but cannot serve as a public Internet endpoint.
+/// The standard library classifies RFC 1918/private, loopback, link-local, multicast and
+/// unspecified addresses, but does not cover all IANA special-purpose blocks.
+pub fn is_public_unicast_ipv4(address: std::net::Ipv4Addr) -> bool {
+    let value = u32::from(address);
+    let in_prefix = |network: u32, prefix: u32| value >> (32 - prefix) == network >> (32 - prefix);
+    const SPECIAL_PURPOSE: [(std::net::Ipv4Addr, u32); 10] = [
+        (std::net::Ipv4Addr::new(0, 0, 0, 0), 8),
+        (std::net::Ipv4Addr::new(100, 64, 0, 0), 10),
+        (std::net::Ipv4Addr::new(192, 0, 0, 0), 24),
+        (std::net::Ipv4Addr::new(192, 0, 2, 0), 24),
+        (std::net::Ipv4Addr::new(192, 88, 99, 0), 24),
+        (std::net::Ipv4Addr::new(198, 18, 0, 0), 15),
+        (std::net::Ipv4Addr::new(198, 51, 100, 0), 24),
+        (std::net::Ipv4Addr::new(203, 0, 113, 0), 24),
+        (std::net::Ipv4Addr::new(224, 0, 0, 0), 4),
+        (std::net::Ipv4Addr::new(240, 0, 0, 0), 4),
+    ];
+    !address.is_private()
+        && !address.is_loopback()
+        && !address.is_link_local()
+        && !address.is_unspecified()
+        && !address.is_multicast()
+        && address != std::net::Ipv4Addr::BROADCAST
+        && !SPECIAL_PURPOSE
+            .into_iter()
+            .any(|(network, prefix)| in_prefix(u32::from(network), prefix))
 }
 
 fn is_vpn_bind_address(address: IpAddr) -> bool {
@@ -2093,19 +2140,19 @@ impl Plugin for ExternalExposurePlugin {
             PluginOperation { id: "list".into(), title: "List external exposures".into(), description: "List reviewed external HTTPS exposure intents.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "list_compose_recoveries".into(), title: "Inspect interrupted Compose changes".into(), description: "Show any provider reconciliation left incomplete by a daemon restart. Pending changes block further external-access mutations until recovered.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "recover_compose_state".into(), title: "Recover interrupted Compose change".into(), description: "Revalidate route and exposure ACLs, disable the recorded external publication, restore the prior route set, and reapply its proxy provider.".into(), kind: OperationKind::Command, capability: "proxy.manage".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "replace_compose_state".into(), title: "Create and publish Compose routes".into(), description: "For a new app only, atomically save its routes and exposure intents, apply the proxy, DNS, NAT and firewall providers, and conditionally compensate on failure.".into(), kind: OperationKind::Command, capability: "proxy.manage".into(), input_example: serde_json::json!({"app_id":"photos","expected_publications":[],"publications":[{"id":"photos-public","app_id":"photos","provider_id":"vpn.reverse-proxy.caddy","hostname":"photos.example.net","bind_address":"192.168.1.10","upstream_port":2283,"mode":"vpn_only"}],"expected_exposures":[],"exposures":[{"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","vpn_bind_address":null,"external_port":443,"proxy_port":443,"protocol":"tcp"}]}) },
-            PluginOperation { id: "upsert".into(), title: "Configure external exposure".into(), description: "Save an IPv4 router-forward or direct IPv6 HTTPS exposure. IPv6 requires its exact proxy address and a separate VPN fallback bind.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","vpn_bind_address":null,"external_port":443,"proxy_port":443,"protocol":"tcp"}) },
+            PluginOperation { id: "replace_compose_state".into(), title: "Create Compose proxy state".into(), description: "Atomically save new VPN-only routes or publish new external HTTPS routes with write-ahead recovery and conditional provider compensation.".into(), kind: OperationKind::Command, capability: "proxy.manage".into(), input_example: serde_json::json!({"app_id":"photos","expected_publications":[],"publications":[{"id":"photos-public","app_id":"photos","provider_id":"vpn.reverse-proxy.caddy","hostname":"photos.example.net","bind_address":"192.168.1.10","upstream_port":2283,"mode":"vpn_only"}],"expected_exposures":[],"exposures":[]}) },
+            PluginOperation { id: "upsert".into(), title: "Configure external exposure".into(), description: "Save an IPv4 router-forward or direct IPv6 HTTPS exposure. IPv6 requires its exact proxy address and a separate VPN fallback bind.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"8.8.8.8","proxy_address":"192.168.1.10","vpn_bind_address":null,"external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "preflight_upsert".into(), title: "Check external exposure intent".into(), description: "Validate an external exposure intent without storing or publishing it.".into(), kind: OperationKind::Query, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"2606:4700::20","proxy_address":"2606:4700::20","vpn_bind_address":"fd00::10","external_port":443,"proxy_port":443,"protocol":"tcp"}) },
             PluginOperation { id: "remove".into(), title: "Remove external exposure".into(), description: "Remove one exposure intent.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
             PluginOperation { id: "plan".into(), title: "Preview external exposure plan".into(), description: "Show IPv4 router forwards, direct IPv6 listener addresses, exact public DNS targets, and firewall bindings.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply_nat".into(), title: "Reconcile router mappings".into(), description: "Manually reconcile the complete reviewed port-forward set. PCP renewal can be scheduled only through a separate, bounded per-exposure consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "enable_pcp_auto_renew".into(), title: "Enable scheduled PCP renewal".into(), description: "Grant a bounded, exposure-specific consent for automatic PCP lease renewal. Requires fresh administrator step-up.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","consent_seconds":86400}) },
             PluginOperation { id: "disable_pcp_auto_renew".into(), title: "Revoke scheduled PCP renewal".into(), description: "Revoke your consent and cancel its pending one-shot renewal job.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
-            PluginOperation { id: "renew_pcp".into(), title: "Renew one PCP mapping".into(), description: "Renew exactly one previously consented PCP mapping; the scheduler rechecks current ACL and consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","provider_scope":"router.pcp|gateway=192.168.1.1|client=192.168.1.20|owner=homekhelper","mapping":{"exposure_id":"photos","protocol":"tcp","public_address":"203.0.113.10","external_port":443,"internal_address":"192.168.1.10","internal_port":443},"lease_expires_at_unix":1893456000,"consent_expires_at_unix":1896048000}) },
+            PluginOperation { id: "renew_pcp".into(), title: "Renew one PCP mapping".into(), description: "Renew exactly one previously consented PCP mapping; the scheduler rechecks current ACL and consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","provider_scope":"router.pcp|gateway=192.168.1.1|client=192.168.1.20|owner=homekhelper","mapping":{"exposure_id":"photos","protocol":"tcp","public_address":"8.8.8.8","external_port":443,"internal_address":"192.168.1.10","internal_port":443},"lease_expires_at_unix":1893456000,"consent_expires_at_unix":1896048000}) },
             PluginOperation { id: "apply_firewall".into(), title: "Apply host firewall rules".into(), description: "Apply the exact private-address TCP 443 rules through the explicitly enabled Linux firewall provider.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "rollback_firewall".into(), title: "Remove managed host firewall rules".into(), description: "Remove only HomeKhelper-managed external HTTPS host firewall rules; administrator-owned rules remain untouched.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply".into(), title: "Publish external service".into(), description: "Apply the selected reverse-proxy publication, optional PCP mapping, and public DNS record through configured providers.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos"}) },
-            PluginOperation { id: "preflight_apply".into(), title: "Check external publication access".into(), description: "Authorize and validate DNS, proxy, host firewall, and optional PCP providers before workload changes. External HTTPS is refused when its firewall provider is unavailable.".into(), kind: OperationKind::Query, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"exposure":{"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"203.0.113.10","proxy_address":"192.168.1.10","external_port":443,"proxy_port":443,"protocol":"tcp"},"publication":{"id":"photos-public","app_id":"photos","provider_id":"vpn.reverse-proxy.caddy","hostname":"photos.example.net","bind_address":"192.168.1.10","upstream_port":8080,"mode":"vpn_only"}}) },
+            PluginOperation { id: "preflight_apply".into(), title: "Check external publication access".into(), description: "Authorize and validate DNS, proxy, host firewall, and optional PCP providers before workload changes. External HTTPS is refused when its firewall provider is unavailable.".into(), kind: OperationKind::Query, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"exposure":{"id":"photos","publication_id":"photos-public","hostname":"photos.example.net","public_address":"8.8.8.8","proxy_address":"192.168.1.10","external_port":443,"proxy_port":443,"protocol":"tcp"},"publication":{"id":"photos-public","app_id":"photos","provider_id":"vpn.reverse-proxy.caddy","hostname":"photos.example.net","bind_address":"192.168.1.10","upstream_port":8080,"mode":"vpn_only"}}) },
             PluginOperation { id: "disable".into(), title: "Disable external service".into(), description: "Remove its optional PCP mapping and managed public DNS record, then return the proxy publication to VPN-only mode.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos"}) },
         ]
     }
@@ -2566,6 +2613,18 @@ mod tests {
                 .push(format!("apply-proxy:{provider_id}"));
             Ok(())
         }
+
+        async fn preflight_proxy_provider(
+            &self,
+            provider_id: &str,
+            _: InvocationContext,
+        ) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("preflight-proxy:{provider_id}"));
+            Ok(())
+        }
     }
 
     #[cfg(unix)]
@@ -2803,7 +2862,7 @@ mod tests {
             id: "photos".into(),
             publication_id: "photos-public".into(),
             hostname: "photos.example.net".into(),
-            public_address: "203.0.113.10".parse().unwrap(),
+            public_address: "8.8.8.8".parse().unwrap(),
             proxy_address: "192.168.1.10".parse().unwrap(),
             vpn_bind_address: None,
             external_port: 443,
@@ -2978,6 +3037,61 @@ mod tests {
             *calls.0.lock().unwrap(),
             vec![
                 "disable:photos".to_owned(),
+                "apply-proxy:vpn.reverse-proxy.caddy".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_vpn_only_route_uses_journaled_proxy_coordinator() {
+        use homekhelper_auth::Subject;
+
+        struct AllowAll;
+        #[async_trait]
+        impl InvocationAuthorizer for AllowAll {
+            async fn can(&self, _: &str, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let state = StateStore::open(":memory:").unwrap();
+        let calls = Arc::new(RecoveryIntegration::default());
+        let plugin = ExternalExposurePlugin::new(Arc::new(ReadOnlyNatProvider))
+            .with_integration(calls.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let context = InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowAll));
+        let mut publication = compose_publication(2283);
+        publication.mode = ExposureMode::VpnOnly;
+        let result = plugin
+            .invoke_with_context(
+                "replace_compose_state",
+                serde_json::json!({
+                    "app_id":"photos",
+                    "expected_publications":[],
+                    "publications":[publication],
+                    "expected_exposures":[],
+                    "exposures":[]
+                }),
+                context,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result["providers_applied"], true);
+        assert_eq!(result["exposures"], serde_json::json!([]));
+        assert_eq!(plugin.list().unwrap().len(), 0);
+        assert_eq!(load_publications(&state).unwrap().len(), 1);
+        assert!(load_compose_recovery(&state).unwrap().is_none());
+        assert_eq!(
+            *calls.0.lock().unwrap(),
+            vec![
+                "preflight-proxy:vpn.reverse-proxy.caddy".to_owned(),
                 "apply-proxy:vpn.reverse-proxy.caddy".to_owned(),
             ]
         );
@@ -3264,7 +3378,7 @@ mod tests {
                             "id":"photos",
                             "publication_id":"photos-public",
                             "hostname":"photos.example.net",
-                            "public_address":"203.0.113.11",
+                            "public_address":"8.8.4.4",
                             "proxy_address":"192.168.1.10",
                             "external_port":443,
                             "proxy_port":443,
@@ -3478,6 +3592,36 @@ mod tests {
         assert!(!publication_binding_matches(&item, &wrong_vpn).unwrap());
     }
 
+    #[test]
+    fn public_ipv4_rejects_special_purpose_and_shared_address_ranges() {
+        let mut item = exposure();
+        for address in ["8.8.8.8", "1.1.1.1"] {
+            assert!(
+                is_public_unicast_ipv4(address.parse().unwrap()),
+                "{address}"
+            );
+        }
+        for address in [
+            "0.1.2.3",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+        ] {
+            assert!(
+                !is_public_unicast_ipv4(address.parse().unwrap()),
+                "{address}"
+            );
+            item.public_address = address.parse().unwrap();
+            assert!(validate(&item).is_err(), "exposure accepted {address}");
+        }
+    }
+
     #[tokio::test]
     async fn plan_matches_publication_and_apply_uses_mock_nat_only() {
         let state = StateStore::open(":memory:").unwrap();
@@ -3557,7 +3701,7 @@ mod tests {
         assert_eq!(plugin.nat_forwards(Some((&item, true))).unwrap().len(), 1);
         let plan = plugin.invoke("plan", serde_json::json!({})).await.unwrap();
         assert_eq!(plan["dns_targets"][0]["record_type"], "A");
-        assert_eq!(plan["port_forwards"][0]["public_address"], "203.0.113.10");
+        assert_eq!(plan["port_forwards"][0]["public_address"], "8.8.8.8");
         assert_eq!(plan["port_forwards"][0]["internal_port"], 443);
         assert_eq!(plan["firewall_provider"], "test.mock-firewall");
         assert_eq!(plan["firewall_bindings"][0]["port"], 443);

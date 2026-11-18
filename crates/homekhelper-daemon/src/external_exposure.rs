@@ -430,6 +430,18 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         Ok(())
     }
 
+    async fn preflight_proxy_provider(
+        &self,
+        provider_id: &str,
+        context: InvocationContext,
+    ) -> Result<()> {
+        if !matches!(provider_id, CADDY_PLUGIN | TRAEFIK_PLUGIN) {
+            bail!("unsupported reverse-proxy provider {provider_id}")
+        }
+        self.preflight(&[(provider_id, "preflight_apply", json!({}))], &context)
+            .await
+    }
+
     async fn apply(
         &self,
         exposure: &ExternalExposure,
@@ -768,15 +780,15 @@ mod tests {
             id: "photos".into(),
             name: "photos.example.test".into(),
             record_type: RecordType::A,
-            value: "203.0.113.10".into(),
+            value: "8.8.8.8".into(),
             ttl_seconds: 300,
         };
         let desired = DnsRecord {
-            value: "203.0.113.11".into(),
+            value: "8.8.4.4".into(),
             ..managed.clone()
         };
         let foreign = DnsRecord {
-            value: "203.0.113.99".into(),
+            value: "9.9.9.9".into(),
             ..managed.clone()
         };
         let applying = DnsSnapshot {
@@ -1118,7 +1130,7 @@ mod tests {
         PortForward {
             exposure_id: "photos".into(),
             protocol: homekhelper_module_external_exposure::TransportProtocol::Tcp,
-            public_address: "203.0.113.10".parse().unwrap(),
+            public_address: "8.8.8.8".parse().unwrap(),
             external_port: 443,
             internal_address: "192.168.1.10".parse().unwrap(),
             internal_port: 443,
@@ -1206,7 +1218,7 @@ mod tests {
 
         let error = ExternalExposureIntegration::preflight(
             &integration,
-            &fixture_exposure("203.0.113.10"),
+            &fixture_exposure("8.8.8.8"),
             &fixture_publication(),
             vec![fixture_forward()],
             vec![fixture_firewall_binding()],
@@ -1240,7 +1252,7 @@ mod tests {
 
         let error = ExternalExposureIntegration::preflight(
             &integration,
-            &fixture_exposure("203.0.113.10"),
+            &fixture_exposure("8.8.8.8"),
             &fixture_publication(),
             Vec::new(),
             vec![fixture_firewall_binding()],
@@ -1264,7 +1276,7 @@ mod tests {
     #[tokio::test]
     async fn apply_disable_and_provider_failure_compensate_through_plugins() {
         let (integration, fixture, context) = setup(true, false).await;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         integration
             .apply(
                 &exposure,
@@ -1280,14 +1292,14 @@ mod tests {
             fixture.publication.lock().unwrap().as_ref().unwrap().mode,
             ExposureMode::ExternalTls
         );
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
         assert_eq!(
             &fixture.events.lock().unwrap()[..4],
             ["dns-upsert", "dns-apply", "proxy-upsert", "proxy-apply"]
         );
 
         fixture.fail_dns_once.store(true, Ordering::SeqCst);
-        let changed = fixture_exposure("203.0.113.11");
+        let changed = fixture_exposure("8.8.4.4");
         assert!(
             integration
                 .apply(
@@ -1301,7 +1313,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
         assert_eq!(
             fixture.publication.lock().unwrap().as_ref().unwrap().mode,
             ExposureMode::ExternalTls
@@ -1495,7 +1507,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_apply_and_disable_cover_the_complete_dns_proxy_nat_firewall_saga() {
         let (integration, fixture, context) = setup(true, true).await;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         let forward = fixture_forward();
         let firewall = fixture_firewall_binding();
 
@@ -1522,7 +1534,7 @@ mod tests {
                 "firewall-apply",
             ]
         );
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
         assert_eq!(
             fixture.nat_mappings.lock().unwrap().as_slice(),
             std::slice::from_ref(&forward)
@@ -1574,7 +1586,7 @@ mod tests {
     #[tokio::test]
     async fn disable_restores_state_when_proxy_or_dns_ack_is_lost_after_mutation() {
         let (integration, fixture, context) = setup(true, false).await;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         integration
             .apply(
                 &exposure,
@@ -1605,7 +1617,7 @@ mod tests {
             fixture.publication.lock().unwrap().as_ref().unwrap().mode,
             ExposureMode::ExternalTls
         );
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
 
         fixture
             .lose_dns_remove_response_once
@@ -1625,13 +1637,13 @@ mod tests {
             fixture.publication.lock().unwrap().as_ref().unwrap().mode,
             ExposureMode::ExternalTls
         );
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
     }
 
     #[tokio::test]
     async fn disable_retry_reconciles_after_dns_removal_and_failed_compensation() {
         let (integration, fixture, context) = setup(true, true).await;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         integration
             .apply(
                 &exposure,
@@ -1697,7 +1709,7 @@ mod tests {
     #[tokio::test]
     async fn disable_reconciles_durable_pending_state_after_integration_restart() {
         let (integration, fixture, context) = setup(true, true).await;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         integration
             .apply(
                 &exposure,
@@ -1757,7 +1769,7 @@ mod tests {
     #[tokio::test]
     async fn disable_restores_providers_when_ownership_snapshot_delete_fails() {
         let (integration, fixture, context) = setup(true, true).await;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         integration
             .apply(
                 &exposure,
@@ -1806,7 +1818,7 @@ mod tests {
             fixture.publication.lock().unwrap().as_ref().unwrap().mode,
             ExposureMode::ExternalTls
         );
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
         assert_eq!(
             *fixture.firewall_bindings.lock().unwrap(),
             [fixture_firewall_binding()]
@@ -1827,7 +1839,7 @@ mod tests {
 
         let error = integration
             .apply(
-                &fixture_exposure("203.0.113.10"),
+                &fixture_exposure("8.8.8.8"),
                 Vec::new(),
                 vec![fixture_forward()],
                 previous_firewall.clone(),
@@ -1854,7 +1866,7 @@ mod tests {
     #[tokio::test]
     async fn lost_firewall_ack_after_apply_restores_previous_provider_and_dns_state() {
         let (integration, fixture, context) = setup(true, false).await;
-        let previous = fixture_exposure("203.0.113.10");
+        let previous = fixture_exposure("8.8.8.8");
         integration
             .apply(
                 &previous,
@@ -1870,13 +1882,13 @@ mod tests {
         fixture
             .lose_firewall_response_once
             .store(true, Ordering::SeqCst);
-        let changed = fixture_exposure("203.0.113.11");
+        let changed = fixture_exposure("8.8.4.4");
         let error = integration
             .apply(
                 &changed,
                 vec![fixture_forward()],
                 vec![PortForward {
-                    public_address: "203.0.113.11".parse().unwrap(),
+                    public_address: "8.8.4.4".parse().unwrap(),
                     ..fixture_forward()
                 }],
                 vec![fixture_firewall_binding()],
@@ -1888,7 +1900,7 @@ mod tests {
             .to_string();
 
         assert!(error.contains("acknowledgement was lost"));
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
         assert_eq!(
             *fixture.firewall_bindings.lock().unwrap(),
             [fixture_firewall_binding()]
@@ -1906,14 +1918,14 @@ mod tests {
             id: "unrelated-record".into(),
             name: "other.example.test".into(),
             record_type: RecordType::A,
-            value: "203.0.113.99".into(),
+            value: "9.9.9.9".into(),
             ttl_seconds: 300,
         };
         fixture.dns.lock().unwrap().push(unrelated.clone());
         fixture.fail_proxy_once.store(true, Ordering::SeqCst);
         let result = integration
             .apply(
-                &fixture_exposure("203.0.113.10"),
+                &fixture_exposure("8.8.8.8"),
                 Vec::new(),
                 vec![fixture_forward()],
                 Vec::new(),
@@ -1947,7 +1959,7 @@ mod tests {
             .store(true, Ordering::SeqCst);
         let error = integration
             .apply(
-                &fixture_exposure("203.0.113.10"),
+                &fixture_exposure("8.8.8.8"),
                 Vec::new(),
                 vec![fixture_forward()],
                 Vec::new(),
@@ -1971,7 +1983,7 @@ mod tests {
         assert!(
             integration
                 .apply(
-                    &fixture_exposure("203.0.113.10"),
+                    &fixture_exposure("8.8.8.8"),
                     Vec::new(),
                     vec![fixture_forward()],
                     Vec::new(),
@@ -1993,7 +2005,7 @@ mod tests {
     async fn preflight_validates_proposed_proxy_and_providers_before_route_exists() {
         let (integration, fixture, context) = setup(true, true).await;
         *fixture.publication.lock().unwrap() = None;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         let proposed_publication = fixture_publication();
         ExternalExposureIntegration::preflight(
             &integration,
@@ -2022,7 +2034,7 @@ mod tests {
         assert!(
             integration
                 .apply(
-                    &fixture_exposure("203.0.113.10"),
+                    &fixture_exposure("8.8.8.8"),
                     Vec::new(),
                     vec![fixture_forward()],
                     Vec::new(),
@@ -2050,7 +2062,7 @@ mod tests {
         assert!(
             integration
                 .apply(
-                    &fixture_exposure("203.0.113.10"),
+                    &fixture_exposure("8.8.8.8"),
                     Vec::new(),
                     vec![fixture_forward()],
                     Vec::new(),
@@ -2071,7 +2083,7 @@ mod tests {
     #[tokio::test]
     async fn configured_nat_is_applied_and_disabled_with_the_exposure() {
         let (integration, fixture, context) = setup(true, true).await;
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         integration
             .apply(
                 &exposure,
@@ -2109,7 +2121,7 @@ mod tests {
     async fn partial_nat_and_later_dns_failures_compensate_to_previous_mapping_set() {
         let (integration, fixture, context) = setup(true, true).await;
         fixture.fail_nat_once.store(true, Ordering::SeqCst);
-        let exposure = fixture_exposure("203.0.113.10");
+        let exposure = fixture_exposure("8.8.8.8");
         assert!(
             integration
                 .apply(
@@ -2148,7 +2160,7 @@ mod tests {
     #[tokio::test]
     async fn lost_pcp_ack_after_mapping_apply_restores_previous_complete_mapping_set() {
         let (integration, fixture, context) = setup(true, true).await;
-        let previous_exposure = fixture_exposure("203.0.113.10");
+        let previous_exposure = fixture_exposure("8.8.8.8");
         let previous_forward = fixture_forward();
         integration
             .apply(
@@ -2163,7 +2175,7 @@ mod tests {
             .unwrap();
 
         fixture.lose_nat_response_once.store(true, Ordering::SeqCst);
-        let changed_exposure = fixture_exposure("203.0.113.11");
+        let changed_exposure = fixture_exposure("8.8.4.4");
         let changed_forward = PortForward {
             public_address: changed_exposure.public_address,
             ..fixture_forward()
@@ -2183,7 +2195,7 @@ mod tests {
 
         assert!(error.contains("acknowledgement was lost"));
         assert_eq!(*fixture.nat_mappings.lock().unwrap(), [previous_forward]);
-        assert_eq!(fixture.dns.lock().unwrap()[0].value, "203.0.113.10");
+        assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
         assert!(fixture.nat_calls.lock().unwrap().contains(&"compensate"));
     }
 }
