@@ -15,7 +15,10 @@ use homekhelper_plugin_api::{
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::{
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -62,23 +65,34 @@ pub struct RemovableBackupVersion {
     pub version: String,
 }
 
+/// Identity of one mounted removable-filesystem instance.
+///
+/// The Linux `STATX_MNT_ID_UNIQUE` value distinguishes a device unmounted and replaced at the
+/// same path even when the kernel reuses both its ordinary mount ID and `major:minor` number. The
+/// device number additionally binds the mount to its backing block device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovableMountIdentity {
+    pub unique_mount_id: u64,
+    pub device_major_minor: String,
+}
+
 /// Host-specific proof that a resolved directory is backed by removable block media.
 ///
 /// The trait is injected so the copy/retention boundaries are testable without a real share.
 pub trait RemovableMountInspector: Send + Sync {
-    fn is_removable_mount(&self, mount: &Path) -> Result<bool>;
+    fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>>;
 }
 
 #[derive(Default)]
 pub struct SystemRemovableMountInspector;
 
 impl RemovableMountInspector for SystemRemovableMountInspector {
-    fn is_removable_mount(&self, mount: &Path) -> Result<bool> {
+    fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
         #[cfg(target_os = "linux")]
         {
             let mountinfo =
                 fs::read_to_string("/proc/self/mountinfo").context("read Linux mount table")?;
-            is_removable_mount_from(
+            removable_mount_identity_from(
                 mount,
                 &mountinfo,
                 Path::new("/sys/dev/block"),
@@ -88,30 +102,42 @@ impl RemovableMountInspector for SystemRemovableMountInspector {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = mount;
-            Ok(false)
+            Ok(None)
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn is_removable_mount_from(
+fn removable_mount_identity_from(
     mount: &Path,
     mountinfo: &str,
     dev_block_root: &Path,
     sys_root: &Path,
-) -> Result<bool> {
+) -> Result<Option<RemovableMountIdentity>> {
     let canonical = fs::canonicalize(mount).context("resolve removable-media mount")?;
     let sys_root = fs::canonicalize(sys_root).context("resolve Linux sysfs root")?;
+    let (current_mount_id, current_identity) = statx_removable_mount_identity(&canonical)?;
     for line in mountinfo.lines() {
         let Some((before, after)) = line.split_once(" - ") else {
             continue;
         };
         let mut before_fields = before.split_whitespace();
-        let _id = before_fields.next();
+        let Some(mount_id) = before_fields
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if mount_id != current_mount_id {
+            continue;
+        }
         let _parent = before_fields.next();
         let Some(major_minor) = before_fields.next() else {
             continue;
         };
+        if major_minor != current_identity.device_major_minor {
+            continue;
+        }
         let _root = before_fields.next();
         let Some(point) = before_fields.next() else {
             continue;
@@ -128,10 +154,72 @@ fn is_removable_mount_from(
             .as_deref()
             == Some(canonical.as_path())
         {
-            return removable_block_device(major_minor, dev_block_root, &sys_root);
+            if removable_block_device(major_minor, dev_block_root, &sys_root)? {
+                return Ok(Some(current_identity));
+            }
+            return Ok(None);
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// Read the kernel's non-reused mount identity and bind it to the ordinary ID used by mountinfo.
+/// The two unique-ID reads bracket the ordinary-ID read so a mount replacement during inspection
+/// is detected. Older kernels do not support this statx request; removable backups fail closed
+/// instead of falling back to an ID that can be reused after unmount.
+#[cfg(target_os = "linux")]
+fn statx_removable_mount_identity(mount: &Path) -> Result<(u64, RemovableMountIdentity)> {
+    const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x0000_4000;
+    const STATX_MNT_ID: libc::c_uint = 0x0000_1000;
+
+    let path = CString::new(mount.as_os_str().as_bytes())
+        .context("removable-media mount path contains a NUL byte")?;
+    let read_mount_fields = |mask: libc::c_uint| -> Result<(u64, String)> {
+        // SAFETY: statx is an output-only C struct made of integer fields and padding. Zero is a
+        // valid initial value for every field, and the kernel writes it only on success.
+        let mut result = unsafe { std::mem::MaybeUninit::<libc::statx>::zeroed().assume_init() };
+        // SAFETY: `path` is NUL-terminated and remains alive for the call; `result` points to a
+        // writable, correctly sized statx struct. The struct is inspected only after success.
+        let status = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, mask, &mut result) };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("read removable-media mount identity");
+        }
+        if result.stx_mask & mask == 0 || result.stx_mnt_id == 0 {
+            bail!("kernel does not provide the requested removable-media mount identity")
+        }
+        Ok((
+            result.stx_mnt_id,
+            format!("{}:{}", result.stx_dev_major, result.stx_dev_minor),
+        ))
+    };
+    let (unique_before, device_before) = read_mount_fields(STATX_MNT_ID_UNIQUE)?;
+    let (reusable_mount_id, device_middle) = read_mount_fields(STATX_MNT_ID)?;
+    let (unique_after, device_after) = read_mount_fields(STATX_MNT_ID_UNIQUE)?;
+    if unique_before != unique_after
+        || device_before != device_middle
+        || device_before != device_after
+    {
+        bail!("removable-media mount changed during identity inspection")
+    }
+    Ok((
+        reusable_mount_id,
+        RemovableMountIdentity {
+            unique_mount_id: unique_before,
+            device_major_minor: device_before,
+        },
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+fn is_removable_mount_from(
+    mount: &Path,
+    mountinfo: &str,
+    dev_block_root: &Path,
+    sys_root: &Path,
+) -> Result<bool> {
+    Ok(removable_mount_identity_from(mount, mountinfo, dev_block_root, sys_root)?.is_some())
 }
 
 #[cfg(target_os = "linux")]
@@ -456,6 +544,14 @@ fn removable_mount(
     mount_id: &str,
     inspector: &dyn RemovableMountInspector,
 ) -> Result<PathBuf> {
+    Ok(removable_mount_with_identity(root, mount_id, inspector)?.0)
+}
+
+fn removable_mount_with_identity(
+    root: &Path,
+    mount_id: &str,
+    inspector: &dyn RemovableMountInspector,
+) -> Result<(PathBuf, RemovableMountIdentity)> {
     if !portable_identifier(mount_id) {
         bail!("removable-media mount id is invalid")
     }
@@ -476,8 +572,23 @@ fn removable_mount(
     if !mount.starts_with(&root) {
         bail!("removable-media mount escapes configured mount root")
     }
-    if !inspector.is_removable_mount(&mount)? {
-        bail!("configured removable-media destination is not an active removable filesystem mount")
+    let identity = inspector.removable_mount_identity(&mount)?.ok_or_else(|| {
+        anyhow!(
+            "configured removable-media destination is not an active removable filesystem mount"
+        )
+    })?;
+    Ok((mount, identity))
+}
+
+fn verify_removable_mount_identity(
+    root: &Path,
+    mount_id: &str,
+    inspector: &dyn RemovableMountInspector,
+    expected: &RemovableMountIdentity,
+) -> Result<PathBuf> {
+    let (mount, actual) = removable_mount_with_identity(root, mount_id, inspector)?;
+    if &actual != expected {
+        bail!("removable-media mount identity changed during the backup operation")
     }
     Ok(mount)
 }
@@ -1200,7 +1311,8 @@ fn run_removable_backup_from_source(
             "removable-media backup source",
         )?,
     };
-    let mount = removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
+    let (mount, mount_identity) =
+        removable_mount_with_identity(&mount_root, &plan.mount_id, inspector.as_ref())?;
     let destination = destination_directory(&mount, &plan.destination)?;
     let destination = fs::canonicalize(destination)?;
     if !destination.starts_with(&mount) {
@@ -1231,6 +1343,7 @@ fn run_removable_backup_from_source(
                 &mount_root,
                 &plan.mount_id,
                 inspector.as_ref(),
+                &mount_identity,
                 &staging,
             );
             return Err(error).context("stage removable-media backup");
@@ -1241,8 +1354,13 @@ fn run_removable_backup_from_source(
     // a partially staged copy is never reported as a completed version on the underlying mount
     // point directory. Leave staging untouched on this failure: after an unmount, deleting by
     // pathname could remove data from a different filesystem now mounted at that location.
-    removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())
-        .context("removable-media destination became unavailable while staging backup")?;
+    verify_removable_mount_identity(
+        &mount_root,
+        &plan.mount_id,
+        inspector.as_ref(),
+        &mount_identity,
+    )
+    .context("removable-media destination changed or became unavailable while staging backup")?;
     manifest_files.sort_by(|left, right| left.path.cmp(&right.path));
     let manifest_result = (|| -> Result<()> {
         let manifest = BackupManifest {
@@ -1264,21 +1382,55 @@ fn run_removable_backup_from_source(
         Ok(())
     })();
     if let Err(error) = manifest_result {
-        cleanup_staging_on_live_mount(&mount_root, &plan.mount_id, inspector.as_ref(), &staging);
+        cleanup_staging_on_live_mount(
+            &mount_root,
+            &plan.mount_id,
+            inspector.as_ref(),
+            &mount_identity,
+            &staging,
+        );
         return Err(error).context("write removable-media backup manifest");
     }
     if let Err(error) = sync_directory_tree(&staging) {
-        cleanup_staging_on_live_mount(&mount_root, &plan.mount_id, inspector.as_ref(), &staging);
+        cleanup_staging_on_live_mount(
+            &mount_root,
+            &plan.mount_id,
+            inspector.as_ref(),
+            &mount_identity,
+            &staging,
+        );
         return Err(error).context("synchronize staged removable-media backup");
     }
     // Manifest generation and fsync may take long enough for media to be removed. Do not
     // atomically publish (or run retention against) a path unless the mount is still live.
-    removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())
-        .context("removable-media destination became unavailable before publishing backup")?;
+    verify_removable_mount_identity(
+        &mount_root,
+        &plan.mount_id,
+        inspector.as_ref(),
+        &mount_identity,
+    )
+    .context(
+        "removable-media destination changed or became unavailable before publishing backup",
+    )?;
     if let Err(error) = publish_no_replace(&staging, &final_path) {
-        cleanup_staging_on_live_mount(&mount_root, &plan.mount_id, inspector.as_ref(), &staging);
+        cleanup_staging_on_live_mount(
+            &mount_root,
+            &plan.mount_id,
+            inspector.as_ref(),
+            &mount_identity,
+            &staging,
+        );
         return Err(error).context("publish removable-media backup version");
     }
+    verify_removable_mount_identity(
+        &mount_root,
+        &plan.mount_id,
+        inspector.as_ref(),
+        &mount_identity,
+    )
+    .context(
+        "removable-media destination changed during backup publication; retention was skipped",
+    )?;
     if let Err(error) = sync_directory(&destination) {
         return Err(error).context(format!(
             "removable-media version {version} was published, but its destination directory could not be synchronized; retention was skipped"
@@ -1286,8 +1438,15 @@ fn run_removable_backup_from_source(
     }
     let removed_versions = match plan.keep_versions {
         Some(keep) => {
-            removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())
-                .context("removable-media destination became unavailable before retention")?;
+            verify_removable_mount_identity(
+                &mount_root,
+                &plan.mount_id,
+                inspector.as_ref(),
+                &mount_identity,
+            )
+            .context(
+                "removable-media destination changed or became unavailable before retention",
+            )?;
             apply_retention(&destination, keep)?
         }
         None => 0,
@@ -1308,9 +1467,10 @@ fn cleanup_staging_on_live_mount(
     mount_root: &Path,
     mount_id: &str,
     inspector: &dyn RemovableMountInspector,
+    expected_identity: &RemovableMountIdentity,
     staging: &Path,
 ) {
-    if removable_mount(mount_root, mount_id, inspector).is_ok() {
+    if verify_removable_mount_identity(mount_root, mount_id, inspector, expected_identity).is_ok() {
         let _ = fs::remove_dir_all(staging);
     }
 }
@@ -1648,28 +1808,57 @@ mod tests {
 
     struct Mounted;
     impl RemovableMountInspector for Mounted {
-        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
-            Ok(true)
+        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
+            Ok(Some(RemovableMountIdentity {
+                unique_mount_id: 77,
+                device_major_minor: "8:1".into(),
+            }))
         }
     }
     struct Unmounted;
     impl RemovableMountInspector for Unmounted {
-        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
-            Ok(false)
+        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
+            Ok(None)
         }
     }
 
     struct HotplugMountInspector(AtomicBool);
     impl RemovableMountInspector for HotplugMountInspector {
-        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
-            Ok(self.0.load(Ordering::Acquire))
+        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
+            Ok(self
+                .0
+                .load(Ordering::Acquire)
+                .then_some(RemovableMountIdentity {
+                    unique_mount_id: 77,
+                    device_major_minor: "8:1".into(),
+                }))
         }
     }
 
     struct RemoveAfterMountChecks(AtomicUsize);
     impl RemovableMountInspector for RemoveAfterMountChecks {
-        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
-            Ok(self.0.fetch_add(1, Ordering::AcqRel) == 0)
+        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
+            Ok(
+                (self.0.fetch_add(1, Ordering::AcqRel) == 0).then_some(RemovableMountIdentity {
+                    unique_mount_id: 77,
+                    device_major_minor: "8:1".into(),
+                }),
+            )
+        }
+    }
+
+    struct ReplaceWithSameDeviceNumber(AtomicUsize);
+    impl RemovableMountInspector for ReplaceWithSameDeviceNumber {
+        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
+            let unique_mount_id = if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
+                77
+            } else {
+                78
+            };
+            Ok(Some(RemovableMountIdentity {
+                unique_mount_id,
+                device_major_minor: "8:1".into(),
+            }))
         }
     }
 
@@ -1777,18 +1966,30 @@ mod tests {
         fs::create_dir_all(&device).unwrap();
         fs::create_dir_all(device.parent().unwrap()).unwrap();
         fs::write(device.parent().unwrap().join("removable"), "1\n").unwrap();
-        fs::create_dir_all(sys.join("dev/block")).unwrap();
-        symlink(&device, sys.join("dev/block/8:1")).unwrap();
+        let dev_block = sys.join("dev/block");
+        fs::create_dir_all(&dev_block).unwrap();
+        let (current_mount_id, current_identity) = statx_removable_mount_identity(&mount).unwrap();
+        symlink(
+            &device,
+            dev_block.join(&current_identity.device_major_minor),
+        )
+        .unwrap();
         let escaped_mount = mount.display().to_string().replace(' ', "\\040");
-        let mountinfo = format!("42 1 8:1 / {escaped_mount} rw - ext4 /dev/sda1 rw\n");
+        let mountinfo = format!(
+            "{current_mount_id} 1 {} / {escaped_mount} rw - ext4 /dev/sda1 rw\n",
+            current_identity.device_major_minor
+        );
 
-        assert!(
-            is_removable_mount_from(&mount, &mountinfo, &sys.join("dev/block"), &sys,).unwrap()
+        let identity = removable_mount_identity_from(&mount, &mountinfo, &dev_block, &sys)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            identity.device_major_minor,
+            current_identity.device_major_minor
         );
+        assert_ne!(identity.unique_mount_id, 0);
         fs::write(device.parent().unwrap().join("removable"), "0\n").unwrap();
-        assert!(
-            !is_removable_mount_from(&mount, &mountinfo, &sys.join("dev/block"), &sys,).unwrap()
-        );
+        assert!(!is_removable_mount_from(&mount, &mountinfo, &dev_block, &sys).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1811,13 +2012,15 @@ mod tests {
         fs::write(usb_partition.parent().unwrap().join("removable"), "1\n").unwrap();
         fs::write(fixed_partition.parent().unwrap().join("removable"), "0\n").unwrap();
         symlink(&usb_partition, dm.join("slaves/sda1")).unwrap();
-        fs::create_dir_all(sys.join("dev/block")).unwrap();
-        symlink(&dm, sys.join("dev/block/253:0")).unwrap();
-        let mountinfo = format!(
-            "42 1 253:0 / {} rw - ext4 /dev/mapper/backup rw\n",
-            mount.display()
-        );
         let dev_block = sys.join("dev/block");
+        fs::create_dir_all(&dev_block).unwrap();
+        let (current_mount_id, current_identity) = statx_removable_mount_identity(&mount).unwrap();
+        symlink(&dm, dev_block.join(&current_identity.device_major_minor)).unwrap();
+        let mountinfo = format!(
+            "{current_mount_id} 1 {} / {} rw - ext4 /dev/mapper/backup rw\n",
+            current_identity.device_major_minor,
+            mount.display(),
+        );
 
         assert!(is_removable_mount_from(&mount, &mountinfo, &dev_block, &sys).unwrap());
 
@@ -1992,6 +2195,49 @@ mod tests {
                     .to_string_lossy()
                     .starts_with(".homekhelper-"))
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_rejects_replacement_mount_with_reused_device_number() {
+        let root = root("replaced-mount-during-copy");
+        let source = root.join("source/documents");
+        let destination = root.join("mounts/usb1/homekhelper/documents");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("payload.txt"), b"copy me").unwrap();
+        fs::write(destination.join("preexisting.txt"), b"leave this intact").unwrap();
+        let inspector = Arc::new(ReplaceWithSameDeviceNumber(AtomicUsize::new(0)));
+
+        let error = run_removable_backup(
+            root.join("source"),
+            root.join("mounts"),
+            inspector.clone(),
+            plan(),
+        )
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("identity changed"));
+        assert!(inspector.0.load(Ordering::Acquire) >= 2);
+        assert_eq!(
+            fs::read(destination.join("preexisting.txt")).unwrap(),
+            b"leave this intact"
+        );
+        let entries = fs::read_dir(&destination)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .collect::<Vec<_>>();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !is_version(&entry.file_name().to_string_lossy()))
+        );
+        assert!(entries.iter().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".homekhelper-")
+        }));
         fs::remove_dir_all(root).unwrap();
     }
 
