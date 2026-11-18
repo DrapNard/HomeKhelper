@@ -40,7 +40,7 @@ use std::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -3588,6 +3588,9 @@ impl SystemActions for LinuxActions {
                     if container_action_already_satisfied(action, exists, running) {
                         return Ok(String::new());
                     }
+                    if exists {
+                        validate_container_managed_mounts_for_start(binary, id)?;
+                    }
                     command.args(["start", id]);
                 }
                 ContainerAction::Stop => {
@@ -3604,12 +3607,11 @@ impl SystemActions for LinuxActions {
                     command.args(["stop", "--time", "10", id]);
                 }
                 ContainerAction::Restart => {
-                    command.args([
-                        "restart",
-                        "--time",
-                        "10",
-                        id.expect("validated container id"),
-                    ]);
+                    let id = id.expect("validated container id");
+                    if container_runtime_has_id(binary, id)? {
+                        validate_container_managed_mounts_for_start(binary, id)?;
+                    }
+                    command.args(["restart", "--time", "10", id]);
                 }
                 ContainerAction::Remove => {
                     let id = id.expect("validated container id");
@@ -7966,6 +7968,8 @@ fn container_runtime_has_id(binary: &str, id: &str) -> Result<bool> {
 
 #[derive(Deserialize)]
 struct ContainerRuntimeMount {
+    #[serde(rename = "Type", default)]
+    mount_type: Option<String>,
     #[serde(rename = "Source")]
     source: String,
 }
@@ -8022,6 +8026,102 @@ fn container_runtime_has_managed_source_mount(
 ) -> Result<bool> {
     let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
     container_runtime_mounts_include_source(&output, expected_source)
+}
+
+fn managed_container_mount_paths_for_start(
+    output: &str,
+    roots: &BTreeMap<String, PathBuf>,
+    mut validate: impl FnMut(&str, &Path) -> Result<()>,
+) -> Result<()> {
+    let mounts: Option<Vec<ContainerRuntimeMount>> =
+        serde_json::from_str(output).context("parse workload mount inventory before start")?;
+    for mount in mounts.unwrap_or_default() {
+        match mount.mount_type.as_deref() {
+            Some("bind") => {}
+            Some("volume" | "tmpfs" | "npipe") => continue,
+            Some(_) => bail!("container runtime reported an unsupported mount type"),
+            None => bail!("container runtime omitted a mount type before workload start"),
+        }
+        let source = PathBuf::from(&mount.source);
+        if !source.is_absolute() {
+            bail!("container runtime reported a relative bind mount source")
+        }
+        let matching_root = roots
+            .iter()
+            .filter(|(_, root)| source.starts_with(root))
+            .max_by_key(|(_, root)| root.components().count());
+        if let Some((root_id, _)) = matching_root {
+            validate(root_id, &source)?;
+        }
+    }
+    Ok(())
+}
+
+/// Before starting a previously-created workload, revalidate every HomeKhelper managed bind
+/// mount against the live storage root. This prevents a stopped container from starting against
+/// an ordinary directory underneath an absent removable Btrfs mount after reboot or unplug.
+fn validate_container_managed_mounts_for_start(binary: &str, id: &str) -> Result<()> {
+    let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
+    let roots = configured_managed_volume_roots()?;
+    managed_container_mount_paths_for_start(&output, &roots, |root_id, source| {
+        validate_live_managed_container_mount(root_id, source)
+    })
+}
+
+fn validate_live_managed_container_mount(root_id: &str, source: &Path) -> Result<()> {
+    let root = managed_volume_root(Some(root_id))?;
+    let (container_id, volume_id) = managed_volume_mount_identity(&root, source)?;
+
+    let container_root = root.join(container_id);
+    let volume_path = container_root.join(volume_id);
+    let btrfs = filesystem_is_btrfs(&root)?;
+    let container_metadata = fs::symlink_metadata(&container_root)
+        .context("inspect managed workload container storage before start")?;
+    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
+        bail!("managed workload container storage is not a real directory")
+    }
+    let canonical_container = fs::canonicalize(&container_root)?;
+    if canonical_container.parent() != Some(root.as_path()) {
+        bail!("managed workload container storage escaped its registered root")
+    }
+    if btrfs {
+        ensure_btrfs_subvolume(&canonical_container)?;
+    }
+
+    let volume_metadata = fs::symlink_metadata(&volume_path)
+        .context("inspect managed workload volume before start")?;
+    if volume_metadata.file_type().is_symlink() || !volume_metadata.is_dir() {
+        bail!("managed workload volume is not a real directory")
+    }
+    let canonical_volume = fs::canonicalize(&volume_path)?;
+    if canonical_volume.parent() != Some(canonical_container.as_path()) {
+        bail!("managed workload volume escaped its container storage")
+    }
+    if btrfs {
+        validate_existing_managed_subvolume(&canonical_volume, &canonical_container)?;
+        ensure_no_nested_btrfs_subvolumes(&canonical_volume)?;
+    }
+    Ok(())
+}
+
+fn managed_volume_mount_identity(root: &Path, source: &Path) -> Result<(String, String)> {
+    let relative = source
+        .strip_prefix(root)
+        .context("managed workload bind mount is outside its registered root")?;
+    let components: Vec<_> = relative.components().collect();
+    let [
+        Component::Normal(container_id),
+        Component::Normal(volume_id),
+    ] = components.as_slice()
+    else {
+        bail!("managed workload bind mount is not one exact app volume")
+    };
+    let container_id = container_id.to_string_lossy();
+    let volume_id = volume_id.to_string_lossy();
+    if !valid_container_component(&container_id) || !valid_container_component(&volume_id) {
+        bail!("managed workload bind mount has an invalid app volume identity")
+    }
+    Ok((container_id.into_owned(), volume_id.into_owned()))
 }
 
 fn container_runtime_mounts_include_source(output: &str, expected_source: &Path) -> Result<bool> {
@@ -12803,6 +12903,76 @@ mod tests {
         assert!(!parse_container_runtime_running_state("false\n").unwrap());
         assert!(parse_container_runtime_running_state("unknown").is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workload_start_revalidates_only_managed_bind_mounts() {
+        let default_root = PathBuf::from("/var/lib/homekhelper/privileged/containers");
+        let removable_root = PathBuf::from("/mnt/archive/.homekhelper/containers");
+        let roots = BTreeMap::from([
+            ("default".to_owned(), default_root.clone()),
+            ("archive".to_owned(), removable_root.clone()),
+        ]);
+        let output = serde_json::json!([
+            {
+                "Type": "bind",
+                "Source": removable_root.join("media").join("library").to_string_lossy()
+            },
+            {
+                "Type": "bind",
+                "Source": "/srv/shared/config"
+            },
+            {
+                "Type": "volume",
+                "Source": "/var/lib/docker/volumes/anonymous/_data"
+            }
+        ]);
+        let mut checked = Vec::new();
+        managed_container_mount_paths_for_start(&output.to_string(), &roots, |root_id, source| {
+            let root = roots.get(root_id).expect("registered managed root");
+            checked.push((
+                root_id.to_owned(),
+                managed_volume_mount_identity(root, source)?,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            checked,
+            [("archive".to_owned(), ("media".into(), "library".into()))]
+        );
+
+        let invalid = serde_json::json!([{
+            "Type": "bind",
+            "Source": removable_root.join("media").to_string_lossy()
+        }]);
+        assert!(
+            managed_container_mount_paths_for_start(
+                &invalid.to_string(),
+                &roots,
+                |root_id, source| managed_volume_mount_identity(
+                    roots.get(root_id).unwrap(),
+                    source
+                )
+                .map(|_| ())
+            )
+            .is_err()
+        );
+
+        let unknown_mount_type = serde_json::json!([{
+            "Source": default_root.join("media").join("config").to_string_lossy()
+        }]);
+        assert!(
+            managed_container_mount_paths_for_start(
+                &unknown_mount_type.to_string(),
+                &roots,
+                |_, _| Ok(())
+            )
+            .is_err()
+        );
+        assert!(
+            managed_container_mount_paths_for_start("not-json", &roots, |_, _| Ok(())).is_err()
+        );
     }
 
     struct FakeSnapshotContainer {
