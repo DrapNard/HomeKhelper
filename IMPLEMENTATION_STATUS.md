@@ -4,6 +4,33 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Focused Linux hardening — 2026-11-18
 
+- The privileged helper now revalidates each HomeKhelper-managed bind mount against its live
+  registered root before `Start` or `Restart`; unmanaged Docker volumes remain untouched. The
+  helper test suite passes 108/108. A real application-volume lifecycle on the scratch Btrfs disk
+  has not yet been exercised.
+- SFTP staging creation is isolated from transfer/cleanup. A colliding `mkdir` now stops before
+  upload or removal, and recovery cleanup requires the exact stage path. The SFTP suite passes
+  25/25; interoperability with a live SFTP server remains unverified.
+- `corec builder-import-base` copies to a private staging directory, re-verifies signed payloads,
+  publishes atomically without replacing a final generation, and recovers only recognized
+  interrupted staging directories. Its recovery test passes 1/1; a production remote builder is
+  still an operator deployment task.
+- When a node authority provider is configured, central policy evaluation now rejects unavailable,
+  expired, fenced, partial, or corrupt quorum state and rechecks after asynchronous identity
+  enrichment. Core passes 31/31 and Nodes 81/81. This does not fence every app/plugin side effect;
+  automatic crash failover remains disabled.
+- External exposure transitions now persist intent before DNS/proxy/NAT/firewall mutation and can
+  resume a failed disable after integration restart while rejecting unexpected provider state. The
+  daemon exposure suite passes 23/23 using local fixtures; no public DNS, router, or firewall was
+  changed.
+- `homectl secret recovery-import` now preflights the same platform backend choice as the daemon
+  before reading or writing recovery material. Vault-only import is refused when TPM credentials
+  are selected, and TPM-wrapped import is refused when they are unavailable. The Secrets and CLI
+  test suites pass; no physical TPM operation was run in this tranche.
+- Compose stack Start/Stop/Restart now validates the full stack before mutation, observes dependency
+  readiness in topological order, and stops in reverse order. The UI dependency/lifecycle harnesses
+  and formatting checks pass. File ACL Properties now announce loading, empty, success, and denial
+  states to assistive technology, with focused DOM/accessibility tests passing.
 - Anchored node membership now updates a primary-signed membership revision and the local
   high-water record in the same SQLite transaction as peer enrollment, add, revoke, and removal.
   A persisted cluster/key anchor is administrator-provisioned; enrollment tests verify the accepted
