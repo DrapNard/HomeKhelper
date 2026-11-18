@@ -1103,7 +1103,11 @@ def remove_local_backup_e2e_destination(destination: str) -> None:
     shutil.rmtree(destination_path)
 
 
-def verify_restricted_apps_workspace(password: str, expected_file_read: int = 200) -> dict[str, object]:
+def verify_restricted_apps_workspace(
+    password: str,
+    expected_file_read: int = 200,
+    expected_app_open: int = 200,
+) -> dict[str, object]:
     """Open a second, clean browser profile as the account configured by the admin UI.
 
     This deliberately does not reuse the administrator's cookie.  It proves the UI quick-access
@@ -1169,6 +1173,16 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
                       method: 'POST', headers: {'content-type': 'application/json', 'x-csrf-token': csrf}, body: '{}'
                     });
                     const apps = listed.ok ? await listed.json() : [];
+                    const appOpenAllowed = await fetch('/api/v1/plugins/apps.core/operations/resolve_open', {
+                      method: 'POST',
+                      headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
+                      body: JSON.stringify({id: 'browser-e2e-access'})
+                    });
+                    const appOpenDenied = await fetch('/api/v1/plugins/apps.core/operations/resolve_open', {
+                      method: 'POST',
+                      headers: {'content-type': 'application/json', 'x-csrf-token': csrf},
+                      body: JSON.stringify({id: 'browser-e2e-user-access'})
+                    });
                     const fileRead = await request('read_text', {path: 'browser-e2e-acl-note.txt'});
                     const fileReadBody = fileRead.ok ? await fileRead.json() : null;
                     const privateRead = await request('read_text', {path: 'browser-e2e-private.txt'});
@@ -1205,6 +1219,8 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
                       listed: listed.status,
                       visible: apps.map(app => app.id).sort(),
                       cards: names.sort(),
+                      appOpenAllowed: appOpenAllowed.status,
+                      appOpenDenied: appOpenDenied.status,
                       fileRead: fileRead.status,
                       fileContent: fileReadBody?.content || null,
                       privateRead: privateRead.status,
@@ -1225,6 +1241,8 @@ def verify_restricted_apps_workspace(password: str, expected_file_read: int = 20
             "listed": 200,
             "visible": ["browser-e2e-access", "browser-e2e-user-access"],
             "cards": ["Browser E2E Access", "Browser E2E User Access"],
+            "appOpenAllowed": expected_app_open,
+            "appOpenDenied": 403,
             "fileRead": expected_file_read,
             "fileContent": "file ACL granted" if expected_file_read == 200 else None,
             "privateRead": 403,
@@ -1502,12 +1520,32 @@ def main() -> None:
                     const groupForm = document.querySelector('#create-group-form');
                     groupForm.elements.name.value = 'browser-e2e-group';
                     groupForm.elements.display_name.value = 'Browser E2E Group';
-                    groupForm.requestSubmit();
-                    await waitFor(
-                      () => [...document.querySelectorAll('#server-groups .setting-row')]
-                        .some(row => row.textContent.includes('browser-e2e-group')),
-                      'Created group',
-                    );
+                    const groupCreateFetch = window.fetch;
+                    let groupCreateResponseLost = false;
+                    window.fetch = async (input, init = {}) => {
+                      const response = await groupCreateFetch.call(window, input, init);
+                      if (!groupCreateResponseLost && input === '/api/v1/groups'
+                        && init.method === 'POST' && response.ok) {
+                        groupCreateResponseLost = true;
+                        throw new TypeError('simulated lost group-create response after commit');
+                      }
+                      return response;
+                    };
+                    try {
+                      groupForm.requestSubmit();
+                      await waitFor(
+                        () => [...document.querySelectorAll('#server-groups .setting-row')]
+                          .some(row => row.textContent.includes('browser-e2e-group')),
+                        'Created group after a lost POST response',
+                      );
+                    } finally {
+                      window.fetch = groupCreateFetch;
+                    }
+                    const groupCreateResponseRecovery = groupCreateResponseLost
+                      && !document.querySelector('#create-group-dialog').open
+                      && document.querySelector('#create-group-error').hidden
+                      && (await fetch('/api/v1/groups').then(response => response.json()))
+                        .filter(group => group.name === 'browser-e2e-group').length === 1;
                     settingsTab('users').click();
                     await waitFor(
                       () => button(document.querySelector('#server-users'), '+ Create user'),
@@ -1518,12 +1556,32 @@ def main() -> None:
                     userForm.elements.username.value = 'browser-e2e-user';
                     userForm.elements.display_name.value = 'Browser E2E User';
                     userForm.elements.password.value = 'browser e2e secure password';
-                    userForm.requestSubmit();
-                    await waitFor(
-                      () => [...document.querySelectorAll('#server-users .setting-row')]
-                        .some(row => row.textContent.includes('browser-e2e-user')),
-                      'Created user',
-                    );
+                    const userCreateFetch = window.fetch;
+                    let userCreateResponseLost = false;
+                    window.fetch = async (input, init = {}) => {
+                      const response = await userCreateFetch.call(window, input, init);
+                      if (!userCreateResponseLost && input === '/api/v1/users'
+                        && init.method === 'POST' && response.ok) {
+                        userCreateResponseLost = true;
+                        throw new TypeError('simulated lost user-create response after commit');
+                      }
+                      return response;
+                    };
+                    try {
+                      userForm.requestSubmit();
+                      await waitFor(
+                        () => [...document.querySelectorAll('#server-users .setting-row')]
+                          .some(row => row.textContent.includes('browser-e2e-user')),
+                        'Created user after a lost POST response',
+                      );
+                    } finally {
+                      window.fetch = userCreateFetch;
+                    }
+                    const userCreateResponseRecovery = userCreateResponseLost
+                      && !document.querySelector('#create-user-dialog').open
+                      && document.querySelector('#create-user-error').hidden
+                      && (await fetch('/api/v1/users').then(response => response.json()))
+                        .filter(user => user.username === 'browser-e2e-user').length === 1;
                     const browserUserRow = () => [...document.querySelectorAll('#server-users .setting-row')]
                       .find(row => row.dataset.username === 'browser-e2e-user');
                     window.confirm = () => true;
@@ -1791,6 +1849,38 @@ def main() -> None:
                       () => !document.querySelector('#create-acl-rule-dialog').open,
                       'per-user app ACL save to finish',
                     );
+                    // Visibility and opening are separate ACL actions. Create the explicit
+                    // app.open grant through the ordinary ACL editor; the second launcher above
+                    // intentionally receives only app.view so the restricted session must get
+                    // 403 when resolving its launch URL.
+                    document.querySelector('[data-settings-tab="access"]').click();
+                    const createRule = [...document.querySelectorAll('#server-acl button')]
+                      .find(button => button.textContent.trim() === '+ Create rule');
+                    if (!createRule) throw new Error('App launch ACL editor action did not render');
+                    createRule.click();
+                    const openRuleForm = document.querySelector('#create-acl-rule-form');
+                    openRuleForm.elements.id.value = 'browser-e2e-access-open';
+                    openRuleForm.elements.priority.value = '100';
+                    openRuleForm.elements.subject_kind.value = 'group';
+                    openRuleForm.elements.subject_value.value = 'browser-e2e-group';
+                    openRuleForm.elements.resource.value = 'app:browser-e2e-access';
+                    openRuleForm.elements.action.value = 'app.open';
+                    openRuleForm.elements.effect.value = 'allow';
+                    openRuleForm.requestSubmit();
+                    let appOpenRuleSaved = false;
+                    for (let attempt = 0; attempt < 40; attempt += 1) {
+                      const currentRules = await fetch('/api/v1/policy/rules').then(response => response.json());
+                      appOpenRuleSaved = currentRules.some(rule => rule.id === 'browser-e2e-access-open'
+                        && rule.resource === 'app:browser-e2e-access' && rule.action === 'app.open'
+                        && rule.effect === 'allow' && rule.subject?.group === 'browser-e2e-group');
+                      if (appOpenRuleSaved) break;
+                      await delay(50);
+                    }
+                    if (!appOpenRuleSaved) throw new Error('Explicit app.open group ACL was not saved');
+                    await waitFor(
+                      () => !document.querySelector('#create-acl-rule-dialog').open,
+                      'app.open ACL save to finish',
+                    );
                     const [users, groups, rules] = await Promise.all([
                       fetch('/api/v1/users').then(response => response.json()),
                       fetch('/api/v1/groups').then(response => response.json()),
@@ -1798,12 +1888,15 @@ def main() -> None:
                     ]);
                     const adminFlow = appsSettingsLoaded && networkSettingsLoaded && resetPasswordResult.status === 200
                       && rolePromotionSaved && roleDemotionSaved && finalAdminProtection && membershipSaved
+                      && groupCreateResponseRecovery && userCreateResponseRecovery
                       && users.some(user => user.username === 'browser-e2e-user')
                       && groups.some(group => group.name === 'browser-e2e-group')
                       && accessAppSaved.status === 200
                       && accessUserAppSaved.status === 200
                       && rules.some(rule => rule.resource === 'app:browser-e2e-access'
                         && rule.action === 'app.view' && rule.subject?.group === 'browser-e2e-group')
+                      && rules.some(rule => rule.resource === 'app:browser-e2e-access'
+                        && rule.action === 'app.open' && rule.subject?.group === 'browser-e2e-group')
                       && rules.some(rule => rule.resource === 'plugin:apps.core'
                         && rule.action === 'plugin.view' && rule.subject?.group === 'browser-e2e-group')
                       && rules.some(rule => rule.resource === 'app:browser-e2e-user-access'
@@ -1901,7 +1994,7 @@ def main() -> None:
                     const catalogRemoved = await request('/api/v1/plugins/apps.core/operations/remove_catalog', {
                       method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'browser-e2e-catalog'})
                     });
-                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackManagementRendered, stackRemoved: stackRemoved.status});
+                    return JSON.stringify({themeToggled, customizeOpen: customize.open === false, filesHidden: preferences.nav.files === false, settingsLoaded, adminFlow, groupCreateResponseRecovery, userCreateResponseRecovery, appVisible, embedded, embedCleared, removed: removed.status, catalogRendered, catalogRemoved: catalogRemoved.status, stackAppSaved: stackAppSaved.status, stackAppRemoved: stackAppRemoved.status, stackRendered, stackManagementRendered, stackRemoved: stackRemoved.status});
                 })()""".replace("__OFFICE_FIXTURE_BASE64__", office_docx_fixture_base64()),
             )
         )
@@ -1911,6 +2004,8 @@ def main() -> None:
             "filesHidden": True,
             "settingsLoaded": True,
             "adminFlow": True,
+            "groupCreateResponseRecovery": True,
+            "userCreateResponseRecovery": True,
             "appVisible": True,
             "embedded": True,
             "embedCleared": True,
@@ -2975,6 +3070,72 @@ def main() -> None:
             "browser e2e reset password", expected_file_read=200
         )
 
+        def edit_app_open_effect(effect: str) -> bool:
+            result = json.loads(
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                      const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                      const waitFor = async (predicate, description, timeout = 5000) => {{
+                        const deadline = Date.now() + timeout;
+                        while (Date.now() < deadline) {{
+                          const value = predicate();
+                          if (value) return value;
+                          await delay(50);
+                        }}
+                        throw new Error(`Timed out waiting for ${{description}}`);
+                      }};
+                      const csrf = sessionStorage.getItem('homekhelper.csrf');
+                      const request = (url, options = {{}}) => fetch(url, {{
+                        ...options, credentials: 'same-origin',
+                        headers: {{'x-csrf-token': csrf, ...(options.headers || {{}})}}
+                      }});
+                      const settings = document.querySelector('#server-settings-dialog');
+                      if (!settings.open) document.querySelector('[data-action="settings"]').click();
+                      await waitFor(() => settings.open, 'app ACL edit settings dialog');
+                      document.querySelector('[data-settings-tab="access"]').click();
+                      const edit = await waitFor(() => [...document.querySelectorAll('#server-acl [aria-label]')]
+                        .find(button => button.getAttribute('aria-label') === 'Edit access rule browser-e2e-access-open'),
+                        'existing app.open ACL edit action');
+                      edit.click();
+                      const form = document.querySelector('#create-acl-rule-form');
+                      await waitFor(() => document.querySelector('#create-acl-rule-dialog').open, 'app ACL edit form');
+                      if (form.elements.id.value !== 'browser-e2e-access-open'
+                        || form.elements.resource.value !== 'app:browser-e2e-access'
+                        || form.elements.action.value !== 'app.open'
+                        || form.elements.priority.value !== '100') {{
+                        throw new Error('The app.open ACL editor did not preserve resource, action, and equal priority');
+                      }}
+                      form.elements.effect.value = {json.dumps(effect)};
+                      form.requestSubmit();
+                      let saved = false;
+                      for (let attempt = 0; attempt < 40; attempt += 1) {{
+                        const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                        saved = rules.some(rule => rule.id === 'browser-e2e-access-open'
+                          && rule.resource === 'app:browser-e2e-access' && rule.action === 'app.open'
+                          && rule.effect === {json.dumps(effect)} && rule.priority === 100
+                          && rule.subject?.group === 'browser-e2e-group');
+                        if (saved) break;
+                        await delay(50);
+                      }}
+                      settings.close();
+                      return JSON.stringify(saved);
+                    }})()""",
+                )
+            )
+            if result is not True:
+                raise RuntimeError(f"The app.open ACL editor did not persist effect={effect}: {result}")
+            return result
+
+        edit_app_open_effect("deny")
+        restricted_app_open_deny = verify_restricted_apps_workspace(
+            "browser e2e reset password", expected_file_read=200, expected_app_open=403
+        )
+        edit_app_open_effect("allow")
+        restricted_app_open_allow_restored = verify_restricted_apps_workspace(
+            "browser e2e reset password", expected_file_read=200, expected_app_open=200
+        )
+
         def edit_file_acl_effect(effect: str) -> bool:
             result = json.loads(
                 evaluate(
@@ -3048,6 +3209,15 @@ def main() -> None:
                 restricted_app_and_file_allow["fileRead"] == 200
                 and restricted_app_and_file_allow["privateRead"] == 403
                 and restricted_app_and_file_allow["fileWrite"] == 403
+            ),
+            "app_open_requires_its_own_acl": (
+                restricted_app_and_file_allow["appOpenAllowed"] == 200
+                and restricted_app_and_file_allow["appOpenDenied"] == 403
+            ),
+            "equal_priority_app_open_deny_wins_and_allow_restores": (
+                restricted_app_open_deny["appOpenAllowed"] == 403
+                and restricted_app_open_deny["appOpenDenied"] == 403
+                and restricted_app_open_allow_restored["appOpenAllowed"] == 200
             ),
             "file_explicit_deny_takes_effect": restricted_file_deny["fileRead"] == 403,
             "file_allow_restores_access": restricted_file_allow_restored["fileRead"] == 200,

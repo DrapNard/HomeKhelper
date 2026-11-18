@@ -607,6 +607,22 @@ assert.deepEqual(proxyEvents, [
   'vpn.reverse-proxy.caddy/apply:',
 ]);
 proxyEvents.length = 0;
+proxyContext.visiblePluginIds = new Set(['network.external-exposure']);
+let vpnOnlyReplacementInput;
+proxyContext.pluginOperation = async (plugin, operation, input) => {
+  proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
+  if (operation === 'replace_compose_state') vpnOnlyReplacementInput = input;
+  return {};
+};
+await proxyContext.applyComposeProxyPlan([routePublication], []);
+assert.deepEqual(proxyEvents, ['network.external-exposure/replace_compose_state:']);
+assert.equal(vpnOnlyReplacementInput.expected_publications.length, 0);
+assert.equal(vpnOnlyReplacementInput.expected_exposures.length, 0);
+assert.deepEqual(vpnOnlyReplacementInput.exposures, []);
+assert.deepEqual(vpnOnlyReplacementInput.publications, [routePublication]);
+
+proxyEvents.length = 0;
+proxyContext.visiblePluginIds = new Set();
 proxyContext.pluginOperation = async (plugin, operation, input) => {
   proxyEvents.push(`${plugin}/${operation}:${input?.id || ''}`);
   if (operation === 'apply') throw new Error('provider unavailable');

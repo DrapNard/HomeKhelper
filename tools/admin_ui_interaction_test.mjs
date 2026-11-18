@@ -1851,6 +1851,10 @@ assert.ok(browserFlow.includes("rule.subject?.group === 'browser-e2e-group'"));
 assert.ok(browserFlow.includes('if (!membershipSaved) throw new Error'));
 assert.ok(browserFlow.includes("button.textContent.trim() === 'Make administrator'"));
 assert.ok(browserFlow.includes('Promoted administrator role'));
+assert.ok(browserFlow.includes('simulated lost group-create response after commit'));
+assert.ok(browserFlow.includes('simulated lost user-create response after commit'));
+assert.ok(browserFlow.includes('groupCreateResponseRecovery'));
+assert.ok(browserFlow.includes('userCreateResponseRecovery'));
 assert.ok(browserFlow.includes('Last-admin browser check requires'));
 assert.ok(browserFlow.includes('finalAdminResponseStatus === 400'));
 assert.ok(browserFlow.includes("currentAdminAfterAttempt.roles.includes('administrator')"));
@@ -1864,6 +1868,13 @@ for (const evidence of [
   '"user_and_group_app_visible_to_user": restricted_app_and_file_allow["visible"]',
   '"file_explicit_deny_takes_effect": restricted_file_deny["fileRead"] == 403',
   '"file_allow_restores_access": restricted_file_allow_restored["fileRead"] == 200',
+  '"app_open_requires_its_own_acl": (',
+  'restricted_app_and_file_allow["appOpenAllowed"] == 200',
+  'restricted_app_and_file_allow["appOpenDenied"] == 403',
+  "rule.action === 'app.open' && rule.subject?.group === 'browser-e2e-group'",
+  '"equal_priority_app_open_deny_wins_and_allow_restores": (',
+  'restricted_app_open_deny["appOpenAllowed"] == 403',
+  'restricted_app_open_allow_restored["appOpenAllowed"] == 200',
   'if not all(admin_acl_acceptance.values()):',
   "userSubject.value = 'user:browser-e2e-user'",
   "rule.resource === 'app:browser-e2e-user-access'",

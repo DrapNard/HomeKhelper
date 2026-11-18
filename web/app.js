@@ -11956,7 +11956,14 @@ async function applyComposeProxyPlan(publications = [], exposures = []) {
   if (!publications.length && !exposures.length) return;
   const attemptedPublications = [];
   const attemptedExposures = [];
-  const coordinated = exposures.length > 0;
+  // When the coordinator is installed, route-only Compose publications also use its
+  // compare-and-swap transaction and recovery journal. Direct writes remain a compatibility
+  // path only for systems that have not installed network.external-exposure.
+  const coordinated =
+    exposures.length > 0 ||
+    (publications.length > 0 &&
+      typeof visiblePluginIds !== 'undefined' &&
+      visiblePluginIds?.has('network.external-exposure'));
   const appId = publications[0]?.app_id;
   if (coordinated && (!appId || publications.some((publication) => publication.app_id !== appId))) {
     throw new Error('A Compose proxy reconciliation must target exactly one application.');

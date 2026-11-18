@@ -38,7 +38,10 @@ for vm_image in "${vm_images[@]}"; do
         printf 'refusing a non-regular or symlinked VM image: %s\n' "$vm_image" >&2
         exit 2
     }
-    qemu-img info --output=json -- "$vm_image" | python3 -c 'import json,sys; info=json.load(sys.stdin); sys.exit(0 if info.get("format")=="qcow2" else 1)' || {
+    # The selected disposable VM may be running and may have a dedicated scratch QCOW2 disk
+    # attached. `--force-share` keeps this metadata-only check read-only while allowing QEMU's
+    # existing writer lock to remain in place; the test never opens or changes that host image.
+    qemu-img info --force-share --output=json -- "$vm_image" | python3 -c 'import json,sys; info=json.load(sys.stdin); sys.exit(0 if info.get("format")=="qcow2" else 1)' || {
         printf 'refusing a VM image that is not valid QCOW2: %s\n' "$vm_image" >&2
         exit 2
     }
@@ -297,14 +300,17 @@ if [[ -e $operation_lock ]]; then
 fi
 
 # Both QCOW2 files live inside this uniquely named guest-only stage. Never choose a connected NBD
-# device: the guest kernel must report zero capacity and no owning qemu-nbd PID before selection.
+# device: the guest kernel must report zero capacity. Kernels that expose an NBD `pid` attribute
+# must report no owner as well; Debian's current cloud kernel omits that optional attribute.
 modprobe nbd max_part=0
 udevadm settle
 find_free_nbd_device() {
   local exclude=${1:-} sysfs block_name device
   for sysfs in /sys/block/nbd[0-9]*; do
-    [[ -r $sysfs/size && -r $sysfs/pid ]] || continue
-    [[ $(<"$sysfs/size") == 0 && $(<"$sysfs/pid") == 0 ]] || continue
+    [[ -r $sysfs/size && $(<"$sysfs/size") == 0 ]] || continue
+    if [[ -r $sysfs/pid ]]; then
+      [[ $(<"$sysfs/pid") == 0 ]] || continue
+    fi
     block_name=${sysfs##*/}
     device="/dev/$block_name"
     [[ $device != "$exclude" ]] || continue
