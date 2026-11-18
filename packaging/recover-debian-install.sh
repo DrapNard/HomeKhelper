@@ -33,6 +33,15 @@ done
 root_directory=$(cd -- "$root_directory" && pwd -P)
 [[ $root_directory != / || $EUID -eq 0 ]] || fail 'system recovery must run as root'
 
+rooted_path() {
+    local relative=${1#/}
+    if [[ $root_directory == / ]]; then
+        printf '/%s' "$relative"
+    else
+        printf '%s/%s' "$root_directory" "$relative"
+    fi
+}
+
 # The journal contains only allowlisted relative targets, but every parent component still needs
 # to remain inside the selected installation root. Checking only the final directory misses an
 # earlier symlink (for example ROOT/var -> another volume), which can redirect both discovery and
@@ -63,12 +72,13 @@ ensure_real_directory_chain() {
 
 if [[ $lock_already_held != true ]]; then
     command -v flock >/dev/null 2>&1 || fail 'flock is required to serialize installer recovery'
-    lock_directory="$root_directory/run/homekhelper-installer"
+    lock_directory=$(rooted_path run/homekhelper-installer)
     ensure_real_directory_chain "$lock_directory"
-    [[ ! -L "$root_directory/run" ]] || fail 'recovery lock parent must not be a symbolic link'
+    lock_parent=$(rooted_path run)
+    [[ ! -L $lock_parent ]] || fail 'recovery lock parent must not be a symbolic link'
     [[ ! -L $lock_directory ]] || fail 'recovery lock directory must not be a symbolic link'
-    if [[ ! -e $root_directory/run ]]; then
-        mkdir -m 0755 -- "$root_directory/run"
+    if [[ ! -e $lock_parent ]]; then
+        mkdir -m 0755 -- "$lock_parent"
     fi
     if [[ ! -e $lock_directory ]]; then
         mkdir -m 0700 -- "$lock_directory"
@@ -90,7 +100,7 @@ if [[ $lock_already_held != true ]]; then
 elif [[ $root_directory != / || $EUID -ne 0 ]]; then
     fail '--lock-held is reserved for the root system installer'
 fi
-rollback_parent="$root_directory/var/tmp"
+rollback_parent=$(rooted_path var/tmp)
 ensure_real_directory_chain "$rollback_parent"
 [[ -d $rollback_parent && ! -L $rollback_parent ]] || exit 0
 mapfile -t pending_directories < <(
@@ -98,7 +108,7 @@ mapfile -t pending_directories < <(
         -name 'homekhelper-installer-rollback.*' -print | sort
 )
 if ((${#pending_directories[@]} == 0)); then
-    migration_marker="$root_directory/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+    migration_marker=$(rooted_path var/lib/homekhelper-privileged/container-root-migration-v1.pending)
     ensure_real_directory_chain "$(dirname -- "$migration_marker")"
     if [[ -e $migration_marker || -L $migration_marker ]]; then
         [[ -f $migration_marker && ! -L $migration_marker ]] \
@@ -108,8 +118,8 @@ if ((${#pending_directories[@]} == 0)); then
         [[ $marker_owner == "$EUID" && $marker_mode == 600 \
             && $(cat -- "$migration_marker") == homekhelper-container-root-migration-v1 ]] \
             || fail 'container-root migration marker is invalid; preserve both state paths for manual recovery'
-        legacy_container="$root_directory/var/lib/homekhelper/privileged-containers"
-        new_container="$root_directory/var/lib/homekhelper-privileged/containers"
+        legacy_container=$(rooted_path var/lib/homekhelper/privileged-containers)
+        new_container=$(rooted_path var/lib/homekhelper-privileged/containers)
         if [[ -e $legacy_container || -L $legacy_container ]]; then
             [[ ! -L $legacy_container && -d $legacy_container \
                 && ! -e $new_container && ! -L $new_container ]] \
@@ -285,11 +295,11 @@ for relative_path in "${target_paths[@]}"; do
     IFS=/ read -r -a path_components <<< "$relative_path"
     parent=$root_directory
     for ((component_index = 0; component_index < ${#path_components[@]} - 1; component_index++)); do
-        parent="$parent/${path_components[$component_index]}"
+        parent="${parent%/}/${path_components[$component_index]}"
         [[ -d $parent && ! -L $parent ]] \
             || fail "install target parent is unavailable or unsafe: $relative_path"
     done
-    path="$root_directory/$relative_path"
+    path=$(rooted_path "$relative_path")
     [[ ! -L $path ]] || fail "install target became a symbolic link: $relative_path"
 done
 
@@ -297,7 +307,7 @@ done
 # restoring anything. A malformed/partial snapshot must never produce a half-replayed rollback.
 for index in "${!target_paths[@]}"; do
     relative_path=${target_paths[$index]}
-    path="$root_directory/$relative_path"
+    path=$(rooted_path "$relative_path")
     key=_${relative_path//\//_}
     if [[ ${target_presence[$index]} == present ]]; then
         snapshot="$pending/$key"
@@ -322,7 +332,7 @@ done
 
 # Validate the separate container-root migration journal before stopping any service. A malformed
 # journal must not leave a healthy installation stopped when recovery refuses to proceed.
-migration_marker="$root_directory/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+migration_marker=$(rooted_path var/lib/homekhelper-privileged/container-root-migration-v1.pending)
 ensure_real_directory_chain "$(dirname -- "$migration_marker")"
 if [[ -e $migration_marker || -L $migration_marker ]]; then
     [[ -f $migration_marker && ! -L $migration_marker ]] \
@@ -332,8 +342,8 @@ if [[ -e $migration_marker || -L $migration_marker ]]; then
     [[ $marker_owner == "$EUID" && $marker_mode == 600 \
         && $(cat -- "$migration_marker") == homekhelper-container-root-migration-v1 ]] \
         || fail 'container-root migration marker is invalid; preserve both state paths for manual recovery'
-    legacy_container="$root_directory/var/lib/homekhelper/privileged-containers"
-    new_container="$root_directory/var/lib/homekhelper-privileged/containers"
+    legacy_container=$(rooted_path var/lib/homekhelper/privileged-containers)
+    new_container=$(rooted_path var/lib/homekhelper-privileged/containers)
     ensure_real_directory_chain "$(dirname -- "$legacy_container")"
     ensure_real_directory_chain "$(dirname -- "$new_container")"
     if [[ -e $legacy_container || -L $legacy_container ]]; then
@@ -369,7 +379,7 @@ for ((index = ${#service_names[@]} - 1; index >= 0; index--)); do
         || fail "cannot stop $unit before restoring interrupted install files; snapshot preserved"
 done
 
-migration_marker="$root_directory/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+migration_marker=$(rooted_path var/lib/homekhelper-privileged/container-root-migration-v1.pending)
 if [[ -e $migration_marker || -L $migration_marker ]]; then
     [[ -f $migration_marker && ! -L $migration_marker ]] \
         || fail 'container-root migration marker is unsafe; preserve both state paths for manual recovery'
@@ -378,8 +388,8 @@ if [[ -e $migration_marker || -L $migration_marker ]]; then
     [[ $marker_owner == "$EUID" && $marker_mode == 600 \
         && $(cat -- "$migration_marker") == homekhelper-container-root-migration-v1 ]] \
         || fail 'container-root migration marker is invalid; preserve both state paths for manual recovery'
-    legacy_container="$root_directory/var/lib/homekhelper/privileged-containers"
-    new_container="$root_directory/var/lib/homekhelper-privileged/containers"
+    legacy_container=$(rooted_path var/lib/homekhelper/privileged-containers)
+    new_container=$(rooted_path var/lib/homekhelper-privileged/containers)
     if [[ -e $legacy_container || -L $legacy_container ]]; then
         [[ ! -L $legacy_container && -d $legacy_container \
             && ! -e $new_container && ! -L $new_container ]] \
@@ -402,7 +412,7 @@ fi
 
 for index in "${!target_paths[@]}"; do
     relative_path=${target_paths[$index]}
-    path="$root_directory/$relative_path"
+    path=$(rooted_path "$relative_path")
     ensure_real_directory_chain "$(dirname -- "$path")"
     key=_${relative_path//\//_}
     if [[ ${target_presence[$index]} == present ]]; then
@@ -429,7 +439,7 @@ done
 # power loss occurs before the recovery snapshot is removed, the next recovery can safely replay
 # it; if the snapshot is removed, the restored install state has already reached stable storage.
 for relative_path in "${target_paths[@]}"; do
-    path="$root_directory/$relative_path"
+    path=$(rooted_path "$relative_path")
     if [[ -e $path ]]; then
         sync -f -- "$path" || fail "cannot flush restored file: $relative_path"
     fi
