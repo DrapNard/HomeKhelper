@@ -218,8 +218,23 @@ def compose_browser_expression(
           throw error;
         }}
         if (requestPath.includes('/api/v1/plugins/')) {{
-          operationTrace.push({{at: Date.now(), path: requestPath, method: options?.method || 'GET',
-            status: response.status}});
+          const traceEntry = {{at: Date.now(), path: requestPath, method: options?.method || 'GET',
+            status: response.status}};
+          if (requestPath.endsWith('/api/v1/plugins/network.external-exposure/operations/replace_compose_state')) {{
+            try {{ traceEntry.requestBody = JSON.parse(options?.body || '{{}}'); }}
+            catch (error) {{ traceEntry.requestBodyError = String(error?.message || error); }}
+          }}
+          operationTrace.push(traceEntry);
+          if (requestPath.endsWith('/api/v1/plugins/vpn.reverse-proxy/operations/list')) {{
+            try {{
+              const routes = await response.clone().json();
+              operationTrace[operationTrace.length - 1].routes = Array.isArray(routes)
+                ? routes.filter(route => String(route?.app_id || '').startsWith(test.prefix))
+                : routes;
+            }} catch (error) {{
+              operationTrace[operationTrace.length - 1].routeReadError = String(error?.message || error);
+            }}
+          }}
         }}
         if (requestPath.endsWith(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`)) {{
           try {{
