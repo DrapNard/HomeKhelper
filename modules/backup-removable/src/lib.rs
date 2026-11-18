@@ -1726,8 +1726,12 @@ impl Plugin for BackupRemovablePlugin {
         let preflight_destination = destination.clone();
         let preflight_data_root = self.source_root.clone();
         let preflight_files_root = self.files_root.clone();
-        let resources = tokio::task::spawn_blocking(move || {
-            let mount = removable_mount(&mount_root, &preflight_plan.mount_id, inspector.as_ref())?;
+        let (resources, mount_identity) = tokio::task::spawn_blocking(move || {
+            let (mount, mount_identity) = removable_mount_with_identity(
+                &mount_root,
+                &preflight_plan.mount_id,
+                inspector.as_ref(),
+            )?;
             let Some(backup_destination) =
                 existing_destination_directory(&mount, &preflight_plan.destination)?
             else {
@@ -1741,7 +1745,10 @@ impl Plugin for BackupRemovablePlugin {
                 preflight_files_root.as_deref(),
                 &preflight_destination,
             )?;
-            restore_acl_resources(&preflight_destination, &manifest.files)
+            Ok((
+                restore_acl_resources(&preflight_destination, &manifest.files)?,
+                mount_identity,
+            ))
         })
         .await
         .map_err(|_| {
@@ -1759,7 +1766,12 @@ impl Plugin for BackupRemovablePlugin {
         let data_root = self.source_root.clone();
         let files_root = self.files_root.clone();
         tokio::task::spawn_blocking(move || {
-            let mount = removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
+            let mount = verify_removable_mount_identity(
+                &mount_root,
+                &plan.mount_id,
+                inspector.as_ref(),
+                &mount_identity,
+            )?;
             let Some(backup_destination) =
                 existing_destination_directory(&mount, &plan.destination)?
             else {
@@ -2626,6 +2638,76 @@ mod tests {
                 .next()
                 .is_none()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_replacement_media_after_acl_preflight() {
+        let root = root("restore-replaced-media");
+        let data_root = root.join("managed");
+        let mount_root = root.join("mounts");
+        let destination = mount_root.join("usb1/homekhelper/documents");
+        let version_root = destination.join("00000000000000000001");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&version_root).unwrap();
+        fs::write(
+            version_root.join("payload.txt"),
+            b"verified restore payload",
+        )
+        .unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            files: vec![BackupManifestFile {
+                path: "payload.txt".into(),
+                size: b"verified restore payload".len() as u64,
+                sha256: format!("{:x}", Sha256::digest(b"verified restore payload")),
+            }],
+        };
+        fs::write(
+            version_root.join(MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            data_root.clone(),
+            mount_root,
+            Arc::new(ReplaceWithSameDeviceNumber(AtomicUsize::new(0))),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+
+        let error = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":"00000000000000000001",
+                    "destination":"restored-copy",
+                    "overwrite":false
+                }),
+                file_write_context(None),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("mount identity changed"));
+        assert!(!data_root.join("restored-copy").exists());
+        assert!(fs::read_dir(&data_root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("homekhelper-removable-restore")
+        }));
         fs::remove_dir_all(root).unwrap();
     }
 
