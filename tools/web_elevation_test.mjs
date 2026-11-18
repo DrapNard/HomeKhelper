@@ -219,7 +219,9 @@ assert.ok(
     composeImportUi.includes("if (item.action === 'create' && !item.app)") &&
     composeImportUi.includes('const currentRoutes = (proxyRoutes || []).filter') &&
     composeImportUi.includes('const proxyEditor = renderComposeProxyFields(item)') &&
-    composeImportUi.includes('if (proxyEditor) proxyConfigurations.set(item.id, proxyEditor.read())'),
+    composeImportUi.includes(
+      'if (proxyEditor) proxyConfigurations.set(item.id, proxyEditor.read())',
+    ),
   'Compose reconciliation preview must let existing services without routes create an authorized route, while retaining existing routes',
 );
 assert.ok(download.includes("fileOperation('read_chunk'"));
@@ -1347,9 +1349,7 @@ assert.ok(
 );
 
 const compressionEdit = imageUpdateFixture({ failCandidateStart: true });
-const defaultCompressionDefinition = compressionEdit.withImage(
-  compressionEdit.digest('b'),
-);
+const defaultCompressionDefinition = compressionEdit.withImage(compressionEdit.digest('b'));
 delete defaultCompressionDefinition.package.deployment.volumes[0].btrfs_compression;
 await assert.rejects(
   compressionEdit.context.updateCatalogWorkloadWithRollback(
@@ -1374,9 +1374,8 @@ assert.equal(
   'resetting a volume compression policy uses an explicit default confirmation',
 );
 assert.ok(
-  compressionEdit.events.findIndex(
-    (event) => event.operation === 'rename',
-  ) < compressionEdit.events.indexOf(compressionEvents[0]),
+  compressionEdit.events.findIndex((event) => event.operation === 'rename') <
+    compressionEdit.events.indexOf(compressionEvents[0]),
   'the old workload is stopped and renamed before changing its mounted volume policy',
 );
 
@@ -1496,9 +1495,7 @@ assert.ok(
   'a response-lost copy runs the helper cleanup for interrupted staging before workload recovery',
 );
 assert.equal(
-  lostVolumeCopyResponse.events.some(
-    (event) => event.operation === 'rollback_managed_volume_copy',
-  ),
+  lostVolumeCopyResponse.events.some((event) => event.operation === 'rollback_managed_volume_copy'),
   false,
   'without the returned UUID receipt the app layer must not request deletion of a potentially committed destination',
 );
@@ -2496,6 +2493,7 @@ function composeExternalRouteEditFixture() {
   let failProviderApply = true;
   let proxyListCalls = 0;
   let editProxyDuringPreflight = false;
+  let addProxyDuringPreflight = false;
   const operation = async (plugin, name, input) => {
     events.push({ plugin, operation: name, input: structuredClone(input) });
     if (plugin === 'apps.core') {
@@ -2516,6 +2514,17 @@ function composeExternalRouteEditFixture() {
         proxyListCalls += 1;
         if (editProxyDuringPreflight && proxyListCalls === 2) {
           publications[0].hostname = 'changed-by-another-admin.example.test';
+        }
+        if (addProxyDuringPreflight && proxyListCalls === 2) {
+          publications.push({
+            id: 'demo-web-manual',
+            app_id: 'demo-web',
+            provider_id: 'vpn.reverse-proxy.traefik',
+            hostname: 'manual.example.test',
+            bind_address: '100.64.0.4',
+            upstream_port: 9443,
+            mode: 'vpn_only',
+          });
         }
         return structuredClone(publications);
       }
@@ -2620,6 +2629,9 @@ function composeExternalRouteEditFixture() {
     simulateConcurrentProxyEdit: () => {
       editProxyDuringPreflight = true;
     },
+    simulateConcurrentProxyAddition: () => {
+      addProxyDuringPreflight = true;
+    },
     originalPublications,
   };
 }
@@ -2684,6 +2696,29 @@ assert.equal(
   concurrentComposeRouteEdit.publications()[0].hostname,
   'changed-by-another-admin.example.test',
   'Compose leaves the concurrent administrator proxy edit untouched',
+);
+
+const concurrentComposeRouteAddition = composeExternalRouteEditFixture();
+concurrentComposeRouteAddition.simulateConcurrentProxyAddition();
+await assert.rejects(
+  concurrentComposeRouteAddition.context.reconcileComposeWorkloads(
+    concurrentComposeRouteAddition.plan,
+    new Map(),
+    new Set(),
+    '',
+    new Map(),
+  ),
+  /Reverse-proxy route demo-web-manual changed during preflight/,
+  'Compose detects a newly added route for the same app before replacing its workload',
+);
+assert.equal(
+  concurrentComposeRouteAddition.state.image,
+  concurrentComposeRouteAddition.previous.package.image,
+  'a route-set change aborts workload mutation',
+);
+assert.ok(
+  concurrentComposeRouteAddition.publications().some((route) => route.id === 'demo-web-manual'),
+  'Compose leaves the concurrent route untouched for the administrator to review',
 );
 assert.ok(
   composeRouteEdit.events.findIndex(
@@ -2903,10 +2938,7 @@ runtimeRemovalContext.pluginOperation = async (_plugin, operation, input) => {
   throw new Error(`unexpected runtime operation ${operation} ${JSON.stringify(input)}`);
 };
 await assert.rejects(
-  runtimeRemovalContext.removeRuntimeWorkloadWithCompensation(
-    'containers.docker',
-    'media-web',
-  ),
+  runtimeRemovalContext.removeRuntimeWorkloadWithCompensation('containers.docker', 'media-web'),
   /runtime remove failed/,
 );
 assert.equal(failedRemovalState.state, 'running');
@@ -2933,10 +2965,12 @@ runtimeRemovalContext.pluginOperation = async (_plugin, operation) => {
   throw new Error(`unexpected runtime operation ${operation}`);
 };
 assert.equal(
-  (await runtimeRemovalContext.removeRuntimeWorkloadWithCompensation(
-    'containers.docker',
-    'media-web',
-  )).responseLost,
+  (
+    await runtimeRemovalContext.removeRuntimeWorkloadWithCompensation(
+      'containers.docker',
+      'media-web',
+    )
+  ).responseLost,
   true,
   'a lost removal response is confirmed from a fresh runtime inventory',
 );
@@ -2951,10 +2985,7 @@ runtimeRemovalContext.pluginOperation = async (_plugin, operation) => {
   throw new Error(`unexpected runtime operation ${operation}`);
 };
 await assert.rejects(
-  runtimeRemovalContext.removeRuntimeWorkloadWithCompensation(
-    'containers.docker',
-    'media-web',
-  ),
+  runtimeRemovalContext.removeRuntimeWorkloadWithCompensation('containers.docker', 'media-web'),
   /stopped workload removal failed/,
 );
 assert.deepEqual(stoppedRemovalEvents, ['list', 'remove', 'list']);
@@ -3014,7 +3045,12 @@ composePlanContext.pluginOperation = async (plugin, operation, input) => {
       return {
         output: JSON.stringify(
           repairState.container
-            ? [{ Names: ['media-web'], State: repairState.container.running ? 'running' : 'created' }]
+            ? [
+                {
+                  Names: ['media-web'],
+                  State: repairState.container.running ? 'running' : 'created',
+                },
+              ]
             : [],
         ),
       };
@@ -3081,7 +3117,9 @@ await assert.rejects(
 );
 assert.equal(repairState.container.running, false);
 assert.equal(
-  repairEvents.slice(beforeRuntimeStatePreflight).some((event) => event.operation.startsWith('preflight_')),
+  repairEvents
+    .slice(beforeRuntimeStatePreflight)
+    .some((event) => event.operation.startsWith('preflight_')),
   false,
   'a stale workload state is rejected before mutation preflights or runtime actions',
 );
@@ -3581,7 +3619,9 @@ const externalEntry = {
 const externalPlan = {
   runtime: 'docker',
   prefix: 'public',
-  actions: [{ id: 'public-web', action: 'create', app: null, runtimePresent: false, next: externalEntry }],
+  actions: [
+    { id: 'public-web', action: 'create', app: null, runtimePresent: false, next: externalEntry },
+  ],
   removalCandidates: [],
   previousStack: null,
   nextStack: null,

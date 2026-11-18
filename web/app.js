@@ -10911,6 +10911,40 @@ async function preflightComposeReconciliation(
   proxyConfigurations = new Map(),
 ) {
   const runtimePlugin = runtimePluginId(plan.runtime);
+  const proxyStateAppIds = new Set([
+    ...plan.actions.map((item) => item.id),
+    ...plan.removalCandidates
+      .filter((item) => selectedRemovals.has(item.id))
+      .map((item) => item.id),
+  ]);
+  let proxyStateSnapshot = null;
+  if (visiblePluginIds?.has('vpn.reverse-proxy') && proxyStateAppIds.size) {
+    const routes = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    if (!Array.isArray(routes)) {
+      throw new Error('Reverse proxy returned an invalid route list before preflight.');
+    }
+    const appRoutes = routes
+      .filter((route) => proxyStateAppIds.has(route?.app_id))
+      .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+    const routeIds = new Set(appRoutes.map((route) => route.id).filter(Boolean));
+    let exposures = [];
+    const trackExposures = visiblePluginIds.has('network.external-exposure') && routeIds.size > 0;
+    if (trackExposures) {
+      exposures = await pluginOperation('network.external-exposure', 'list', {});
+      if (!Array.isArray(exposures)) {
+        throw new Error('External exposure returned an invalid list before preflight.');
+      }
+      exposures = exposures
+        .filter((exposure) => routeIds.has(exposure?.publication_id))
+        .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+    }
+    proxyStateSnapshot = {
+      appIds: proxyStateAppIds,
+      routes: appRoutes,
+      exposures,
+      trackExposures,
+    };
+  }
   const [currentCatalog, currentApps, currentStacks, currentInventory, currentNetworks] =
     await Promise.all([
       pluginOperation('apps.core', 'list_catalog', {}),
@@ -11196,8 +11230,36 @@ async function preflightComposeReconciliation(
         })),
       ),
   ];
+  let verifiedProxyRoutes = null;
+  if (proxyStateSnapshot) {
+    verifiedProxyRoutes = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    if (!Array.isArray(verifiedProxyRoutes)) {
+      throw new Error(
+        'Reverse proxy returned an invalid route list during preflight verification.',
+      );
+    }
+    const currentAppRoutes = verifiedProxyRoutes
+      .filter((route) => proxyStateSnapshot.appIds.has(route?.app_id))
+      .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+    const previousById = new Map(proxyStateSnapshot.routes.map((route) => [route.id, route]));
+    const currentById = new Map(currentAppRoutes.map((route) => [route.id, route]));
+    for (const id of new Set([...previousById.keys(), ...currentById.keys()])) {
+      if (
+        JSON.stringify(previousById.get(id) ?? null) !== JSON.stringify(currentById.get(id) ?? null)
+      ) {
+        throw new Error(
+          `Reverse-proxy route ${id} changed during preflight. Plan again before applying.`,
+        );
+      }
+    }
+    if (currentAppRoutes.length !== proxyStateSnapshot.routes.length) {
+      throw new Error(
+        'Reverse-proxy route set changed during preflight. Plan again before applying.',
+      );
+    }
+  }
   if (expectedProxyRoutes.length) {
-    const routes = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    const routes = verifiedProxyRoutes || (await pluginOperation('vpn.reverse-proxy', 'list', {}));
     if (!Array.isArray(routes)) {
       throw new Error(
         'Reverse proxy returned an invalid route list during preflight verification.',
@@ -11224,7 +11286,7 @@ async function preflightComposeReconciliation(
           .map((route) => ({ id: route.exposure.id, expected: route.exposure })),
       ),
   ];
-  if (expectedExposures.length) {
+  if (expectedExposures.length || proxyStateSnapshot?.trackExposures) {
     const exposures = await pluginOperation('network.external-exposure', 'list', {});
     if (!Array.isArray(exposures)) {
       throw new Error('External exposure returned an invalid list during preflight verification.');
@@ -11234,6 +11296,31 @@ async function preflightComposeReconciliation(
       if (JSON.stringify(current) !== JSON.stringify(exposure.expected)) {
         throw new Error(
           `External exposure ${exposure.id} changed during preflight. Plan again before applying.`,
+        );
+      }
+    }
+    if (proxyStateSnapshot?.trackExposures) {
+      const routeIds = new Set(proxyStateSnapshot.routes.map((route) => route.id));
+      const current = exposures
+        .filter((exposure) => routeIds.has(exposure?.publication_id))
+        .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+      const previousById = new Map(
+        proxyStateSnapshot.exposures.map((exposure) => [exposure.id, exposure]),
+      );
+      const currentById = new Map(current.map((exposure) => [exposure.id, exposure]));
+      for (const id of new Set([...previousById.keys(), ...currentById.keys()])) {
+        if (
+          JSON.stringify(previousById.get(id) ?? null) !==
+          JSON.stringify(currentById.get(id) ?? null)
+        ) {
+          throw new Error(
+            `External exposure ${id} changed during preflight. Plan again before applying.`,
+          );
+        }
+      }
+      if (current.length !== proxyStateSnapshot.exposures.length) {
+        throw new Error(
+          'External exposure set changed during preflight. Plan again before applying.',
         );
       }
     }
