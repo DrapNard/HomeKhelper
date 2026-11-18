@@ -865,6 +865,11 @@ pub struct PrimaryAuthorityReadiness {
     pub transfer_supported: bool,
     pub transfer_state: String,
     pub reason: String,
+    /// Concrete invariants that still prevent crash promotion. Keeping these in the API makes
+    /// it harder for operators or UI code to mistake a registered adapter for failover safety.
+    /// This list is intentionally non-empty until cluster activation, durable quorum leases,
+    /// and a runtime-wired fence are all verified end to end.
+    pub crash_failover_blockers: Vec<String>,
 }
 
 /// Read-only operator guidance for recovering primary-secondary authority. This deliberately
@@ -972,6 +977,16 @@ impl PrimaryAuthorityRegistry {
             transfer_supported: false,
             transfer_state: transfer_state.to_owned(),
             reason: reason.to_owned(),
+            crash_failover_blockers: vec![
+                "No cluster-wide activation and member policy-rollout protocol is implemented."
+                    .to_owned(),
+                "No registered provider proves a majority-backed lease with rollback-resistant expiry across daemon restarts."
+                    .to_owned(),
+                "The Nodes runtime has no adapter that invokes and verifies the privileged persistent fence before promotion."
+                    .to_owned(),
+                "Consul KV CAS primitives are not a quorum lease provider and do not detect restored Consul history."
+                    .to_owned(),
+            ],
         })
     }
 

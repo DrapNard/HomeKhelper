@@ -99,6 +99,14 @@ authority lease and epoch into the primary signature. No concrete quorum/fencing
 registered, so automatic/crash failover remains unsupported. The voluntary handover rejects
 clusters with these provider leases configured rather than mixing authority models.
 
+The primary-secondary status response keeps `crash_failover_supported` and `transfer_supported`
+false and includes `crash_failover_blockers` so the UI/API names the missing safety conditions.
+Provider registration alone is not sufficient: the reported blockers include cluster-wide policy
+rollout, a majority lease whose expiry resists rollback across daemon restarts, a runtime adapter
+that invokes and verifies the privileged persistent fence, and detection of restored Consul KV
+history. This is diagnostic only; it does not change promotion behavior or claim partial failover
+support.
+
 This gap cannot be closed by treating peer reachability, signed acknowledgements, or replicated
 SQLite rows as a quorum. The current NodeTransport authenticates and moves requests but does not
 provide a linearizable, durable cluster-wide epoch log. During a network partition, a reachable

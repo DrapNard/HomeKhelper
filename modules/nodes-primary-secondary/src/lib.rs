@@ -47,6 +47,7 @@ impl NodesPrimarySecondaryPlugin {
             "graceful_handover_crash_window": "after_local_commit_before_peer_certificate_delivery",
             "graceful_handover_recovery": "restore_old_primary_state_then_repair",
             "crash_failover_supported": false,
+            "crash_failover_blockers": readiness.crash_failover_blockers,
             "transfer_supported": readiness.transfer_supported,
             "transfer_state": readiness.transfer_state,
             "fencing_provider_contract": "PrimaryFencingProvider",
@@ -209,6 +210,13 @@ mod tests {
         );
         assert_eq!(status["leadership"]["transfer_supported"], false);
         assert_eq!(
+            status["leadership"]["crash_failover_blockers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
             status["leadership"]["transfer_state"],
             "blocked_providers_missing"
         );
@@ -344,6 +352,19 @@ mod tests {
                 .unwrap()
                 .contains("member rollout")
         );
+        let blockers = status["leadership"]["crash_failover_blockers"]
+            .as_array()
+            .unwrap();
+        assert!(blockers.iter().any(|blocker| {
+            blocker
+                .as_str()
+                .is_some_and(|text| text.contains("rollback-resistant expiry"))
+        }));
+        assert!(blockers.iter().any(|blocker| {
+            blocker
+                .as_str()
+                .is_some_and(|text| text.contains("privileged persistent fence"))
+        }));
         assert!(
             provider
                 .operations()
