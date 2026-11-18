@@ -10,7 +10,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   has not yet been exercised.
 - SFTP staging creation is isolated from transfer/cleanup. A colliding `mkdir` now stops before
   upload or removal, and recovery cleanup requires the exact stage path. The SFTP suite passes
-  25/25; interoperability with a live SFTP server remains unverified.
+  25/25. A real OpenSSH SFTP VM run passed twice, including recovery after a lost rename response,
+  and the follow-up verified the temporary account, files, daemon, and port were cleaned up.
 - `corec builder-import-base` copies to a private staging directory, re-verifies signed payloads,
   publishes atomically without replacing a final generation, and recovers only recognized
   interrupted staging directories. Its recovery test passes 1/1; a production remote builder is
