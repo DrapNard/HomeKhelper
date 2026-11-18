@@ -303,6 +303,21 @@ pub struct ManagedVolumeCopy {
     pub confirmation: String,
 }
 
+/// Path-free durable receipt for one successfully published managed-volume migration.
+/// `source_present` is advisory availability only; destructive operations recheck both roots,
+/// current mounts, and the target UUID in the helper.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedVolumeCopyReceiptSummary {
+    pub container: String,
+    pub volume: String,
+    pub source_root: String,
+    pub target_root: String,
+    pub target_subvolume_uuid: String,
+    pub destination_verified: bool,
+    pub source_present: bool,
+}
+
 /// Remove only the destination produced by one successful managed-volume copy. The Btrfs
 /// subvolume UUID is the receipt, so a later/pre-existing destination cannot be mistaken for the
 /// transaction's target.
@@ -1815,6 +1830,11 @@ pub enum PrivilegedRequest {
     /// Discover root-owned managed workload roots. This is metadata only and does not infer
     /// whether a disk is attached from daemon state.
     ListManagedVolumeRoots,
+    /// List helper-verified, published migration receipts for one workload without returning
+    /// host paths. The daemon applies per-volume and per-root ACL filtering before returning them.
+    ListManagedVolumeCopies {
+        container: String,
+    },
     /// Register the fixed `.homekhelper/containers` directory on one exact live Btrfs mount.
     /// The caller can select a mountpoint but cannot choose the host directory or device.
     RegisterManagedVolumeRoot {
@@ -1992,6 +2012,9 @@ pub enum PrivilegedResponse {
     },
     ManagedVolumeRoots {
         roots: Vec<ManagedVolumeRoot>,
+    },
+    ManagedVolumeCopies {
+        copies: Vec<ManagedVolumeCopyReceiptSummary>,
     },
     ManagedVolumeCopied {
         container: String,
@@ -2448,6 +2471,9 @@ pub trait SystemActions {
     }
     fn list_managed_volume_roots(&self) -> Result<Vec<ManagedVolumeRoot>> {
         bail!("managed workload storage roots are unavailable")
+    }
+    fn list_managed_volume_copies(&self, _: &str) -> Result<Vec<ManagedVolumeCopyReceiptSummary>> {
+        bail!("managed workload volume receipts are unavailable")
     }
     fn register_managed_volume_root(&self, _: &str, _: &Path) -> Result<ManagedVolumeRoot> {
         bail!("managed workload storage roots are unavailable")
@@ -2996,6 +3022,21 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::ListManagedVolumeCopies { container } => {
+            match validate_managed_volume_copy_list_container(container)
+                .and_then(|()| actions.list_managed_volume_copies(container))
+            {
+                Ok(copies) if copies.len() <= 256 => {
+                    PrivilegedResponse::ManagedVolumeCopies { copies }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "managed workload volume receipt list exceeds its limit".into(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::RegisterManagedVolumeRoot { id, mount_path } => {
             match validate_managed_volume_root_id(id)
                 .and_then(|()| validate_managed_volume_mount_path(mount_path))
@@ -3918,6 +3959,13 @@ fn validate_power_confirmation(action: &PowerAction, confirmation: &str) -> Resu
 pub fn validate_managed_volume_root_id(id: &str) -> Result<()> {
     if id == "default" || !valid_container_identifier(id) {
         bail!("managed workload storage root identifier is invalid or reserved")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_volume_copy_list_container(container: &str) -> Result<()> {
+    if !valid_container_identifier(container) {
+        bail!("managed workload volume receipt container identifier is invalid")
     }
     Ok(())
 }

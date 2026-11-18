@@ -20,16 +20,17 @@ use homekhelper_privileged::{
     LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand, LuksStatusCommand,
     ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
     ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
-    ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback,
-    ManagedVolumeRetirement, ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand,
-    MdRaidMemberIdentity, OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply,
-    OpenVpnClientDnsApply, OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand,
-    OpenVsCodeEndpoint, PowerAction, PrivilegedRequest, PrivilegedResponse, SambaAccountApply,
-    ShareDefinition, ShareProvider, StorageFilesystemFormat, StorageFormatCommand,
-    StorageMountCommand, StorageMountRecoveryCommand, StorageUnmountCommand, SystemActions,
-    TailnetDnsApply, WireGuardInterfaceApply, handle_request, md_raid_assemble_arguments,
-    md_raid_create_arguments, parse_md_raid_member_identity, plan, redact_openvscode_diagnostic,
-    request_from_reader, validate_md_raid_member_identities, validate_openvscode_endpoint,
+    ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyReceiptSummary,
+    ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
+    ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand, MdRaidMemberIdentity,
+    OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply, OpenVpnClientDnsApply,
+    OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction,
+    PrivilegedRequest, PrivilegedResponse, SambaAccountApply, ShareDefinition, ShareProvider,
+    StorageFilesystemFormat, StorageFormatCommand, StorageMountCommand,
+    StorageMountRecoveryCommand, StorageUnmountCommand, SystemActions, TailnetDnsApply,
+    WireGuardInterfaceApply, handle_request, md_raid_assemble_arguments, md_raid_create_arguments,
+    parse_md_raid_member_identity, plan, redact_openvscode_diagnostic, request_from_reader,
+    validate_md_raid_member_identities, validate_openvscode_endpoint,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4198,6 +4199,13 @@ impl SystemActions for LinuxActions {
 
     fn list_managed_volume_roots(&self) -> Result<Vec<ManagedVolumeRoot>> {
         list_managed_volume_roots()
+    }
+
+    fn list_managed_volume_copies(
+        &self,
+        container: &str,
+    ) -> Result<Vec<ManagedVolumeCopyReceiptSummary>> {
+        list_managed_volume_copies(container)
     }
 
     fn register_managed_volume_root(
@@ -10474,6 +10482,72 @@ fn read_managed_volume_copy_receipts() -> Result<ManagedVolumeCopyReceiptLedger>
     read_managed_volume_copy_receipt_ledger_at(Path::new(MANAGED_VOLUME_COPY_RECEIPTS_FILE))
 }
 
+fn list_managed_volume_copies(container: &str) -> Result<Vec<ManagedVolumeCopyReceiptSummary>> {
+    homekhelper_privileged::validate_managed_volume_copy_list_container(container)?;
+    with_container_volume_registry_lock(|| {
+        let ledger = read_managed_volume_copy_receipts()?;
+        let mut copies = Vec::new();
+        for receipt in ledger
+            .receipts
+            .values()
+            .filter(|receipt| receipt.container == container && receipt.published)
+        {
+            validate_managed_volume_copy_receipt(receipt)?;
+            let target_root = managed_volume_root(Some(&receipt.target_root))?;
+            if !filesystem_is_btrfs(&target_root)? {
+                continue;
+            }
+            let target_container = managed_container_root(&target_root, container, false)?;
+            let target = target_container.join(&receipt.volume);
+            let destination_matches =
+                validate_existing_managed_subvolume(&target, &target_container)
+                    .and_then(|()| ensure_no_nested_btrfs_subvolumes(&target))
+                    .and_then(|()| btrfs_subvolume_uuid(&target))
+                    .is_ok_and(|uuid| uuid == receipt.target_subvolume_uuid);
+            if !destination_matches {
+                // A stale or replaced destination is never offered as a usable receipt. The
+                // destructive operation independently repeats this UUID check at commit time.
+                continue;
+            }
+
+            let source_present = (|| -> Result<bool> {
+                let source_root = managed_volume_root(Some(&receipt.source_root))?;
+                let Some(source_container) =
+                    managed_container_root_if_present(&source_root, container)?
+                else {
+                    return Ok(false);
+                };
+                let source = source_container.join(&receipt.volume);
+                match fs::symlink_metadata(&source) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error.into()),
+                    Ok(_) => {
+                        Ok(validate_existing_managed_subvolume(&source, &source_container).is_ok())
+                    }
+                }
+            })()
+            .unwrap_or(false);
+
+            copies.push(ManagedVolumeCopyReceiptSummary {
+                container: receipt.container.clone(),
+                volume: receipt.volume.clone(),
+                source_root: receipt.source_root.clone(),
+                target_root: receipt.target_root.clone(),
+                target_subvolume_uuid: receipt.target_subvolume_uuid.clone(),
+                destination_verified: true,
+                source_present,
+            });
+        }
+        copies.sort_by(|left, right| {
+            left.volume
+                .cmp(&right.volume)
+                .then(left.source_root.cmp(&right.source_root))
+                .then(left.target_root.cmp(&right.target_root))
+        });
+        Ok(copies)
+    })
+}
+
 fn write_managed_volume_copy_receipts(ledger: &ManagedVolumeCopyReceiptLedger) -> Result<()> {
     write_managed_volume_copy_receipt_ledger_at(
         Path::new(MANAGED_VOLUME_COPY_RECEIPTS_FILE),
@@ -10858,6 +10932,13 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
                     &retirement.target_subvolume_uuid,
                     &target_subvolume_uuid,
                 )?;
+                remove_managed_volume_copy_receipt(
+                    &retirement.source_root,
+                    &retirement.target_root,
+                    &retirement.container,
+                    &retirement.volume,
+                    &retirement.target_subvolume_uuid,
+                )?;
                 return Ok(());
             }
             Err(error) => {
@@ -10889,6 +10970,13 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
         .context("retire old managed application volume after receipt-verified migration")?;
         remove_empty_managed_container_root(source_container, &source_root)?;
         sync_directory(&source_root)?;
+        remove_managed_volume_copy_receipt(
+            &retirement.source_root,
+            &retirement.target_root,
+            &retirement.container,
+            &retirement.volume,
+            &retirement.target_subvolume_uuid,
+        )?;
         Ok(())
     })
 }
@@ -12501,6 +12589,9 @@ fn main() -> Result<()> {
                 }
                 PrivilegedResponse::ManagedVolumeRoots { roots } => {
                     println!("{}", serde_json::to_string(&roots)?);
+                }
+                response @ PrivilegedResponse::ManagedVolumeCopies { .. } => {
+                    println!("{}", serde_json::to_string(&response)?);
                 }
                 response @ (PrivilegedResponse::ManagedVolumeCopyPreflight { .. }
                 | PrivilegedResponse::ManagedVolumeCopied { .. }) => {

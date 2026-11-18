@@ -3,8 +3,8 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    InvocationAuthorizationRequest, OperationKind, Plugin, PluginMetadata, PluginOperation,
-    PluginTier, UiContribution,
+    InvocationAuthorizationRequest, InvocationContext, OperationKind, Plugin, PluginMetadata,
+    PluginOperation, PluginTier, UiContribution,
 };
 #[cfg(target_os = "linux")]
 use homekhelper_privileged::{
@@ -751,6 +751,14 @@ impl Plugin for StoragePlugin {
                     input_example: serde_json::json!({}),
                 },
                 PluginOperation {
+                    id: "list_managed_volume_copies".into(),
+                    title: "Review completed volume migrations".into(),
+                    description: "List published migration receipts whose destination still matches its Btrfs UUID. Results are filtered by app-volume and source/destination-root ACLs.".into(),
+                    kind: OperationKind::Query,
+                    capability: "storage.manage".into(),
+                    input_example: serde_json::json!({"container":"media-server"}),
+                },
+                PluginOperation {
                     id: "register_workload_root".into(),
                     title: "Register a Btrfs workload root".into(),
                     description: "Create the reserved HomeKhelper container-volume directory on a writable Btrfs mount. The helper verifies the live mount and never formats it.".into(),
@@ -878,6 +886,20 @@ impl Plugin for StoragePlugin {
                 homekhelper_privileged::validate_managed_volume_root_id(id)?;
                 return Ok(format!("storage:workload-root:{id}"));
             }
+            "list_managed_volume_copies" => {
+                if !input.is_object()
+                    || input.as_object().is_some_and(|object| {
+                        object.len() != 1 || !object.contains_key("container")
+                    })
+                {
+                    bail!("list_managed_volume_copies requires only container")
+                }
+                let container = input["container"]
+                    .as_str()
+                    .context("workload container id is missing")?;
+                homekhelper_privileged::validate_managed_volume_copy_list_container(container)?;
+                return Ok(format!("storage:workload-volume:{container}/migration"));
+            }
             "copy_managed_volume" | "preflight_managed_volume_copy" => {
                 let copy: ManagedVolumeCopy = serde_json::from_value(input.clone())
                     .context("copy_managed_volume input is invalid")?;
@@ -950,12 +972,59 @@ impl Plugin for StoragePlugin {
         bail!("unknown storage operation or invalid input")
     }
 
+    #[cfg(target_os = "linux")]
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        self.operation_resource(operation, &input)?;
+        if operation != "list_managed_volume_copies" {
+            return self.invoke(operation, input).await;
+        }
+
+        let container = input["container"]
+            .as_str()
+            .context("workload container id is missing")?;
+        let copies = match self
+            .call_helper(PrivilegedRequest::ListManagedVolumeCopies {
+                container: container.to_owned(),
+            })
+            .await?
+        {
+            PrivilegedResponse::ManagedVolumeCopies { copies } => copies,
+            _ => bail!("privileged storage helper returned an unexpected response"),
+        };
+
+        let mut visible = Vec::with_capacity(copies.len());
+        for copy in copies {
+            let volume_resource =
+                format!("storage:workload-volume:{}/{}", copy.container, copy.volume);
+            let source_resource = format!("storage:workload-root:{}", copy.source_root);
+            let target_resource = format!("storage:workload-root:{}", copy.target_root);
+            if context.can(&volume_resource, "storage.manage").await?
+                && context.can(&source_resource, "storage.manage").await?
+                && context.can(&target_resource, "storage.manage").await?
+            {
+                visible.push(copy);
+            }
+        }
+        Ok(serde_json::to_value(visible)?)
+    }
+
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         self.operation_resource(operation, &input)?;
         match operation {
             "list" => Ok(serde_json::to_value(
                 tokio::task::spawn_blocking(inventory).await??,
             )?),
+            #[cfg(target_os = "linux")]
+            "list_managed_volume_copies" => {
+                bail!(
+                    "managed-volume receipt inventory requires an invocation authorization context"
+                )
+            }
             #[cfg(target_os = "linux")]
             "list_backup_snapshot_leases" => {
                 match self

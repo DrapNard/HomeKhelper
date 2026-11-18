@@ -7001,6 +7001,15 @@ async function renderAppsManager(root) {
           : 'Pull a new immutable image, replace this workload, and retain its managed volumes.';
       update.onclick = () => renderCatalogImageUpdateEditor(root, entry);
       update.hidden = !installed;
+      const managedVolumes = entry.package?.deployment?.volumes || [];
+      const retireSources = document.createElement('button');
+      retireSources.type = 'button';
+      retireSources.className = 'ui-button ui-button--ghost';
+      retireSources.textContent = 'Review migrated volumes';
+      retireSources.hidden =
+        !installed || !managedVolumes.length || !visiblePluginIds?.has('storage.core');
+      retireSources.title = 'Review verified copies before explicitly retiring any old source.';
+      retireSources.onclick = () => renderManagedVolumeRetirementWorkspace(root, entry);
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'ui-button ui-button--danger';
@@ -7018,7 +7027,7 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(deploy, edit, update, remove);
+      controls.append(deploy, edit, update, retireSources, remove);
       card.append(name, metadata, description, controls);
       catalogGrid.append(card);
     }
@@ -7185,6 +7194,109 @@ async function renderAppsManager(root) {
     shell.append(networksHeading, networksGrid);
   }
   root.append(shell);
+}
+
+function managedVolumeRetirementReceiptMatches(copy, entryId, volume) {
+  const destinationRoot = volume.storage_root || 'default';
+  return (
+    copy?.container === entryId &&
+    copy?.volume === volume.name &&
+    copy?.destination_verified === true &&
+    copy?.source_present === true &&
+    copy?.target_root === destinationRoot &&
+    copy?.source_root !== copy?.target_root &&
+    typeof copy?.target_subvolume_uuid === 'string' &&
+    copy.target_subvolume_uuid.length > 0
+  );
+}
+
+async function renderManagedVolumeRetirementWorkspace(root, entry) {
+  root.replaceChildren();
+  const editor = document.createElement('section');
+  editor.className = 'ui-card ui-animate-in';
+  const title = document.createElement('h2');
+  title.textContent = `Review migrated storage · ${entry.name}`;
+  const explanation = document.createElement('p');
+  explanation.textContent =
+    'The old volume remains until you verify its exact destination and confirm retirement. A copy receipt alone never removes data.';
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.className = 'ui-button ui-button--ghost';
+  back.textContent = 'Back to applications';
+  back.onclick = () => renderAppsManager(root).catch((error) => renderPluginError(root, error));
+  editor.append(title, explanation, back);
+  root.append(editor);
+
+  const declaredVolumes = entry.package?.deployment?.volumes || [];
+  if (!declaredVolumes.length) {
+    const empty = document.createElement('p');
+    empty.textContent = 'This application has no managed volumes.';
+    editor.append(empty);
+    return;
+  }
+  const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
+    container: entry.id,
+  });
+  for (const volume of declaredVolumes) {
+    const receipt = receipts.find((copy) =>
+      managedVolumeRetirementReceiptMatches(copy, entry.id, volume),
+    );
+    const row = document.createElement('article');
+    row.className = 'ui-card';
+    const heading = document.createElement('h3');
+    heading.textContent = volume.name;
+    const status = document.createElement('p');
+    if (!receipt) {
+      status.textContent =
+        'No verified migration receipt matches this app volume and its current destination.';
+      row.append(heading, status);
+      editor.append(row);
+      continue;
+    }
+    status.textContent = `Verified destination: ${receipt.target_root} · source: ${receipt.source_root} · UUID: ${receipt.target_subvolume_uuid}`;
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = 'ui-button ui-button--danger';
+    action.textContent = 'Retire old source…';
+    action.onclick = async () => {
+      action.disabled = true;
+      try {
+        const phrase = `RETIRE OLD MANAGED VOLUME ${entry.id}/${volume.name} FROM ${receipt.source_root} AFTER COPY TO ${receipt.target_root} UUID ${receipt.target_subvolume_uuid}`;
+        const typed = window.prompt(
+          `This permanently removes only the old source subvolume. Type the full phrase to continue:\n\n${phrase}`,
+        );
+        if (typed !== phrase) {
+          toast('Retirement cancelled. The source volume is unchanged.');
+          action.disabled = false;
+          return;
+        }
+        if (
+          !window.confirm(
+            `Retire ${receipt.source_root}/${entry.id}/${volume.name}? The verified destination on ${receipt.target_root} will be retained.`,
+          )
+        ) {
+          action.disabled = false;
+          return;
+        }
+        await pluginOperation('storage.core', 'retire_managed_volume', {
+          runtime: entry.runtime,
+          container: entry.id,
+          volume: volume.name,
+          source_root: receipt.source_root,
+          target_root: receipt.target_root,
+          target_subvolume_uuid: receipt.target_subvolume_uuid,
+          confirmation: phrase,
+        });
+        toast(`Old source for ${volume.name} retired. Destination retained.`);
+        await renderManagedVolumeRetirementWorkspace(root, entry);
+      } catch (error) {
+        toast(errorMessage(error, 'Could not retire this source volume.'));
+        action.disabled = false;
+      }
+    };
+    row.append(heading, status, action);
+    editor.append(row);
+  }
 }
 
 async function runStackLifecycle(
