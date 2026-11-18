@@ -1746,13 +1746,13 @@ async function filePermissionDeleteFailureStaysInProperties() {
     bytes: 12,
     modified_unix: 1,
   });
-  const ruleRow = rulesRoot.children[0];
+  const ruleRow = rulesRoot.children.find((child) => child.className === 'setting-row');
   const remove = ruleRow.children[1];
   await remove.onclick();
 
   assert.equal(remove.disabled, false, 'the failed action becomes retryable');
   assert.equal(dialog.closed, false, 'a denied change leaves file properties open');
-  assert.equal(rulesRoot.children[0], ruleRow, 'the rule remains visible after a denied change');
+  assert.ok(rulesRoot.children.includes(ruleRow), 'the rule remains visible after a denied change');
   assert.equal(rulesRoot.children.at(-1).attributes.role, 'alert');
   assert.match(rulesRoot.children.at(-1).textContent, /Only an administrator/);
   assert.deepEqual(notices, ['Only an administrator can change access rules.']);

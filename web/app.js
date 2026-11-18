@@ -5549,20 +5549,21 @@ async function openFileProperties(path, entry) {
   document.querySelector('#file-properties-path').textContent =
     `${entry.directory ? 'Folder' : 'File'} · /${path} · ${entry.directory ? '—' : displayBytes(entry.bytes)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleString() : 'modified date unavailable'}${entry.readonly ? ' · read-only' : ''}`;
   const root = document.querySelector('#file-properties-rules');
-  root.textContent = 'Loading applicable access rules…';
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.textContent = 'Loading applicable access rules…';
+  root.replaceChildren(status);
   dialog.showModal();
   try {
     const rules = await json('/api/v1/policy/rules');
-    root.replaceChildren();
     const applicable = rules.filter((rule) =>
       filePolicyRuleApplies(rule, resource, entry.directory),
     );
-    if (!applicable.length) {
-      const empty = document.createElement('p');
-      empty.className = 'hint';
-      empty.textContent = 'No exact or inherited managed-file rules are configured.';
-      root.append(empty);
-    }
+    status.textContent = applicable.length
+      ? `${applicable.length} access rule${applicable.length === 1 ? '' : 's'} apply to this item.`
+      : 'No exact or inherited managed-file rules are configured.';
     for (const rule of applicable) {
       const row = document.createElement('div');
       row.className = 'setting-row';
@@ -5611,10 +5612,15 @@ async function openFileProperties(path, entry) {
     };
     root.append(add);
   } catch (error) {
-    root.textContent =
+    status.className = 'ui-alert ui-alert--warning';
+    status.setAttribute('role', 'alert');
+    status.setAttribute('aria-live', 'assertive');
+    status.tabIndex = -1;
+    status.textContent =
       error.status === 403
         ? 'You can view this item, but only administrators can inspect or change its permission rules.'
         : errorMessage(error, 'Could not load access rules.');
+    status.focus();
   }
 }
 
