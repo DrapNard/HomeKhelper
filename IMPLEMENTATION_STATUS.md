@@ -2,6 +2,33 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Focused Linux hardening — 2026-11-18
+
+- Anchored node membership now updates a primary-signed membership revision and the local
+  high-water record in the same SQLite transaction as peer enrollment, add, revoke, and removal.
+  A persisted cluster/key anchor is administrator-provisioned; enrollment tests verify the accepted
+  peer, replay nonce, signature, revision, and anchor digest together. This remains local anti-
+  rollback only: restoring the entire SQLite database defeats the mark, so crash failover stays
+  disabled.
+- WASM component `can(resource, action)` now crosses the daemon/worker boundary through a private
+  socket in `/run/homekhelper-wasm-auth`, rather than a `/tmp` socket hidden by separate
+  `PrivateTmp` mounts. A dedicated group, narrow writable directory, socket/path metadata checks,
+  bounded requests, and fail-closed policy errors protect the bridge.
+- OpenVSCode rechecks `file.read` and `file.write` on live sessions every 30 seconds. A revoked or
+  unavailable policy stops the isolated runtime and removes its staged workspace, closing an
+  already-open editor WebSocket. Commit still rechecks ACL independently.
+- Btrfs managed-volume copy now has a durable helper-owned receipt before publication. A retry can
+  reconcile the staged or published subvolume and return its UUID after a lost response; the source
+  is retained. Destination data is synced before the receipt is published. No real Btrfs volume was
+  used for this validation.
+- Compose catalog updates now authorize APFS volume allocation creation and resize with the same
+  per-volume `storage.manage` check as other managed storage policies. Refused changes leave the
+  prior catalog unchanged.
+- Verification on this Linux worktree: `make check` and `make test` pass with Cargo limited to one
+  job and one pinned CPU; targeted tests include the WASM component worker feature. The tests did
+  not use the Btrfs integration gate, a VM, or a real disk. Current-source signed VM acceptance,
+  node crash failover, and macOS tests remain unverified/off.
+
 ## Focused integration follow-up — 2026-11-17
 
 - A persistent one-shot plugin-operation dispatcher now waits event-driven, enforces explicit
