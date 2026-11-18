@@ -131,6 +131,72 @@ impl UnixSocketShareApplier {
     }
 }
 
+fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
+    match response {
+        PrivilegedResponse::Applied => Ok(()),
+        PrivilegedResponse::Containers { .. } => {
+            bail!("privileged share helper returned an unexpected container response")
+        }
+        PrivilegedResponse::HostFilesystemEntries { .. }
+        | PrivilegedResponse::HostFilesystemWritten { .. }
+        | PrivilegedResponse::HostFilesystemArchiveCreated { .. } => {
+            bail!("privileged share helper returned an unexpected host filesystem response")
+        }
+        PrivilegedResponse::StorageFormatted { .. }
+        | PrivilegedResponse::StorageMounted { .. }
+        | PrivilegedResponse::StorageUnmounted { .. }
+        | PrivilegedResponse::StorageMountRecovered { .. }
+        | PrivilegedResponse::StorageMounts { .. }
+        | PrivilegedResponse::MdRaidCreated { .. }
+        | PrivilegedResponse::MdRaidAssembled { .. }
+        | PrivilegedResponse::LuksFormatted { .. }
+        | PrivilegedResponse::LuksOpened { .. }
+        | PrivilegedResponse::LuksMounted { .. }
+        | PrivilegedResponse::LuksClosed { .. }
+        | PrivilegedResponse::LuksStatus { .. }
+        | PrivilegedResponse::LuksKeyRotated { .. }
+        | PrivilegedResponse::LuksRecoveryKeyEnrolled { .. }
+        | PrivilegedResponse::LuksRecoveryKeyRemoved { .. }
+        | PrivilegedResponse::LuksRecoveryKeyRotated { .. }
+        | PrivilegedResponse::LuksBootUnlockEnabled { .. }
+        | PrivilegedResponse::LuksBootUnlockDisabled { .. }
+        | PrivilegedResponse::ApfsVolumeManaged { .. }
+        | PrivilegedResponse::ManagedVolumeRoots { .. }
+        | PrivilegedResponse::ManagedVolumeCopies { .. }
+        | PrivilegedResponse::ManagedVolumeCopied { .. }
+        | PrivilegedResponse::ManagedVolumeCopyPreflight { .. }
+        | PrivilegedResponse::ManagedVolumeCopiesRecovered { .. }
+        | PrivilegedResponse::ManagedVolumeCopyRolledBack { .. }
+        | PrivilegedResponse::ManagedVolumeRetired { .. }
+        | PrivilegedResponse::ManagedBackupSnapshotCreated { .. }
+        | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }
+        | PrivilegedResponse::ManagedBackupSnapshots { .. }
+        | PrivilegedResponse::ManagedBackupSnapshotOrphans { .. }
+        | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. } => {
+            bail!("privileged share helper returned an unexpected storage response")
+        }
+        PrivilegedResponse::PowerScheduled { .. } => {
+            bail!("privileged share helper returned an unexpected power response")
+        }
+        PrivilegedResponse::LibvirtNodeFenced { .. }
+        | PrivilegedResponse::LibvirtFenceVerified { .. } => {
+            bail!("privileged share helper returned an unexpected fencing response")
+        }
+        PrivilegedResponse::LibvirtAuthorityValid { .. } => {
+            bail!("privileged share helper returned an unexpected authority response")
+        }
+        PrivilegedResponse::TpmCredential { .. } => {
+            bail!("privileged share helper returned an unexpected TPM response")
+        }
+        PrivilegedResponse::GenerationJobStarted { .. } => {
+            bail!("privileged share helper returned an unexpected generation response")
+        }
+        PrivilegedResponse::Rejected { message } => {
+            bail!("privileged share apply rejected: {message}")
+        }
+    }
+}
+
 #[async_trait]
 impl SambaAccountApplier for UnixSocketShareApplier {
     async fn apply_account(&self, account: SambaAccountApply) -> Result<()> {
@@ -260,74 +326,9 @@ impl ShareApplier for UnixSocketShareApplier {
             if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
                 bail!("privileged helper response exceeds 1 MiB")
             }
-            match serde_json::from_slice(&response)
-                .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
-            {
-                PrivilegedResponse::Applied => Ok(()),
-                PrivilegedResponse::Containers { .. } => {
-                    bail!("privileged share helper returned an unexpected container response")
-                }
-                PrivilegedResponse::HostFilesystemEntries { .. } => {
-                    bail!("privileged share helper returned an unexpected host filesystem response")
-                }
-                PrivilegedResponse::HostFilesystemWritten { .. } => {
-                    bail!("privileged share helper returned an unexpected host filesystem response")
-                }
-                PrivilegedResponse::HostFilesystemArchiveCreated { .. } => {
-                    bail!("privileged share helper returned an unexpected host filesystem response")
-                }
-                PrivilegedResponse::StorageFormatted { .. }
-                | PrivilegedResponse::StorageMounted { .. }
-                | PrivilegedResponse::StorageUnmounted { .. }
-                | PrivilegedResponse::StorageMountRecovered { .. }
-                | PrivilegedResponse::StorageMounts { .. }
-                | PrivilegedResponse::MdRaidCreated { .. }
-                | PrivilegedResponse::MdRaidAssembled { .. }
-                | PrivilegedResponse::LuksFormatted { .. }
-                | PrivilegedResponse::LuksOpened { .. }
-                | PrivilegedResponse::LuksMounted { .. }
-                | PrivilegedResponse::LuksClosed { .. }
-                | PrivilegedResponse::LuksStatus { .. }
-                | PrivilegedResponse::LuksKeyRotated { .. }
-                | PrivilegedResponse::LuksRecoveryKeyEnrolled { .. }
-                | PrivilegedResponse::LuksRecoveryKeyRemoved { .. }
-                | PrivilegedResponse::LuksRecoveryKeyRotated { .. }
-                | PrivilegedResponse::LuksBootUnlockEnabled { .. }
-                | PrivilegedResponse::LuksBootUnlockDisabled { .. }
-                | PrivilegedResponse::ApfsVolumeManaged { .. }
-                | PrivilegedResponse::ManagedVolumeRoots { .. }
-                | PrivilegedResponse::ManagedVolumeCopied { .. }
-                | PrivilegedResponse::ManagedVolumeCopyPreflight { .. }
-                | PrivilegedResponse::ManagedVolumeCopiesRecovered { .. }
-                | PrivilegedResponse::ManagedVolumeCopyRolledBack { .. }
-                | PrivilegedResponse::ManagedVolumeRetired { .. }
-                | PrivilegedResponse::ManagedBackupSnapshotCreated { .. }
-                | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }
-                | PrivilegedResponse::ManagedBackupSnapshots { .. }
-                | PrivilegedResponse::ManagedBackupSnapshotOrphans { .. }
-                | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. } => {
-                    bail!("privileged share helper returned an unexpected storage response")
-                }
-                PrivilegedResponse::PowerScheduled { .. } => {
-                    bail!("privileged share helper returned an unexpected power response")
-                }
-                PrivilegedResponse::LibvirtNodeFenced { .. }
-                | PrivilegedResponse::LibvirtFenceVerified { .. } => {
-                    bail!("privileged share helper returned an unexpected fencing response")
-                }
-                PrivilegedResponse::LibvirtAuthorityValid { .. } => {
-                    bail!("privileged share helper returned an unexpected authority response")
-                }
-                PrivilegedResponse::TpmCredential { .. } => {
-                    bail!("privileged share helper returned an unexpected TPM response")
-                }
-                PrivilegedResponse::GenerationJobStarted { .. } => {
-                    bail!("privileged share helper returned an unexpected generation response")
-                }
-                PrivilegedResponse::Rejected { message } => {
-                    bail!("privileged share apply rejected: {message}")
-                }
-            }
+            let helper_response = serde_json::from_slice(&response)
+                .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?;
+            validate_share_apply_response(helper_response)
         })
         .await
         .context("privileged share helper did not respond within five seconds")?
@@ -2101,6 +2102,18 @@ mod tests {
         );
         assert_eq!(plugin.list().unwrap()[0].id, existing.id);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn share_apply_transport_rejects_managed_volume_copy_inventory_response() {
+        let error = validate_share_apply_response(PrivilegedResponse::ManagedVolumeCopies {
+            copies: Vec::new(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "privileged share helper returned an unexpected storage response"
+        );
     }
 
     #[test]
