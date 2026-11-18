@@ -687,6 +687,7 @@ struct SessionEntry {
     expires_at: Instant,
     last_activity: Arc<StdMutex<Instant>>,
     active_sockets: Arc<AtomicUsize>,
+    shutdown_sockets: tokio::sync::watch::Sender<bool>,
     container_removed: bool,
 }
 
@@ -816,6 +817,7 @@ impl OpenVsCodeSessions {
             format!("{id}.{}:{}", self.editor_origin_suffix, self.proxy_port)
         };
         let origin = format!("https://{authority}");
+        let (shutdown_sockets, _) = tokio::sync::watch::channel(false);
         sessions.insert(
             id,
             SessionEntry {
@@ -831,6 +833,7 @@ impl OpenVsCodeSessions {
                 expires_at: Instant::now() + MAX_SESSION_LIFETIME,
                 last_activity: Arc::new(StdMutex::new(Instant::now())),
                 active_sockets: Arc::new(AtomicUsize::new(0)),
+                shutdown_sockets,
                 container_removed: false,
             },
         );
@@ -1092,6 +1095,7 @@ impl OpenVsCodeSessions {
                 .context("stop and remove editor container")?;
             entry.container_removed = true;
         }
+        entry.shutdown_sockets.send_replace(true);
         self.workspaces
             .remove(id)
             .await
@@ -1220,7 +1224,8 @@ impl crate::openvscode_gateway::OpenVsCodeGatewaySessions for OpenVsCodeSessions
             .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
         let active_sockets = Arc::clone(&entry.active_sockets);
         let last_activity = Arc::clone(&entry.last_activity);
-        Some(crate::openvscode_gateway::ProxySocketLease::new(
+        Some(crate::openvscode_gateway::ProxySocketLease::with_shutdown(
+            entry.shutdown_sockets.subscribe(),
             move || {
                 active_sockets.fetch_sub(1, Ordering::AcqRel);
                 *last_activity
@@ -1862,7 +1867,7 @@ mod tests {
                 .await
                 .is_some()
         );
-        let socket_lease =
+        let mut socket_lease =
             crate::openvscode_gateway::OpenVsCodeGatewaySessions::lease_proxy_websocket(
                 &manager, session.id,
             )
@@ -1871,6 +1876,9 @@ mod tests {
 
         access.0.store(false, Ordering::SeqCst);
         manager.reap_and_revalidate().await;
+        tokio::time::timeout(Duration::from_secs(1), socket_lease.wait_for_shutdown())
+            .await
+            .expect("file ACL revocation signals every active editor WebSocket");
         assert!(!manager.sessions.lock().await.contains_key(&session.id));
         drop(socket_lease);
         assert_eq!(provider.stops.load(Ordering::SeqCst), 1);

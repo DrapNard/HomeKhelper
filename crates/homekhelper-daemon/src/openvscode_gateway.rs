@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
 
@@ -62,17 +62,48 @@ pub trait OpenVsCodeGatewaySessions: Send + Sync {
     }
 }
 
-pub struct ProxySocketLease(Option<Box<dyn FnOnce() + Send + 'static>>);
+pub struct ProxySocketLease {
+    release: Option<Box<dyn FnOnce() + Send + 'static>>,
+    shutdown: Option<watch::Receiver<bool>>,
+}
 
 impl ProxySocketLease {
     pub fn new(release: impl FnOnce() + Send + 'static) -> Self {
-        Self(Some(Box::new(release)))
+        Self {
+            release: Some(Box::new(release)),
+            shutdown: None,
+        }
+    }
+
+    pub fn with_shutdown(
+        shutdown: watch::Receiver<bool>,
+        release: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            release: Some(Box::new(release)),
+            shutdown: Some(shutdown),
+        }
+    }
+
+    pub(crate) async fn wait_for_shutdown(&mut self) {
+        let Some(shutdown) = &mut self.shutdown else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            if shutdown.changed().await.is_err() {
+                return;
+            }
+        }
     }
 }
 
 impl Drop for ProxySocketLease {
     fn drop(&mut self) {
-        if let Some(release) = self.0.take() {
+        if let Some(release) = self.release.take() {
             release();
         }
     }
@@ -136,13 +167,19 @@ impl OpenVsCodeGateway {
         let Some(id) = self.session_id_for_host(host) else {
             return denied();
         };
+        let host = host.to_owned();
+        let is_websocket = request
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"));
         let origin = match request
             .headers()
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok())
         {
             Some(origin) => origin.to_owned(),
-            None if request.method() == Method::GET
+            None if !is_websocket
+                && request.method() == Method::GET
                 && ((path == "/"
                     && query_value(request.uri().query(), TICKET_QUERY).is_some())
                     || cookie_value(request.headers()).is_some()) =>
@@ -173,7 +210,7 @@ impl OpenVsCodeGateway {
         {
             let Some((cookie, upstream)) = self
                 .sessions
-                .exchange_proxy_ticket(id, host, &origin, &ticket)
+                .exchange_proxy_ticket(id, &host, &origin, &ticket)
                 .await
             else {
                 return denied();
@@ -213,7 +250,7 @@ impl OpenVsCodeGateway {
         };
         let Some(upstream) = self
             .sessions
-            .authorize_proxy(id, host, &origin, cookie)
+            .authorize_proxy(id, &host, &origin, cookie)
             .await
         else {
             return denied();
@@ -226,17 +263,13 @@ impl OpenVsCodeGateway {
             Err(_) => return unavailable(),
         };
 
-        if request
-            .headers()
-            .get(header::UPGRADE)
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
-        {
+        if is_websocket {
             return match ws {
                 Some(ws) => {
                     let Some(lease) = self.sessions.lease_proxy_websocket(id).await else {
                         return denied();
                     };
-                    self.proxy_websocket(request, upstream, path, ws, permit, lease)
+                    self.proxy_websocket(request, upstream, path, host, &origin, ws, permit, lease)
                         .await
                 }
                 None => denied(),
@@ -336,9 +369,11 @@ impl OpenVsCodeGateway {
         request: Request<Body>,
         upstream: SocketAddr,
         path: String,
+        host: String,
+        origin: &str,
         ws: WebSocketUpgrade,
         permit: tokio::sync::OwnedSemaphorePermit,
-        lease: ProxySocketLease,
+        mut lease: ProxySocketLease,
     ) -> Response<Body> {
         let (parts, _body) = request.into_parts();
         let ws_uri = format!(
@@ -365,6 +400,19 @@ impl OpenVsCodeGateway {
                 ws_request.headers_mut().insert(name, value);
             }
         }
+        // The backend is reached by its private container address, but OpenVSCode validates the
+        // browser Origin against the public Host. Preserve only the exact host/origin already
+        // checked against this session's isolated HTTPS origin.
+        let Ok(host_value) = HeaderValue::from_str(&host) else {
+            return denied();
+        };
+        let Ok(origin_value) = HeaderValue::from_str(origin) else {
+            return denied();
+        };
+        ws_request.headers_mut().insert(header::HOST, host_value);
+        ws_request
+            .headers_mut()
+            .insert(header::ORIGIN, origin_value);
         let upstream_socket = match tokio_tungstenite::connect_async(ws_request).await {
             Ok((socket, _)) => socket,
             Err(_) => return bad_gateway(),
@@ -372,7 +420,7 @@ impl OpenVsCodeGateway {
         ws.max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
             .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
             .on_upgrade(move |browser| async move {
-                bridge_websockets(browser, upstream_socket).await;
+                bridge_websockets(browser, upstream_socket, &mut lease).await;
                 drop(permit);
                 drop(lease);
             })
@@ -445,12 +493,18 @@ async fn bridge_websockets(
     upstream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
+    lease: &mut ProxySocketLease,
 ) {
     use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
     let (mut browser_tx, mut browser_rx) = browser.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
     loop {
         tokio::select! {
+            _ = lease.wait_for_shutdown() => {
+                let _ = browser_tx.send(Message::Close(None)).await;
+                let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
+                break;
+            },
             incoming = browser_rx.next() => match incoming {
                 Some(Ok(Message::Text(text))) if text.len() <= MAX_WEBSOCKET_MESSAGE_BYTES => if upstream_tx.send(UpstreamMessage::Text(text.to_string().into())).await.is_err() { break },
                 Some(Ok(Message::Binary(bytes))) if bytes.len() <= MAX_WEBSOCKET_MESSAGE_BYTES => if upstream_tx.send(UpstreamMessage::Binary(bytes)).await.is_err() { break },
@@ -650,6 +704,7 @@ mod tests {
         ticket: Mutex<Option<String>>,
         cookie: String,
         target: SocketAddr,
+        shutdown: Option<watch::Receiver<bool>>,
     }
     #[async_trait]
     impl OpenVsCodeGatewaySessions for MockSessions {
@@ -677,6 +732,13 @@ mod tests {
         ) -> Option<SocketAddr> {
             assert_eq!(origin, format!("https://{host}"));
             (cookie == self.cookie).then_some(self.target)
+        }
+
+        async fn lease_proxy_websocket(&self, _id: Uuid) -> Option<ProxySocketLease> {
+            Some(match self.shutdown.as_ref() {
+                Some(shutdown) => ProxySocketLease::with_shutdown(shutdown.clone(), || {}),
+                None => ProxySocketLease::new(|| {}),
+            })
         }
     }
 
@@ -712,6 +774,7 @@ mod tests {
                 ticket: Mutex::new(None),
                 cookie: "a".repeat(64),
                 target: "127.0.0.1:1".parse().unwrap(),
+                shutdown: None,
             }),
         )
         .unwrap();
@@ -731,6 +794,7 @@ mod tests {
                 ticket: Mutex::new(None),
                 cookie: "a".repeat(64),
                 target: "127.0.0.1:1".parse().unwrap(),
+                shutdown: None,
             }),
         )
         .unwrap();
@@ -796,6 +860,7 @@ mod tests {
             ticket: Mutex::new(Some("one-use-token".into())),
             cookie: "c".repeat(64),
             target: upstream_address,
+            shutdown: None,
         });
         let gateway = OpenVsCodeGateway::new("editor.example.test", 443, sessions.clone()).unwrap();
         let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1029,6 +1094,7 @@ mod tests {
             ticket: Mutex::new(Some("browser-one-use-ticket".to_owned())),
             cookie: "e".repeat(64),
             target: upstream_address,
+            shutdown: None,
         });
         let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tls_address = tls_listener.local_addr().unwrap();
@@ -1127,7 +1193,27 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_frames_bridge_to_the_bound_test_target() {
-        async fn echo_socket(ws: WebSocketUpgrade) -> impl IntoResponse {
+        async fn echo_socket(
+            headers: HeaderMap,
+            ws: WebSocketUpgrade,
+            State(observed_headers): State<
+                tokio::sync::mpsc::UnboundedSender<(String, String, bool)>,
+            >,
+        ) -> impl IntoResponse {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let origin = headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let credentials_forwarded = headers.contains_key(header::COOKIE)
+                || headers.contains_key(header::AUTHORIZATION)
+                || headers.contains_key("x-homekhelper-user");
+            let _ = observed_headers.send((host, origin, credentials_forwarded));
             ws.on_upgrade(|mut socket| async move {
                 while let Some(Ok(message)) = socket.recv().await {
                     if socket.send(message).await.is_err() {
@@ -1139,18 +1225,26 @@ mod tests {
 
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = upstream.local_addr().unwrap();
+        let (observed_headers_tx, mut observed_headers_rx) = tokio::sync::mpsc::unbounded_channel();
         let upstream_task = tokio::spawn(async move {
-            axum::serve(upstream, Router::new().route("/socket", get(echo_socket)))
-                .await
-                .unwrap();
+            axum::serve(
+                upstream,
+                Router::new()
+                    .route("/socket", get(echo_socket))
+                    .with_state(observed_headers_tx),
+            )
+            .await
+            .unwrap();
         });
         let id = Uuid::new_v4();
         let host = format!("{id}.editor.example.test");
         let origin = format!("https://{host}");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let sessions = Arc::new(MockSessions {
             ticket: Mutex::new(None),
             cookie: "d".repeat(64),
             target: upstream_address,
+            shutdown: Some(shutdown_rx),
         });
         let gateway = OpenVsCodeGateway::new("editor.example.test", 443, sessions).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1158,6 +1252,33 @@ mod tests {
         let gateway_task = tokio::spawn(async move {
             axum::serve(listener, gateway.router()).await.unwrap();
         });
+
+        for origin_header in [Some("https://attacker.example"), None] {
+            let mut rejected = format!("ws://{address}/socket")
+                .into_client_request()
+                .unwrap();
+            rejected
+                .headers_mut()
+                .insert(header::HOST, host.parse().unwrap());
+            if let Some(origin_header) = origin_header {
+                rejected
+                    .headers_mut()
+                    .insert(header::ORIGIN, origin_header.parse().unwrap());
+            }
+            rejected.headers_mut().insert(
+                header::COOKIE,
+                format!("{EXCHANGE_COOKIE}={}", "d".repeat(64))
+                    .parse()
+                    .unwrap(),
+            );
+            let error = tokio_tungstenite::connect_async(rejected)
+                .await
+                .expect_err("external or missing WebSocket Origin must be rejected");
+            let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+                panic!("expected an HTTP denial for an invalid WebSocket Origin, got {error}");
+            };
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
 
         let mut request = format!("ws://{address}/socket")
             .into_client_request()
@@ -1174,7 +1295,19 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let (mut socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let observed_headers =
+            tokio::time::timeout(Duration::from_secs(3), observed_headers_rx.recv())
+                .await
+                .expect("upstream authenticated WebSocket handshake timed out")
+                .expect("upstream handshake observer dropped");
+        assert_eq!(observed_headers.0, host);
+        assert_eq!(observed_headers.1, origin);
+        assert!(
+            !observed_headers.2,
+            "browser credentials must stay at the gateway"
+        );
         socket
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 "hello".into(),
@@ -1187,6 +1320,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(response.into_text().unwrap(), "hello");
+
+        shutdown_tx.send_replace(true);
+        let closed = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .expect("revoked editor WebSocket remained open");
+        assert!(
+            closed.is_none()
+                || matches!(
+                    closed,
+                    Some(Err(_)) | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+                ),
+            "expected session revocation to close the authenticated proxy WebSocket"
+        );
 
         gateway_task.abort();
         upstream_task.abort();

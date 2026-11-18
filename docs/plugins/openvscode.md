@@ -30,17 +30,18 @@ present; it does not independently verify the externally managed Caddy route. Fi
 are checked after the user selects a file and starts a session.
 
 Editor HTML and scripts use a separate HTTPS origin. A one-use launch ticket is exchanged for a
-host-only `__Host-` Secure, HttpOnly, SameSite=Strict cookie. HTTP requests and WebSocket handshakes require
-the exact session host, origin, and cookie; the gateway strips browser cookies and authorization
-headers before proxying to the loopback-only upstream. Dashboard content is not served from the
-editor origin.
+host-only `__Host-` Secure, HttpOnly, SameSite=Strict cookie. HTTP requests and WebSocket handshakes
+require the exact session host, origin, and cookie. For WebSockets, the gateway forwards only that
+already-validated public Host and HTTPS Origin to the loopback-only upstream: the editor uses them
+to validate its browser origin even though the TCP connection targets a private container address.
+Browser cookies, authorization, and HomeKhelper identity headers are stripped before proxying.
+Dashboard content is not served from the editor origin.
 
 The daemon rechecks `file.read` and `file.write` for every live editor session about every 30
 seconds, including while a WebSocket is already open. A denial or policy-check error fails closed:
-the daemon stops and removes the editor runtime, then removes its staged workspace. Stopping the
-upstream runtime closes its active editor connections. Revocation is therefore bounded by the
-revalidation interval plus runtime-stop time; publishing changes also performs its own fresh ACL
-check.
+the daemon stops and removes the editor runtime, signals active gateway bridges to close, then
+removes its staged workspace. Revocation is therefore bounded by the revalidation interval plus
+runtime-stop time; publishing changes also performs its own fresh ACL check.
 
 ## Configuration and operational boundary
 
