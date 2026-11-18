@@ -12,9 +12,7 @@ use external_exposure::CoreExternalExposureIntegration;
 use homekhelper_api::{
     ApiState, ExternalPluginController, ExternalPluginStatus, GenerationArtifactFile,
     GenerationJobController, GenerationJobStatus, OidcApiConfiguration,
-    OidcProviderApiConfiguration, OpenVsCodeApiController, OpenVsCodeApiSession,
-    OpenVsCodeCommitError as ApiOpenVsCodeCommitError,
-    OpenVsCodeCommitOutcome as ApiOpenVsCodeCommitOutcome, PasskeyApiConfiguration,
+    OidcProviderApiConfiguration, OpenVsCodeApiController, PasskeyApiConfiguration,
     PluginBuilderTrustKeyStatus, router,
 };
 use homekhelper_auth::HostAccessPolicy;
@@ -122,8 +120,7 @@ use homekhelper_wasm_runtime::{
 };
 use homekhelper_webauthn::PasskeyService;
 use openvscode::{
-    ManagedOpenVsCodeWorkspaceStore, OpenVsCodeCommitError, OpenVsCodeSessions,
-    UnixSocketOpenVsCodeProvider,
+    ManagedOpenVsCodeWorkspaceStore, OpenVsCodeSessions, UnixSocketOpenVsCodeProvider,
 };
 use openvscode_gateway::{OpenVsCodeGateway, OpenVsCodeGatewaySessions};
 use plugin_builder::PluginBuilderClient;
@@ -150,58 +147,6 @@ fn managed_files_root(state_path: &Path) -> PathBuf {
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.join("files"))
         .unwrap_or_else(|| PathBuf::from("files"))
-}
-
-struct OpenVsCodeApiAdapter {
-    sessions: Arc<OpenVsCodeSessions>,
-}
-
-#[async_trait::async_trait]
-impl OpenVsCodeApiController for OpenVsCodeApiAdapter {
-    async fn start(
-        &self,
-        subject: &str,
-        selected_file: &str,
-        authorizer: Arc<dyn homekhelper_plugin_api::InvocationAuthorizer>,
-        context: homekhelper_plugin_api::TrustedPolicyContext,
-    ) -> Result<OpenVsCodeApiSession> {
-        let session = self
-            .sessions
-            .start(subject, selected_file, authorizer, context)
-            .await?;
-        Ok(OpenVsCodeApiSession {
-            id: session.id.to_string(),
-            launch_url: format!("{}/?__hk_ticket={}", session.origin, session.launch_token),
-            origin: session.origin,
-            launch_token: session.launch_token,
-            expires_in_seconds: session.expires_in_seconds,
-        })
-    }
-
-    async fn stop(&self, id: &str, subject: &str) -> Result<bool> {
-        let id = uuid::Uuid::parse_str(id).context("invalid OpenVSCode session id")?;
-        self.sessions.stop(id, subject).await
-    }
-
-    async fn commit(
-        &self,
-        id: &str,
-        subject: &str,
-        authorizer: Arc<dyn homekhelper_plugin_api::InvocationAuthorizer>,
-        context: homekhelper_plugin_api::TrustedPolicyContext,
-    ) -> std::result::Result<ApiOpenVsCodeCommitOutcome, ApiOpenVsCodeCommitError> {
-        let id = uuid::Uuid::parse_str(id).map_err(|_| ApiOpenVsCodeCommitError::Denied)?;
-        match self
-            .sessions
-            .commit(id, subject, authorizer.as_ref(), &context)
-            .await
-        {
-            Ok(true) => Ok(ApiOpenVsCodeCommitOutcome::Saved),
-            Ok(false) => Ok(ApiOpenVsCodeCommitOutcome::Conflict),
-            Err(OpenVsCodeCommitError::Denied) => Err(ApiOpenVsCodeCommitError::Denied),
-            Err(OpenVsCodeCommitError::Failed(_)) => Err(ApiOpenVsCodeCommitError::Failed),
-        }
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2716,9 +2661,8 @@ async fn main() -> Result<()> {
     .with_host_access_policy(host_access_policy)
     .with_persisted_host_access_policy()?;
     if let Some(sessions) = openvscode_sessions.as_ref() {
-        api_state = api_state.with_openvscode(Arc::new(OpenVsCodeApiAdapter {
-            sessions: Arc::clone(sessions),
-        }));
+        let controller: Arc<dyn OpenVsCodeApiController> = sessions.clone();
+        api_state = api_state.with_openvscode(controller);
     }
     if let Some(controller) = external_plugins {
         api_state = api_state.with_external_plugins(controller);

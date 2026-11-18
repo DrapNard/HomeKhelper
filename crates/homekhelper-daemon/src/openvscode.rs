@@ -1114,6 +1114,55 @@ impl OpenVsCodeSessions {
     }
 }
 
+#[async_trait]
+impl homekhelper_api::OpenVsCodeApiController for OpenVsCodeSessions {
+    async fn start(
+        &self,
+        subject: &str,
+        selected_file: &str,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
+    ) -> Result<homekhelper_api::OpenVsCodeApiSession> {
+        let session =
+            OpenVsCodeSessions::start(self, subject, selected_file, authorizer, context).await?;
+        Ok(homekhelper_api::OpenVsCodeApiSession {
+            id: session.id.to_string(),
+            launch_url: format!("{}/?__hk_ticket={}", session.origin, session.launch_token),
+            origin: session.origin,
+            launch_token: session.launch_token,
+            expires_in_seconds: session.expires_in_seconds,
+        })
+    }
+
+    async fn stop(&self, id: &str, subject: &str) -> Result<bool> {
+        let id = Uuid::parse_str(id).context("invalid OpenVSCode session id")?;
+        OpenVsCodeSessions::stop(self, id, subject).await
+    }
+
+    async fn commit(
+        &self,
+        id: &str,
+        subject: &str,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
+    ) -> std::result::Result<
+        homekhelper_api::OpenVsCodeCommitOutcome,
+        homekhelper_api::OpenVsCodeCommitError,
+    > {
+        let id = Uuid::parse_str(id).map_err(|_| homekhelper_api::OpenVsCodeCommitError::Denied)?;
+        match OpenVsCodeSessions::commit(self, id, subject, authorizer.as_ref(), &context).await {
+            Ok(true) => Ok(homekhelper_api::OpenVsCodeCommitOutcome::Saved),
+            Ok(false) => Ok(homekhelper_api::OpenVsCodeCommitOutcome::Conflict),
+            Err(OpenVsCodeCommitError::Denied) => {
+                Err(homekhelper_api::OpenVsCodeCommitError::Denied)
+            }
+            Err(OpenVsCodeCommitError::Failed(_)) => {
+                Err(homekhelper_api::OpenVsCodeCommitError::Failed)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum OpenVsCodeCommitError {
     Denied,
@@ -1827,6 +1876,352 @@ mod tests {
         assert_eq!(provider.stops.load(Ordering::SeqCst), 1);
         assert_eq!(workspaces.removes.load(Ordering::SeqCst), 1);
         std::fs::remove_dir_all(workspace_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_api_to_https_editor_ticket_publish_vertical_uses_local_fixtures() {
+        use homekhelper_core::{AclEffect, AclRule, AclSubject, Core};
+        use homekhelper_state::StateStore;
+        use std::process::Command;
+
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-editor-vertical-{}", Uuid::new_v4()));
+        let files_root = root.join("files");
+        std::fs::create_dir_all(files_root.join("notes")).unwrap();
+        let source_file = files_root.join("notes/e2e.txt");
+        std::fs::write(&source_file, "original from managed files").unwrap();
+
+        let certificate_pem = root.join("editor.crt.pem");
+        let key_pem = root.join("editor.key.pem");
+        let certificate_der = root.join("editor.crt.der");
+        let key_der = root.join("editor.key.der");
+        let generated = Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout",
+            ])
+            .arg(&key_pem)
+            .args(["-out"])
+            .arg(&certificate_pem)
+            .args([
+                "-subj",
+                "/CN=editor.example.test",
+                "-addext",
+                "subjectAltName=DNS:*.editor.example.test",
+            ])
+            .output()
+            .expect("OpenSSL is required for the local HTTPS fixture");
+        assert!(
+            generated.status.success(),
+            "could not create local editor certificate: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        for (args, input, output) in [
+            (vec!["x509", "-in"], &certificate_pem, &certificate_der),
+            (vec!["pkey", "-in"], &key_pem, &key_der),
+        ] {
+            let result = Command::new("openssl")
+                .args(args)
+                .arg(input)
+                .args(["-outform", "DER", "-out"])
+                .arg(output)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "could not convert local TLS fixture: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                axum::response::Html(
+                    "<!doctype html><title>Editor fixture</title><p>EDITOR_FIXTURE_LOADED</p>",
+                )
+            }),
+        );
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream, upstream_app).await.unwrap();
+        });
+
+        let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_address = tls_listener.local_addr().unwrap();
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let workspace_store = Arc::new(ManagedOpenVsCodeWorkspaceStore::new(&files_root));
+        let provider = Arc::new(Provider {
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+        });
+        let sessions = Arc::new(
+            OpenVsCodeSessions::new(
+                provider.clone(),
+                workspace_store.clone(),
+                "ghcr.io/linuxserver/openvscode-server@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "editor.example.test",
+                tls_address.port(),
+            )
+            .unwrap(),
+        );
+        let gateway_sessions: Arc<dyn crate::openvscode_gateway::OpenVsCodeGatewaySessions> =
+            sessions.clone();
+        let gateway_task = tokio::spawn(async move {
+            axum::serve(
+                gateway_listener,
+                crate::openvscode_gateway::OpenVsCodeGateway::new(
+                    "editor.example.test",
+                    tls_address.port(),
+                    gateway_sessions,
+                )
+                .unwrap()
+                .router(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let certificate =
+            rustls::pki_types::CertificateDer::from(std::fs::read(&certificate_der).unwrap());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(std::fs::read(&key_der).unwrap()),
+        );
+        let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+        let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+        let tls_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = tls_listener.accept().await else {
+                    break;
+                };
+                let acceptor = tls_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut gateway_stream) =
+                        tokio::net::TcpStream::connect(gateway_address).await
+                    else {
+                        return;
+                    };
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut tls_stream, &mut gateway_stream).await;
+                });
+            }
+        });
+
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "editor-e2e-user",
+                "Editor E2E User",
+                "editor-e2e-password-long-enough",
+                false,
+            )
+            .unwrap();
+        for (id, resource, action) in [
+            ("editor-start", "openvscode", "openvscode.start"),
+            ("editor-stop", "openvscode", "openvscode.stop"),
+            ("editor-commit", "openvscode", "openvscode.commit"),
+            ("editor-file-read", "file:/notes/e2e.txt", "file.read"),
+            ("editor-file-write", "file:/notes/e2e.txt", "file.write"),
+        ] {
+            core.policy
+                .upsert_rule(&AclRule {
+                    id: id.into(),
+                    priority: 100,
+                    subject: AclSubject::User(user.username.clone()),
+                    resource: resource.into(),
+                    action: action.into(),
+                    effect: AclEffect::Allow,
+                })
+                .unwrap();
+        }
+        let api_state =
+            homekhelper_api::ApiState::new(core, false, false).with_openvscode(sessions.clone());
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_address = api_listener.local_addr().unwrap();
+        let api_task = tokio::spawn(async move {
+            axum::serve(api_listener, homekhelper_api::router(api_state))
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        let unauthenticated = client
+            .post(format!("http://{api_address}/api/v1/openvscode/sessions"))
+            .json(&serde_json::json!({"selected_file":"notes/e2e.txt"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauthenticated.status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+
+        let login = client
+            .post(format!("http://{api_address}/api/v1/auth/login"))
+            .json(&serde_json::json!({
+                "username":"editor-e2e-user",
+                "password":"editor-e2e-password-long-enough"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), axum::http::StatusCode::OK);
+        let cookie = login.headers()[axum::http::header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let session: serde_json::Value = login.json().await.unwrap();
+        let csrf = session["csrf_token"].as_str().unwrap();
+
+        let no_csrf = client
+            .post(format!("http://{api_address}/api/v1/openvscode/sessions"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .json(&serde_json::json!({"selected_file":"notes/e2e.txt"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(provider.starts.load(Ordering::SeqCst), 0);
+
+        let start = client
+            .post(format!("http://{api_address}/api/v1/openvscode/sessions"))
+            .header(axum::http::header::COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .json(&serde_json::json!({"selected_file":"notes/e2e.txt"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), axum::http::StatusCode::OK);
+        let session: serde_json::Value = start.json().await.unwrap();
+        let session_id = Uuid::parse_str(session["id"].as_str().unwrap()).unwrap();
+        let launch_url = url::Url::parse(session["launch_url"].as_str().unwrap()).unwrap();
+        assert_eq!(launch_url.scheme(), "https");
+        assert_eq!(
+            launch_url.host_str(),
+            Some(format!("{session_id}.editor.example.test").as_str())
+        );
+        assert_eq!(provider.starts.load(Ordering::SeqCst), 1);
+
+        // The fake provider returns the private address enforced by the production API contract.
+        // Redirect only the test manager to a loopback HTTP fixture; no container is started.
+        sessions
+            .sessions
+            .lock()
+            .await
+            .get_mut(&session_id)
+            .unwrap()
+            .upstream = upstream_address;
+        let host = format!("{}:{}", launch_url.host_str().unwrap(), tls_address.port());
+        let local_launch = format!(
+            "https://127.0.0.1:{}{}?{}",
+            tls_address.port(),
+            launch_url.path(),
+            launch_url.query().unwrap()
+        );
+        let exchange = client
+            .get(&local_launch)
+            .header(axum::http::header::HOST, &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exchange.status(), axum::http::StatusCode::SEE_OTHER);
+        assert_eq!(exchange.headers()[axum::http::header::LOCATION], "/");
+        let editor_cookie = exchange.headers()[axum::http::header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let replay = client
+            .get(&local_launch)
+            .header(axum::http::header::HOST, &host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), axum::http::StatusCode::FORBIDDEN);
+        let editor_page = client
+            .get(format!("https://127.0.0.1:{}/", tls_address.port()))
+            .header(axum::http::header::HOST, &host)
+            .header(axum::http::header::COOKIE, &editor_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(editor_page.status(), axum::http::StatusCode::OK);
+        assert!(
+            editor_page
+                .text()
+                .await
+                .unwrap()
+                .contains("EDITOR_FIXTURE_LOADED")
+        );
+
+        let staged_file = workspace_store
+            .workspace_root()
+            .join(session_id.to_string())
+            .join("workspace/e2e.txt");
+        tokio::fs::write(&staged_file, "published through authenticated API")
+            .await
+            .unwrap();
+        let commit = client
+            .post(format!(
+                "http://{api_address}/api/v1/openvscode/sessions/{session_id}/commit"
+            ))
+            .header(axum::http::header::COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(commit.status(), axum::http::StatusCode::OK);
+        let commit: serde_json::Value = commit.json().await.unwrap();
+        assert_eq!(commit["saved"], true);
+        assert_eq!(
+            tokio::fs::read_to_string(&source_file).await.unwrap(),
+            "published through authenticated API"
+        );
+
+        let stop = client
+            .delete(format!(
+                "http://{api_address}/api/v1/openvscode/sessions/{session_id}"
+            ))
+            .header(axum::http::header::COOKIE, &cookie)
+            .header("x-csrf-token", csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stop.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            stop.json::<serde_json::Value>().await.unwrap()["stopped"],
+            true
+        );
+        assert_eq!(provider.stops.load(Ordering::SeqCst), 1);
+        assert!(!staged_file.parent().unwrap().parent().unwrap().exists());
+
+        api_task.abort();
+        gateway_task.abort();
+        tls_task.abort();
+        upstream_task.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

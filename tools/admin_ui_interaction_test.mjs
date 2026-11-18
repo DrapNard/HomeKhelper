@@ -1636,6 +1636,65 @@ async function filePermissionRulesHaveIndependentIds() {
   assert.equal(seeds[0].action, 'files.read');
 }
 
+async function openVsCodeLaunchUsesAuthenticatedApiAndIsolatedOriginLink() {
+  const requests = [];
+  const saved = [];
+  const launchUrl =
+    'https://0c8b071a-e96b-4a90-b1ad-2e020d3b3fc1.editor.example.test/?__hk_ticket=one-use';
+  const editor = new ElementStub('dialog');
+  const root = {
+    querySelector(selector) {
+      assert.equal(selector, '#file-editor');
+      return editor;
+    },
+  };
+  const context = vm.createContext({
+    document: { createElement: (tag) => new ElementStub(tag) },
+    sessionStorage: {
+      setItem: (key, value) => saved.push([key, value]),
+      removeItem: (key) => saved.push([key, null]),
+    },
+    ui: {
+      button(label, options) {
+        const button = new ElementStub('button');
+        button.textContent = label;
+        button.onclick = options.onClick;
+        return button;
+      },
+    },
+    json: async (url, options) => {
+      requests.push([url, options]);
+      return {
+        id: '0c8b071a-e96b-4a90-b1ad-2e020d3b3fc1',
+        origin: 'https://0c8b071a-e96b-4a90-b1ad-2e020d3b3fc1.editor.example.test',
+        launch_url: launchUrl,
+        launch_token: 'one-use',
+        expires_in_seconds: 3600,
+      };
+    },
+    toast() {},
+    errorMessage: (error) => error.message,
+  });
+  vm.runInContext(
+    `let openVsCodeSessionState = null;\n${functionSource('saveOpenVsCodeSessionState')}\n${functionSource('renderOpenVsCodeSession')}\n${asyncFunctionSource('startOpenVsCodeSession')}\nthis.start = startOpenVsCodeSession;\nthis.current = () => openVsCodeSessionState;`,
+    context,
+  );
+
+  await context.start(root, 'notes/e2e.txt');
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0][0], '/api/v1/openvscode/sessions');
+  assert.equal(requests[0][1].method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0][1].body), { selected_file: 'notes/e2e.txt' });
+  assert.equal(context.current().path, 'notes/e2e.txt');
+  assert.equal(saved[0][0], 'homekhelper.openvscode-session');
+  const launch = editor.children.flatMap((child) => child.children || []).find((child) => child.tagName === 'a');
+  assert.ok(launch, 'Files exposes the editor launch in a separate tab');
+  assert.equal(launch.href, launchUrl);
+  assert.equal(launch.target, '_blank');
+  assert.equal(launch.rel, 'noopener noreferrer');
+}
+
 async function filePermissionDeleteFailureStaysInProperties() {
   const dialog = { opened: false, closed: false, showModal() { this.opened = true; }, close() { this.closed = true; } };
   const title = new ElementStub('h2');
@@ -1759,6 +1818,7 @@ await singleSessionGroupAppFilePermissionJourney();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();
+await openVsCodeLaunchUsesAuthenticatedApiAndIsolatedOriginLink();
 await filePermissionDeleteFailureStaysInProperties();
 await aclRuleRemovalFlow();
 await sftpWorkspaceShowsLoadingState();
