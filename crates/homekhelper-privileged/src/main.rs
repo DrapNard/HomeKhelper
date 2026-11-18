@@ -3700,8 +3700,15 @@ impl SystemActions for LinuxActions {
             String::from_utf8(stdout.bytes)
                 .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
         })();
-        if rollback_after_failure && result.is_err() {
-            rollback_newly_created_managed_volumes(&newly_created_volumes);
+        if rollback_after_failure
+            && result.is_err()
+            && let Err(cleanup_error) =
+                rollback_newly_created_managed_volumes(&newly_created_volumes)
+        {
+            let operation_error = result.expect_err("checked failed container operation");
+            return Err(operation_error.context(format!(
+                "cleanup of newly created managed volumes also failed: {cleanup_error:#}"
+            )));
         }
         result
     }
@@ -8773,10 +8780,12 @@ fn managed_volume_path_under_registry_lock(
             path,
             created: std::mem::take(&mut created),
         }),
-        Err(error) => {
-            rollback_newly_created_managed_volumes(&created);
-            Err(error)
-        }
+        Err(error) => match rollback_newly_created_managed_volumes(&created) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(error.context(format!(
+                "cleanup of newly created managed volumes also failed: {cleanup_error:#}"
+            ))),
+        },
     }
 }
 
@@ -9856,9 +9865,9 @@ fn valid_container_component(value: &str) -> bool {
 /// by this request, live below a root-owned helper directory, and are deleted in reverse order
 /// so a future nested layout remains safe.  We intentionally preserve the original runtime
 /// error: a cleanup failure must not make the browser believe the workload was created.
-fn rollback_newly_created_managed_volumes(volumes: &[NewlyCreatedManagedVolume]) {
-    for volume in volumes.iter().rev() {
-        let result = if volume.is_btrfs_subvolume {
+fn rollback_newly_created_managed_volumes(volumes: &[NewlyCreatedManagedVolume]) -> Result<()> {
+    rollback_newly_created_managed_volumes_with(volumes, |volume| {
+        if volume.is_btrfs_subvolume {
             run_btrfs([
                 "subvolume",
                 "delete",
@@ -9866,13 +9875,31 @@ fn rollback_newly_created_managed_volumes(volumes: &[NewlyCreatedManagedVolume])
             ])
         } else {
             fs::remove_dir(&volume.path).map_err(Into::into)
-        };
-        if result.is_err() {
-            eprintln!(
-                "homekhelper-privileged: could not roll back newly created managed volume {}",
-                volume.path.display()
-            );
         }
+    })
+}
+
+fn rollback_newly_created_managed_volumes_with(
+    volumes: &[NewlyCreatedManagedVolume],
+    mut remove: impl FnMut(&NewlyCreatedManagedVolume) -> Result<()>,
+) -> Result<()> {
+    let mut failures = Vec::new();
+    for volume in volumes.iter().rev() {
+        if let Err(error) = remove(volume) {
+            eprintln!(
+                "homekhelper-privileged: could not roll back newly created managed volume {}: {error:#}",
+                volume.path.display(),
+            );
+            failures.push(format!("{}: {error:#}", volume.path.display()));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "could not remove newly created managed volumes: {}",
+            failures.join("; ")
+        )
     }
 }
 
@@ -15177,7 +15204,8 @@ mod tests {
         rollback_newly_created_managed_volumes(&[NewlyCreatedManagedVolume {
             path: new_volume.clone(),
             is_btrfs_subvolume: false,
-        }]);
+        }])
+        .unwrap();
 
         assert!(!new_volume.exists());
         assert_eq!(
@@ -15185,6 +15213,34 @@ mod tests {
             "application data"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_container_cleanup_reports_orphaned_paths_and_continues_in_reverse_order() {
+        let paths =
+            ["volume", "container"].map(|name| PathBuf::from(format!("/managed/app/{name}")));
+        let volumes = paths
+            .iter()
+            .map(|path| NewlyCreatedManagedVolume {
+                path: path.clone(),
+                is_btrfs_subvolume: true,
+            })
+            .collect::<Vec<_>>();
+        let mut attempted = Vec::new();
+
+        let error = rollback_newly_created_managed_volumes_with(&volumes, |volume| {
+            attempted.push(volume.path.clone());
+            if volume.path == paths[0] {
+                bail!("injected subvolume deletion failure")
+            }
+            Ok(())
+        })
+        .unwrap_err();
+
+        assert_eq!(attempted, [paths[1].clone(), paths[0].clone()]);
+        let message = format!("{error:#}");
+        assert!(message.contains("/managed/app/volume"));
+        assert!(message.contains("injected subvolume deletion failure"));
     }
 
     #[test]

@@ -1227,10 +1227,22 @@ fn run_removable_backup_from_source(
     ) {
         Ok(report) => report,
         Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
+            cleanup_staging_on_live_mount(
+                &mount_root,
+                &plan.mount_id,
+                inspector.as_ref(),
+                &staging,
+            );
             return Err(error).context("stage removable-media backup");
         }
     };
+    // Hot-unplug or an explicit unmount can change what a pathname below the mountpoint refers
+    // to while a large backup is being copied. Recheck before writing metadata or publishing so
+    // a partially staged copy is never reported as a completed version on the underlying mount
+    // point directory. Leave staging untouched on this failure: after an unmount, deleting by
+    // pathname could remove data from a different filesystem now mounted at that location.
+    removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())
+        .context("removable-media destination became unavailable while staging backup")?;
     manifest_files.sort_by(|left, right| left.path.cmp(&right.path));
     let manifest_result = (|| -> Result<()> {
         let manifest = BackupManifest {
@@ -1252,15 +1264,19 @@ fn run_removable_backup_from_source(
         Ok(())
     })();
     if let Err(error) = manifest_result {
-        let _ = fs::remove_dir_all(&staging);
+        cleanup_staging_on_live_mount(&mount_root, &plan.mount_id, inspector.as_ref(), &staging);
         return Err(error).context("write removable-media backup manifest");
     }
     if let Err(error) = sync_directory_tree(&staging) {
-        let _ = fs::remove_dir_all(&staging);
+        cleanup_staging_on_live_mount(&mount_root, &plan.mount_id, inspector.as_ref(), &staging);
         return Err(error).context("synchronize staged removable-media backup");
     }
+    // Manifest generation and fsync may take long enough for media to be removed. Do not
+    // atomically publish (or run retention against) a path unless the mount is still live.
+    removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())
+        .context("removable-media destination became unavailable before publishing backup")?;
     if let Err(error) = publish_no_replace(&staging, &final_path) {
-        let _ = fs::remove_dir_all(&staging);
+        cleanup_staging_on_live_mount(&mount_root, &plan.mount_id, inspector.as_ref(), &staging);
         return Err(error).context("publish removable-media backup version");
     }
     if let Err(error) = sync_directory(&destination) {
@@ -1269,7 +1285,11 @@ fn run_removable_backup_from_source(
         ));
     }
     let removed_versions = match plan.keep_versions {
-        Some(keep) => apply_retention(&destination, keep)?,
+        Some(keep) => {
+            removable_mount(&mount_root, &plan.mount_id, inspector.as_ref())
+                .context("removable-media destination became unavailable before retention")?;
+            apply_retention(&destination, keep)?
+        }
         None => 0,
     };
     Ok(serde_json::json!({
@@ -1279,6 +1299,20 @@ fn run_removable_backup_from_source(
         "bytes": bytes,
         "removed_versions": removed_versions,
     }))
+}
+
+/// Remove an incomplete staging tree only while its original destination is still a verified
+/// removable mount. If the mount disappeared, a path-based cleanup could target the mountpoint's
+/// underlying filesystem or a different device mounted there after the operation began.
+fn cleanup_staging_on_live_mount(
+    mount_root: &Path,
+    mount_id: &str,
+    inspector: &dyn RemovableMountInspector,
+    staging: &Path,
+) {
+    if removable_mount(mount_root, mount_id, inspector).is_ok() {
+        let _ = fs::remove_dir_all(staging);
+    }
 }
 
 #[async_trait]
@@ -1632,6 +1666,13 @@ mod tests {
         }
     }
 
+    struct RemoveAfterMountChecks(AtomicUsize);
+    impl RemovableMountInspector for RemoveAfterMountChecks {
+        fn is_removable_mount(&self, _: &Path) -> Result<bool> {
+            Ok(self.0.fetch_add(1, Ordering::AcqRel) == 0)
+        }
+    }
+
     struct AppVolumeSnapshotFixture {
         path: PathBuf,
         publication_root: PathBuf,
@@ -1907,6 +1948,50 @@ mod tests {
         fs::create_dir(destination.join("00000000000000000001")).unwrap();
         symlink("/tmp", destination.join("00000000000000000002")).unwrap();
         assert!(apply_retention(&destination, 1).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_hot_unplug_during_copy_never_publishes_or_deletes_by_mountpoint_path() {
+        let root = root("hot-unplug-during-copy");
+        let source = root.join("source/documents");
+        let destination = root.join("mounts/usb1/homekhelper/documents");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("payload.txt"), b"copy me").unwrap();
+        fs::write(destination.join("preexisting.txt"), b"leave this intact").unwrap();
+        let inspector = Arc::new(RemoveAfterMountChecks(AtomicUsize::new(0)));
+
+        let result = run_removable_backup(
+            root.join("source"),
+            root.join("mounts"),
+            inspector.clone(),
+            plan(),
+        );
+
+        assert!(result.is_err());
+        assert!(inspector.0.load(Ordering::Acquire) >= 2);
+        assert_eq!(
+            fs::read(destination.join("preexisting.txt")).unwrap(),
+            b"leave this intact"
+        );
+        assert!(
+            fs::read_dir(&destination)
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .all(|entry| !is_version(&entry.file_name().to_string_lossy()))
+        );
+        // The mount disappeared, so the provider deliberately leaves any partial staging tree
+        // alone rather than deleting through a path that may now resolve to another filesystem.
+        assert!(
+            fs::read_dir(&destination)
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".homekhelper-"))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

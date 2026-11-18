@@ -1423,19 +1423,50 @@ impl AuthService {
 
     pub fn revoke_session(&self, token: &str) -> Result<()> {
         let key = token_hash(token)?;
-        if self.state.get(SESSIONS_NAMESPACE, &key)?.is_none() {
-            bail!("invalid or expired session")
-        }
-        self.state.delete(SESSIONS_NAMESPACE, &key)?;
-        for (elevation_key, value) in self.state.list(HOST_ACCESS_TOKENS_NAMESPACE)? {
-            let elevation: StoredHostAccessToken = serde_json::from_str(&value)
-                .context("stored host filesystem elevation token is invalid")?;
-            if elevation.session_token_hash == key {
-                self.state
-                    .delete(HOST_ACCESS_TOKENS_NAMESPACE, &elevation_key)?;
+        self.state.transaction(|transaction| {
+            let session_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1 AND key=?2)",
+                (SESSIONS_NAMESPACE, &key),
+                |row| row.get(0),
+            )?;
+            if !session_exists {
+                bail!("invalid or expired session")
             }
-        }
-        Ok(())
+
+            // Logging out must still succeed if an unrelated elevation row was corrupted. A
+            // malformed row cannot be authenticated and has no trustworthy session binding, so
+            // discard it while removing every valid token bound to this session atomically.
+            let elevations = {
+                let mut statement =
+                    transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+                let rows = statement.query_map([HOST_ACCESS_TOKENS_NAMESPACE], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let elevation_keys = elevations
+                .into_iter()
+                .filter_map(|(elevation_key, value)| {
+                    match serde_json::from_str::<StoredHostAccessToken>(&value) {
+                        Ok(elevation) if elevation.session_token_hash != key => None,
+                        // A malformed elevation is unusable; deleting it also prevents corrupted
+                        // rows from blocking future step-up issuance at the table capacity limit.
+                        Ok(_) | Err(_) => Some(elevation_key),
+                    }
+                })
+                .collect::<Vec<_>>();
+            for elevation_key in elevation_keys {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (HOST_ACCESS_TOKENS_NAMESPACE, elevation_key),
+                )?;
+            }
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (SESSIONS_NAMESPACE, key),
+            )?;
+            Ok(())
+        })
     }
 
     fn ensure_another_enabled_administrator(&self, excluded_user_id: Uuid) -> Result<()> {
@@ -2440,6 +2471,37 @@ mod tests {
         assert!(
             auth.authenticate_host_access_token(&first.token, &elevation.token)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn logout_revokes_session_and_elevation_even_with_corrupt_unrelated_elevation_row() {
+        let auth = service();
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let elevation = auth
+            .issue_host_access_token(administrator.id, &session.token)
+            .unwrap();
+        auth.state
+            .put(HOST_ACCESS_TOKENS_NAMESPACE, "corrupt-row", "not-json")
+            .unwrap();
+
+        auth.revoke_session(&session.token).unwrap();
+
+        assert!(auth.authenticate_session(&session.token).is_err());
+        assert!(
+            auth.authenticate_host_access_token(&session.token, &elevation.token)
+                .is_err()
+        );
+        assert!(
+            auth.state
+                .get(HOST_ACCESS_TOKENS_NAMESPACE, "corrupt-row")
+                .unwrap()
+                .is_none()
         );
     }
 

@@ -11175,6 +11175,69 @@ async function preflightComposeReconciliation(
   ) {
     throw new Error('Runtime network state changed during preflight. Plan again before applying.');
   }
+
+  // Proxy state is independent from the app catalog and can change while runtime
+  // preflights run. Recheck every route/exposure this reconciliation will mutate so a
+  // stale Compose preview cannot overwrite another administrator's newer configuration.
+  const expectedProxyRoutes = [
+    ...plan.actions.flatMap((item) => [
+      ...(item.proxyPlan || []).map((route) => ({
+        id: route.previous.id,
+        expected: route.previous,
+      })),
+      ...(item.proxyCreatePlan || []).map((route) => ({ id: route.id, expected: null })),
+    ]),
+    ...plan.removalCandidates
+      .filter((item) => selectedRemovals.has(item.id))
+      .flatMap((item) =>
+        (item.proxyPlan || []).map((route) => ({
+          id: route.previous.id,
+          expected: route.previous,
+        })),
+      ),
+  ];
+  if (expectedProxyRoutes.length) {
+    const routes = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    if (!Array.isArray(routes)) {
+      throw new Error(
+        'Reverse proxy returned an invalid route list during preflight verification.',
+      );
+    }
+    for (const route of expectedProxyRoutes) {
+      const current = routes.find((candidate) => candidate?.id === route.id) || null;
+      if (JSON.stringify(current) !== JSON.stringify(route.expected)) {
+        throw new Error(
+          `Reverse-proxy route ${route.id} changed during preflight. Plan again before applying.`,
+        );
+      }
+    }
+  }
+  const expectedExposures = [
+    ...plan.actions.flatMap((item) =>
+      (item.proxyExposurePlan || []).map((exposure) => ({ id: exposure.id, expected: null })),
+    ),
+    ...plan.removalCandidates
+      .filter((item) => selectedRemovals.has(item.id))
+      .flatMap((item) =>
+        (item.proxyPlan || [])
+          .filter((route) => route.exposure)
+          .map((route) => ({ id: route.exposure.id, expected: route.exposure })),
+      ),
+  ];
+  if (expectedExposures.length) {
+    const exposures = await pluginOperation('network.external-exposure', 'list', {});
+    if (!Array.isArray(exposures)) {
+      throw new Error('External exposure returned an invalid list during preflight verification.');
+    }
+    for (const exposure of expectedExposures) {
+      const current = exposures.find((candidate) => candidate?.id === exposure.id) || null;
+      if (JSON.stringify(current) !== JSON.stringify(exposure.expected)) {
+        throw new Error(
+          `External exposure ${exposure.id} changed during preflight. Plan again before applying.`,
+        );
+      }
+    }
+  }
   return { existingNetworks, missingNetworks };
 }
 
@@ -16315,6 +16378,7 @@ function sanitizePluginComponentTree(value) {
 function renderPluginComponentTree(value, pluginId) {
   const renderId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   let pluginTabGroupSequence = 0;
+  let pluginFormSequence = 0;
   const tree = sanitizePluginComponentTree(value);
   const renderChildren = (children, parent) =>
     children.forEach((child) => parent.append(render(child)));
@@ -16457,6 +16521,7 @@ function renderPluginComponentTree(value, pluginId) {
       button.textContent = node.submit_label;
       const feedback = document.createElement('div');
       feedback.className = 'plugin-component-feedback';
+      feedback.id = `plugin-form-feedback-${renderId}-${++pluginFormSequence}`;
       feedback.setAttribute('role', 'status');
       feedback.setAttribute('aria-live', 'polite');
       submitHost.append(button, feedback);
@@ -16468,8 +16533,18 @@ function renderPluginComponentTree(value, pluginId) {
         );
         if (emptyNumber) {
           feedback.textContent = `Enter a number for ${emptyNumber.field.label}.`;
+          emptyNumber.input.setAttribute('aria-invalid', 'true');
+          emptyNumber.input.setAttribute('aria-describedby', feedback.id);
+          emptyNumber.input.focus();
           return;
         }
+        for (const { input: fieldInput } of inputs) {
+          fieldInput.removeAttribute('aria-invalid');
+          if (fieldInput.getAttribute('aria-describedby') === feedback.id) {
+            fieldInput.removeAttribute('aria-describedby');
+          }
+        }
+        feedback.textContent = '';
         const input = Object.fromEntries(
           inputs.map(({ field, input: fieldInput }) => [
             field.name,

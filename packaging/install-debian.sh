@@ -510,6 +510,13 @@ finish_install() {
                         rollback_failed=true
                     fi
                 fi
+                # Persist each rollback rename/removal before systemd reloads or restarts the
+                # restored installation. Otherwise a power loss immediately after a reported
+                # rollback could leave the candidate bytes on disk despite a successful return.
+                if [[ -f $target && ! -L $target ]]; then
+                    sync -f -- "$target" || rollback_failed=true
+                fi
+                sync -f -- "$(dirname -- "$target")" || rollback_failed=true
             done
             systemctl daemon-reload >/dev/null 2>&1 || rollback_failed=true
             for unit in "${state_units[@]}"; do

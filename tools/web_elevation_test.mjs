@@ -479,6 +479,18 @@ class TestElement {
     this.attributes[name] = String(value);
   }
 
+  getAttribute(name) {
+    return this.attributes[name] ?? null;
+  }
+
+  removeAttribute(name) {
+    delete this.attributes[name];
+  }
+
+  focus() {
+    this.focused = true;
+  }
+
   addEventListener(name, callback) {
     this.listeners.set(name, callback);
   }
@@ -2050,9 +2062,14 @@ formInputs[0].value = '';
 await renderedForm.onsubmit({ preventDefault() {} });
 assert.equal(formFeedback.textContent, 'Enter a number for Quota.');
 assert.equal(pluginCalls.length, 1, 'an empty numeric field does not invoke the plugin');
+assert.equal(formInputs[0].getAttribute('aria-invalid'), 'true');
+assert.equal(formInputs[0].getAttribute('aria-describedby'), formFeedback.id);
+assert.equal(formInputs[0].focused, true, 'the invalid field receives focus');
 formInputs[0].value = '8';
 formInputs[1].checked = true;
 await renderedForm.onsubmit({ preventDefault() {} });
+assert.equal(formInputs[0].getAttribute('aria-invalid'), null);
+assert.equal(formInputs[0].getAttribute('aria-describedby'), null);
 assert.deepEqual(JSON.parse(JSON.stringify(pluginCalls.at(-1))), [
   'example.plugin',
   'set_policy',
@@ -2477,6 +2494,8 @@ function composeExternalRouteEditFixture() {
   }
   const events = [];
   let failProviderApply = true;
+  let proxyListCalls = 0;
+  let editProxyDuringPreflight = false;
   const operation = async (plugin, name, input) => {
     events.push({ plugin, operation: name, input: structuredClone(input) });
     if (plugin === 'apps.core') {
@@ -2493,7 +2512,13 @@ function composeExternalRouteEditFixture() {
       return {};
     }
     if (plugin === 'vpn.reverse-proxy') {
-      if (name === 'list') return structuredClone(publications);
+      if (name === 'list') {
+        proxyListCalls += 1;
+        if (editProxyDuringPreflight && proxyListCalls === 2) {
+          publications[0].hostname = 'changed-by-another-admin.example.test';
+        }
+        return structuredClone(publications);
+      }
       if (name === 'preflight_upsert') return { authorized: true };
       if (name === 'upsert') {
         const index = publications.findIndex((route) => route.id === input.id);
@@ -2592,6 +2617,9 @@ function composeExternalRouteEditFixture() {
     state,
     events,
     publications: () => publications,
+    simulateConcurrentProxyEdit: () => {
+      editProxyDuringPreflight = true;
+    },
     originalPublications,
   };
 }
@@ -2632,6 +2660,30 @@ assert.equal(
   ).length,
   2,
   'the selected Traefik provider is reapplied after its failed update to restore the prior route',
+);
+
+const concurrentComposeRouteEdit = composeExternalRouteEditFixture();
+concurrentComposeRouteEdit.simulateConcurrentProxyEdit();
+await assert.rejects(
+  concurrentComposeRouteEdit.context.reconcileComposeWorkloads(
+    concurrentComposeRouteEdit.plan,
+    new Map(),
+    new Set(),
+    '',
+    new Map(),
+  ),
+  /Reverse-proxy route demo-web-external changed during preflight/,
+  'Compose rejects a stale proxy route before mutating the workload',
+);
+assert.equal(
+  concurrentComposeRouteEdit.state.image,
+  concurrentComposeRouteEdit.previous.package.image,
+  'a concurrent proxy edit is detected before replacing the running workload',
+);
+assert.equal(
+  concurrentComposeRouteEdit.publications()[0].hostname,
+  'changed-by-another-admin.example.test',
+  'Compose leaves the concurrent administrator proxy edit untouched',
 );
 assert.ok(
   composeRouteEdit.events.findIndex(

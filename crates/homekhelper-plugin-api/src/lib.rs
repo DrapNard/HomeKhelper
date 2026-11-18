@@ -1564,6 +1564,24 @@ where
     serde_json::from_slice(payload).context("decode native plugin JSON input")
 }
 
+/// Decode a bounded JSON request, run a typed operation handler, and serialize its response into
+/// the host-provided ABI buffer.
+///
+/// This is a convenience for native plugins whose operations are naturally typed. It does not
+/// cross the ABI with Rust values: both JSON conversion steps stay within the plugin callback and
+/// the response is written directly to the bounded host buffer. The caller remains responsible
+/// for mapping errors to its operation's documented nonzero status.
+pub fn invoke_native_json<I, O, F>(payload: &[u8], output: &mut [u8], handler: F) -> Result<usize>
+where
+    I: serde::de::DeserializeOwned,
+    O: Serialize,
+    F: FnOnce(I) -> Result<O>,
+{
+    let request = decode_native_json_input(payload)?;
+    let response = handler(request).context("handle native plugin JSON operation")?;
+    encode_native_json_output(&response, output)
+}
+
 /// Serialize a plugin-owned response into a caller-provided ABI buffer.
 ///
 /// Serialization is streamed directly into the bounded output slice, so the response never
@@ -3112,6 +3130,51 @@ mod tests {
         let mut output = [0_u8; 64];
         let length = encode_native_json_output(&request, &mut output).unwrap();
         assert_eq!(&output[..length], br#"{"enabled":true,"retries":3}"#);
+    }
+
+    #[test]
+    fn native_json_operation_helper_runs_typed_handler_within_abi_bounds() {
+        #[derive(Deserialize)]
+        struct Request {
+            value: u32,
+        }
+
+        #[derive(Serialize)]
+        struct Response {
+            doubled: u32,
+        }
+
+        let mut output = [0_u8; 32];
+        let length = invoke_native_json::<Request, Response, _>(
+            br#"{"value":21}"#,
+            &mut output,
+            |request| {
+                Ok(Response {
+                    doubled: request.value * 2,
+                })
+            },
+        )
+        .expect("typed native operation should succeed");
+        assert_eq!(&output[..length], br#"{"doubled":42}"#);
+
+        let mut short_output = [0_u8; 4];
+        assert!(
+            invoke_native_json::<Request, Response, _>(
+                br#"{"value":21}"#,
+                &mut short_output,
+                |request| Ok(Response {
+                    doubled: request.value * 2,
+                }),
+            )
+            .is_err()
+        );
+
+        assert!(
+            invoke_native_json::<Request, Response, _>(b"invalid", &mut output, |_request| Ok(
+                Response { doubled: 0 }
+            ),)
+            .is_err()
+        );
     }
 
     #[test]

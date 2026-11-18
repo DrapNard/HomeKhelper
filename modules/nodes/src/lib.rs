@@ -39,6 +39,8 @@ const ENDPOINT_OBSERVATIONS_NAMESPACE: &str = "nodes.endpoint-observations";
 const ENDPOINT_PROBE_SEQUENCE_NAMESPACE: &str = "nodes.endpoint-probe-sequences";
 const ENDPOINT_PROBE_SEQUENCE_KEY: &str = "global";
 const ENDPOINT_AFFINITY_NAMESPACE: &str = "nodes.endpoint-affinity";
+const ENDPOINT_DISCOVERY_CURSOR_NAMESPACE: &str = "nodes.endpoint-discovery";
+const ENDPOINT_DISCOVERY_CURSOR_KEY: &str = "resource-cursor";
 const ENDPOINT_CONFLICTS_NAMESPACE: &str = "nodes.endpoint-conflicts";
 const ENDPOINT_QUARANTINE_CONTROL_NAMESPACE: &str = "nodes.endpoint-quarantine-control";
 const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
@@ -3572,12 +3574,38 @@ impl NodesPlugin {
                     continue;
                 }
                 resources.insert(advertisement.resource);
-                if resources.len() >= MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES {
-                    return Ok(resources.into_iter().collect());
-                }
             }
         }
-        Ok(resources.into_iter().collect())
+        let resources = resources.into_iter().collect::<Vec<_>>();
+        if resources.len() <= MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES {
+            return Ok(resources);
+        }
+
+        // Keep each event-driven refresh bounded without permanently starving resources after
+        // the lexicographically first batch. The cursor is only a scheduling hint; every result
+        // is still signature-validated before it can become a route.
+        let cursor = store
+            .get(
+                ENDPOINT_DISCOVERY_CURSOR_NAMESPACE,
+                ENDPOINT_DISCOVERY_CURSOR_KEY,
+            )?
+            .unwrap_or_default();
+        let start = resources.partition_point(|resource| resource.as_str() <= cursor.as_str());
+        let selected = resources
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES)
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Some(last) = selected.last() {
+            store.put(
+                ENDPOINT_DISCOVERY_CURSOR_NAMESPACE,
+                ENDPOINT_DISCOVERY_CURSOR_KEY,
+                last,
+            )?;
+        }
+        Ok(selected)
     }
 
     async fn discover_known_endpoint_resources(&self) -> (bool, bool) {
@@ -11150,6 +11178,18 @@ mod tests {
                 .iter()
                 .any(|resource| resource == "app:000-expired")
         );
+
+        let next_batch = plugin.known_endpoint_discovery_resources().unwrap();
+        assert_eq!(next_batch.len(), MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES);
+        let covered = resources
+            .into_iter()
+            .chain(next_batch)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            covered.len(),
+            MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES + 3
+        );
+        assert!(covered.contains("app:service-09"));
     }
 
     #[test]

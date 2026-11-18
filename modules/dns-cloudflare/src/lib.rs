@@ -61,6 +61,16 @@ pub trait CloudflareApi: Send + Sync {
         zone_id: &str,
         record: &DnsRecord,
     ) -> Result<ProviderRecord>;
+    /// Retry-safe create: recover a record that Cloudflare accepted before the local ownership
+    /// index was committed. Adapters without lookup support retain the old create behavior.
+    async fn create_or_find(
+        &self,
+        token: &str,
+        zone_id: &str,
+        record: &DnsRecord,
+    ) -> Result<ProviderRecord> {
+        self.create(token, zone_id, record).await
+    }
     async fn update(
         &self,
         token: &str,
@@ -241,6 +251,51 @@ impl CloudflareApi for HttpCloudflareApi {
             id: result.id,
             comment: result.comment,
         })
+    }
+
+    async fn create_or_find(
+        &self,
+        token: &str,
+        zone_id: &str,
+        record: &DnsRecord,
+    ) -> Result<ProviderRecord> {
+        // A crash after the remote create but before StateStore::put leaves an orphan managed
+        // record. Recover it by its exact ownership marker instead of creating a duplicate.
+        // Cap the query and fail closed when the result may be truncated.
+        let response = self
+            .client
+            .get(self.record_url(zone_id, None))
+            .query(&[
+                ("type", provider_record_type(record)),
+                ("name", record.name.as_str()),
+                ("per_page", "100"),
+            ])
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("search Cloudflare DNS records before create")?;
+        let existing: Vec<ApiRecordResult> = Self::decode(response).await?;
+        if existing.len() >= 100 {
+            bail!("Cloudflare DNS lookup may be truncated; refusing an unsafe create")
+        }
+        let expected_comment = owner_comment(record);
+        let owned: Vec<_> = existing
+            .into_iter()
+            .filter(|candidate| candidate.comment.as_deref() == Some(expected_comment.as_str()))
+            .collect();
+        match owned.as_slice() {
+            [record] => {
+                validate_owned_id(&record.id)?;
+                Ok(ProviderRecord {
+                    id: record.id.clone(),
+                    comment: record.comment.clone(),
+                })
+            }
+            [] => self.create(token, zone_id, record).await,
+            _ => {
+                bail!("multiple Cloudflare DNS records carry the same HomeKhelper ownership marker")
+            }
+        }
     }
 
     async fn update(
@@ -440,7 +495,10 @@ impl CloudflareDnsPlugin {
                     .update(token, &self.config.zone_id, remote_id, &comment, record)
                     .await?;
             } else {
-                let remote = self.api.create(token, &self.config.zone_id, record).await?;
+                let remote = self
+                    .api
+                    .create_or_find(token, &self.config.zone_id, record)
+                    .await?;
                 validate_owned_id(&remote.id)?;
                 if remote.comment.as_deref() != Some(comment.as_str()) {
                     bail!("Cloudflare create did not return the HomeKhelper ownership marker")
@@ -1073,6 +1131,55 @@ mod tests {
         assert_eq!(body["type"], "A");
         assert_eq!(body["proxied"], false);
         assert_eq!(body["comment"], "homekhelper-managed:home");
+    }
+
+    #[tokio::test]
+    async fn retry_safe_create_recovers_an_owned_record_without_posting_a_duplicate() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&buffer[..read]);
+                assert!(request.len() <= MAX_RESPONSE_BYTES);
+            }
+            let response = r#"{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","comment":"homekhelper-managed:home"}]}"#;
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response.len(),
+                        response
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let api = HttpCloudflareApi::with_test_origin(format!("http://{address}"));
+        let recovered = api
+            .create_or_find(
+                "fixture-token",
+                "0123456789abcdef0123456789abcdef",
+                &record("home"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            recovered.comment.as_deref(),
+            Some("homekhelper-managed:home")
+        );
+        let request = server.await.unwrap();
+        let first_line = request.lines().next().unwrap_or_default();
+        assert!(first_line.starts_with("GET /zones/0123456789abcdef0123456789abcdef/dns_records?"));
+        assert!(first_line.contains("name=home.example.test"));
+        assert!(first_line.contains("type=A"));
     }
 
     #[tokio::test]

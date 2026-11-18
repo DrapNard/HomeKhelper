@@ -125,6 +125,27 @@ try {
        permissionChoices[1].value = 'admin';
        await schemaForm.onsubmit({ preventDefault() {} });
        checks.invalidEnumListValueRefused = window.calls.length === 2 && schemaFeedback.textContent.includes('invalid listed option');
+       const numericForm = renderPluginComponentTree({
+         type: 'form',
+         operation: 'set_limit',
+         fields: [{ name: 'limit', label: 'Item limit', type: 'number', value: 5 }],
+       }, 'fixture.schema');
+       document.body.append(numericForm);
+       const numericInput = numericForm.querySelector('input[type="number"]');
+       const numericFeedback = numericForm.querySelector('.plugin-component-feedback');
+       numericInput.value = '';
+       await numericForm.onsubmit({ preventDefault() {} });
+       checks.emptyNumberFocusesAndIdentifiesInvalidField =
+         document.activeElement === numericInput &&
+         numericInput.getAttribute('aria-invalid') === 'true' &&
+         numericInput.getAttribute('aria-describedby') === numericFeedback.id &&
+         numericFeedback.textContent === 'Enter a number for Item limit.';
+       numericInput.value = '8';
+       await numericForm.onsubmit({ preventDefault() {} });
+       checks.validNumberClearsInlineError =
+         !numericInput.hasAttribute('aria-invalid') &&
+         !numericInput.hasAttribute('aria-describedby') &&
+         window.calls.at(-1)?.[2]?.limit === 8;
        document.body.dataset.result = Object.values(checks).every(Boolean) ? 'passed' : JSON.stringify(checks);
        document.body.dataset.checks = JSON.stringify(checks);
      };
