@@ -438,32 +438,44 @@ fn recover_interrupted_base_imports(cache: &Path) -> Result<()> {
 }
 
 fn remove_interrupted_base_import(path: &Path) -> Result<()> {
-    fn make_removable(path: &Path) -> Result<()> {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink() {
-            bail!("interrupted base import contains a symbolic link")
-        }
-        if metadata.is_dir() {
-            for entry in fs::read_dir(path)? {
-                make_removable(&entry?.path())?;
-            }
-            #[cfg(unix)]
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        } else if metadata.is_file() {
-            #[cfg(unix)]
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        } else {
-            bail!("interrupted base import contains an unsupported filesystem object")
-        }
-        Ok(())
-    }
-
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         bail!("interrupted base import must be a real directory")
     }
-    make_removable(path)?;
+    make_private_tree_removable(path)?;
     fs::remove_dir_all(path).context("remove incomplete builder base import")
+}
+
+fn remove_builder_work_tree(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("builder work path must be a real directory")
+    }
+    make_private_tree_removable(path)?;
+    fs::remove_dir_all(path).context("remove builder work tree")
+}
+
+/// Generation assembly makes nested directories and files read-only before signing. Restore
+/// writability only inside the caller's private, exact temporary tree so cleanup also succeeds
+/// after a successful build or after an interrupted activation.
+fn make_private_tree_removable(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        bail!("private builder tree contains a symbolic link")
+    }
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            make_private_tree_removable(&entry?.path())?;
+        }
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    } else if metadata.is_file() {
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    } else {
+        bail!("private builder tree contains an unsupported filesystem object")
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -786,7 +798,8 @@ fn cleanup_interrupted_work(state_directory: &Path) -> Result<()> {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             bail!("builder work path must be a real directory")
         }
-        fs::remove_dir_all(entry.path()).context("remove interrupted builder work directory")?;
+        remove_builder_work_tree(&entry.path())
+            .context("remove interrupted builder work directory")?;
     }
     Ok(())
 }
@@ -1187,7 +1200,8 @@ async fn build_from_base_with_registry_transport(
                 allow_insecure_loopback,
                 state.config.registry_ca_certificate.as_deref(),
             )
-            .await?;
+            .await
+            .context("fetch signed plugin dependency closure")?;
             Some(closure)
         } else {
             None
@@ -1198,28 +1212,36 @@ async fn build_from_base_with_registry_transport(
             .transpose()?
             .unwrap_or_default();
         let mut plugin_sources =
-            copy_base_plugins(&base, &work, plugin_id, version.is_none(), &replacement_ids)?;
-        let migrations = copy_base_migrations(&base, &work)?;
+            copy_base_plugins(&base, &work, plugin_id, version.is_none(), &replacement_ids)
+                .context("copy cached base plugin sources")?;
+        let migrations =
+            copy_base_migrations(&base, &work).context("copy cached base migrations")?;
         if let Some(closure) = closure {
-            plugin_sources.extend(copy_closure_sources(&closure, &work)?);
+            plugin_sources.extend(
+                copy_closure_sources(&closure, &work)
+                    .context("copy signed registry plugin sources")?,
+            );
         }
         let output = work.join("generation");
         let daemon = base.join("bin/homekhelperd");
         let web = base.join("web");
-        assemble_generation_from(&daemon, &web, &output, &plugin_sources, &migrations)?;
+        assemble_generation_from(&daemon, &web, &output, &plugin_sources, &migrations)
+            .context("assemble generation from cached base and signed plugins")?;
         let mut changed_ids = replacement_ids.clone();
         changed_ids.insert(plugin_id.to_owned());
-        restore_unchanged_base_payloads(&base, &output, &changed_ids, &replacement_ids)?;
-        let generation_id = build(&output, &state.generation_key, true)?;
+        restore_unchanged_base_payloads(&base, &output, &changed_ids, &replacement_ids)
+            .context("restore unchanged base generation payloads")?;
+        let generation_id = build(&output, &state.generation_key, true)
+            .context("sign assembled plugin generation")?;
         let trusted = state.generation_key.verifying_key();
         if verify_artifact(&output, &trusted)? != generation_id {
             bail!("newly built generation did not verify")
         }
-        let files = read_generation_bundle(&output)?;
+        let files = read_generation_bundle(&output).context("read assembled generation bundle")?;
         Ok((generation_id, files))
     }
     .await;
-    let cleanup = fs::remove_dir_all(&work).context("remove builder work directory");
+    let cleanup = remove_builder_work_tree(&work).context("remove builder work directory");
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) => Err(error),
@@ -1328,6 +1350,20 @@ fn restore_unchanged_base_payloads(
                 }
                 continue;
             }
+            match fs::symlink_metadata(&destination) {
+                Ok(destination_metadata) => {
+                    if !destination_metadata.is_file()
+                        || destination_metadata.file_type().is_symlink()
+                    {
+                        bail!("assembled generation payload is not a regular file")
+                    }
+                    // Replace only the validated regular file inside this private,
+                    // not-yet-signed output tree; assembled copies can be read-only.
+                    fs::remove_file(&destination)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
             if let Some(parent) = destination.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1390,9 +1426,15 @@ fn copy_base_plugins(
         }
         let directory = destination_root.join(&source.id);
         fs::create_dir(&directory)?;
-        fs::copy(payload, directory.join("payload"))?;
+        let extension = payload_relative
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| !extension.is_empty())
+            .unwrap_or("bin");
+        let normalized_payload = format!("payload.{extension}");
+        fs::copy(payload, directory.join(&normalized_payload))?;
         let normalized = ExternalPluginSource {
-            payload: PathBuf::from("payload"),
+            payload: PathBuf::from(normalized_payload),
             ..source
         };
         let manifest_path = directory.join("plugin.json");
@@ -1635,6 +1677,33 @@ fn persist_idempotent_response(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn builder_work_cleanup_removes_read_only_registry_payloads() {
+        let root =
+            std::env::temp_dir().join(format!("corec-builder-work-cleanup-{}", Uuid::new_v4()));
+        let work = root.join("work");
+        let payload = work.join("registry-closure/plugin/1.0.0/payloads");
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("plugin.wasm"), b"signed payload").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&payload, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(
+                payload.join("plugin.wasm"),
+                fs::Permissions::from_mode(0o444),
+            )
+            .unwrap();
+            fs::set_permissions(payload.parent().unwrap(), fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }
+
+        remove_builder_work_tree(&work).unwrap();
+        assert!(!work.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn native_plugin_source(
         id: &str,
@@ -1906,7 +1975,7 @@ mod tests {
             true,
         )
         .await
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{error:#}"));
         server.await.unwrap();
 
         let output = root.join("verify-output");
@@ -1950,6 +2019,7 @@ mod tests {
         assert_eq!(installed_demo.dependencies["shared.lib"], "^2.0");
         assert_eq!(installed_shared.version, "2.4.0");
         assert_eq!(old_retained.version, "3.2.1");
+        make_private_tree_removable(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
