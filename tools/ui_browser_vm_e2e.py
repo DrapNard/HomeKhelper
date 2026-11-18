@@ -125,8 +125,8 @@ def compose_browser_expression(
       }};
       const appId = `${{test.prefix}}-${{test.service}}`;
       const root = document.querySelector('#plugin-page');
-      const waitFor = async (predicate, label) => {{
-        for (let attempt = 0; attempt < 120; attempt += 1) {{
+      const waitFor = async (predicate, label, attempts = 120) => {{
+        for (let attempt = 0; attempt < attempts; attempt += 1) {{
           const value = await predicate();
           if (value) return value;
           await delay(100);
@@ -203,10 +203,24 @@ def compose_browser_expression(
         .find(button => button.textContent.trim() === 'Preview reconciliation');
       if (!previewButton) throw new Error('Compose reconciliation preview button did not render');
       const runtimeSnapshots = [];
+      const operationTrace = [];
       const originalFetch = window.fetch.bind(window);
       window.fetch = async (input, options) => {{
-        const response = await originalFetch(input, options);
         const requestPath = String(input).split('?')[0];
+        let response;
+        try {{
+          response = await originalFetch(input, options);
+        }} catch (error) {{
+          if (requestPath.includes('/api/v1/plugins/')) {{
+            operationTrace.push({{at: Date.now(), path: requestPath, method: options?.method || 'GET',
+              error: String(error?.message || error)}});
+          }}
+          throw error;
+        }}
+        if (requestPath.includes('/api/v1/plugins/')) {{
+          operationTrace.push({{at: Date.now(), path: requestPath, method: options?.method || 'GET',
+            status: response.status}});
+        }}
         if (requestPath.endsWith(`/api/v1/plugins/containers.${{test.runtime}}/operations/list`)) {{
           try {{
             const result = await response.clone().json();
@@ -283,16 +297,22 @@ def compose_browser_expression(
       }});
       runtimeSnapshots.push({{point: 'before-apply', names: runtimeNames}});
       if (test.stage === 'update' && !runtimeNames.some(name => name.includes(appId))) {{
-        throw new Error(`Compose update inventory lost ${{appId}} before Apply; runtime observations: ${{JSON.stringify(runtimeSnapshots)}}`);
+        throw new Error(`Compose update inventory lost ${{appId}} before Apply; runtime observations: ${{JSON.stringify(runtimeSnapshots)}}; operation trace: ${{JSON.stringify(operationTrace)}}`);
       }}
       applyButton.click();
       let finalState;
       let finalStateRequestError = null;
       try {{
         try {{
+          await waitFor(() => {{
+            const feedback = form.querySelector('.ui-alert--danger:not([hidden])');
+            if (feedback) throw new Error(`${{feedback.textContent.trim()}}; operation trace: ${{JSON.stringify(operationTrace)}}`);
+            const toastText = document.querySelector('#toast')?.textContent.trim() || '';
+            return toastText.startsWith('Compose reconciled:') && !form.isConnected;
+          }}, `Compose ${{test.stage}} apply handler completion`, 600);
           finalState = await waitFor(async () => {{
         const feedback = form.querySelector('.ui-alert--danger:not([hidden])');
-        if (feedback) throw new Error(`${{feedback.textContent.trim()}}; runtime observations: ${{JSON.stringify(runtimeSnapshots)}}`);
+        if (feedback) throw new Error(`${{feedback.textContent.trim()}}; runtime observations: ${{JSON.stringify(runtimeSnapshots)}}; operation trace: ${{JSON.stringify(operationTrace)}}`);
         let catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse;
         try {{
           [catalogResponse, appResponse, stackResponse, routeResponse, runtimeResponse] = await Promise.all([
@@ -334,7 +354,7 @@ def compose_browser_expression(
           routePort: route?.upstream_port || null, runtimePresent, removed: test.stage === 'remove'}};
           }}, `Compose ${{test.stage}} final state`);
         }} catch (error) {{
-          throw new Error(`${{error?.message || error}}; last API request error: ${{finalStateRequestError || 'none'}}`);
+          throw new Error(`${{error?.message || error}}; last API request error: ${{finalStateRequestError || 'none'}}; operation trace: ${{JSON.stringify(operationTrace)}}`);
         }}
       }} finally {{
         window.fetch = originalFetch;
