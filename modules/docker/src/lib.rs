@@ -329,6 +329,15 @@ impl Plugin for DockerPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         vec![
             PluginOperation {
+                id: "preflight_list".into(),
+                title: "Check container inventory access".into(),
+                description:
+                    "Authorize reading Docker workload state without contacting Docker.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "list".into(),
                 title: "List containers".into(),
                 description: "List Docker containers on demand.".into(),
@@ -505,7 +514,7 @@ impl Plugin for DockerPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "list_networks" | "pull_image" | "preflight_pull" => {
+            "list" | "list_networks" | "preflight_list" | "pull_image" | "preflight_pull" => {
                 Ok("plugin:containers.docker".into())
             }
             "logs"
@@ -598,6 +607,12 @@ impl DockerPlugin {
         input: serde_json::Value,
         environment: Vec<ContainerEnvironment>,
     ) -> Result<serde_json::Value> {
+        if operation == "preflight_list" {
+            if input != serde_json::json!({}) {
+                bail!("container inventory preflight accepts no fields")
+            }
+            return Ok(serde_json::json!({"authorized":true}));
+        }
         if operation == "preflight_pull" {
             let image = input
                 .get("image")
@@ -974,6 +989,37 @@ fn parse_secret_environment(input: &serde_json::Value) -> Result<Vec<SecretEnvir
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inventory_preflight_is_declared_and_does_not_contact_docker() {
+        let plugin = DockerPlugin::new("/run/homekhelper/privileged.sock");
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "preflight_list")
+            .expect("Compose preflight requires an inventory access check");
+
+        assert_eq!(operation.capability, "containers.view");
+        assert_eq!(
+            plugin
+                .operation_resource("preflight_list", &serde_json::json!({}))
+                .unwrap(),
+            "plugin:containers.docker"
+        );
+        assert_eq!(
+            plugin
+                .invoke("preflight_list", serde_json::json!({}))
+                .await
+                .unwrap(),
+            serde_json::json!({"authorized":true})
+        );
+        assert!(
+            plugin
+                .invoke("preflight_list", serde_json::json!({"id":"unsafe"}))
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn existing_volume_recompression_is_explicit_and_scoped_to_the_container() {
