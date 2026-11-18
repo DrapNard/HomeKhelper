@@ -3009,7 +3009,7 @@ impl SystemActions for LinuxActions {
                         remove_new_samba_account_if_present(
                             &account.username,
                             |username| self.samba_account_exists(username),
-                            |username| remove_samba_passdb_entry(username),
+                            remove_samba_passdb_entry,
                         )
                     },
                 )
