@@ -2714,6 +2714,8 @@ struct HealthEndpointConfig {
     recovery: String,
 }
 
+const MAX_GENERATION_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
+
 /// Generation health probes must never be redirected to an arbitrary host. Both the candidate
 /// and recovery probes use this exact boundary; they may differ only in the loopback port so a
 /// deliberately failed candidate probe cannot mask a successful rollback.
@@ -2735,6 +2737,33 @@ fn loopback_health_url(value: &str) -> Result<Url> {
         bail!("generation health URL must be a plain loopback /api/v1/health HTTP URL")
     }
     Ok(health_url)
+}
+
+fn validate_generation_health_response(response: &[u8]) -> Result<()> {
+    if response.len() > MAX_GENERATION_HEALTH_RESPONSE_BYTES {
+        bail!("generation health response exceeds its size limit")
+    }
+    let response =
+        std::str::from_utf8(response).context("generation health response is not UTF-8")?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .context("generation health response has no HTTP header terminator")?;
+    let status_line = headers
+        .lines()
+        .next()
+        .context("generation health response has no HTTP status line")?;
+    let mut status_fields = status_line.split_ascii_whitespace();
+    if !matches!(status_fields.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+        || status_fields.next() != Some("200")
+    {
+        bail!("generation health endpoint did not return HTTP 200")
+    }
+    let payload: serde_json::Value =
+        serde_json::from_str(body).context("generation health endpoint returned invalid JSON")?;
+    if payload.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
+        bail!("generation health endpoint did not report status ok")
+    }
+    Ok(())
 }
 
 impl SystemdActivationHooks {
@@ -2823,12 +2852,11 @@ impl SystemdActivationHooks {
             )
             .as_bytes(),
         )?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        if !response.starts_with("HTTP/1.1 200 ") && !response.starts_with("HTTP/1.0 200 ") {
-            bail!("generation health endpoint did not return HTTP 200")
-        }
-        Ok(())
+        let mut response = Vec::with_capacity(1024);
+        stream
+            .take((MAX_GENERATION_HEALTH_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut response)?;
+        validate_generation_health_response(&response)
     }
 
     fn wait_for_health(&self, health_url: &Url) -> Result<()> {
@@ -5302,6 +5330,25 @@ mod tests {
         assert!(backup_state(&state, &db, &generations).is_err());
         assert_eq!(fs::read_dir(&generations).unwrap().count(), 0);
         fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn linux_generation_health_gate_requires_an_ok_status_and_bounded_json() {
+        let healthy = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 15\r\n\r\n{\"status\":\"ok\"}";
+        assert!(validate_generation_health_response(healthy).is_ok());
+
+        let unavailable = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"status\":\"unavailable\"}";
+        assert!(validate_generation_health_response(unavailable).is_err());
+
+        let http_error = b"HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\n\r\n{\"status\":\"ok\"}";
+        assert!(validate_generation_health_response(http_error).is_err());
+
+        let malformed = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\nnot-json";
+        assert!(validate_generation_health_response(malformed).is_err());
+
+        let mut oversized = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        oversized.resize(MAX_GENERATION_HEALTH_RESPONSE_BYTES + 1, b' ');
+        assert!(validate_generation_health_response(&oversized).is_err());
     }
 
     #[test]
