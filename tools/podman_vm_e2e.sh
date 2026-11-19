@@ -12,6 +12,8 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the VM integration administrator password}"
 readonly test_image="${HOMEKHELPER_VM_TEST_IMAGE:-docker.io/library/busybox:1.36.1}"
 readonly test_image_base64=$(printf '%s' "$test_image" | base64 | tr -d '\n')
+readonly pull_test_image="${HOMEKHELPER_PODMAN_PULL_TEST_IMAGE:-}"
+readonly pull_test_image_base64=$(printf '%s' "$pull_test_image" | base64 | tr -d '\n')
 readonly btrfs_vm_device="${HOMEKHELPER_BTRFS_VM_DEVICE:-}"
 readonly btrfs_vm_device_base64=$(printf '%s' "$btrfs_vm_device" | base64 | tr -d '\n')
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
@@ -29,12 +31,27 @@ readonly skip_image_pull="${HOMEKHELPER_PODMAN_SKIP_PULL:-0}"
     printf '%s\n' 'HOMEKHELPER_PODMAN_SKIP_PULL must be 0 or 1' >&2
     exit 2
 }
+if [[ -n $pull_test_image ]]; then
+    pull_test_repository=${pull_test_image%@sha256:*}
+    pull_test_digest=${pull_test_image##*@sha256:}
+    if [[ $pull_test_image != *@sha256:* || ${#pull_test_repository} -gt 512 \
+        || -z $pull_test_repository || $pull_test_repository == /* || $pull_test_repository == */ \
+        || $pull_test_repository == *..* || ! $pull_test_repository =~ ^[-A-Za-z0-9._/:]+$ \
+        || ! $pull_test_digest =~ ^[A-Fa-f0-9]{64}$ ]]; then
+        printf '%s\n' 'HOMEKHELPER_PODMAN_PULL_TEST_IMAGE must be a valid immutable repository@sha256 digest' >&2
+        exit 2
+    fi
+fi
+if [[ -n $pull_test_image && $skip_image_pull == 1 ]]; then
+    printf '%s\n' 'HOMEKHELPER_PODMAN_PULL_TEST_IMAGE requires HOMEKHELPER_PODMAN_SKIP_PULL=0' >&2
+    exit 2
+fi
 
 readonly password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64 | tr -d '\n')
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64='$btrfs_vm_device_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' HOMEKHELPER_PODMAN_SKIP_BTRFS='$skip_btrfs_phase' HOMEKHELPER_PODMAN_SKIP_PULL='$skip_image_pull' bash -s" <<'REMOTE'
+    "HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_E2E_PULL_TEST_IMAGE_BASE64='$pull_test_image_base64' HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64='$btrfs_vm_device_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' HOMEKHELPER_PODMAN_SKIP_BTRFS='$skip_btrfs_phase' HOMEKHELPER_PODMAN_SKIP_PULL='$skip_image_pull' bash -s" <<'REMOTE'
 set -euo pipefail
 
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
@@ -48,6 +65,7 @@ readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly removable_network_name='homekhelper-podman-network-e2e-removable'
 readonly stack_network_name='homekhelper-podman-stack-network-e2e'
 readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
+readonly pull_test_image=$(printf '%s' "${HOMEKHELPER_E2E_PULL_TEST_IMAGE_BASE64:-}" | base64 --decode)
 readonly btrfs_vm_device=$(printf '%s' "${HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64:-}" | base64 --decode)
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
 readonly skip_btrfs_phase="${HOMEKHELPER_PODMAN_SKIP_BTRFS:-0}"
@@ -186,9 +204,19 @@ plugins=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/
 printf '%s' "$plugins" | grep --fixed-strings --quiet 'containers.podman'
 printf '%s' "$(invoke list '{}')" | grep --fixed-strings --quiet "$container_name"
 # Image acquisition is a dedicated typed operation; `create` itself never pulls implicitly.
-# Restricted/offline VM runs assert the immutable image is already cached and skip network I/O.
+# The normal smoke path tests the endpoint with a cached digest. Set
+# HOMEKHELPER_PODMAN_PULL_TEST_IMAGE to an uncached immutable digest to exercise actual registry
+# transfer through the daemon/helper IPC path; the guest must be able to reach that registry.
 if [ "$skip_image_pull" = 1 ]; then
   podman image inspect "$image_digest" >/dev/null
+elif [ -n "$pull_test_image" ]; then
+  if podman image inspect "$pull_test_image" >/dev/null 2>&1; then
+    printf '%s\n' 'Podman pull test image must not already be cached in the guest' >&2
+    exit 1
+  fi
+  printf '%s\n' 'Running actual uncached Podman image pull through HomeKhelper API/helper.'
+  invoke pull_image "{\"image\":\"$pull_test_image\"}" >/dev/null
+  podman image inspect "$pull_test_image" >/dev/null
 else
   invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
 fi
