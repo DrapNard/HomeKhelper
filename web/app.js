@@ -7101,7 +7101,7 @@ async function renderAppsManager(root) {
     ? 'No installed runtime supports the required network and lifecycle operations.'
     : 'Create an isolated application stack.';
   addStack.onclick = () => renderStackEditor(root, apps, catalog, runtimeOperations);
-  importCompose.onclick = () => renderComposeImportEditor(root);
+  importCompose.onclick = () => renderComposeImportEditor(root, runtimeOperations);
   importCatalog.onclick = () => renderCatalogImportEditor(root);
   shell.append(grid);
   if (catalog.length) {
@@ -13418,7 +13418,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
   root.append(editor);
 }
 
-function renderComposeImportEditor(root) {
+function renderComposeImportEditor(root, runtimeOperations) {
   root.replaceChildren();
   const editor = document.createElement('section');
   editor.className = 'ui-card ui-animate-in manager-editor';
@@ -13446,10 +13446,11 @@ function renderComposeImportEditor(root) {
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
   runtime.className = 'ui-field-control';
-  // Compose reconciliation currently has a complete lifecycle adapter only for Docker and
-  // Podman. Apple Container remains available from the catalog deployment editor, but must not
-  // appear here until stack/network reconciliation is implemented for that runtime.
-  for (const value of ['docker', 'podman'].filter(runtimePluginAvailable)) {
+  // Offer only providers with the full set of operations used by Compose preview, deploy,
+  // replacement/update, rollback, network reconciliation, and removal.
+  for (const value of ['docker', 'podman'].filter((runtime) =>
+    runtimeSupportsComposeReconciliation(runtimeOperations, runtime),
+  )) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent =
@@ -13713,7 +13714,7 @@ function renderComposeImportEditor(root) {
     const unavailable = document.createElement('p');
     unavailable.className = 'ui-alert ui-alert--danger';
     unavailable.textContent =
-      'Install Docker or Podman before importing deployable Compose workloads.';
+      'No installed Docker or Podman runtime exposes every operation required to preview, deploy, update, recover, and remove a Compose stack.';
     form.append(unavailable);
   }
   form.append(source, runtimeLabel, prefixField, feedback, actions, preview);
@@ -14272,6 +14273,30 @@ function runtimeSupportsStack(runtimeOperations, runtime) {
     runtimeSupports(runtimeOperations, runtime, 'ensure_network', 'start', 'stop', 'restart') &&
     (runtime === 'apple_container' ||
       runtimeSupports(runtimeOperations, runtime, 'connect_network'))
+  );
+}
+
+const COMPOSE_RECONCILIATION_RUNTIME_OPERATIONS = Object.freeze([
+  'list',
+  'list_networks',
+  'ensure_network',
+  'remove_network',
+  'pull_image',
+  'preflight_pull',
+  'preflight_create',
+  'create',
+  'connect_network',
+  'start',
+  'stop',
+  'restart',
+  'rename',
+  'remove',
+]);
+
+function runtimeSupportsComposeReconciliation(runtimeOperations, runtime) {
+  return (
+    ['docker', 'podman'].includes(runtime) &&
+    runtimeSupports(runtimeOperations, runtime, ...COMPOSE_RECONCILIATION_RUNTIME_OPERATIONS)
   );
 }
 
@@ -17161,6 +17186,120 @@ async function renderS3BackupDestinations(shell, root) {
   shell.append(section);
 }
 
+function buildPrivateAppVolumeRestoreTargets(apps, catalog, roots, filesystems, runtimeInventories) {
+  if (
+    !Array.isArray(apps) ||
+    !Array.isArray(catalog) ||
+    !Array.isArray(roots) ||
+    !Array.isArray(filesystems) ||
+    typeof runtimeInventories?.get !== 'function'
+  ) {
+    throw new Error('Managed app-volume inventory is malformed.');
+  }
+  const installedIds = new Set(apps.map((app) => app?.id).filter(Boolean));
+  const btrfsMounts = new Set(
+    filesystems
+      .filter((filesystem) => filesystem?.filesystem_type === 'btrfs')
+      .map((filesystem) => filesystem.mount_path)
+      .filter((mountPath) => typeof mountPath === 'string'),
+  );
+  const rootIds = new Set(
+    roots
+      .filter((root) => typeof root?.mount_path === 'string' && btrfsMounts.has(root.mount_path))
+      .map((root) => root.id)
+      .filter(Boolean),
+  );
+  const targets = [];
+  for (const entry of catalog) {
+    if (!installedIds.has(entry?.id) || !['docker', 'podman'].includes(entry.runtime)) continue;
+    const inventory = runtimeInventories.get(entry.runtime);
+    if (!inventory || !parseRuntimeContainerNames(inventory).includes(entry.id)) continue;
+    const volumes = entry.package?.deployment?.volumes;
+    if (!Array.isArray(volumes)) continue;
+    for (const volume of volumes) {
+      if (
+        volume?.shared_scope ||
+        typeof volume?.name !== 'string' ||
+        !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(volume.name)
+      ) {
+        continue;
+      }
+      const storageRootId = volume.storage_root || 'default';
+      if (!rootIds.has(storageRootId)) continue;
+      targets.push({
+        runtime: entry.runtime,
+        storageRootId,
+        container: entry.id,
+        volume: volume.name,
+        appName: apps.find((app) => app.id === entry.id)?.name || entry.name || entry.id,
+      });
+    }
+  }
+  return targets.sort((left, right) =>
+    `${left.appName}/${left.volume}/${left.runtime}`.localeCompare(
+      `${right.appName}/${right.volume}/${right.runtime}`,
+    ),
+  );
+}
+
+function appVolumeRestoreRequest(jobId, version, target) {
+  if (
+    !target ||
+    target.shared_scope ||
+    !['docker', 'podman'].includes(target.runtime) ||
+    !/^(default|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/.test(target.storageRootId || '') ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(target.container || '') ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(target.volume || '')
+  ) {
+    throw new Error('Choose a managed private Docker or Podman volume.');
+  }
+  const destination = `volume:${target.storageRootId}/${target.container}/${target.volume}`;
+  return {
+    id: jobId,
+    version,
+    destination,
+    runtime: target.runtime,
+    confirmation: `RESTORE BACKUP ${jobId} VERSION ${version} TO VOLUME:${target.storageRootId}/${target.container}/${target.volume}`,
+  };
+}
+
+function backupVersionRestoreRequest(jobId, version, mode, folderDestination, volumeTarget) {
+  if (mode === 'volume') return appVolumeRestoreRequest(jobId, version, volumeTarget);
+  if (mode !== 'folder' || typeof folderDestination !== 'string' || !folderDestination) {
+    throw new Error('Choose a valid backup restore destination.');
+  }
+  return { id: jobId, version, destination: folderDestination };
+}
+
+async function loadPrivateAppVolumeRestoreTargets(invoke = pluginOperation) {
+  if (!visiblePluginIds?.has('storage.core')) {
+    throw new Error('Install and enable storage.core to list managed Btrfs volumes.');
+  }
+  const [apps, catalog, roots, filesystems] = await Promise.all([
+    invoke('apps.core', 'list', {}),
+    invoke('apps.core', 'list_catalog', {}),
+    invoke('storage.core', 'list_workload_roots', {}),
+    invoke('storage.core', 'list_filesystems', {}),
+  ]);
+  const runtimeResults = await Promise.allSettled(
+    ['docker', 'podman']
+      .filter((runtime) => runtimePluginAvailable(runtime))
+      .map(async (runtime) => [runtime, await invoke(runtimePluginId(runtime), 'list', {})]),
+  );
+  const runtimeInventories = new Map(
+    runtimeResults
+      .filter((result) => result.status === 'fulfilled')
+      .map((result) => result.value),
+  );
+  return buildPrivateAppVolumeRestoreTargets(
+    apps,
+    catalog,
+    roots,
+    filesystems,
+    runtimeInventories,
+  );
+}
+
 async function backupVersionsEditor(root, job) {
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -17189,6 +17328,29 @@ async function backupVersionsEditor(root, job) {
       label.textContent = `Version ${version.version}`;
       const restoreForm = document.createElement('form');
       restoreForm.className = 'manager-form backup-restore-form';
+      const destinationModes = document.createElement('fieldset');
+      destinationModes.className = 'manager-fieldset';
+      const destinationLegend = document.createElement('legend');
+      destinationLegend.textContent = 'Restore destination';
+      const modeName = `restore-mode-${job.id}-${version.version}`;
+      const folderModeLabel = document.createElement('label');
+      folderModeLabel.className = 'check-label';
+      const folderMode = document.createElement('input');
+      folderMode.type = 'radio';
+      folderMode.name = modeName;
+      folderMode.value = 'folder';
+      folderMode.checked = true;
+      folderModeLabel.append(folderMode, document.createTextNode(' Restore into a new folder'));
+      const volumeModeLabel = document.createElement('label');
+      volumeModeLabel.className = 'check-label';
+      const volumeMode = document.createElement('input');
+      volumeMode.type = 'radio';
+      volumeMode.name = modeName;
+      volumeMode.value = 'volume';
+      volumeModeLabel.append(volumeMode, document.createTextNode(' Replace an existing private app volume'));
+      destinationModes.append(destinationLegend, folderModeLabel, volumeModeLabel);
+      const folderPanel = document.createElement('div');
+      folderPanel.className = 'manager-form';
       const destinationLabel = document.createElement('label');
       destinationLabel.className = 'ui-field';
       destinationLabel.append(document.createTextNode('New restore folder'));
@@ -17203,6 +17365,123 @@ async function backupVersionsEditor(root, job) {
       destinationHelp.textContent =
         'Use a new managed folder. Prefix with files/ to restore into Files; existing data is never overwritten.';
       destinationLabel.append(destination, destinationHelp);
+      folderPanel.append(destinationLabel);
+      const volumePanel = document.createElement('section');
+      volumePanel.className = 'manager-form';
+      volumePanel.hidden = true;
+      const volumeHelp = document.createElement('p');
+      volumeHelp.className = 'hint';
+      volumeHelp.textContent =
+        'Only installed workloads with a known private volume on a registered Btrfs root are listed. Shared Compose volumes are excluded.';
+      const volumeLabel = document.createElement('label');
+      volumeLabel.className = 'ui-field';
+      volumeLabel.append(document.createTextNode('Managed app volume'));
+      const volumeSelect = document.createElement('select');
+      volumeSelect.className = 'ui-field-control';
+      volumeSelect.required = false;
+      volumeSelect.disabled = true;
+      volumeLabel.append(volumeSelect);
+      const volumeStatus = document.createElement('p');
+      volumeStatus.className = 'hint';
+      volumeStatus.setAttribute('role', 'status');
+      volumeStatus.setAttribute('aria-live', 'polite');
+      const volumeWarning = document.createElement('p');
+      volumeWarning.className = 'ui-alert ui-alert--warning';
+      volumeWarning.setAttribute('role', 'alert');
+      volumeWarning.hidden = true;
+      const confirmationLabel = document.createElement('label');
+      confirmationLabel.className = 'ui-field';
+      confirmationLabel.append(document.createTextNode('Type the exact confirmation phrase'));
+      const volumeConfirmation = document.createElement('input');
+      volumeConfirmation.className = 'ui-field-control';
+      volumeConfirmation.autocomplete = 'off';
+      volumeConfirmation.spellcheck = false;
+      volumeConfirmation.required = false;
+      volumeConfirmation.disabled = true;
+      confirmationLabel.append(volumeConfirmation);
+      volumePanel.append(volumeHelp, volumeLabel, volumeWarning, confirmationLabel, volumeStatus);
+      const volumeTargetByKey = new Map();
+      let volumeTargetsPromise = null;
+      const selectedVolumeTarget = () => volumeTargetByKey.get(volumeSelect.value) || null;
+      const refreshVolumeConfirmation = () => {
+        const selected = selectedVolumeTarget();
+        if (!selected) {
+          volumeWarning.hidden = true;
+          volumeConfirmation.value = '';
+          return;
+        }
+        const request = appVolumeRestoreRequest(job.id, version.version, selected);
+        volumeWarning.textContent =
+          `Destructive: this replaces the existing Btrfs volume ${request.destination} using ${selected.runtime}. The current volume will be replaced after the verified restore is ready.`;
+        volumeWarning.hidden = false;
+        confirmationLabel.querySelector('span')?.remove();
+        const hint = document.createElement('span');
+        hint.className = 'hint';
+        hint.textContent = `Type exactly: ${request.confirmation}`;
+        confirmationLabel.append(hint);
+      };
+      const loadVolumeTargets = async () => {
+        if (!volumeTargetsPromise) volumeTargetsPromise = loadPrivateAppVolumeRestoreTargets();
+        volumeSelect.disabled = true;
+        volumeStatus.textContent = 'Loading registered Btrfs roots and installed workloads…';
+        try {
+          const targets = await volumeTargetsPromise;
+          volumeSelect.replaceChildren();
+          volumeTargetByKey.clear();
+          for (const target of targets) {
+            const key = JSON.stringify([
+              target.runtime,
+              target.storageRootId,
+              target.container,
+              target.volume,
+            ]);
+            volumeTargetByKey.set(key, target);
+            const option = document.createElement('option');
+            option.value = key;
+            option.textContent = `${target.appName} · ${target.container}/${target.volume} · ${target.storageRootId} · ${target.runtime}`;
+            volumeSelect.append(option);
+          }
+          if (targets.length) {
+            volumeSelect.disabled = false;
+            volumeSelect.required = true;
+            volumeConfirmation.disabled = false;
+            volumeConfirmation.required = true;
+            volumeStatus.textContent = `${targets.length} private managed volume(s) available.`;
+            refreshVolumeConfirmation();
+            restore.disabled = volumeMode.checked && volumeTargetByKey.size === 0;
+          } else {
+            volumeStatus.textContent =
+              'No authorized private Btrfs app volumes were found on registered roots. Shared Compose volumes are not supported for direct restore.';
+            volumeConfirmation.disabled = true;
+            volumeConfirmation.required = false;
+            volumeWarning.hidden = true;
+            restore.disabled = volumeMode.checked;
+          }
+        } catch (error) {
+          volumeStatus.textContent = errorMessage(
+            error,
+            'Could not list managed private Btrfs volumes.',
+          );
+          volumeConfirmation.disabled = true;
+          volumeConfirmation.required = false;
+          volumeWarning.hidden = true;
+          restore.disabled = volumeMode.checked;
+        }
+      };
+      volumeSelect.addEventListener('change', refreshVolumeConfirmation);
+      const updateDestinationMode = () => {
+        const useVolume = volumeMode.checked;
+        folderPanel.hidden = useVolume;
+        volumePanel.hidden = !useVolume;
+        destination.disabled = useVolume;
+        destination.required = !useVolume;
+        volumeSelect.required = useVolume && volumeTargetByKey.size > 0;
+        volumeConfirmation.required = useVolume && volumeTargetByKey.size > 0;
+        restore.disabled = useVolume && volumeTargetByKey.size === 0;
+        if (useVolume) loadVolumeTargets();
+      };
+      folderMode.addEventListener('change', updateDestinationMode);
+      volumeMode.addEventListener('change', updateDestinationMode);
       const restoreFeedback = document.createElement('p');
       restoreFeedback.className = 'hint backup-restore-feedback';
       restoreFeedback.setAttribute('role', 'status');
@@ -17211,37 +17490,64 @@ async function backupVersionsEditor(root, job) {
         variant: 'primary',
         type: 'submit',
       });
-      restoreForm.append(destinationLabel, restoreFeedback, restore);
+      restoreForm.append(
+        destinationModes,
+        folderPanel,
+        volumePanel,
+        restoreFeedback,
+        restore,
+      );
       restoreForm.onsubmit = async (event) => {
         event.preventDefault();
-        const target = destination.value.trim();
-        if (!validSftpRestoreDestination(target)) {
-          restoreFeedback.textContent =
-            'Enter a normalized managed folder path without empty, . or .. path segments.';
-          destination.focus();
-          return;
+        if (!restoreForm.reportValidity()) return;
+        const useVolume = volumeMode.checked;
+        let request;
+        let confirmationPrompt;
+        if (useVolume) {
+          const selected = selectedVolumeTarget();
+          if (!selected || selected.shared_scope) {
+            restoreFeedback.textContent = 'Choose a known private managed Btrfs volume.';
+            volumeSelect.focus();
+            return;
+          }
+          request = backupVersionRestoreRequest(
+            job.id,
+            version.version,
+            'volume',
+            '',
+            selected,
+          );
+          if (volumeConfirmation.value.trim() !== request.confirmation) {
+            restoreFeedback.textContent = `The confirmation must exactly match: ${request.confirmation}`;
+            volumeConfirmation.focus();
+            return;
+          }
+          confirmationPrompt = `Replace the existing Btrfs volume ${request.destination} on ${selected.runtime} with backup ${version.version}? This destructive restore replaces the current volume contents.`;
+        } else {
+          const target = destination.value.trim();
+          if (!validSftpRestoreDestination(target)) {
+            restoreFeedback.textContent =
+              'Enter a normalized managed folder path without empty, . or .. path segments.';
+            destination.focus();
+            return;
+          }
+          request = backupVersionRestoreRequest(job.id, version.version, 'folder', target, null);
+          confirmationPrompt = `Verify and restore version ${version.version} into “${target}”? Existing data will not be overwritten.`;
         }
-        if (
-          !window.confirm(
-            `Verify and restore version ${version.version} into “${target}”? Existing data will not be overwritten.`,
-          )
-        ) {
-          return;
-        }
+        if (!window.confirm(confirmationPrompt)) return;
         restore.disabled = true;
         restoreFeedback.textContent = 'Verifying the backup and restoring files…';
         try {
-          const result = await pluginOperation('backup.core', 'restore', {
-            id: job.id,
-            version: version.version,
-            destination: target,
-          });
-          restoreFeedback.textContent = `Restored ${result.files} file(s) into ${target}.`;
-          toast(`Restored into ${target}`);
+          const result = await pluginOperation('backup.core', 'restore', request);
+          const targetLabel = request.destination;
+          restoreFeedback.textContent = useVolume
+            ? `Restored ${result.files} file(s) into ${targetLabel}; the private app volume was replaced.`
+            : `Restored ${result.files} file(s) into ${targetLabel}.`;
+          toast(`Restored into ${targetLabel}`);
         } catch (error) {
           restoreFeedback.textContent = errorMessage(error, 'The version could not be restored.');
         } finally {
-          restore.disabled = false;
+          restore.disabled = volumeMode.checked && volumeTargetByKey.size === 0;
         }
       };
       row.append(label, restoreForm);

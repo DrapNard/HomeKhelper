@@ -22,13 +22,19 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   verifies the backup and staging tree, revalidates `storage.manage`, stops the workload, publishes
   with a durable rollback journal, and preserves the old volume until explicit finalization. A
   lost cleanup response can be retried by restore ID. Temporary daemon ACLs are removed before
-  publication. Shared Compose volumes are refused because all consumers are not yet quiesced as a
-  group.
+  publication. The backup UI can choose between a new folder and an installed app's private volume;
+  volume choices are joined against runtime inventory, registered roots, and exact Btrfs mounts.
+  The destructive path shows its full target and requires the backend's exact confirmation phrase.
+  Shared Compose volumes are refused because all consumers are not yet quiesced as a group.
+- Compose import now offers Docker/Podman only when the runtime exposes the full preview, deploy,
+  update, rollback, network, and removal operation set. Without a complete runtime it explains the
+  gap and disables import/preview.
 - The restore path passed the backup module suite (30/30), targeted helper contract test, targeted
   daemon/helper/source/plugin `cargo check`, formatting, and `git diff --check`, all Rust checks
   and Clippy limited to one CPU. The privileged helper suite passed 128/128. The backup suite
   includes legacy schema-v1 backups without mode metadata and ACL revocation after staging. No
-  live Btrfs restore or VM was used for this change.
+  live Btrfs restore or VM was used for this change. Focused Node UI tests passed for both restore
+  destinations, runtime capability filtering, and installed Compose management.
 - Remaining for this feature: live Debian Podman VM acceptance of shared mounts/purge and direct
   app-volume restore. Shared Compose volumes remain unsupported by Apple Container.
 
