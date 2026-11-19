@@ -886,50 +886,6 @@ impl AppsPlugin {
         Ok(entries)
     }
 
-    /// Keep managed-volume declarations available for installed workloads. Runtime teardown and
-    /// explicit data purge use the catalog declaration to identify the owned subvolumes, so
-    /// dropping one through a direct catalog API call would orphan its data and make it
-    /// impossible to select safely later.
-    fn ensure_installed_volume_declarations_preserved(&self, next: &AppCatalogEntry) -> Result<()> {
-        let Some(previous) = self
-            .catalog()?
-            .into_iter()
-            .find(|entry| entry.id == next.id)
-        else {
-            return Ok(());
-        };
-        if !self.list()?.iter().any(|app| app.id == next.id) {
-            return Ok(());
-        }
-
-        let previous_volumes = previous
-            .package
-            .as_ref()
-            .and_then(|package| package.deployment.as_ref())
-            .map(|deployment| &deployment.volumes);
-        let next_volumes = next
-            .package
-            .as_ref()
-            .and_then(|package| package.deployment.as_ref())
-            .map(|deployment| &deployment.volumes);
-        if let Some(previous_volumes) = previous_volumes {
-            for previous_volume in previous_volumes {
-                if !next_volumes.is_some_and(|volumes| {
-                    volumes
-                        .iter()
-                        .any(|volume| volume.name == previous_volume.name)
-                }) {
-                    bail!(
-                        "managed volume {} is still declared by installed workload {}; remove the workload before removing its data declaration",
-                        previous_volume.name,
-                        next.id
-                    )
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Return volume IDs whose storage policy is new or changed in this catalog definition.
     /// These declarations determine which managed root/subvolume will receive workload data,
     /// so catalog authorization alone must not let a caller redirect or reconfigure it.
@@ -998,12 +954,61 @@ impl AppsPlugin {
 
     fn upsert_catalog_entry(&self, entry: AppCatalogEntry) -> Result<serde_json::Value> {
         Self::validate_catalog(&entry)?;
-        self.ensure_installed_volume_declarations_preserved(&entry)?;
-        self.store()?.put(
-            CATALOG_NAMESPACE,
-            &entry.id,
-            &serde_json::to_string(&entry)?,
-        )?;
+        let serialized = serde_json::to_string(&entry)?;
+        self.store()?.transaction(|transaction| {
+            let apps = read_transaction_namespace::<App>(transaction, APPS_NAMESPACE)?;
+            let mut catalog =
+                read_transaction_namespace::<AppCatalogEntry>(transaction, CATALOG_NAMESPACE)?;
+            let stacks = read_transaction_namespace::<AppStack>(transaction, STACKS_NAMESPACE)?;
+
+            if apps.iter().any(|app| app.id == entry.id)
+                && let Some(previous) = catalog.iter().find(|current| current.id == entry.id)
+            {
+                let previous_volumes = previous
+                    .package
+                    .as_ref()
+                    .and_then(|package| package.deployment.as_ref())
+                    .map(|deployment| &deployment.volumes);
+                let next_volumes = entry
+                    .package
+                    .as_ref()
+                    .and_then(|package| package.deployment.as_ref())
+                    .map(|deployment| &deployment.volumes);
+                if let Some(previous_volumes) = previous_volumes {
+                    for previous_volume in previous_volumes {
+                        if !next_volumes.is_some_and(|volumes| {
+                            volumes
+                                .iter()
+                                .any(|volume| volume.name == previous_volume.name)
+                        }) {
+                            bail!(
+                                "managed volume {} is still declared by installed workload {}; remove the workload before removing its data declaration",
+                                previous_volume.name,
+                                entry.id
+                            )
+                        }
+                    }
+                }
+            }
+
+            if let Some(current) = catalog.iter_mut().find(|current| current.id == entry.id) {
+                *current = entry.clone();
+            } else {
+                catalog.push(entry.clone());
+            }
+            for stack in stacks
+                .iter()
+                .filter(|stack| stack.app_ids.iter().any(|id| id == &entry.id))
+            {
+                Self::validate_stack_members(stack, &apps, &catalog)?;
+            }
+
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                (CATALOG_NAMESPACE, &entry.id, &serialized),
+            )?;
+            Ok(())
+        })?;
         Ok(serde_json::to_value(entry)?)
     }
 
@@ -2452,9 +2457,7 @@ mod tests {
             .unwrap();
 
         let removed = entry(Vec::new());
-        let error = plugin
-            .ensure_installed_volume_declarations_preserved(&removed)
-            .unwrap_err();
+        let error = plugin.upsert_catalog_entry(removed).unwrap_err();
         assert!(error.to_string().contains("config"));
         assert_eq!(plugin.catalog().unwrap(), vec![original]);
 
@@ -2462,11 +2465,7 @@ mod tests {
             mount_path: "/etc/jellyfin".into(),
             ..data_volume
         }]);
-        assert!(
-            plugin
-                .ensure_installed_volume_declarations_preserved(&changed_mount)
-                .is_ok()
-        );
+        assert!(plugin.upsert_catalog_entry(changed_mount).is_ok());
     }
 
     #[test]
@@ -2822,6 +2821,87 @@ mod tests {
             )
             .is_err(),
             "persisted workload dependencies must be acyclic"
+        );
+    }
+
+    #[test]
+    fn installed_stack_catalog_update_cannot_break_dependency_graph() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let application = |id: &str| App {
+            id: id.into(),
+            name: id.into(),
+            url: format!("https://{id}.example"),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        };
+        let mut web = catalog_entry_with_volumes(Vec::new());
+        web.id = "web".into();
+        web.name = "Web".into();
+        web.package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .depends_on
+            .push("database".into());
+        let mut database = catalog_entry_with_volumes(Vec::new());
+        database.id = "database".into();
+        database.name = "Database".into();
+        for app in [application("web"), application("database")] {
+            store
+                .put(
+                    APPS_NAMESPACE,
+                    &app.id,
+                    &serde_json::to_string(&app).unwrap(),
+                )
+                .unwrap();
+        }
+        for entry in [web.clone(), database] {
+            store
+                .put(
+                    CATALOG_NAMESPACE,
+                    &entry.id,
+                    &serde_json::to_string(&entry).unwrap(),
+                )
+                .unwrap();
+        }
+        let stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "web-stack".into(),
+            name: "Web stack".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["web".into(), "database".into()],
+            network: "web-private".into(),
+            enabled: true,
+        };
+        ready(plugin.invoke("upsert_stack", serde_json::to_value(&stack).unwrap())).unwrap();
+
+        let mut invalid_update = web.clone();
+        invalid_update
+            .package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .depends_on = vec!["external-database".into()];
+        assert!(
+            ready(plugin.invoke(
+                "upsert_catalog",
+                serde_json::to_value(invalid_update).unwrap()
+            ))
+            .is_err()
+        );
+        let persisted: AppCatalogEntry =
+            serde_json::from_str(&store.get(CATALOG_NAMESPACE, "web").unwrap().unwrap()).unwrap();
+        assert_eq!(
+            persisted.package.unwrap().deployment.unwrap().depends_on,
+            vec!["database"]
         );
     }
 
