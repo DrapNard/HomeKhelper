@@ -662,6 +662,10 @@ pub struct ConsulAuthorityTransferCommit {
     pub operation_id: String,
     pub membership_revision: u64,
     pub membership_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum_receipt: Option<ConsulTransferReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fencing_receipt: Option<super::PrimaryTransferFenceReceipt>,
     pub quorum_receipt_sha256: String,
     pub fencing_provider_id: String,
     pub fencing_receipt_sha256: String,
@@ -679,7 +683,7 @@ impl ConsulAuthorityTransferCommit {
         signing_key: &SigningKey,
     ) -> Result<Self> {
         let mut commit = Self {
-            version: 1,
+            version: 2,
             cluster_id: request.cluster_id.clone(),
             current_primary_id: request.current_primary_id.clone(),
             replacement_primary_id: request.replacement_primary_id.clone(),
@@ -688,6 +692,8 @@ impl ConsulAuthorityTransferCommit {
             operation_id: request.operation_id.clone(),
             membership_revision: membership.revision,
             membership_digest: membership.membership_digest.clone(),
+            quorum_receipt: Some(quorum_receipt.clone()),
+            fencing_receipt: Some(fencing_receipt.clone()),
             quorum_receipt_sha256: digest_json(quorum_receipt)?,
             fencing_provider_id: fencing_receipt.provider_id.clone(),
             fencing_receipt_sha256: digest_json(fencing_receipt)?,
@@ -722,7 +728,15 @@ impl ConsulAuthorityTransferCommit {
         fencing_receipt: &super::PrimaryTransferFenceReceipt,
     ) -> Result<()> {
         request.validate()?;
-        if self.version != 1
+        let embedded_receipts_match = match self.version {
+            1 => self.quorum_receipt.is_none() && self.fencing_receipt.is_none(),
+            2 => {
+                self.quorum_receipt.as_ref() == Some(quorum_receipt)
+                    && self.fencing_receipt.as_ref() == Some(fencing_receipt)
+            }
+            _ => false,
+        };
+        if !embedded_receipts_match
             || self.cluster_id != request.cluster_id
             || self.current_primary_id != request.current_primary_id
             || self.replacement_primary_id != request.replacement_primary_id
@@ -834,6 +848,49 @@ impl ConsulTransferReceipt {
             request,
             &membership.public_keys()?,
             clock.now_unix_seconds()?,
+            true,
+        )?;
+        let signature = decode_hex::<64>(&self.signature, "Consul transfer signature")?;
+        verifying_key
+            .verify(&self.signing_bytes(), &Signature::from_bytes(&signature))
+            .map_err(|_| anyhow!("Consul transfer receipt signature is invalid"))
+    }
+
+    /// Verify a quorum receipt as historical evidence for an already committed transfer. Its
+    /// acknowledgements must have been fresh when the quorum record was issued, and the durable
+    /// commit must have followed promptly, but the receipt itself may be older than the live
+    /// transfer window when a replacement primary is recovering after a restart.
+    fn verify_for_committed_transfer(
+        &self,
+        request: &super::PrimaryTransferFenceRequest,
+        membership: &ConsulMembershipRevision,
+        trusted_primary_public_key: &str,
+        committed_at_unix_seconds: u64,
+        verifying_key: &VerifyingKey,
+    ) -> Result<()> {
+        self.validate_fields()?;
+        if self.cluster_id != request.cluster_id
+            || self.operation_id != request.operation_id
+            || self.issued_at_unix_seconds > committed_at_unix_seconds
+            || committed_at_unix_seconds.saturating_sub(self.issued_at_unix_seconds)
+                > MAX_TRANSFER_RECEIPT_AGE_SECONDS
+        {
+            bail!("Consul transfer receipt is not valid evidence for this durable commit")
+        }
+        membership.verify(
+            &request.cluster_id,
+            &request.current_primary_id,
+            trusted_primary_public_key,
+        )?;
+        if self.membership_revision != membership.revision
+            || self.membership_digest != membership.membership_digest
+        {
+            bail!("Consul transfer receipt is bound to another membership revision")
+        }
+        self.validate_members(
+            request,
+            &membership.public_keys()?,
+            self.issued_at_unix_seconds,
             true,
         )?;
         let signature = decode_hex::<64>(&self.signature, "Consul transfer signature")?;
@@ -1255,6 +1312,48 @@ impl ConsulQuorumKvClient {
         trusted_primary_public_key: &str,
         verifying_key: &VerifyingKey,
     ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
+        self.read_transfer_receipt_inner(
+            cluster_id,
+            operation_id,
+            request,
+            membership,
+            trusted_primary_public_key,
+            verifying_key,
+            None,
+        )
+        .await
+    }
+
+    async fn read_transfer_receipt_for_committed_transfer(
+        &self,
+        request: &super::PrimaryTransferFenceRequest,
+        membership: &ConsulMembershipRevision,
+        trusted_primary_public_key: &str,
+        committed_at_unix_seconds: u64,
+        verifying_key: &VerifyingKey,
+    ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
+        self.read_transfer_receipt_inner(
+            &request.cluster_id,
+            &request.operation_id,
+            request,
+            membership,
+            trusted_primary_public_key,
+            verifying_key,
+            Some(committed_at_unix_seconds),
+        )
+        .await
+    }
+
+    async fn read_transfer_receipt_inner(
+        &self,
+        cluster_id: &str,
+        operation_id: &str,
+        request: &super::PrimaryTransferFenceRequest,
+        membership: &ConsulMembershipRevision,
+        trusted_primary_public_key: &str,
+        verifying_key: &VerifyingKey,
+        committed_at_unix_seconds: Option<u64>,
+    ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
         super::validate_node_id(cluster_id)?;
         if operation_id.is_empty()
             || operation_id.len() > 128
@@ -1286,13 +1385,22 @@ impl ConsulQuorumKvClient {
             bail!("Consul transfer receipt exceeds its size limit")
         }
         let receipt: ConsulTransferReceipt = serde_json::from_slice(&bytes)?;
-        receipt.verify(
-            request,
-            membership,
-            trusted_primary_public_key,
-            &self.clock,
-            verifying_key,
-        )?;
+        match committed_at_unix_seconds {
+            Some(committed_at) => receipt.verify_for_committed_transfer(
+                request,
+                membership,
+                trusted_primary_public_key,
+                committed_at,
+                verifying_key,
+            )?,
+            None => receipt.verify(
+                request,
+                membership,
+                trusted_primary_public_key,
+                &self.clock,
+                verifying_key,
+            )?,
+        }
         if receipt.cluster_id != cluster_id || receipt.operation_id != operation_id {
             bail!("Consul transfer receipt identity does not match the requested key")
         }
@@ -1337,6 +1445,66 @@ impl ConsulQuorumKvClient {
             bail!("Consul transfer commit exceeds its size limit")
         }
         let commit: ConsulAuthorityTransferCommit = serde_json::from_slice(&bytes)?;
+        commit.verify(
+            request,
+            membership,
+            quorum_receipt,
+            fencing_receipt,
+            verifying_key,
+        )?;
+        if commit.cluster_id != request.cluster_id || commit.operation_id != request.operation_id {
+            bail!("Consul transfer commit identity does not match the requested key")
+        }
+        Ok(Some(ConsulKvRecord {
+            modify_index: entries[0].modify_index,
+            value: commit,
+        }))
+    }
+
+    async fn read_transfer_commit_for_recovery(
+        &self,
+        request: &super::PrimaryTransferFenceRequest,
+        membership: &ConsulMembershipRevision,
+        verifying_key: &VerifyingKey,
+    ) -> Result<Option<ConsulKvRecord<ConsulAuthorityTransferCommit>>> {
+        super::validate_node_id(&request.cluster_id)?;
+        validate_operation_id(&request.operation_id)?;
+        let key = self.kv_key(&format!(
+            "commits/{}/{}",
+            request.cluster_id, request.operation_id
+        ));
+        let response = self
+            .authorized(self.client.get(self.endpoint(&key, Some("consistent"))?))
+            .await?
+            .send()
+            .await
+            .context("read Consul authority transfer commit for recovery")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let body = self.checked_response(response).await?;
+        let entries: Vec<ConsulWireEntry> = serde_json::from_slice(&body)?;
+        if entries.len() != 1 || entries[0].modify_index == 0 || entries[0].key != key {
+            bail!("Consul transfer commit response does not match the requested key")
+        }
+        let bytes = BASE64
+            .decode(&entries[0].value)
+            .context("decode Consul transfer commit value")?;
+        if bytes.len() > MAX_RESPONSE_BYTES {
+            bail!("Consul transfer commit exceeds its size limit")
+        }
+        let commit: ConsulAuthorityTransferCommit = serde_json::from_slice(&bytes)?;
+        if commit.version != 2 {
+            bail!("legacy Consul transfer commits cannot recover a replacement high-water")
+        }
+        let quorum_receipt = commit
+            .quorum_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("version-two transfer commit has no embedded quorum receipt"))?;
+        let fencing_receipt = commit
+            .fencing_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("version-two transfer commit has no embedded fence receipt"))?;
         commit.verify(
             request,
             membership,
@@ -2271,6 +2439,176 @@ impl super::PrimaryQuorumLeaseProvider for ConsulPrimaryQuorumProvider {
             &self.client.clock,
         )
     }
+
+    async fn recover_committed_primary_transfer(
+        &self,
+        request: &super::PrimaryTransferFenceRequest,
+        fencing_provider: &dyn super::PrimaryFencingProvider,
+    ) -> Result<super::PolicyAuthorityState> {
+        request.validate()?;
+        if request.cluster_id != self.cluster_id
+            || request.replacement_primary_id != self.local_node_id
+        {
+            bail!("only the replacement node may recover its committed authority")
+        }
+        let high_water_key = format!("{}{}", CONSUL_HIGH_WATER_KEY_PREFIX, self.cluster_id);
+        let local_high_water: ConsulAuthorityHighWater = self
+            .state
+            .get(CONSUL_HIGH_WATER_NAMESPACE, &high_water_key)?
+            .ok_or_else(|| anyhow!("Consul local authority high-water record is missing"))
+            .and_then(|value| serde_json::from_str(&value).context("decode Consul high-water"))?;
+        if local_high_water.version != 1
+            || local_high_water.cluster_id != self.cluster_id
+            || local_high_water.membership.authority_node_id != request.current_primary_id
+        {
+            bail!("local Consul high-water is not anchored to the transfer's current primary")
+        }
+        local_high_water.membership.verify(
+            &self.cluster_id,
+            &self.membership_anchor.authority_node_id,
+            &self.trusted_membership_public_key,
+        )?;
+        let observed_membership = self
+            .client
+            .read_membership_revision(
+                &self.cluster_id,
+                &local_high_water.membership.authority_node_id,
+                &self.trusted_membership_public_key,
+            )
+            .await?
+            .ok_or_else(|| anyhow!("Consul membership is missing during transfer recovery"))?;
+        if observed_membership.value != local_high_water.membership {
+            bail!("Consul membership changed since the committed transfer")
+        }
+
+        let stored_commit = self
+            .client
+            .read_transfer_commit_for_recovery(
+                request,
+                &local_high_water.membership,
+                &self.verifying_key,
+            )
+            .await?
+            .ok_or_else(|| anyhow!("Consul authority transfer commit is not durable"))?;
+        let commit = stored_commit.value;
+        let fencing_receipt = commit
+            .fencing_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("legacy transfer commit has no embedded fence receipt"))?;
+        fencing_receipt.validate_binding(request, fencing_provider.provider_id())?;
+        fencing_provider
+            .verify_receipt(request, fencing_receipt)
+            .await?;
+        let now = self.client.clock.now_unix_seconds()?;
+        if commit.committed_at_unix_seconds
+            > now.saturating_add(EPOCH_TRANSITION_CLOCK_SKEW_SECONDS)
+            || commit.committed_at_unix_seconds < fencing_receipt.issued_at_unix_seconds
+        {
+            bail!("Consul authority transfer commit has invalid timing")
+        }
+        let quorum_proof = commit
+            .quorum_receipt
+            .as_ref()
+            .ok_or_else(|| anyhow!("legacy transfer commit has no embedded quorum receipt"))?;
+        let stored_quorum = self
+            .client
+            .read_transfer_receipt_for_committed_transfer(
+                request,
+                &local_high_water.membership,
+                &self.trusted_membership_public_key,
+                commit.committed_at_unix_seconds,
+                &self.verifying_key,
+            )
+            .await?
+            .ok_or_else(|| anyhow!("Consul transfer quorum receipt is not durable"))?;
+        if stored_quorum.value != *quorum_proof {
+            bail!("durable Consul quorum receipt differs from the committed transfer proof")
+        }
+        let mut acknowledged_node_ids: Vec<_> = stored_quorum
+            .value
+            .member_acknowledgements
+            .iter()
+            .map(|acknowledgement| acknowledgement.node_id.clone())
+            .collect();
+        acknowledged_node_ids.sort();
+        let quorum_receipt = super::PrimaryTransferQuorumReceipt {
+            version: 1,
+            provider_id: self.provider_id().into(),
+            cluster_id: request.cluster_id.clone(),
+            current_primary_id: request.current_primary_id.clone(),
+            replacement_primary_id: request.replacement_primary_id.clone(),
+            authority_epoch: request.next_authority_epoch,
+            operation_id: request.operation_id.clone(),
+            acknowledged_node_ids,
+            issued_at_unix_seconds: stored_quorum.value.issued_at_unix_seconds,
+            provider_proof: serde_json::to_string(&stored_quorum.value)?,
+        };
+        quorum_receipt.validate_binding(
+            request,
+            &stored_quorum.value.member_acknowledgements,
+            self.provider_id(),
+        )?;
+        commit.verify(
+            request,
+            &local_high_water.membership,
+            &stored_quorum.value,
+            fencing_receipt,
+            &self.verifying_key,
+        )?;
+
+        let observed = self
+            .client
+            .read_authority(&self.cluster_id, &self.verifying_key)
+            .await?
+            .ok_or_else(|| anyhow!("Consul authority lease is missing during recovery"))?;
+        if observed.value.primary_node_id != request.replacement_primary_id
+            || observed.value.authority_epoch != request.next_authority_epoch
+            || observed.value.lease_expires_at_unix_seconds
+                > now.saturating_add(DEFAULT_AUTHORITY_LEASE_SECONDS * 4)
+        {
+            bail!("Consul current authority does not match the committed transfer")
+        }
+        let lease = observed.value.to_policy_authority_state(
+            &self.cluster_id,
+            &self.verifying_key,
+            &self.client.clock,
+        )?;
+        let recovered_high_water = ConsulAuthorityHighWater {
+            version: 1,
+            cluster_id: self.cluster_id.clone(),
+            authority_epoch: observed.value.authority_epoch,
+            consul_modify_index: observed.modify_index,
+            primary_node_id: observed.value.primary_node_id.clone(),
+            lease_expires_at_unix_seconds: observed.value.lease_expires_at_unix_seconds,
+            membership: local_high_water.membership.clone(),
+        };
+        if local_high_water.authority_epoch == request.next_authority_epoch {
+            if local_high_water != recovered_high_water {
+                bail!("local Consul high-water conflicts with the committed transfer")
+            }
+        } else {
+            if local_high_water.authority_epoch.checked_add(1) != Some(request.next_authority_epoch)
+                || local_high_water.primary_node_id != request.current_primary_id
+                || local_high_water.consul_modify_index >= observed.modify_index
+            {
+                bail!("local Consul high-water cannot safely recover this transfer")
+            }
+            self.persist_committed_transfer_high_water(&local_high_water, &recovered_high_water)?;
+        }
+
+        *self
+            .cache
+            .lock()
+            .map_err(|_| anyhow!("Consul authority cache lock poisoned"))? =
+            Some(CachedConsulAuthority {
+                record: observed.value,
+                modify_index: observed.modify_index,
+                membership_revision: recovered_high_water.membership.revision,
+                membership_digest: recovered_high_water.membership.membership_digest,
+                observed_at: Instant::now(),
+            });
+        Ok(lease)
+    }
 }
 
 #[derive(Deserialize)]
@@ -2424,6 +2762,54 @@ mod tests {
     };
 
     struct FixtureSecrets;
+
+    struct FixtureFenceProvider {
+        receipt: super::super::PrimaryTransferFenceReceipt,
+    }
+
+    #[async_trait]
+    impl super::super::PrimaryFencingProvider for FixtureFenceProvider {
+        fn provider_id(&self) -> &str {
+            &self.receipt.provider_id
+        }
+
+        async fn fence_primary(
+            &self,
+            _request: &super::super::PrimaryTransferFenceRequest,
+        ) -> Result<super::super::PrimaryTransferFenceReceipt> {
+            bail!("recovery test must not fence again")
+        }
+
+        async fn verify_receipt(
+            &self,
+            request: &super::super::PrimaryTransferFenceRequest,
+            receipt: &super::super::PrimaryTransferFenceReceipt,
+        ) -> Result<()> {
+            receipt.validate_binding(request, self.provider_id())?;
+            if receipt != &self.receipt {
+                bail!("fixture fence receipt differs from the durable proof")
+            }
+            Ok(())
+        }
+
+        fn validate_node_policy_authority(
+            &self,
+            _node_id: &str,
+            _authority_epoch: u64,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn ensure_node_unfenced(&self, node_id: &str, epoch: u64) -> Result<()> {
+            if node_id == self.receipt.replacement_primary_id
+                && epoch == self.receipt.authority_epoch
+            {
+                Ok(())
+            } else {
+                bail!("fixture only authorizes the replacement primary")
+            }
+        }
+    }
 
     #[async_trait]
     impl SecretStore for FixtureSecrets {
@@ -3383,6 +3769,99 @@ mod tests {
         server.await.expect("fixture completes");
     }
 
+    #[test]
+    fn committed_transfer_can_recover_a_historical_quorum_receipt_only_if_commit_was_prompt() {
+        let primary = SigningKey::from_bytes(&[21; 32]);
+        let secondary = SigningKey::from_bytes(&[22; 32]);
+        let now = unix_time_seconds().expect("clock");
+        let issued_at = now.saturating_sub(MAX_TRANSFER_RECEIPT_AGE_SECONDS + 600);
+        let request = super::super::PrimaryTransferFenceRequest {
+            version: 1,
+            cluster_id: "cluster-recovery".into(),
+            current_primary_id: "node-old".into(),
+            replacement_primary_id: "node-new".into(),
+            next_authority_epoch: 9,
+            operation_id: "committed-recovery-9".into(),
+        };
+        let primary_key = encode_hex(&primary.verifying_key().to_bytes());
+        let membership = ConsulMembershipRevision::sign(
+            request.cluster_id.clone(),
+            request.current_primary_id.clone(),
+            4,
+            vec![
+                ConsulMembershipMember {
+                    node_id: request.current_primary_id.clone(),
+                    identity_public_key: primary_key.clone(),
+                },
+                ConsulMembershipMember {
+                    node_id: request.replacement_primary_id.clone(),
+                    identity_public_key: encode_hex(&secondary.verifying_key().to_bytes()),
+                },
+            ],
+            &primary,
+        )
+        .expect("sign membership");
+        let sign_ack = |node_id: &str, key: &SigningKey| {
+            let mut ack = super::super::PrimaryTransferMemberAcknowledgement {
+                version: 1,
+                node_id: node_id.into(),
+                cluster_id: request.cluster_id.clone(),
+                current_primary_id: request.current_primary_id.clone(),
+                replacement_primary_id: request.replacement_primary_id.clone(),
+                authority_epoch: request.next_authority_epoch,
+                operation_id: request.operation_id.clone(),
+                issued_at_unix_seconds: issued_at,
+                signature: String::new(),
+            };
+            ack.signature = encode_hex(&key.sign(&ack.signing_bytes()).to_bytes());
+            ack
+        };
+        let receipt = ConsulTransferReceipt::sign(
+            &request,
+            &membership,
+            &primary_key,
+            vec![
+                sign_ack(&request.current_primary_id, &primary),
+                sign_ack(&request.replacement_primary_id, &secondary),
+            ],
+            issued_at,
+            &primary,
+        )
+        .expect("sign historical quorum receipt");
+
+        assert!(
+            receipt
+                .verify(
+                    &request,
+                    &membership,
+                    &primary_key,
+                    &LeaseClockGuard::default(),
+                    &primary.verifying_key(),
+                )
+                .is_err()
+        );
+        receipt
+            .verify_for_committed_transfer(
+                &request,
+                &membership,
+                &primary_key,
+                issued_at + 1,
+                &primary.verifying_key(),
+            )
+            .expect("historical receipt remains valid evidence for its prompt durable commit");
+        assert!(
+            receipt
+                .verify_for_committed_transfer(
+                    &request,
+                    &membership,
+                    &primary_key,
+                    issued_at + MAX_TRANSFER_RECEIPT_AGE_SECONDS + 1,
+                    &primary.verifying_key(),
+                )
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn enforcing_consul_provider_persists_and_reverifies_transfer_majority() {
         use crate::PrimaryQuorumLeaseProvider;
@@ -3654,7 +4133,7 @@ mod tests {
             ConsulPrimaryQuorumSettings {
                 cluster_id: "cluster-a".into(),
                 local_node_id: "node-a".into(),
-                trusted_membership_public_key: primary_public_key,
+                trusted_membership_public_key: primary_public_key.clone(),
                 membership_anchor: membership.clone(),
                 initial_authority_epoch: 4,
             },
@@ -3742,6 +4221,7 @@ mod tests {
             let commit: ConsulAuthorityTransferCommit =
                 serde_json::from_slice(&commit_bytes).unwrap();
             assert_eq!(commit.operation_id, "transfer-epoch-five");
+            let recovery_values = (next_authority.clone(), commit.clone());
             let next_authority_body = BASE64.encode(next_authority_bytes);
             let commit_body = BASE64.encode(commit_bytes);
             respond(&mut stream, "200 OK", br#"{"Results":[],"Errors":null}"#).await;
@@ -3781,6 +4261,7 @@ mod tests {
                 commit_response.to_string().as_bytes(),
             )
             .await;
+            recovery_values
         });
 
         let lease = provider
@@ -3803,7 +4284,147 @@ mod tests {
             .authority_epoch,
             5
         );
-        server.await.expect("fixture completes");
+        let (committed_authority, durable_commit) = server.await.expect("fixture completes");
+
+        // A replacement daemon that restarted with only the previous high-water can recover the
+        // already committed epoch, but only after independently verifying the durable fence.
+        let recovery_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind transfer-recovery Consul fixture");
+        let recovery_origin = format!(
+            "http://{}",
+            recovery_listener
+                .local_addr()
+                .expect("recovery fixture address")
+        );
+        let recovery_state = homekhelper_state::StateStore::open(":memory:")
+            .expect("open replacement recovery state");
+        recovery_state
+            .put(
+                CONSUL_HIGH_WATER_NAMESPACE,
+                "cluster.cluster-a",
+                &serde_json::to_string(&ConsulAuthorityHighWater {
+                    version: 1,
+                    cluster_id: "cluster-a".into(),
+                    authority_epoch: 4,
+                    consul_modify_index: old_authority_index,
+                    primary_node_id: "node-a".into(),
+                    lease_expires_at_unix_seconds: old_authority.lease_expires_at_unix_seconds,
+                    membership: membership.clone(),
+                })
+                .expect("serialize replacement's previous high-water"),
+            )
+            .expect("seed replacement's previous high-water");
+        let recovery_client = Arc::new(
+            ConsulQuorumKvClient::for_test_loopback(
+                test_config(recovery_origin),
+                Arc::new(FixtureSecrets),
+            )
+            .expect("build recovery Consul client"),
+        );
+        let replacement = ConsulPrimaryQuorumProvider::new_observer(
+            recovery_client,
+            recovery_state.clone(),
+            ConsulPrimaryQuorumSettings {
+                cluster_id: "cluster-a".into(),
+                local_node_id: "node-b".into(),
+                trusted_membership_public_key: primary_public_key,
+                membership_anchor: membership.clone(),
+                initial_authority_epoch: 4,
+            },
+            primary.verifying_key(),
+        )
+        .expect("build replacement's read-only recovery verifier");
+        let recovery_quorum_body = BASE64.encode(serde_json::to_vec(&quorum_receipt).unwrap());
+        let recovery_authority_body =
+            BASE64.encode(serde_json::to_vec(&committed_authority).unwrap());
+        let recovery_commit_body = BASE64.encode(serde_json::to_vec(&durable_commit).unwrap());
+        let recovery_membership_body = BASE64.encode(serde_json::to_vec(&membership).unwrap());
+        let recovery_server = tokio::spawn(async move {
+            let (mut stream, _) = recovery_listener
+                .accept()
+                .await
+                .expect("accept current membership read");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/membership/cluster-a?consistent "
+            ));
+            let response = serde_json::json!([{
+                "Key": "homekhelper/authority/v1/membership/cluster-a",
+                "Value": recovery_membership_body,
+                "ModifyIndex": 12
+            }]);
+            respond(&mut stream, "200 OK", response.to_string().as_bytes()).await;
+
+            let (mut stream, _) = recovery_listener
+                .accept()
+                .await
+                .expect("accept durable commit read");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/commits/cluster-a/transfer-epoch-five?consistent "
+            ));
+            let response = serde_json::json!([{
+                "Key": commit_key,
+                "Value": recovery_commit_body,
+                "ModifyIndex": 25
+            }]);
+            respond(&mut stream, "200 OK", response.to_string().as_bytes()).await;
+
+            let (mut stream, _) = recovery_listener
+                .accept()
+                .await
+                .expect("accept quorum receipt read");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/transfers/cluster-a/transfer-epoch-five?consistent "
+            ));
+            let response = serde_json::json!([{
+                "Key": receipt_key,
+                "Value": recovery_quorum_body,
+                "ModifyIndex": 23
+            }]);
+            respond(&mut stream, "200 OK", response.to_string().as_bytes()).await;
+
+            let (mut stream, _) = recovery_listener
+                .accept()
+                .await
+                .expect("accept current authority read");
+            let (headers, _) = fixture_request_from_stream(&mut stream).await;
+            assert!(headers.starts_with(
+                "GET /v1/kv/homekhelper/authority/v1/authority/cluster-a?consistent "
+            ));
+            let response = serde_json::json!([{
+                "Key": authority_key,
+                "Value": recovery_authority_body,
+                "ModifyIndex": 24
+            }]);
+            respond(&mut stream, "200 OK", response.to_string().as_bytes()).await;
+        });
+        let fence_provider = FixtureFenceProvider {
+            receipt: fencing_receipt.clone(),
+        };
+        let recovered = replacement
+            .recover_committed_primary_transfer(&request, &fence_provider)
+            .await
+            .expect("recover replacement's high-water only from the committed quorum and fence");
+        assert_eq!(recovered.local_node_id, "node-b");
+        assert_eq!(recovered.authority_epoch, 5);
+        replacement
+            .verify_lease(&recovered)
+            .expect("recovered provider cache accepts the committed authority");
+        assert_eq!(
+            serde_json::from_str::<ConsulAuthorityHighWater>(
+                &recovery_state
+                    .get(CONSUL_HIGH_WATER_NAMESPACE, "cluster.cluster-a")
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap()
+            .authority_epoch,
+            5
+        );
+        recovery_server.await.expect("recovery fixture completes");
     }
 
     #[tokio::test]
@@ -3846,7 +4467,7 @@ mod tests {
             operation_id: "transfer-conflict".into(),
         };
         let commit = ConsulAuthorityTransferCommit {
-            version: 1,
+            version: 2,
             cluster_id: request.cluster_id.clone(),
             current_primary_id: request.current_primary_id.clone(),
             replacement_primary_id: request.replacement_primary_id.clone(),
@@ -3855,6 +4476,31 @@ mod tests {
             operation_id: request.operation_id.clone(),
             membership_revision: 1,
             membership_digest: "a".repeat(64),
+            quorum_receipt: Some(ConsulTransferReceipt {
+                version: 1,
+                cluster_id: request.cluster_id.clone(),
+                current_primary_id: request.current_primary_id.clone(),
+                replacement_primary_id: request.replacement_primary_id.clone(),
+                current_epoch: 4,
+                next_epoch: 5,
+                operation_id: request.operation_id.clone(),
+                membership_revision: 1,
+                membership_digest: "a".repeat(64),
+                member_acknowledgements: Vec::new(),
+                issued_at_unix_seconds: 1,
+                signature: "test-only".into(),
+            }),
+            fencing_receipt: Some(super::super::PrimaryTransferFenceReceipt {
+                version: 1,
+                provider_id: "fence.test".into(),
+                cluster_id: request.cluster_id.clone(),
+                fenced_node_id: request.current_primary_id.clone(),
+                replacement_primary_id: request.replacement_primary_id.clone(),
+                authority_epoch: 5,
+                operation_id: request.operation_id.clone(),
+                issued_at_unix_seconds: 1,
+                provider_proof: "test-only".into(),
+            }),
             quorum_receipt_sha256: "b".repeat(64),
             fencing_provider_id: "fence.test".into(),
             fencing_receipt_sha256: "c".repeat(64),
@@ -3866,6 +4512,148 @@ mod tests {
                 .commit_authority_transfer_transaction(&request, 19, 23, &authority, &commit,)
                 .await
                 .expect("CAS conflict is returned as non-commit")
+        );
+        server.await.expect("fixture completes");
+    }
+
+    #[tokio::test]
+    async fn pre_embedded_v1_transfer_commit_still_verifies_but_cannot_recover() {
+        use ed25519_dalek::Signer;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback Consul fixture");
+        let origin = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let primary = SigningKey::from_bytes(&[91; 32]);
+        let secondary = SigningKey::from_bytes(&[92; 32]);
+        let now = unix_time_seconds().expect("clock");
+        let request = super::super::PrimaryTransferFenceRequest {
+            version: 1,
+            cluster_id: "cluster-v1".into(),
+            current_primary_id: "node-a".into(),
+            replacement_primary_id: "node-b".into(),
+            next_authority_epoch: 2,
+            operation_id: "transfer-v1".into(),
+        };
+        let primary_key = encode_hex(&primary.verifying_key().to_bytes());
+        let membership = ConsulMembershipRevision::sign(
+            request.cluster_id.clone(),
+            request.current_primary_id.clone(),
+            1,
+            vec![
+                ConsulMembershipMember {
+                    node_id: request.current_primary_id.clone(),
+                    identity_public_key: primary_key.clone(),
+                },
+                ConsulMembershipMember {
+                    node_id: request.replacement_primary_id.clone(),
+                    identity_public_key: encode_hex(&secondary.verifying_key().to_bytes()),
+                },
+            ],
+            &primary,
+        )
+        .expect("sign anchored membership");
+        let sign_ack = |node_id: &str, key: &SigningKey| {
+            let mut ack = super::super::PrimaryTransferMemberAcknowledgement {
+                version: 1,
+                node_id: node_id.into(),
+                cluster_id: request.cluster_id.clone(),
+                current_primary_id: request.current_primary_id.clone(),
+                replacement_primary_id: request.replacement_primary_id.clone(),
+                authority_epoch: request.next_authority_epoch,
+                operation_id: request.operation_id.clone(),
+                issued_at_unix_seconds: now,
+                signature: String::new(),
+            };
+            ack.signature = encode_hex(&key.sign(&ack.signing_bytes()).to_bytes());
+            ack
+        };
+        let quorum_receipt = ConsulTransferReceipt::sign(
+            &request,
+            &membership,
+            &primary_key,
+            vec![
+                sign_ack(&request.current_primary_id, &primary),
+                sign_ack(&request.replacement_primary_id, &secondary),
+            ],
+            now,
+            &primary,
+        )
+        .expect("sign transfer quorum receipt");
+        let fencing_receipt = super::super::PrimaryTransferFenceReceipt {
+            version: 1,
+            provider_id: "fence.test".into(),
+            cluster_id: request.cluster_id.clone(),
+            fenced_node_id: request.current_primary_id.clone(),
+            replacement_primary_id: request.replacement_primary_id.clone(),
+            authority_epoch: request.next_authority_epoch,
+            operation_id: request.operation_id.clone(),
+            issued_at_unix_seconds: now,
+            provider_proof: "persisted-test-fence".into(),
+        };
+        let mut legacy_commit = ConsulAuthorityTransferCommit {
+            version: 1,
+            cluster_id: request.cluster_id.clone(),
+            current_primary_id: request.current_primary_id.clone(),
+            replacement_primary_id: request.replacement_primary_id.clone(),
+            current_epoch: 1,
+            next_epoch: 2,
+            operation_id: request.operation_id.clone(),
+            membership_revision: membership.revision,
+            membership_digest: membership.membership_digest.clone(),
+            quorum_receipt: None,
+            fencing_receipt: None,
+            quorum_receipt_sha256: digest_json(&quorum_receipt).unwrap(),
+            fencing_provider_id: fencing_receipt.provider_id.clone(),
+            fencing_receipt_sha256: digest_json(&fencing_receipt).unwrap(),
+            committed_at_unix_seconds: now,
+            signature: String::new(),
+        };
+        legacy_commit.signature =
+            encode_hex(&primary.sign(&legacy_commit.signing_bytes()).to_bytes());
+        let mut legacy_json = serde_json::to_value(&legacy_commit).unwrap();
+        let legacy_object = legacy_json.as_object_mut().unwrap();
+        legacy_object.remove("quorum_receipt");
+        legacy_object.remove("fencing_receipt");
+        let legacy_body = BASE64.encode(serde_json::to_vec(&legacy_json).unwrap());
+        let commit_key = "homekhelper/authority/v1/commits/cluster-v1/transfer-v1";
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept commit read");
+                let (headers, _) = fixture_request_from_stream(&mut stream).await;
+                assert!(headers.starts_with(
+                    "GET /v1/kv/homekhelper/authority/v1/commits/cluster-v1/transfer-v1?consistent "
+                ));
+                let response = serde_json::json!([{
+                    "Key": commit_key,
+                    "Value": legacy_body.clone(),
+                    "ModifyIndex": 40
+                }]);
+                respond(&mut stream, "200 OK", response.to_string().as_bytes()).await;
+            }
+        });
+        let client =
+            ConsulQuorumKvClient::for_test_loopback(test_config(origin), Arc::new(FixtureSecrets))
+                .expect("build loopback Consul client");
+        let legacy = client
+            .read_transfer_commit(
+                &request,
+                &membership,
+                &quorum_receipt,
+                &fencing_receipt,
+                &primary.verifying_key(),
+            )
+            .await
+            .expect("read and verify old v1 commit")
+            .expect("v1 commit exists");
+        assert_eq!(legacy.value.version, 1);
+        assert!(legacy.value.quorum_receipt.is_none());
+        assert!(legacy.value.fencing_receipt.is_none());
+        assert!(
+            client
+                .read_transfer_commit_for_recovery(&request, &membership, &primary.verifying_key(),)
+                .await
+                .is_err()
         );
         server.await.expect("fixture completes");
     }

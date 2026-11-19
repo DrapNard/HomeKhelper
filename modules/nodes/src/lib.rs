@@ -1001,6 +1001,7 @@ impl PrimaryTransferQuorumReceipt {
         acknowledgements: &[PrimaryTransferMemberAcknowledgement],
         expected_provider_id: &str,
     ) -> Result<()> {
+        self.validate_request_binding(request, expected_provider_id)?;
         let mut acknowledged = self.acknowledged_node_ids.clone();
         acknowledged.sort();
         acknowledged.dedup();
@@ -1010,6 +1011,22 @@ impl PrimaryTransferQuorumReceipt {
             .collect();
         requested.sort();
         requested.dedup();
+        if acknowledged != self.acknowledged_node_ids || acknowledged != requested {
+            bail!("primary transfer quorum receipt does not match its acknowledgements")
+        }
+        Ok(())
+    }
+
+    pub fn validate_request_binding(
+        &self,
+        request: &PrimaryTransferFenceRequest,
+        expected_provider_id: &str,
+    ) -> Result<()> {
+        request.validate()?;
+        validate_node_id(expected_provider_id)?;
+        let mut acknowledged = self.acknowledged_node_ids.clone();
+        acknowledged.sort();
+        acknowledged.dedup();
         if self.version != 1
             || self.provider_id != expected_provider_id
             || self.cluster_id != request.cluster_id
@@ -1018,12 +1035,14 @@ impl PrimaryTransferQuorumReceipt {
             || self.authority_epoch != request.next_authority_epoch
             || self.operation_id != request.operation_id
             || self.issued_at_unix_seconds == 0
+            || acknowledged.len() < 2
             || acknowledged != self.acknowledged_node_ids
-            || acknowledged != requested
+            || !acknowledged.contains(&request.current_primary_id)
+            || !acknowledged.contains(&request.replacement_primary_id)
             || self.provider_proof.is_empty()
             || self.provider_proof.len() > 8_192
         {
-            bail!("primary transfer quorum receipt does not match its acknowledgements")
+            bail!("primary transfer quorum receipt does not match the request")
         }
         Ok(())
     }
@@ -1147,6 +1166,18 @@ pub trait PrimaryQuorumLeaseProvider: Send + Sync {
         _fencing_receipt: &PrimaryTransferFenceReceipt,
     ) -> Result<PolicyAuthorityState> {
         bail!("quorum provider does not implement primary-transfer commit")
+    }
+
+    /// Recover the local authority cache after a transfer already committed durably but the
+    /// replacement node restarted before it recorded the new high-water mark. This must never
+    /// create or commit an epoch: providers must prove the exact current authority, immutable
+    /// transfer commit, quorum receipt, and independently verified persistent fence.
+    async fn recover_committed_primary_transfer(
+        &self,
+        _request: &PrimaryTransferFenceRequest,
+        _fencing_provider: &dyn PrimaryFencingProvider,
+    ) -> Result<PolicyAuthorityState> {
+        bail!("quorum provider does not support committed-transfer recovery")
     }
 }
 
@@ -1624,6 +1655,48 @@ impl PrimaryAuthorityRegistry {
             fencing_receipt,
             new_authority_lease,
         })
+    }
+
+    /// Restore a replacement node's local authority view after an exact transfer was already
+    /// committed by the durable quorum provider. This does not coordinate a new transfer or
+    /// override `transfer_supported`; missing or unverifiable receipts remain fail-closed.
+    pub async fn recover_committed_primary_transfer(
+        &self,
+        request: &PrimaryTransferFenceRequest,
+    ) -> Result<PolicyAuthorityState> {
+        request.validate()?;
+        let quorum = self
+            .quorum_provider
+            .read()
+            .map_err(|_| anyhow!("primary quorum registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("primary quorum provider is not registered"))?;
+        let fencing = self
+            .fencing_provider
+            .read()
+            .map_err(|_| anyhow!("primary fencing registry lock poisoned"))?
+            .clone()
+            .ok_or_else(|| anyhow!("persistent primary-fencing provider is not registered"))?;
+        let lease = quorum
+            .recover_committed_primary_transfer(request, fencing.as_ref())
+            .await?;
+        validate_authority_lease(&lease)?;
+        if lease.cluster_id != request.cluster_id
+            || lease.local_node_id != request.replacement_primary_id
+            || lease.authority_epoch != request.next_authority_epoch
+            || lease.provider_id != quorum.provider_id()
+        {
+            bail!("recovered authority lease does not match the committed transfer")
+        }
+        quorum.verify_lease(&lease)?;
+        quorum.ensure_current_quorum_lease(&lease)?;
+        fencing
+            .ensure_node_unfenced(
+                &request.replacement_primary_id,
+                request.next_authority_epoch,
+            )
+            .await?;
+        Ok(lease)
     }
 
     /// Verify and durably publish a provider-authenticated lease. Epochs are strictly monotonic;

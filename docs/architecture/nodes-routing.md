@@ -149,7 +149,13 @@ and re-read a durable transfer-quorum receipt only when it has a fresh signed au
 view, the local node is the current primary, and enrolled members provide a signed strict majority.
 The operation ID is immutable in Consul; a retry may reuse the stored receipt only with the exact
 same acknowledgements. This does not commit a new epoch, prove a fence, or make policy activation
-rollback resistant. An administrator may enable a read-only observer with the complete
+rollback resistant by itself. A completed authority-transfer transaction now stores the exact
+quorum and fencing receipts in its signed immutable commit record. A replacement node can
+explicitly recover its local high-water after a restart only when that record is current, its
+membership is unchanged, and the fence provider independently verifies its persistent receipt.
+This recovers only after the new Consul epoch has committed; a crash after fencing but before that
+commit still requires manual recovery. This does not make policy activation rollback resistant.
+An administrator may enable a read-only observer with the complete
 `HOMEKHELPER_NODES_CONSUL_*` environment settings. It requires an
 owner-controlled JSON membership-anchor file (no symlinks, at most 64 KiB, not group/world
 writable), independently pinned membership and authority public keys, a nonzero initial authority
@@ -157,9 +163,10 @@ epoch, and a SecretStore reference for the Consul bearer. The `refresh_quorum_ob
 performs one explicit linearizable HTTPS read and reports the signed lease; it does not persist an
 ACL authority lease, renew or promote a primary, or register the provider for policy enforcement.
 The read-only instance contains no authority signing key. Restoring the Consul history and this
-node's SQLite high-water together is still not detected. The quorum transfer receipt is not yet
-bound to the helper's root-trusted libvirt fencing grant, and the daemon does not register an
-enforcing quorum provider. No cross-node Consul service or crash-failover path is enabled.
+node's SQLite high-water together is still not detected. The signed Consul commit binds the exact
+fencing receipt, and the libvirt adapter verifies its root-trusted helper record when asked; the
+daemon does not yet register either provider as an enforcing runtime pair. No cross-node Consul
+service or crash-failover path is enabled.
 
 The required settings are `HOMEKHELPER_NODES_CONSUL_API_ORIGIN` (bare HTTPS origin),
 `HOMEKHELPER_NODES_CONSUL_KEY_PREFIX`, `HOMEKHELPER_NODES_CONSUL_TOKEN_SECRET_KEY`,
@@ -185,9 +192,10 @@ members across failure domains or an independent witness) plus an out-of-band pe
 as BMC/IPMI, a managed PDU, or hypervisor/cloud power control on a separate failure domain. The
 fence must prevent the old primary from serving after reboot until an authorized release, and the
 quorum log must recover the committed epoch after coordinator crashes. A root-owned privileged
-helper already has a narrowly allowlisted libvirt VM fencing primitive with a durable receipt, but
-it is not registered as a `PrimaryFencingProvider` and its grant is not bound to the Consul quorum
-receipt. It therefore does not currently make cluster authority transfer safe. Where operators
+helper already has a narrowly allowlisted libvirt VM fencing primitive with a durable receipt, and
+the signed Consul transfer commit now binds that exact fence receipt alongside the quorum receipt.
+The provider pair is still not registered or exercised by daemon runtime code, so this does not
+currently make cluster authority transfer safe. Where operators
 cannot provision and wire the quorum and fence through the central policy path, recovery remains
 manual: restore the configured primary or have an administrator establish that it is stopped and
 isolated before reconfiguring authority. No production quorum provider or universal side-effect
