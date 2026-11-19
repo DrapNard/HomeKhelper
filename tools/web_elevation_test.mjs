@@ -77,6 +77,10 @@ const strictRuntimeParsers = source.slice(
   source.indexOf('function parseRuntimeJsonRecords('),
   source.indexOf('function planStackDecommission('),
 );
+const composeSharedVolumePlanning = source.slice(
+  source.indexOf('function managedVolumeRootMigrations('),
+  source.indexOf('async function updateCatalogWorkloadWithRollback('),
+);
 const managedFileOpenerUi = source.slice(
   source.indexOf('async function openManagedFileWith('),
   source.indexOf('function openFileContextMenu('),
@@ -728,13 +732,21 @@ assert.deepEqual(
       parserContext.planStackDecommission(
         ['media-api', 'media-db', 'media-cache'],
         'media-private',
-        new Set(['media-api', 'media-db']),
+        parserContext.parseRuntimeContainerIdentityRecords({
+          output: JSON.stringify([
+            { ID: 'a'.repeat(64), Names: ['/media-api'], State: 'running' },
+            { Id: 'b'.repeat(64), Names: ['media-db'], Status: 'Exited (0)' },
+          ]),
+        }),
         new Set(['media-private']),
       ),
     ),
   ),
   {
-    containersToRemove: ['media-api', 'media-db'],
+    containersToRemove: [
+      { id: 'media-api', expected_runtime_id: 'a'.repeat(64), runtimeState: 'running' },
+      { id: 'media-db', expected_runtime_id: 'b'.repeat(64), runtimeState: 'stopped' },
+    ],
     containersAlreadyAbsent: ['media-cache'],
     removeNetwork: true,
   },
@@ -745,7 +757,7 @@ assert.deepEqual(
       parserContext.planStackDecommission(
         ['media-api', 'media-db'],
         'media-private',
-        new Set(),
+        parserContext.parseRuntimeContainerIdentityRecords({ output: '' }),
         new Set(),
       ),
     ),
@@ -2783,7 +2795,7 @@ assert.ok(
 
 const composePlanContext = vm.createContext({});
 vm.runInContext(
-  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
+  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${composeSharedVolumePlanning}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
   composePlanContext,
 );
 composePlanContext.visiblePluginIds = new Set([
@@ -3650,7 +3662,7 @@ const externalContext = vm.createContext({
   pluginOperation: externalOperation,
 });
 vm.runInContext(
-  `${catalogPublishedPortsSource}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${composeReconciliation}`,
+  `${catalogPublishedPortsSource}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${composeSharedVolumePlanning}\n${composeReconciliation}`,
   externalContext,
 );
 const externalEntry = {

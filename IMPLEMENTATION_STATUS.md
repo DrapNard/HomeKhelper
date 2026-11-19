@@ -2,6 +2,24 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Podman/Compose removal identity — 2026-11-19
+
+- Compose decommission plans now bind each Docker/Podman workload to its full 64-character
+  runtime ID as well as its name and state. The post-preflight inventory is compared again, then
+  the same captured ID is sent through the plugin and helper for stop/remove. The privileged
+  helper rechecks presence by full ID and mutates that immutable instance, so a replacement using
+  the same name cannot be stopped or removed by a stale plan.
+- Supervised Linux workloads keep systemd start/stop actions pinned to the captured runtime ID.
+  Existing exact name-based units are migrated; mismatched units fail closed. Runtime inventory
+  output is bounded to 256 KiB and 30 seconds.
+- Validation passed on one CPU: privileged helper library 102/102 and binary 132/132, Docker
+  plugin 11/11, Podman plugin 10/10, Compose preflight and installed-stack UI checks, the broader
+  web elevation UI harness, JavaScript syntax, formatting and `git diff --check`.
+- The real Debian Podman/Btrfs acceptance has not yet been rerun against this change. Guarded
+  Compose removal is deliberately unavailable on macOS until that platform has an equivalent
+  immutable-ID implementation; macOS was not tested. Update/recreate race protection is separate
+  work. Shared Compose-volume restore remains refused.
+
 ## Single-node Compose shared volumes — 2026-11-19
 
 - Docker and Podman Compose imports now recognize a named volume mounted by multiple services

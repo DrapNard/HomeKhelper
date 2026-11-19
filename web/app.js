@@ -8233,8 +8233,8 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
       // Read both inventories before mutating anything. A retry after a partial failure can then
       // safely skip workloads/networks already removed; malformed or denied inventory fails
       // before the first destructive operation.
-      const containerInventory = new Set(
-        parseRuntimeContainerNames(await pluginOperation(runtimePlugin, 'list', {})),
+      const containerInventory = parseRuntimeContainerIdentityRecords(
+        await pluginOperation(runtimePlugin, 'list', {}),
       );
       const networkInventory = new Set(
         parseRuntimeNetworkNamesStrict(await pluginOperation(runtimePlugin, 'list_networks', {})),
@@ -8258,7 +8258,7 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
       const freshPlan = planStackDecommission(
         stack.app_ids,
         stack.network,
-        new Set(parseRuntimeContainerNames(freshContainers)),
+        parseRuntimeContainerIdentityRecords(freshContainers),
         new Set(parseRuntimeNetworkNamesStrict(freshNetworks)),
       );
       const freshStack = Array.isArray(freshStacks)
@@ -8276,14 +8276,15 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
           JSON.stringify(catalogEntriesForStack(catalog))
       ) {
         throw new Error(
-          'Stack, workload, or runtime state changed during preflight. Review it again before removing anything.',
+          'Stack, workload identity, or runtime state changed during preflight. Review it again before removing anything.',
         );
       }
       completed.push(...plan.containersAlreadyAbsent);
-      for (const id of plan.containersToRemove) {
-        await pluginOperation(runtimePlugin, 'stop', { id });
-        await pluginOperation(runtimePlugin, 'remove', { id });
-        completed.push(id);
+      for (const workload of plan.containersToRemove) {
+        const expected_runtime_id = workload.expected_runtime_id;
+        await pluginOperation(runtimePlugin, 'stop', { id: workload.id, expected_runtime_id });
+        await pluginOperation(runtimePlugin, 'remove', { id: workload.id, expected_runtime_id });
+        completed.push(workload.id);
       }
       if (plan.removeNetwork) {
         await pluginOperation(runtimePlugin, 'remove_network', { id: stack.network });
@@ -13999,6 +14000,56 @@ function parseRuntimeContainerNames(result) {
   return [...new Set(names)];
 }
 
+function parseRuntimeContainerIdentityRecords(result) {
+  const records = parseRuntimeJsonRecords(result, 'container');
+  const identities = records.map((record) => {
+    const rawNames = record.Names ?? record.Name ?? record.name ?? record.names;
+    const values = Array.isArray(rawNames)
+      ? rawNames
+      : typeof rawNames === 'string'
+        ? rawNames.split(',')
+        : [];
+    const names = [
+      ...new Set(
+        values
+          .filter((name) => typeof name === 'string')
+          .map((name) => name.trim().replace(/^\/+/, ''))
+          .filter((name) => name.length > 0 && name.length <= 128),
+      ),
+    ];
+    if (names.length === 0) {
+      throw new Error('Runtime returned a container without a usable name.');
+    }
+
+    const idValues = [record.ID, record.Id, record.id]
+      .filter((value) => value !== undefined && value !== null)
+      .map((value) => (typeof value === 'string' ? value.trim() : ''));
+    if (
+      idValues.length === 0 ||
+      idValues.some((value) => !/^[a-f\d]{64}$/i.test(value)) ||
+      new Set(idValues.map((value) => value.toLowerCase())).size !== 1
+    ) {
+      throw new Error('Runtime returned a container without one unambiguous full runtime ID.');
+    }
+
+    const runtimeState = parseRuntimeContainerState(
+      { output: JSON.stringify(record) },
+      names[0],
+    );
+    return {
+      names,
+      expected_runtime_id: idValues[0].toLowerCase(),
+      runtimeState,
+    };
+  });
+
+  const runtimeIds = identities.map((record) => record.expected_runtime_id);
+  if (new Set(runtimeIds).size !== runtimeIds.length) {
+    throw new Error('Runtime returned duplicate container identities.');
+  }
+  return identities;
+}
+
 function parseRuntimeContainerState(result, targetName) {
   const matches = [];
   for (const record of parseRuntimeJsonRecords(result, 'container')) {
@@ -14105,9 +14156,36 @@ function parseRuntimeNetworkNamesStrict(result) {
 }
 
 function planStackDecommission(appIds, network, containerInventory, networkInventory) {
+  const plannedIds = new Set();
+  const containersToRemove = [];
+  const containersAlreadyAbsent = [];
+  for (const id of appIds) {
+    const matches = containerInventory.filter((container) => container.names.includes(id));
+    if (matches.length > 1) {
+      throw new Error(`Expected exactly one runtime identity for ${id}.`);
+    }
+    if (matches.length === 0) {
+      containersAlreadyAbsent.push(id);
+      continue;
+    }
+    const [container] = matches;
+    if (
+      !/^[a-f\d]{64}$/i.test(container.expected_runtime_id) ||
+      !['running', 'stopped'].includes(container.runtimeState) ||
+      plannedIds.has(container.expected_runtime_id)
+    ) {
+      throw new Error(`Runtime identity for ${id} is missing, duplicated, or invalid.`);
+    }
+    plannedIds.add(container.expected_runtime_id);
+    containersToRemove.push({
+      id,
+      expected_runtime_id: container.expected_runtime_id,
+      runtimeState: container.runtimeState,
+    });
+  }
   return {
-    containersToRemove: appIds.filter((id) => containerInventory.has(id)),
-    containersAlreadyAbsent: appIds.filter((id) => !containerInventory.has(id)),
+    containersToRemove,
+    containersAlreadyAbsent,
     removeNetwork: networkInventory.has(network),
   };
 }
@@ -14121,7 +14199,7 @@ async function preflightStackDecommission(
 ) {
   const runtimePlugin = runtimePluginId(stack.runtime);
   const workloadIds = new Set([
-    ...plan.containersToRemove,
+    ...plan.containersToRemove.map((workload) => workload.id),
     ...purgePlan.map((workload) => workload.id),
   ]);
 

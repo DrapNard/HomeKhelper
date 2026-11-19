@@ -51,6 +51,90 @@ const context = vm.createContext({
 });
 vm.runInContext(source.slice(preflightStart, preflightEnd), context);
 
+const identityStart = source.indexOf('function parseRuntimeJsonRecords(');
+const identityEnd = source.indexOf('\nfunction planStackManagedVolumePurge(', identityStart);
+assert.ok(identityStart >= 0 && identityEnd > identityStart, 'identity planning helpers are present');
+const identityContext = vm.createContext({});
+vm.runInContext(source.slice(identityStart, identityEnd), identityContext);
+
+const dockerId = 'a'.repeat(64);
+const podmanId = 'b'.repeat(64);
+const dockerAndPodmanInventory = {
+  output: JSON.stringify([
+    { ID: dockerId, Names: ['/media-web'], State: 'running' },
+    { Id: podmanId, Names: ['media-db'], Status: 'Exited (0)' },
+  ]),
+};
+const identityInventory = identityContext.parseRuntimeContainerIdentityRecords(
+  dockerAndPodmanInventory,
+);
+assert.deepEqual(
+  JSON.parse(
+    JSON.stringify(
+      identityContext.planStackDecommission(
+        ['media-web', 'media-db'],
+        'media-private',
+        identityInventory,
+        new Set(['media-private']),
+      ),
+    ),
+  ),
+  {
+    containersToRemove: [
+      { id: 'media-web', expected_runtime_id: dockerId, runtimeState: 'running' },
+      { id: 'media-db', expected_runtime_id: podmanId, runtimeState: 'stopped' },
+    ],
+    containersAlreadyAbsent: [],
+    removeNetwork: true,
+  },
+  'Docker and Podman inventories preserve one full immutable ID and state per workload',
+);
+assert.throws(
+  () =>
+    identityContext.parseRuntimeContainerIdentityRecords({
+      output: JSON.stringify([{ ID: 'short-id', Names: ['media-web'], State: 'running' }]),
+    }),
+  /full runtime ID/,
+  'short IDs cannot authorize a destructive stack plan',
+);
+assert.throws(
+  () =>
+    identityContext.planStackDecommission(
+      ['media-web'],
+      'media-private',
+      identityContext.parseRuntimeContainerIdentityRecords({
+        output: JSON.stringify([
+          { ID: dockerId, Names: ['media-web'], State: 'running' },
+          { ID: 'c'.repeat(64), Names: ['media-web'], State: 'running' },
+        ]),
+      }),
+      new Set(['media-private']),
+    ),
+  /exactly one runtime identity/,
+  'ambiguous names are refused before any mutation',
+);
+const originalPlan = identityContext.planStackDecommission(
+  ['media-web'],
+  'media-private',
+  identityContext.parseRuntimeContainerIdentityRecords({
+    output: JSON.stringify([{ ID: dockerId, Names: ['media-web'], State: 'running' }]),
+  }),
+  new Set(['media-private']),
+);
+const replacedPlan = identityContext.planStackDecommission(
+  ['media-web'],
+  'media-private',
+  identityContext.parseRuntimeContainerIdentityRecords({
+    output: JSON.stringify([{ ID: 'd'.repeat(64), Names: ['media-web'], State: 'running' }]),
+  }),
+  new Set(['media-private']),
+);
+assert.notDeepEqual(
+  JSON.parse(JSON.stringify(replacedPlan)),
+  JSON.parse(JSON.stringify(originalPlan)),
+  'a same-name, same-state replacement invalidates the post-preflight plan',
+);
+
 const stack = {
   id: 'media',
   runtime: 'docker',
@@ -61,7 +145,12 @@ const catalog = [
   { id: 'media-web', runtime: 'docker', package: { image: 'registry.example/web@sha256:abc' } },
   { id: 'media-db', runtime: 'docker', package: { image: 'registry.example/db@sha256:def' } },
 ];
-const plan = { containersToRemove: ['media-web'], containersAlreadyAbsent: ['media-db'] };
+const plan = {
+  containersToRemove: [
+    { id: 'media-web', expected_runtime_id: dockerId, runtimeState: 'running' },
+  ],
+  containersAlreadyAbsent: ['media-db'],
+};
 const purgePlan = [{ id: 'media-web', volumes: [{ name: 'web-data', mount_path: '/data' }] }];
 
 const events = [];
@@ -125,6 +214,16 @@ assert.ok(
 );
 assert.ok(handler.indexOf("pluginOperation(runtimePlugin, 'remove_network'") > freshInventoryIndex);
 assert.ok(handler.indexOf("pluginOperation('apps.core', 'remove_stack'") > freshInventoryIndex);
+assert.match(
+  handler,
+  /pluginOperation\(runtimePlugin, 'stop', \{ id: workload\.id, expected_runtime_id \}\)/,
+  'the exact preflight identity is passed to the stop request',
+);
+assert.match(
+  handler,
+  /pluginOperation\(runtimePlugin, 'remove', \{ id: workload\.id, expected_runtime_id \}\)/,
+  'the same exact preflight identity is passed to the remove request',
+);
 
 assert.ok(source.includes('REMOVE NETWORK ${stack.network}'));
 assert.ok(source.includes('Declared data targets:'));

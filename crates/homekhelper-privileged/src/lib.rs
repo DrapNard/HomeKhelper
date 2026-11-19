@@ -1900,6 +1900,10 @@ pub enum PrivilegedRequest {
         /// It is verified by the privileged helper rather than trusted from the daemon.
         #[serde(default)]
         confirmation: Option<String>,
+        /// Optional full runtime ID captured by a Compose inventory. Accepted only for stop,
+        /// remove, and rename; the helper rechecks and targets this exact ID before mutation.
+        #[serde(default)]
+        expected_runtime_id: Option<String>,
     },
     /// OpenVSCode uses a dedicated allowlisted profile and fixed workspace root. This protocol
     /// cannot express devices, arbitrary mounts, env, networking, capabilities or extra flags.
@@ -2478,6 +2482,9 @@ pub struct ContainerCommand<'a> {
     pub command: &'a [String],
     pub network: Option<&'a str>,
     pub confirmation: Option<&'a str>,
+    /// Immutable runtime instance identity captured by a Compose plan. If present, destructive
+    /// lifecycle actions must target this exact ID rather than resolving the reusable name.
+    pub expected_runtime_id: Option<&'a str>,
 }
 
 pub struct OpenVsCodeCommand<'a> {
@@ -3103,11 +3110,21 @@ pub fn handle_request(
             command,
             network,
             confirmation,
+            expected_runtime_id,
         } => match validate_container_environment(environment).and_then(|()| {
             if !matches!(action, ContainerAction::Create) && !environment.is_empty() {
                 bail!("container environment is only valid during create")
             }
             validate_container_command(command, matches!(action, ContainerAction::Create))?;
+            if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
+                if !matches!(
+                    action,
+                    ContainerAction::Stop | ContainerAction::Remove | ContainerAction::Rename
+                ) {
+                    bail!("expected runtime ID is only valid for stop, remove, or rename")
+                }
+                validate_expected_container_runtime_id(expected_runtime_id)?;
+            }
             validate_container_request_with_new_id_and_confirmation(
                 action,
                 id.as_deref(),
@@ -3135,6 +3152,7 @@ pub fn handle_request(
                     command,
                     network: network.as_deref(),
                     confirmation: confirmation.as_deref(),
+                    expected_runtime_id: expected_runtime_id.as_deref(),
                 }) {
                     Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
                         PrivilegedResponse::Containers { output }
@@ -4820,6 +4838,15 @@ fn valid_container_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Docker and Podman expose immutable full IDs as 64 hexadecimal characters. A short or
+/// name-shaped value is not accepted here because it can resolve ambiguously after replacement.
+pub fn validate_expected_container_runtime_id(value: &str) -> Result<()> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("expected container runtime ID must be a full 64-character hexadecimal ID")
+    }
+    Ok(())
 }
 
 fn valid_managed_volume_identifier(value: &str) -> bool {
@@ -8239,6 +8266,7 @@ mod tests {
                 command: _,
                 network: _,
                 confirmation: _,
+                expected_runtime_id: _,
             }
         ));
         let podman = PrivilegedRequest::Container {
@@ -8254,12 +8282,21 @@ mod tests {
             command: Vec::new(),
             network: None,
             confirmation: None,
+            expected_runtime_id: None,
         };
         assert!(
             serde_json::to_string(&podman)
                 .unwrap()
                 .contains(r#""runtime":"podman""#)
         );
+    }
+
+    #[test]
+    fn expected_container_runtime_identity_requires_a_full_hex_id() {
+        assert!(validate_expected_container_runtime_id(&"a".repeat(64)).is_ok());
+        assert!(validate_expected_container_runtime_id(&"A".repeat(64)).is_ok());
+        assert!(validate_expected_container_runtime_id(&"a".repeat(63)).is_err());
+        assert!(validate_expected_container_runtime_id(&format!("{}z", "a".repeat(63))).is_err());
     }
 
     #[test]

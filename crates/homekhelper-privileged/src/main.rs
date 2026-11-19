@@ -3665,10 +3665,29 @@ impl SystemActions for LinuxActions {
             command: container_command,
             network,
             confirmation: _,
+            expected_runtime_id,
         } = request;
         let (binary, display_name) = match runtime {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
             ContainerRuntime::Podman => ("/usr/bin/podman", "Podman"),
+        };
+        let resolved_runtime_id = if let Some(expected_runtime_id) = expected_runtime_id {
+            let id = id.context("expected runtime identity requires a container id")?;
+            let actual_runtime_id = container_runtime_full_id(binary, id)?;
+            verify_container_runtime_identity(expected_runtime_id, &actual_runtime_id)?;
+            Some(expected_runtime_id.to_ascii_lowercase())
+        } else if matches!(
+            action,
+            ContainerAction::Stop | ContainerAction::Remove | ContainerAction::Rename
+        ) {
+            match id {
+                Some(id) if container_runtime_has_id(binary, id)? => {
+                    Some(container_runtime_full_id(binary, id)?)
+                }
+                _ => None,
+            }
+        } else {
+            None
         };
         let rollback_after_failure = matches!(action, ContainerAction::Create);
         let container_id_for_rollback = id.map(str::to_owned);
@@ -3707,7 +3726,7 @@ impl SystemActions for LinuxActions {
                     return Ok(String::new());
                 }
                 ContainerAction::List => {
-                    command.args(["ps", "--all", "--format", "{{json .}}"]);
+                    command.args(["ps", "--all", "--no-trunc", "--format", "{{json .}}"]);
                 }
                 ContainerAction::NetworkList => {
                     command.args(["network", "ls", "--format", "{{json .}}"]);
@@ -3839,62 +3858,88 @@ impl SystemActions for LinuxActions {
                         && let Some(mount_units) =
                             managed_container_supervisor_mount_units(binary, id)?
                     {
-                        start_supervised_container(id, runtime, &mount_units)?;
+                        let runtime_id = container_runtime_full_id(binary, id)?;
+                        start_supervised_container(id, runtime, &runtime_id, &mount_units)?;
                         return Ok(String::new());
                     }
-                    command.args(["start", id]);
+                    if exists {
+                        let runtime_id = container_runtime_full_id(binary, id)?;
+                        command.args(["start", runtime_id.as_str()]);
+                    } else {
+                        command.args(["start", id]);
+                    }
                 }
                 ContainerAction::Stop => {
                     let id = id.expect("validated container id");
-                    let exists = container_runtime_has_id(binary, id)?;
+                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    let exists = container_runtime_target_exists(
+                        binary,
+                        id,
+                        resolved_runtime_id.as_deref(),
+                    )?;
+                    if !exists {
+                        return Ok(String::new());
+                    }
                     let running = if exists {
-                        container_runtime_is_running(binary, id)?
+                        container_runtime_is_running(binary, runtime_id)?
                     } else {
                         false
                     };
                     if container_action_already_satisfied(action, exists, running) {
                         #[cfg(target_os = "linux")]
-                        if stop_supervised_container(id, runtime, running)? {
+                        if stop_supervised_container(id, runtime, runtime_id, running)? {
                             return Ok(String::new());
                         }
                         return Ok(String::new());
                     }
                     #[cfg(target_os = "linux")]
-                    if stop_supervised_container(id, runtime, running)? {
+                    if stop_supervised_container(id, runtime, runtime_id, running)? {
                         return Ok(String::new());
                     }
-                    command.args(["stop", "--time", "10", id]);
+                    command.args(["stop", "--time", "10", runtime_id]);
                 }
                 ContainerAction::Restart => {
                     let id = id.expect("validated container id");
-                    if container_runtime_has_id(binary, id)?
-                        && let Some(mount_units) =
+                    if container_runtime_has_id(binary, id)? {
+                        let runtime_id = container_runtime_full_id(binary, id)?;
+                        if let Some(mount_units) =
                             managed_container_supervisor_mount_units(binary, id)?
-                    {
-                        start_supervised_container(id, runtime, &mount_units)?;
-                        return Ok(String::new());
+                        {
+                            start_supervised_container(id, runtime, &runtime_id, &mount_units)?;
+                            return Ok(String::new());
+                        }
+                        command.args(["restart", "--time", "10", runtime_id.as_str()]);
+                    } else {
+                        command.args(["restart", "--time", "10", id]);
                     }
-                    command.args(["restart", "--time", "10", id]);
                 }
                 ContainerAction::Remove => {
                     let id = id.expect("validated container id");
+                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    let exists = container_runtime_target_exists(
+                        binary,
+                        id,
+                        resolved_runtime_id.as_deref(),
+                    )?;
+                    if !exists {
+                        return Ok(String::new());
+                    }
                     #[cfg(target_os = "linux")]
-                    if remove_supervised_container(binary, id, runtime)? {
+                    if remove_supervised_container(binary, id, runtime, runtime_id)? {
                         return Ok(String::new());
                     }
-                    if container_action_already_satisfied(
-                        action,
-                        container_runtime_has_id(binary, id)?,
-                        false,
-                    ) {
+                    if container_action_already_satisfied(action, exists, false) {
                         return Ok(String::new());
                     }
-                    command.args(["rm", "--force", id]);
+                    command.args(["rm", "--force", runtime_id]);
                 }
                 ContainerAction::Rename => {
+                    let runtime_id = resolved_runtime_id
+                        .as_deref()
+                        .context("container identity was not captured before rename")?;
                     command.args([
                         "rename",
-                        id.expect("validated container id"),
+                        runtime_id,
                         new_id.expect("validated new container id"),
                     ]);
                 }
@@ -8572,6 +8617,74 @@ fn container_runtime_has_id(binary: &str, id: &str) -> Result<bool> {
     Ok(output.lines().any(|name| name == id))
 }
 
+fn container_runtime_has_runtime_id(binary: &str, runtime_id: &str) -> Result<bool> {
+    homekhelper_privileged::validate_expected_container_runtime_id(runtime_id)?;
+    let mut child = system_command(binary)
+        .args(["ps", "--all", "--no-trunc", "--format", "{{.ID}}"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("list full container IDs from {binary}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("container ID list stdout was not captured")?;
+    let capture = std::thread::spawn(move || drain_bounded(stdout, 256 * 1024));
+    let status_result = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(30),
+        "list full container IDs",
+    );
+    let capture_result = join_capture(capture, "full container ID list");
+    let status = status_result?;
+    let capture = capture_result?;
+    if capture.exceeded {
+        bail!("container runtime full ID list exceeds its response limit")
+    }
+    if !status.success() {
+        bail!("container runtime could not confirm the pinned workload state")
+    }
+    let output = std::str::from_utf8(&capture.bytes)
+        .context("container runtime full ID list is not UTF-8")?;
+    runtime_id_list_contains(output, runtime_id)
+}
+
+fn runtime_id_list_contains(output: &str, runtime_id: &str) -> Result<bool> {
+    homekhelper_privileged::validate_expected_container_runtime_id(runtime_id)?;
+    for id in output.lines().map(str::trim).filter(|id| !id.is_empty()) {
+        homekhelper_privileged::validate_expected_container_runtime_id(id)?;
+        if id.eq_ignore_ascii_case(runtime_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn container_runtime_target_exists(
+    binary: &str,
+    logical_id: &str,
+    captured_runtime_id: Option<&str>,
+) -> Result<bool> {
+    target_presence_from_lookups(
+        logical_id,
+        captured_runtime_id,
+        |id| container_runtime_has_id(binary, id),
+        |runtime_id| container_runtime_has_runtime_id(binary, runtime_id),
+    )
+}
+
+fn target_presence_from_lookups(
+    logical_id: &str,
+    captured_runtime_id: Option<&str>,
+    by_name: impl FnOnce(&str) -> Result<bool>,
+    by_runtime_id: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    match captured_runtime_id {
+        Some(runtime_id) => by_runtime_id(runtime_id),
+        None => by_name(logical_id),
+    }
+}
+
 fn ensure_shared_volume_consumers_stopped(source: &Path) -> Result<()> {
     for binary in ["/usr/bin/docker", "/usr/bin/podman"] {
         for id in container_runtime_all_ids(binary)? {
@@ -8635,6 +8748,22 @@ fn container_runtime_inspect(binary: &str, format: &str, id: &str) -> Result<Str
         bail!("container runtime could not inspect the managed-volume source workload")
     }
     String::from_utf8(captured.bytes).context("managed-volume workload inspection is not UTF-8")
+}
+
+fn container_runtime_full_id(binary: &str, name: &str) -> Result<String> {
+    let id = container_runtime_inspect(binary, "{{.Id}}", name)?;
+    let id = id.trim();
+    homekhelper_privileged::validate_expected_container_runtime_id(id)?;
+    Ok(id.to_ascii_lowercase())
+}
+
+fn verify_container_runtime_identity(expected: &str, actual: &str) -> Result<()> {
+    homekhelper_privileged::validate_expected_container_runtime_id(expected)?;
+    homekhelper_privileged::validate_expected_container_runtime_id(actual)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("container runtime identity changed after Compose preview; no mutation was made")
+    }
+    Ok(())
 }
 
 fn container_runtime_is_running(binary: &str, id: &str) -> Result<bool> {
@@ -8836,6 +8965,7 @@ fn validate_container_supervisor_path(path: &Path) -> Result<()> {
 fn container_supervisor_paths(
     id: &str,
     runtime: &ContainerRuntime,
+    runtime_id: &str,
     active_mount_units: &BTreeSet<String>,
 ) -> Result<(PathBuf, Vec<container_supervision::FileChange>)> {
     if !valid_container_component(id) {
@@ -8844,7 +8974,8 @@ fn container_supervisor_paths(
     let root = Path::new(CONTAINER_SUPERVISION_UNIT_ROOT);
     let service_name = container_supervision::unit_name(id)?;
     let service_path = root.join(&service_name);
-    let service_content = container_supervision::render_unit(id, runtime, active_mount_units)?;
+    let service_content =
+        container_supervision::render_unit(id, runtime, runtime_id, active_mount_units)?;
     let mut changes = vec![container_supervision::FileChange {
         path: service_path.clone(),
         content: Some(service_content.into_bytes()),
@@ -8988,12 +9119,32 @@ fn restore_container_supervisor_snapshot(
 }
 
 #[cfg(target_os = "linux")]
+fn canonicalized_container_supervisor_snapshot(
+    id: &str,
+    runtime: &ContainerRuntime,
+    runtime_id: &str,
+    original: &[container_supervision::FileChange],
+) -> Result<Vec<container_supervision::FileChange>> {
+    let mut snapshot = original.to_vec();
+    if let Some(unit) = snapshot.first_mut()
+        && let Some(content) = unit.content.as_deref()
+    {
+        let mount_units = supervised_mount_units_from_content(content)?;
+        unit.content = Some(
+            container_supervision::render_unit(id, runtime, runtime_id, &mount_units)?.into_bytes(),
+        );
+    }
+    Ok(snapshot)
+}
+
+#[cfg(target_os = "linux")]
 fn start_supervised_container(
     id: &str,
     runtime: &ContainerRuntime,
+    runtime_id: &str,
     mount_units: &BTreeSet<String>,
 ) -> Result<()> {
-    let (unit_path, changes) = container_supervisor_paths(id, runtime, mount_units)?;
+    let (unit_path, changes) = container_supervisor_paths(id, runtime, runtime_id, mount_units)?;
     let mut store = ContainerSupervisorFileStore;
     let snapshot = container_supervision::apply_file_changes(&mut store, &changes)?;
     let unit = unit_path
@@ -9017,8 +9168,10 @@ fn start_supervised_container(
 fn stop_supervised_container(
     id: &str,
     runtime: &ContainerRuntime,
+    runtime_id: &str,
     container_running: bool,
 ) -> Result<bool> {
+    homekhelper_privileged::validate_expected_container_runtime_id(runtime_id)?;
     let paths = container_supervisor_all_paths(id)?;
     let mut store = ContainerSupervisorFileStore;
     let original = container_supervision::snapshot_files(&mut store, &paths)?;
@@ -9026,22 +9179,55 @@ fn stop_supervised_container(
         return Ok(false);
     }
     let unit_exists = original.first().is_some_and(|file| file.content.is_some());
-    if let Some(content) = original.first().and_then(|file| file.content.as_deref()) {
-        validate_supervised_runtime_content(id, runtime, content)?;
+    if !unit_exists {
+        return Ok(false);
     }
+    if let Some(content) = original.first().and_then(|file| file.content.as_deref()) {
+        validate_supervised_runtime_content(id, runtime, runtime_id, content)?;
+    }
+    let rollback_snapshot =
+        canonicalized_container_supervisor_snapshot(id, runtime, runtime_id, &original)?;
     let service_name = paths[0]
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .context("HomeKhelper workload unit name is not UTF-8")?;
-    let wants_changes = paths[1..]
-        .iter()
-        .cloned()
-        .map(|path| container_supervision::FileChange {
-            path,
-            content: None,
+    let mount_units = original
+        .first()
+        .and_then(|file| file.content.as_deref())
+        .map(supervised_mount_units_from_content)
+        .transpose()?
+        .unwrap_or_default();
+    let unit_change = original
+        .first()
+        .filter(|file| file.content.is_some())
+        .map(|file| {
+            Ok::<_, anyhow::Error>(container_supervision::FileChange {
+                path: file.path.clone(),
+                content: Some(
+                    container_supervision::render_unit(id, runtime, runtime_id, &mount_units)?
+                        .into_bytes(),
+                ),
+            })
         })
-        .collect::<Vec<_>>();
-    let snapshot = container_supervision::apply_file_changes(&mut store, &wants_changes)?;
+        .transpose()?;
+    let mut changes = unit_change.into_iter().collect::<Vec<_>>();
+    changes.extend(
+        paths[1..]
+            .iter()
+            .cloned()
+            .map(|path| container_supervision::FileChange {
+                path,
+                content: None,
+            }),
+    );
+    if let Err(error) = container_supervision::apply_file_changes(&mut store, &changes) {
+        return match restore_container_supervisor_snapshot(&mut store, &rollback_snapshot) {
+            Ok(()) => Err(error).context("container stop unit update failed; pinned unit restored"),
+            Err(rollback_error) => Err(error).context(format!(
+                "container stop unit update failed and pinned rollback also failed: {rollback_error:#}"
+            )),
+        };
+    }
     let result = reload_systemd_units().and_then(|()| {
         if !unit_exists {
             return Ok(());
@@ -9053,24 +9239,31 @@ fn stop_supervised_container(
             container_supervision::StopAction::Systemd => {
                 systemd_container_action("stop", service_name)
             }
-            container_supervision::StopAction::Runtime => stop_container_runtime(runtime, id),
+            container_supervision::StopAction::Runtime => {
+                stop_container_runtime(runtime, runtime_id)
+            }
             container_supervision::StopAction::Noop => Ok(()),
         }
     });
     if let Err(error) = result {
-        return match restore_container_supervisor_snapshot(&mut store, &original) {
+        return match restore_container_supervisor_snapshot(&mut store, &rollback_snapshot) {
             Ok(()) => Err(error).context("container stop failed; mount restart links restored"),
             Err(rollback_error) => Err(error).context(format!(
                 "container stop failed and mount-link rollback also failed: {rollback_error:#}"
             )),
         };
     }
-    let _ = snapshot;
     Ok(true)
 }
 
 #[cfg(target_os = "linux")]
-fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntime) -> Result<bool> {
+fn remove_supervised_container(
+    binary: &str,
+    id: &str,
+    runtime: &ContainerRuntime,
+    runtime_id: &str,
+) -> Result<bool> {
+    homekhelper_privileged::validate_expected_container_runtime_id(runtime_id)?;
     let paths = container_supervisor_all_paths(id)?;
     let mut store = ContainerSupervisorFileStore;
     let original = container_supervision::snapshot_files(&mut store, &paths)?;
@@ -9080,21 +9273,44 @@ fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntim
     let unit_content = original.first().and_then(|unit| unit.content.as_deref());
     let unit_exists = unit_content.is_some();
     if let Some(content) = unit_content {
-        validate_supervised_runtime_content(id, runtime, content)?;
+        validate_supervised_runtime_content(id, runtime, runtime_id, content)?;
     }
+    let rollback_snapshot =
+        canonicalized_container_supervisor_snapshot(id, runtime, runtime_id, &original)?;
     let service_name = paths[0]
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .context("HomeKhelper workload unit name is not UTF-8")?;
-    let wants_changes = paths[1..]
-        .iter()
-        .cloned()
-        .map(|path| container_supervision::FileChange {
+    let mount_units = unit_content
+        .map(supervised_mount_units_from_content)
+        .transpose()?
+        .unwrap_or_default();
+    let service_change = if unit_content.is_some() {
+        Some(container_supervision::FileChange {
+            path: paths[0].clone(),
+            content: Some(
+                container_supervision::render_unit(id, runtime, runtime_id, &mount_units)?
+                    .into_bytes(),
+            ),
+        })
+    } else {
+        None
+    };
+    let mut wants_changes = service_change.into_iter().collect::<Vec<_>>();
+    wants_changes.extend(paths[1..].iter().cloned().map(|path| {
+        container_supervision::FileChange {
             path,
             content: None,
-        })
-        .collect::<Vec<_>>();
-    container_supervision::apply_file_changes(&mut store, &wants_changes)?;
+        }
+    }));
+    if let Err(error) = container_supervision::apply_file_changes(&mut store, &wants_changes) {
+        return match restore_container_supervisor_snapshot(&mut store, &rollback_snapshot) {
+            Ok(()) => Err(error).context("container removal unit update failed; pinned unit restored"),
+            Err(rollback_error) => Err(error).context(format!(
+                "container removal unit update failed and pinned rollback also failed: {rollback_error:#}"
+            )),
+        };
+    }
     let stop_result = reload_systemd_units().and_then(|()| {
         if unit_exists {
             systemd_container_action("stop", service_name)
@@ -9103,7 +9319,7 @@ fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntim
         }
     });
     if let Err(error) = stop_result {
-        return match restore_container_supervisor_snapshot(&mut store, &original) {
+        return match restore_container_supervisor_snapshot(&mut store, &rollback_snapshot) {
             Ok(()) => Err(error).context("container removal stop failed; unit state restored"),
             Err(rollback_error) => Err(error).context(format!(
                 "container removal stop failed and unit rollback also failed: {rollback_error:#}"
@@ -9122,7 +9338,7 @@ fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntim
     if let Err(error) = container_supervision::apply_file_changes(&mut store, &remove_changes)
         .and_then(|_| reload_systemd_units())
     {
-        return match restore_container_supervisor_snapshot(&mut store, &original) {
+        return match restore_container_supervisor_snapshot(&mut store, &rollback_snapshot) {
             Ok(()) => Err(error).context("container unit cleanup failed; unit state restored"),
             Err(rollback_error) => Err(error).context(format!(
                 "container unit cleanup failed and unit rollback also failed: {rollback_error:#}"
@@ -9130,10 +9346,10 @@ fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntim
         };
     }
 
-    let exists = match container_runtime_has_id(binary, id) {
+    let exists = match container_runtime_has_runtime_id(binary, runtime_id) {
         Ok(exists) => exists,
         Err(error) => {
-            return match restore_container_supervisor_snapshot(&mut store, &original) {
+            return match restore_container_supervisor_snapshot(&mut store, &rollback_snapshot) {
                 Ok(()) => Err(error).context("container lookup failed; prior unit state restored"),
                 Err(rollback_error) => Err(error).context(format!(
                     "container lookup failed and unit rollback also failed: {rollback_error:#}"
@@ -9143,7 +9359,7 @@ fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntim
     };
     if exists {
         let result = system_command(binary)
-            .args(["rm", "--force", id])
+            .args(["rm", "--force", runtime_id])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -9156,7 +9372,7 @@ fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntim
             Err(error) => Some(error),
         };
         if let Some(error) = error {
-            return match restore_container_supervisor_snapshot(&mut store, &original) {
+            return match restore_container_supervisor_snapshot(&mut store, &rollback_snapshot) {
                 Ok(()) => Err(error).context("container removal failed; prior unit state restored"),
                 Err(rollback_error) => Err(error).context(format!(
                     "container removal failed and unit rollback also failed: {rollback_error:#}"
@@ -9171,6 +9387,7 @@ fn remove_supervised_container(binary: &str, id: &str, runtime: &ContainerRuntim
 fn validate_supervised_runtime_content(
     id: &str,
     runtime: &ContainerRuntime,
+    runtime_id: &str,
     content: &[u8],
 ) -> Result<()> {
     let binary = match runtime {
@@ -9178,12 +9395,41 @@ fn validate_supervised_runtime_content(
         ContainerRuntime::Podman => "/usr/bin/podman",
     };
     let content = std::str::from_utf8(content).context("container service unit is not UTF-8")?;
-    if !content.contains(&format!("ExecStart={binary} start {id}\n"))
-        || !content.contains(&format!("ExecStop={binary} stop --time 10 {id}\n"))
-    {
+    let matches_pair = |target: &str| {
+        content
+            .lines()
+            .any(|line| line == format!("ExecStart={binary} start {target}"))
+            && content
+                .lines()
+                .any(|line| line == format!("ExecStop={binary} stop --time 10 {target}"))
+    };
+    let matches_runtime_id = matches_pair(runtime_id);
+    let matches_legacy_name = matches_pair(id);
+    if !matches_runtime_id && !matches_legacy_name {
         bail!("container service unit runtime does not match the requested workload")
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn supervised_mount_units_from_content(content: &[u8]) -> Result<BTreeSet<String>> {
+    let content = std::str::from_utf8(content).context("container service unit is not UTF-8")?;
+    let mut units = BTreeSet::new();
+    for line in content.lines() {
+        if let Some(value) = line.strip_prefix("BindsTo=") {
+            for unit in value.split_whitespace() {
+                if !unit.ends_with(".mount")
+                    || !unit.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@')
+                    })
+                {
+                    bail!("container service unit contains an invalid mount dependency")
+                }
+                units.insert(unit.to_owned());
+            }
+        }
+    }
+    Ok(units)
 }
 
 fn validate_live_managed_container_mount(root_id: &str, source: &Path) -> Result<()> {
@@ -14404,6 +14650,136 @@ mod tests {
     }
     use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervised_unit_validation_accepts_only_exact_legacy_or_pinned_identity() {
+        let id = "media-app";
+        let runtime_id = "a".repeat(64);
+        let legacy = format!(
+            "ExecStart=/usr/bin/docker start {id}\nExecStop=/usr/bin/docker stop --time 10 {id}\n"
+        );
+        assert!(
+            validate_supervised_runtime_content(
+                id,
+                &ContainerRuntime::Docker,
+                &runtime_id,
+                legacy.as_bytes(),
+            )
+            .is_ok()
+        );
+        let pinned = format!(
+            "ExecStart=/usr/bin/docker start {runtime_id}\nExecStop=/usr/bin/docker stop --time 10 {runtime_id}\n"
+        );
+        assert!(
+            validate_supervised_runtime_content(
+                id,
+                &ContainerRuntime::Docker,
+                &runtime_id,
+                pinned.as_bytes(),
+            )
+            .is_ok()
+        );
+        let replacement = "b".repeat(64);
+        let incompatible = format!(
+            "ExecStart=/usr/bin/docker start {replacement}\nExecStop=/usr/bin/docker stop --time 10 {replacement}\n"
+        );
+        assert!(
+            validate_supervised_runtime_content(
+                id,
+                &ContainerRuntime::Docker,
+                &runtime_id,
+                incompatible.as_bytes(),
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_supervisor_action_rolls_back_to_pinned_legacy_unit_and_keeps_dropins() {
+        let id = "media-app";
+        let runtime_id = "a".repeat(64);
+        let service_path =
+            PathBuf::from("/etc/systemd/system/homekhelper-container-media-app.service");
+        let dropin_path = PathBuf::from(
+            "/etc/systemd/system/mnt-homekhelper-storage-fast.mount.d/homekhelper-media-app.conf",
+        );
+        let original = vec![
+            container_supervision::FileChange {
+                path: service_path,
+                content: Some(
+                    format!(
+                        "# Managed by HomeKhelper. Do not edit.\n[Unit]\nBindsTo=mnt-homekhelper-storage-fast.mount\nAfter=mnt-homekhelper-storage-fast.mount\n[Service]\nExecStart=/usr/bin/podman start {id}\nExecStop=/usr/bin/podman stop --time 10 {id}\n"
+                    )
+                    .into_bytes(),
+                ),
+            },
+            container_supervision::FileChange {
+                path: dropin_path,
+                content: Some(
+                    b"# existing managed mount link\n[Unit]\nWants=homekhelper-container-media-app.service\n"
+                        .to_vec(),
+                ),
+            },
+        ];
+        let rollback = canonicalized_container_supervisor_snapshot(
+            id,
+            &ContainerRuntime::Podman,
+            &runtime_id,
+            &original,
+        )
+        .unwrap();
+        let service = std::str::from_utf8(rollback[0].content.as_deref().unwrap()).unwrap();
+        assert!(service.contains(&format!("ExecStart=/usr/bin/podman start {runtime_id}\n")));
+        assert!(service.contains(&format!(
+            "ExecStop=/usr/bin/podman stop --time 10 {runtime_id}\n"
+        )));
+        assert!(!service.contains(&format!("ExecStop=/usr/bin/podman stop --time 10 {id}\n")));
+        assert_eq!(
+            rollback[1], original[1],
+            "pre-existing Wants drop-in is retained"
+        );
+    }
+
+    #[test]
+    fn expected_runtime_identity_comparison_accepts_same_instance_and_rejects_replacement() {
+        let expected = "a".repeat(64);
+        assert!(
+            verify_container_runtime_identity(&expected, &expected.to_ascii_uppercase()).is_ok()
+        );
+        assert!(verify_container_runtime_identity(&expected, &"b".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn stop_and_remove_presence_uses_full_identity_and_handles_absence() {
+        let expected = "a".repeat(64);
+        let present = target_presence_from_lookups(
+            "media-app",
+            Some(&expected),
+            |_| panic!("a guarded mutation must not check presence by reusable name"),
+            |runtime_id| runtime_id_list_contains(&expected, runtime_id),
+        )
+        .unwrap();
+        assert!(present);
+        let absent = target_presence_from_lookups(
+            "media-app",
+            Some(&expected),
+            |_| panic!("a guarded mutation must not check presence by reusable name"),
+            |_| runtime_id_list_contains(&"b".repeat(64), &expected),
+        )
+        .unwrap();
+        assert!(!absent);
+        let legacy_name_lookup = target_presence_from_lookups(
+            "media-app",
+            None,
+            |name| Ok(name == "media-app"),
+            |_| panic!("legacy lifecycle calls still use the logical name"),
+        )
+        .unwrap();
+        assert!(legacy_name_lookup);
+        assert!(runtime_id_list_contains("short-id", &expected).is_err());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

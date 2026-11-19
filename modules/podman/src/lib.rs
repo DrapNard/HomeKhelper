@@ -103,6 +103,7 @@ impl PodmanPlugin {
             Vec::new(),
             network,
             confirmation,
+            None,
         )
         .await
     }
@@ -121,7 +122,12 @@ impl PodmanPlugin {
         command: Vec<String>,
         network: Option<String>,
         confirmation: Option<String>,
+        expected_runtime_id: Option<String>,
     ) -> Result<serde_json::Value> {
+        #[cfg(target_os = "macos")]
+        if expected_runtime_id.is_some() {
+            bail!("runtime-identity guarded Compose mutations are unavailable for macOS Podman")
+        }
         validate_container_environment(&environment, matches!(action, ContainerAction::Create))?;
         #[cfg(target_os = "macos")]
         {
@@ -156,6 +162,7 @@ impl PodmanPlugin {
                 command,
                 network,
                 confirmation,
+                expected_runtime_id,
             })?;
             let response = tokio::time::timeout(timeout, async {
                 let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
@@ -326,6 +333,7 @@ async fn call_macos_podman(
         ContainerAction::List => vec![
             "ps".into(),
             "--all".into(),
+            "--no-trunc".into(),
             "--format".into(),
             "json".into(),
         ],
@@ -1030,6 +1038,21 @@ impl PodmanPlugin {
             .get("confirmation")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        let expected_runtime_id = match input.get("expected_runtime_id") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("expected runtime identity must be a string"))?
+                    .to_owned(),
+            ),
+        };
+        if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
+            if !matches!(operation, "stop" | "remove" | "rename") {
+                bail!("expected runtime identity is only valid for Compose stop, remove, or rename")
+            }
+            homekhelper_privileged::validate_expected_container_runtime_id(expected_runtime_id)?;
+        }
         match operation {
             "list" => {
                 self.call(
@@ -1080,12 +1103,19 @@ impl PodmanPlugin {
                     command,
                     network,
                     None,
+                    None,
                 )
                 .await
             }
             "rename" => {
-                if input.as_object().is_none_or(|object| object.len() != 2) {
-                    bail!("container rename accepts only id and new_id")
+                if input.as_object().is_none_or(|object| {
+                    object
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "id" | "new_id" | "expected_runtime_id"))
+                }) {
+                    bail!(
+                        "container rename accepts only id, new_id, and optional expected_runtime_id"
+                    )
                 }
                 let id = id.ok_or_else(|| anyhow!("container id is required"))?;
                 let new_id = new_id.ok_or_else(|| anyhow!("new container id is required"))?;
@@ -1106,6 +1136,7 @@ impl PodmanPlugin {
                     Vec::new(),
                     None,
                     None,
+                    expected_runtime_id,
                 )
                 .await
             }
@@ -1194,14 +1225,19 @@ impl PodmanPlugin {
                 .await
             }
             "stop" => {
-                self.call(
+                self.call_with_environment(
                     ContainerAction::Stop,
                     id,
                     None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,
+                    None,
+                    expected_runtime_id,
                 )
                 .await
             }
@@ -1218,14 +1254,19 @@ impl PodmanPlugin {
                 .await
             }
             "remove" => {
-                self.call(
+                self.call_with_environment(
                     ContainerAction::Remove,
                     id,
                     None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,
+                    None,
+                    expected_runtime_id,
                 )
                 .await
             }
@@ -1306,6 +1347,61 @@ fn parse_secret_environment(input: &serde_json::Value) -> Result<Vec<SecretEnvir
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn compose_stop_and_remove_forward_the_expected_runtime_identity() {
+        use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let runtime_id = "b".repeat(64);
+        for operation in ["stop", "remove"] {
+            let socket = std::env::temp_dir().join(format!(
+                "hk-podman-identity-{}-{}-{operation}.sock",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let listener = UnixListener::bind(&socket).unwrap();
+            let expected_id = runtime_id.clone();
+            let helper = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await.unwrap();
+                let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+                assert!(matches!(
+                    request,
+                    PrivilegedRequest::Container {
+                        runtime: ContainerRuntime::Podman,
+                        expected_runtime_id: Some(id),
+                        ..
+                    } if id == expected_id
+                ));
+                stream
+                    .write_all(
+                        &serde_json::to_vec(&PrivilegedResponse::Containers {
+                            output: String::new(),
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let plugin = PodmanPlugin::new(&socket);
+            plugin
+                .invoke(
+                    operation,
+                    serde_json::json!({"id":"media-app","expected_runtime_id":runtime_id}),
+                )
+                .await
+                .unwrap();
+            helper.await.unwrap();
+            std::fs::remove_file(socket).unwrap();
+        }
+    }
 
     #[test]
     fn existing_volume_recompression_is_explicit_and_scoped_to_the_container() {

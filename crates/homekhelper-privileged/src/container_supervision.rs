@@ -128,9 +128,13 @@ pub(super) fn mount_dropin_name(id: &str) -> Result<String> {
 pub(super) fn render_unit(
     id: &str,
     runtime: &ContainerRuntime,
+    runtime_id: &str,
     mount_units: &BTreeSet<String>,
 ) -> Result<String> {
     let unit_name = unit_name(id)?;
+    if runtime_id.len() != 64 || !runtime_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("container supervision runtime ID is invalid")
+    }
     for mount in mount_units {
         if !valid_mount_unit(mount) {
             bail!("container supervision mount unit is invalid")
@@ -149,7 +153,7 @@ pub(super) fn render_unit(
         unit.push_str(&format!("BindsTo={dependencies}\nAfter={dependencies}\n"));
     }
     unit.push_str(&format!(
-        "\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={runtime_binary} start {id}\nExecStop={runtime_binary} stop --time 10 {id}\nTimeoutStartSec=60s\nTimeoutStopSec=30s\n"
+        "\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart={runtime_binary} start {runtime_id}\nExecStop={runtime_binary} stop --time 10 {runtime_id}\nTimeoutStartSec=60s\nTimeoutStopSec=30s\n"
     ));
     debug_assert!(unit_name.ends_with(".service"));
     Ok(unit)
@@ -204,15 +208,19 @@ mod tests {
             "mnt-homekhelper-storage-archive.mount".to_owned(),
             "mnt-homekhelper-storage-fast.mount".to_owned(),
         ]);
-        let unit = render_unit("media-app", &ContainerRuntime::Docker, &units).unwrap();
+        let runtime_id = "a".repeat(64);
+        let unit =
+            render_unit("media-app", &ContainerRuntime::Docker, &runtime_id, &units).unwrap();
         assert!(unit.contains(
             "BindsTo=mnt-homekhelper-storage-archive.mount mnt-homekhelper-storage-fast.mount\n"
         ));
         assert!(unit.contains(
             "After=mnt-homekhelper-storage-archive.mount mnt-homekhelper-storage-fast.mount\n"
         ));
-        assert!(unit.contains("ExecStart=/usr/bin/docker start media-app\n"));
-        assert!(unit.contains("ExecStop=/usr/bin/docker stop --time 10 media-app\n"));
+        assert!(unit.contains(&format!("ExecStart=/usr/bin/docker start {runtime_id}\n")));
+        assert!(unit.contains(&format!(
+            "ExecStop=/usr/bin/docker stop --time 10 {runtime_id}\n"
+        )));
         assert!(!unit.contains("/bin/sh"));
         for mount in &units {
             assert_eq!(
@@ -225,8 +233,9 @@ mod tests {
             assert!(unit.contains(mount));
         }
 
-        let podman = render_unit("media-app", &ContainerRuntime::Podman, &units).unwrap();
-        assert!(podman.contains("ExecStart=/usr/bin/podman start media-app\n"));
+        let podman =
+            render_unit("media-app", &ContainerRuntime::Podman, &runtime_id, &units).unwrap();
+        assert!(podman.contains(&format!("ExecStart=/usr/bin/podman start {runtime_id}\n")));
     }
 
     #[test]
@@ -250,6 +259,7 @@ mod tests {
             render_unit(
                 "app",
                 &ContainerRuntime::Docker,
+                &"b".repeat(64),
                 &BTreeSet::from(["x.service".into()])
             )
             .is_err()
