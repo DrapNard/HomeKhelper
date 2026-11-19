@@ -2221,11 +2221,12 @@ mod tests {
             Some(serde_json::to_string(&existing).unwrap())
         );
         assert_eq!(*applier.active.lock().unwrap(), previous_live);
-        let calls = applier.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0][0].name, "Updated family media");
-        assert_eq!(calls[1], previous_live);
-        drop(calls);
+        {
+            let calls = applier.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0][0].name, "Updated family media");
+            assert_eq!(calls[1], previous_live);
+        }
 
         applier.fail_next.store(true, Ordering::SeqCst);
         assert!(plugin.remove(&existing.id).await.is_err());
