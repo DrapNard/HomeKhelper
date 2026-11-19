@@ -606,6 +606,135 @@ fn validate_registry_index(registry: &PluginRegistryUnsigned, now_unix: u64) -> 
     Ok(())
 }
 
+fn validate_registry_dependency_availability(
+    plugins: &BTreeMap<(String, String), ExternalPluginSource>,
+) -> Result<()> {
+    type Requirements = BTreeMap<String, Vec<semver::VersionReq>>;
+
+    fn append_requirements(
+        source: &ExternalPluginSource,
+        requirements: &mut Requirements,
+    ) -> Result<()> {
+        for (dependency_id, version_requirement) in &source.dependencies {
+            requirements.entry(dependency_id.clone()).or_default().push(
+                semver::VersionReq::parse(version_requirement)
+                    .with_context(|| format!("invalid version requirement for {dependency_id}"))?,
+            );
+        }
+        Ok(())
+    }
+
+    fn resolve(
+        registry: &BTreeMap<(String, String), ExternalPluginSource>,
+        selected: &BTreeMap<String, String>,
+        requirements: &Requirements,
+        remaining_steps: &mut usize,
+    ) -> Result<bool> {
+        if *remaining_steps == 0 {
+            bail!("registry dependency resolution exceeds its validation work limit")
+        }
+        *remaining_steps -= 1;
+
+        for (plugin_id, version) in selected {
+            let version = semver::Version::parse(version)?;
+            if requirements
+                .get(plugin_id)
+                .is_some_and(|bounds| bounds.iter().any(|bound| !bound.matches(&version)))
+            {
+                return Ok(false);
+            }
+        }
+
+        let mut next_plugin = None::<(String, Vec<(semver::Version, String)>)>;
+        for (plugin_id, bounds) in requirements {
+            if selected.contains_key(plugin_id) {
+                continue;
+            }
+            let mut candidates = registry
+                .keys()
+                .filter(|(candidate_id, _)| candidate_id == plugin_id)
+                .filter_map(|(_, candidate_version)| {
+                    let version = semver::Version::parse(candidate_version).ok()?;
+                    bounds
+                        .iter()
+                        .all(|bound| bound.matches(&version))
+                        .then(|| (version, candidate_version.clone()))
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by(|left, right| right.0.cmp(&left.0));
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+            if candidates
+                .get(1)
+                .is_some_and(|candidate| candidate.0.cmp(&candidates[0].0).is_eq())
+            {
+                // Match registry fetch behavior: equal-precedence versions are ambiguous and
+                // cannot be selected as a deterministic dependency.
+                return Ok(false);
+            }
+            if next_plugin
+                .as_ref()
+                .is_none_or(|(_, best)| candidates.len() < best.len())
+            {
+                next_plugin = Some((plugin_id.clone(), candidates));
+            }
+        }
+
+        let Some((plugin_id, candidates)) = next_plugin else {
+            let resolved = selected
+                .iter()
+                .map(|(plugin_id, version)| {
+                    registry
+                        .get(&(plugin_id.clone(), version.clone()))
+                        .cloned()
+                        .map(|source| (plugin_id.clone(), source))
+                        .with_context(|| {
+                            format!("resolved registry package {plugin_id} {version} disappeared")
+                        })
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            return Ok(validate_plugin_dependency_graph(&resolved).is_ok());
+        };
+
+        for (_, version) in candidates {
+            if *remaining_steps == 0 {
+                bail!("registry dependency resolution exceeds its validation work limit")
+            }
+            *remaining_steps -= 1;
+            let source = registry
+                .get(&(plugin_id.clone(), version.clone()))
+                .context("selected registry package disappeared")?;
+            let mut next_selected = selected.clone();
+            next_selected.insert(plugin_id.clone(), version);
+            let mut next_requirements = requirements.clone();
+            append_requirements(source, &mut next_requirements)?;
+            if resolve(
+                registry,
+                &next_selected,
+                &next_requirements,
+                remaining_steps,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    for ((plugin_id, version), source) in plugins {
+        let selected = BTreeMap::from([(plugin_id.clone(), version.clone())]);
+        let mut requirements = Requirements::new();
+        append_requirements(source, &mut requirements)?;
+        let mut remaining_steps = 16_384;
+        if !resolve(plugins, &selected, &requirements, &mut remaining_steps)? {
+            bail!(
+                "registry snapshot has no globally coherent dependency resolution for {plugin_id} {version}"
+            )
+        }
+    }
+    Ok(())
+}
+
 fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -1539,6 +1668,7 @@ fn publish_plugin_registry(
     }
 
     let mut packages = BTreeMap::new();
+    let mut dependency_sources = BTreeMap::new();
     for manifest_path in plugin_manifests {
         let metadata = fs::symlink_metadata(manifest_path)
             .with_context(|| format!("inspect plugin manifest {}", manifest_path.display()))?;
@@ -1582,11 +1712,14 @@ fn publish_plugin_registry(
             manifest_path,
             payload_path,
         };
+        dependency_sources.insert((source.id.clone(), source.version.clone()), source.clone());
         packages.insert(
             (source.id.clone(), source.version.clone()),
             (package, manifest_bytes, payload_source),
         );
     }
+
+    validate_registry_dependency_availability(&dependency_sources)?;
 
     let generated_at_unix = registry_now_unix()?;
     let unsigned = PluginRegistryUnsigned {
@@ -4137,6 +4270,15 @@ mod tests {
         }
     }
 
+    fn write_registry_source(root: &Path, source: &ExternalPluginSource) -> PathBuf {
+        let directory = root.join(format!("{}-{}", source.id, source.version));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("plugin.wasm"), b"plugin payload").unwrap();
+        let manifest_path = directory.join("plugin.json");
+        fs::write(&manifest_path, serde_json::to_vec(source).unwrap()).unwrap();
+        manifest_path
+    }
+
     #[test]
     fn registry_publish_creates_signed_deterministic_package_tree_without_overwrite() {
         let root = temp_dir("plugin-registry-publish");
@@ -4310,6 +4452,105 @@ mod tests {
         }
         assert!(publish_plugin_registry(&[manifest_path], &signing, &output, 0).is_err());
         assert!(!output.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registry_publish_rejects_unsatisfied_plugin_dependencies() {
+        let root = temp_dir("plugin-registry-unsatisfied-dependency");
+        let app_directory = root.join("app");
+        let provider_directory = root.join("provider");
+        fs::create_dir_all(&app_directory).unwrap();
+        fs::create_dir_all(&provider_directory).unwrap();
+        fs::write(app_directory.join("plugin.wasm"), b"app payload").unwrap();
+        fs::write(provider_directory.join("plugin.wasm"), b"provider payload").unwrap();
+
+        let app = plugin_source("demo.app", "1.0.0", &[("demo.provider", ">=2.0.0, <3.0.0")]);
+        let provider = plugin_source("demo.provider", "1.4.0", &[]);
+        let app_manifest = app_directory.join("plugin.json");
+        let provider_manifest = provider_directory.join("plugin.json");
+        fs::write(&app_manifest, serde_json::to_vec(&app).unwrap()).unwrap();
+        fs::write(&provider_manifest, serde_json::to_vec(&provider).unwrap()).unwrap();
+
+        let output = root.join("published");
+        let signing = SigningKey::from_bytes(&[19; 32]);
+        let error = publish_plugin_registry(
+            &[app_manifest.clone(), provider_manifest.clone()],
+            &signing,
+            &output,
+            3600,
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("no globally coherent dependency resolution")
+        );
+        assert!(!output.exists());
+
+        let compatible_provider = plugin_source("demo.provider", "2.1.0", &[]);
+        fs::write(
+            &provider_manifest,
+            serde_json::to_vec(&compatible_provider).unwrap(),
+        )
+        .unwrap();
+        let valid_output = root.join("published-compatible");
+        publish_plugin_registry(
+            &[app_manifest, provider_manifest],
+            &signing,
+            &valid_output,
+            3600,
+        )
+        .unwrap();
+        let index: SignedPluginRegistry =
+            serde_json::from_slice(&fs::read(valid_output.join("index.json")).unwrap()).unwrap();
+        assert_eq!(index.unsigned.packages.len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registry_publish_requires_a_global_transitive_dependency_solution() {
+        let root = temp_dir("plugin-registry-global-dependency-resolution");
+        let sources_directory = root.join("sources");
+        fs::create_dir_all(&sources_directory).unwrap();
+
+        let app = plugin_source("demo.app", "1.0.0", &[]);
+        let mut app = app;
+        app.dependencies.insert("demo.left".into(), "*".into());
+        app.dependencies.insert("demo.right".into(), "*".into());
+
+        let left_v2 = plugin_source("demo.left", "2.0.0", &[("demo.common", "^1.0")]);
+        let right = plugin_source("demo.right", "1.0.0", &[("demo.common", "^2.0")]);
+        let common_v1 = plugin_source("demo.common", "1.5.0", &[]);
+        let common_v2 = plugin_source("demo.common", "2.5.0", &[]);
+        let mut manifests = vec![
+            write_registry_source(&sources_directory, &app),
+            write_registry_source(&sources_directory, &left_v2),
+            write_registry_source(&sources_directory, &right),
+            write_registry_source(&sources_directory, &common_v1),
+            write_registry_source(&sources_directory, &common_v2),
+        ];
+        let signing = SigningKey::from_bytes(&[20; 32]);
+        let impossible_output = root.join("impossible");
+        let error =
+            publish_plugin_registry(&manifests, &signing, &impossible_output, 3600).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no globally coherent dependency resolution")
+        );
+        assert!(!impossible_output.exists());
+
+        // The resolver must backtrack from left 2.0.0 (which chooses common 1.x) to left 1.0.0
+        // so the app and right-hand branch can consistently share common 2.x.
+        let left_v1 = plugin_source("demo.left", "1.0.0", &[("demo.common", "^2.0")]);
+        manifests.push(write_registry_source(&sources_directory, &left_v1));
+        let valid_output = root.join("valid");
+        publish_plugin_registry(&manifests, &signing, &valid_output, 3600).unwrap();
+        let index: SignedPluginRegistry =
+            serde_json::from_slice(&fs::read(valid_output.join("index.json")).unwrap()).unwrap();
+        assert_eq!(index.unsigned.packages.len(), 6);
         fs::remove_dir_all(root).unwrap();
     }
 
