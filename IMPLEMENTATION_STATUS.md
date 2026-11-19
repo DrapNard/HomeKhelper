@@ -11,10 +11,23 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   and preserves the previous subvolume until every originally-running consumer is live again.
   Interrupted restart/finalization states can be listed and resumed under `backup.restore` and
   `storage.manage` ACL checks. The browser/API fixture, Docker/Podman adapters, backup module,
-  backup-source crate and privileged helper suites pass on one core (9 + 32 + 12 + 11 + 135 tests).
-- The new shared-volume transaction has not yet been run against live Docker/Podman consumers on a
-  Btrfs guest. The prior signed VM acceptance below proves private-volume backup/restore only; it
-  does not prove shared-volume restore or the latest Compose CAS changes.
+  backup-source crate and privileged helper suites passed on one core (9 + 32 + 12 + 11 + 135 tests).
+- A fresh signed candidate from commit `14f454fc89091e1f9eeb515d5f0abbbdb3af9ecc` passed install,
+  upgrade, tamper rejection, failed-upgrade rollback and interrupted-install recovery in a Debian
+  13 clone. Its archive SHA-256 is
+  `edea233b2dad59959a8866cf88b9a5149d1961a55e3080253d0f67b39bdc892e`; the installed/running
+  daemon matched SHA-256
+  `53f6d9c2451b783565599767a847c77900cb059f2fd9d97a10b5b37997adfcf1`.
+- The exact candidate then passed the Podman API/helper E2E on a guest-only Btrfs QCOW: shared
+  volume backup while two consumers were running, restore, both consumers restarted and read the
+  restored data, then private-volume restore, compression/recompression with unchanged fixture
+  hash, mount-loss refusal/recovery, idempotent exact-volume purge with sibling preservation, and
+  failed-create compensation. The first run exposed that Podman requires `.ID` in its inspect
+  template while Docker uses `.Id`; the runtime-specific template fix is included in this
+  candidate. Test resources were removed, Btrfs was cleanly unmounted with its UUID unchanged,
+  services remained healthy, and the VM was shut down. The guest used loopback-only SSH forwarding
+  with restricted networking; no host disk or external network was used. The VM root was ext4, so
+  this does not validate root SnapshotFS.
 
 - Commit `69167af` binds Compose stack removal to each full runtime ID, rechecks identity and
   state after preflight, and sends the same ID through Docker/Podman plugins to the privileged
@@ -42,9 +55,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Source validations passed on one CPU: privileged helper library 102/102 and binary 132/132,
   Docker plugin 11/11, Podman plugin 10/10, Compose preflight/installed-stack/web elevation UI
   checks, installer recovery, release packaging, formatting, syntax and `git diff --check`.
-- Not covered by the signed VM acceptance: live shared Compose-volume restore, latest Compose CAS
-  behavior, macOS, public router/DNS/firewall integration, or physical disks. No physical disk or
-  external network was used.
+- This acceptance does not cover macOS, public router/DNS/firewall integration, or physical disks.
+  No physical disk or external network was used.
 
 ## Single-node Podman/Compose removal identity — 2026-11-19
 
@@ -89,7 +101,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   The destructive path shows its full target and requires the backend's exact confirmation phrase.
   Shared Compose restore now uses a durable cross-runtime consumer transaction and ACL-checked
   list/resume/finalize operations. It remains unverified against a live Btrfs guest; the source and
-  failure-state tests pass. Shared Compose volumes remain unsupported by Apple Container.
+  failure-state tests pass. Shared Compose restore then passed in the fresh Podman/Btrfs guest
+  acceptance above; Docker's shared-volume path remains unverified in a live guest, and
+  Apple Container shared-volume restore is unsupported.
 - Compose import now offers Docker/Podman only when the runtime exposes the full preview, deploy,
   update, rollback, network, and removal operation set. Without a complete runtime it explains the
   gap and disables import/preview.
@@ -99,8 +113,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   includes legacy schema-v1 backups without mode metadata and ACL revocation after staging. No
   live Btrfs restore or VM was used for this change. Focused Node UI tests passed for both restore
   destinations, runtime capability filtering, and installed Compose management.
-- Remaining for this feature: live Debian Podman VM acceptance of shared mounts/purge and direct
-  app-volume restore. Shared Compose volumes remain unsupported by Apple Container.
+- Live Debian Podman VM acceptance of shared mounts/purge, direct app-volume restore and shared
+  volume restore with two running consumers now passes on commit `14f454f`. Docker shared-volume
+  runtime acceptance remains outstanding; Apple Container shared-volume restore is unsupported.
 
 ## Single-node Podman/Btrfs backup acceptance — 2026-11-19
 
