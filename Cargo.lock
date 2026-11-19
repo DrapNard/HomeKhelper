@@ -1455,6 +1455,7 @@ dependencies = [
  "homekhelper-secrets",
  "homekhelper-state",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
