@@ -157,6 +157,10 @@ impl HttpCloudflareApi {
             None => format!("{}/zones/{zone_id}/dns_records", self.origin),
         }
     }
+
+    fn zone_url(&self, zone_id: &str) -> String {
+        format!("{}/zones/{zone_id}", self.origin)
+    }
 }
 
 #[derive(Deserialize)]
@@ -180,6 +184,11 @@ struct ApiRecord<'a> {
 struct ApiRecordResult {
     id: String,
     comment: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiZoneResult {
+    id: String,
 }
 
 fn owner_comment(record: &DnsRecord) -> String {
@@ -308,7 +317,9 @@ impl CloudflareApi for HttpCloudflareApi {
     ) -> Result<()> {
         validate_owned_id(remote_id)?;
         let url = self.record_url(zone_id, Some(remote_id));
-        self.ensure_owner(token, &url, expected_comment).await?;
+        if !self.ensure_owner(token, &url, expected_comment).await? {
+            bail!("Cloudflare DNS record no longer exists")
+        }
         let body = ApiRecord {
             record_type: provider_record_type(record),
             name: &record.name,
@@ -341,7 +352,14 @@ impl CloudflareApi for HttpCloudflareApi {
     ) -> Result<()> {
         validate_owned_id(remote_id)?;
         let url = self.record_url(zone_id, Some(remote_id));
-        self.ensure_owner(token, &url, expected_comment).await?;
+        if !self.ensure_owner(token, &url, expected_comment).await? {
+            // A prior DELETE may have succeeded while its acknowledgement or the local
+            // ownership-index commit was lost. Confirm the configured zone is still accessible
+            // before treating a missing record as an idempotent success; a bad zone ID must not
+            // silently discard the only local reference to an owned record.
+            self.ensure_zone(token, zone_id).await?;
+            return Ok(());
+        }
         let response = self
             .client
             .delete(url)
@@ -358,7 +376,7 @@ impl CloudflareApi for HttpCloudflareApi {
 }
 
 impl HttpCloudflareApi {
-    async fn ensure_owner(&self, token: &str, url: &str, expected_comment: &str) -> Result<()> {
+    async fn ensure_owner(&self, token: &str, url: &str, expected_comment: &str) -> Result<bool> {
         let response = self
             .client
             .get(url)
@@ -366,9 +384,27 @@ impl HttpCloudflareApi {
             .send()
             .await
             .context("read Cloudflare DNS record ownership")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
         let result: ApiRecordResult = Self::decode(response).await?;
         if result.comment.as_deref() != Some(expected_comment) {
             bail!("Cloudflare record is no longer owned by HomeKhelper")
+        }
+        Ok(true)
+    }
+
+    async fn ensure_zone(&self, token: &str, zone_id: &str) -> Result<()> {
+        let response = self
+            .client
+            .get(self.zone_url(zone_id))
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("verify Cloudflare DNS zone access")?;
+        let zone: ApiZoneResult = Self::decode(response).await?;
+        if zone.id != zone_id {
+            bail!("Cloudflare returned a different DNS zone")
         }
         Ok(())
     }
@@ -1307,6 +1343,76 @@ mod tests {
                 first_line.starts_with("GET /zones/0123456789abcdef0123456789abcdef/dns_records/fedcba9876543210fedcba9876543210 HTTP/1.1"),
                 "{mutation} should stop after the ownership lookup, got {first_line:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_recovers_lost_ack_only_when_the_configured_zone_is_still_accessible() {
+        for zone_status in ["200 OK", "404 Not Found"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut requests = Vec::new();
+                for (expected_path, status, response) in [
+                    (
+                        "/zones/0123456789abcdef0123456789abcdef/dns_records/fedcba9876543210fedcba9876543210",
+                        "404 Not Found",
+                        r#"{"success":false,"result":null}"#,
+                    ),
+                    (
+                        "/zones/0123456789abcdef0123456789abcdef",
+                        zone_status,
+                        r#"{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef"}}"#,
+                    ),
+                ] {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        let read = socket.read(&mut buffer).await.unwrap();
+                        assert_ne!(read, 0);
+                        request.extend_from_slice(&buffer[..read]);
+                        assert!(request.len() <= MAX_RESPONSE_BYTES);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let first_line = request.lines().next().unwrap_or_default();
+                    assert!(first_line.starts_with(&format!("GET {expected_path} HTTP/1.1")));
+                    socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                                response.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    requests.push(first_line.to_owned());
+                }
+                requests
+            });
+
+            let api = HttpCloudflareApi::with_test_origin(format!("http://{address}"));
+            let result = api
+                .delete(
+                    "fixture-token",
+                    "0123456789abcdef0123456789abcdef",
+                    "fedcba9876543210fedcba9876543210",
+                    "homekhelper-managed:home",
+                )
+                .await;
+            if zone_status == "200 OK" {
+                assert!(
+                    result.is_ok(),
+                    "an absent owned record should be retry-safe"
+                );
+            } else {
+                assert!(
+                    result.is_err(),
+                    "an inaccessible zone must preserve ownership state"
+                );
+            }
+            assert_eq!(server.await.unwrap().len(), 2);
         }
     }
 
