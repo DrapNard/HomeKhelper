@@ -86,12 +86,33 @@ pub struct BackupSnapshotLease {
 
 /// Exact target for direct restoration of an app-managed volume. The helper resolves the
 /// filesystem location from its registered storage-root table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AppVolumeRestoreTarget {
     pub runtime: homekhelper_privileged::ContainerRuntime,
     pub storage_root_id: String,
     pub container: String,
     pub volume: String,
+    /// Compose project identity for a shared named volume. When set, `container` is the same
+    /// stack ID and all consumers are coordinated by the privileged helper.
+    pub shared_scope: Option<String>,
+}
+
+/// Path-free status returned for an interrupted direct volume restore.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct AppVolumeRestoreStatus {
+    pub restore_id: String,
+    pub target: AppVolumeRestoreTarget,
+    pub state: String,
+    pub consumers: Vec<AppVolumeRestoreConsumerStatus>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct AppVolumeRestoreConsumerStatus {
+    pub runtime: homekhelper_privileged::ContainerRuntime,
+    pub container_id: String,
+    pub container_name: String,
+    pub was_running: bool,
+    pub state: String,
 }
 
 /// Writable helper-owned staging area for one verified backup restore.
@@ -125,6 +146,8 @@ pub trait AppVolumeRestoreManager: Send + Sync {
     ) -> Result<()>;
     async fn finalize(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()>;
     async fn abort(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()>;
+    async fn resume(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()>;
+    async fn list_pending(&self) -> Result<Vec<AppVolumeRestoreStatus>>;
 }
 
 /// An ordinary path or a leased snapshot path prepared for a provider operation.

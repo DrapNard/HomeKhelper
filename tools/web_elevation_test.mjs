@@ -77,6 +77,10 @@ const strictRuntimeParsers = source.slice(
   source.indexOf('function parseRuntimeJsonRecords('),
   source.indexOf('function planStackDecommission('),
 );
+const runtimeIdentityParsers = source.slice(
+  source.indexOf('function parseRuntimeContainerIdentityRecords('),
+  source.indexOf('function parseRuntimeContainerState('),
+);
 const composeSharedVolumePlanning = source.slice(
   source.indexOf('function managedVolumeRootMigrations('),
   source.indexOf('async function updateCatalogWorkloadWithRollback('),
@@ -1095,6 +1099,7 @@ function imageUpdateFixture({
   const containers = new Map();
   if (initiallyExists) {
     containers.set(entry.id, {
+      runtimeId: 'a'.repeat(64),
       image: entry.package.image,
       ports: initialPorts,
       running: initiallyRunning,
@@ -1123,6 +1128,17 @@ function imageUpdateFixture({
     parseRuntimeContainerNames: parserContext.parseRuntimeContainerNames,
     parseRuntimeContainerState: parserContext.parseRuntimeContainerState,
     parseRuntimeNetworkNamesStrict: parserContext.parseRuntimeNetworkNamesStrict,
+    runtimeContainerIdentityForWorkload: (result, workloadId) => {
+      const records = JSON.parse(result.output || '[]').filter((record) =>
+        (Array.isArray(record.Names) ? record.Names : [record.Names]).some(
+          (name) => String(name).replaceAll('/', '') === workloadId,
+        ),
+      );
+      if (records.length > 1) throw new Error(`duplicate runtime identity for ${workloadId}`);
+      return records.length
+        ? { expected_runtime_id: records[0].ID, runtimeState: records[0].State }
+        : null;
+    },
     visiblePluginIds: new Set([
       'storage.core',
       ...(proxyPublications.length ? ['vpn.reverse-proxy', 'vpn.reverse-proxy.caddy'] : []),
@@ -1190,6 +1206,7 @@ function imageUpdateFixture({
       }
       if (operation === 'list') {
         const records = [...containers.entries()].map(([id, container]) => ({
+          ID: container.runtimeId,
           Names: `/${id}`,
           State: container.running ? 'running' : 'created',
         }));
@@ -1236,6 +1253,7 @@ function imageUpdateFixture({
       if (operation === 'create') {
         if (containers.has(input.id)) throw new Error('container name is already taken');
         containers.set(input.id, {
+          runtimeId: 'b'.repeat(64),
           image: input.image,
           ports: input.ports,
           running: false,
@@ -1296,6 +1314,19 @@ assert.equal(imageSuccess.state.running, true);
 assert.equal(imageSuccess.state.image, imageSuccess.digest('b'));
 assert.equal(imageSuccess.state.writableLayer, 'candidate-writable-layer');
 assert.equal(updated.package.image, imageSuccess.digest('b'));
+const oldRuntimeMutations = imageSuccess.events.filter((event) =>
+  ['stop', 'rename', 'remove'].includes(event.operation),
+);
+assert.deepEqual(
+  oldRuntimeMutations.map((event) => event.input.expected_runtime_id),
+  ['a'.repeat(64), 'a'.repeat(64), 'a'.repeat(64)],
+  'stop, rename, and removal of the previous runtime instance are pinned to its captured full ID',
+);
+assert.deepEqual(
+  oldRuntimeMutations.map((event) => event.input.expected_runtime_state),
+  ['running', 'stopped', 'stopped'],
+  'each old-instance mutation is pinned to the lifecycle state expected immediately before it',
+);
 const successRename = imageSuccess.events.find((event) => event.operation === 'rename');
 const successCreate = imageSuccess.events.find((event) => event.operation === 'create');
 const successStart = imageSuccess.events.find((event) => event.operation === 'start');
@@ -2541,6 +2572,7 @@ function composeExternalRouteEditFixture() {
     [
       previous.id,
       {
+        runtimeId: 'a'.repeat(64),
         exists: true,
         running: true,
         image: previous.package.image,
@@ -2616,6 +2648,7 @@ function composeExternalRouteEditFixture() {
         return {
           output: JSON.stringify(
             [...containers.entries()].map(([id, container]) => ({
+              ID: container.runtimeId,
               Names: [id],
               State: container.running ? 'running' : 'created',
             })),
@@ -2645,6 +2678,7 @@ function composeExternalRouteEditFixture() {
       }
       if (name === 'create') {
         containers.set(input.id, {
+          runtimeId: 'b'.repeat(64),
           exists: true,
           running: false,
           image: input.image,
@@ -2669,18 +2703,36 @@ function composeExternalRouteEditFixture() {
     errorMessage: (error, fallback) => error?.message || fallback,
     pluginOperation: operation,
   });
-  vm.runInContext(`${composeDependencyDefinitionsSource}\n${imageUpdate}`, context);
+  vm.runInContext(
+    `${composeDependencyDefinitionsSource}\n${runtimeIdentityParsers}\n${imageUpdate}`,
+    context,
+  );
   const plan = {
     runtime: 'docker',
     prefix: 'demo',
-    actions: [{ id: 'demo-web', action: 'update', app, runtimePresent: true, previous, next }],
+    actions: [
+      {
+        id: 'demo-web',
+        action: 'update',
+        app,
+        runtimePresent: true,
+        expectedRuntimeId: 'a'.repeat(64),
+        runtimeState: 'running',
+        previous,
+        next,
+      },
+    ],
     removalCandidates: [],
     previousStack: null,
     nextStack: null,
     catalogSnapshot: [structuredClone(previous)],
     appsSnapshot: [structuredClone(app)],
     stacksSnapshot: [],
-    inventorySnapshot: { output: JSON.stringify([{ Names: ['demo-web'], State: 'running' }]) },
+    inventorySnapshot: {
+      output: JSON.stringify([
+        { ID: 'a'.repeat(64), Names: ['demo-web'], State: 'running' },
+      ]),
+    },
     networkSnapshot: ['demo-private'],
   };
   return {
@@ -2795,7 +2847,7 @@ assert.ok(
 
 const composePlanContext = vm.createContext({});
 vm.runInContext(
-  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${composeSharedVolumePlanning}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
+  `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${runtimeIdentityParsers}\n${composeSharedVolumePlanning}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
   composePlanContext,
 );
 composePlanContext.visiblePluginIds = new Set([
@@ -2895,7 +2947,11 @@ const composePlan = composePlanContext.planComposeWorkloadChanges(
   'docker',
   [composePrevious],
   [{ id: 'media-web', name: 'Web', url: 'https://web.example', enabled: true }],
-  { output: JSON.stringify([{ Names: ['media-web'], State: 'running' }]) },
+  {
+    output: JSON.stringify([
+      { ID: 'c'.repeat(64), Names: ['media-web'], State: 'running' },
+    ]),
+  },
   [],
   'media',
   { output: '[]' },
@@ -2941,7 +2997,11 @@ const staleRuntimePlan = composePlanContext.planComposeWorkloadChanges(
     { id: 'media-web', name: 'Web', url: 'https://web.example', enabled: true },
     { id: 'media-old', name: 'Old service', url: 'https://old.example', enabled: true },
   ],
-  { output: JSON.stringify([{ Names: ['media-web'], State: 'running' }]) },
+  {
+    output: JSON.stringify([
+      { ID: 'd'.repeat(64), Names: ['media-web'], State: 'running' },
+    ]),
+  },
   [],
   'media',
   { output: '[]' },
@@ -3113,6 +3173,7 @@ composePlanContext.pluginOperation = async (plugin, operation, input) => {
           repairState.container
             ? [
                 {
+                  ID: repairState.container.runtimeId || 'e'.repeat(64),
                   Names: ['media-web'],
                   State: repairState.container.running ? 'running' : 'created',
                 },
@@ -3136,7 +3197,7 @@ composePlanContext.pluginOperation = async (plugin, operation, input) => {
     }
     if (operation === 'pull_image') return {};
     if (operation === 'create') {
-      repairState.container = { running: false };
+      repairState.container = { runtimeId: 'f'.repeat(64), running: false };
       return {};
     }
     if (operation === 'start') {
@@ -3170,7 +3231,11 @@ const runtimeStatePlan = composePlanContext.planComposeWorkloadChanges(
   'docker',
   [composePrevious],
   [repairState.app],
-  { output: JSON.stringify([{ Names: ['media-web'], State: 'running' }]) },
+  {
+    output: JSON.stringify([
+      { ID: 'e'.repeat(64), Names: ['media-web'], State: 'running' },
+    ]),
+  },
   [],
   'media',
   { output: '[]' },
@@ -3303,7 +3368,11 @@ const podmanComposePlan = composePlanContext.planComposeWorkloadChanges(
   'podman',
   [podmanPrevious],
   [{ id: 'media-web', name: 'Web', url: 'https://web.example', enabled: true }],
-  { output: JSON.stringify([{ Names: ['media-web'], State: 'running' }]) },
+  {
+    output: JSON.stringify([
+      { ID: '1'.repeat(64), Names: ['media-web'], State: 'running' },
+    ]),
+  },
   [],
   'media',
   { output: '[]' },
@@ -3662,7 +3731,7 @@ const externalContext = vm.createContext({
   pluginOperation: externalOperation,
 });
 vm.runInContext(
-  `${catalogPublishedPortsSource}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${composeSharedVolumePlanning}\n${composeReconciliation}`,
+  `${catalogPublishedPortsSource}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${strictRuntimeParsers}\n${runtimeIdentityParsers}\n${composeSharedVolumePlanning}\n${composeReconciliation}`,
   externalContext,
 );
 const externalEntry = {

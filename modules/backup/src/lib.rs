@@ -908,14 +908,14 @@ fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Res
 fn parse_volume_restore_target(
     destination: &str,
     runtime_override: Option<&serde_json::Value>,
-    job: &BackupJob,
+    job: Option<&BackupJob>,
 ) -> Result<Option<AppVolumeRestoreTarget>> {
-    if destination.starts_with("volume-shared:") {
-        bail!(
-            "shared Compose volume restore requires coordinated consumer quiescing and is not available yet"
-        )
-    }
-    let Some(identity) = destination.strip_prefix("volume:") else {
+    let (identity, shared_scope) = if let Some(identity) = destination.strip_prefix("volume:") {
+        (identity, None)
+    } else if let Some(identity) = destination.strip_prefix("volume-shared:") {
+        let scope = identity.split('/').nth(1).unwrap_or_default().to_owned();
+        (identity, Some(scope))
+    } else {
         return Ok(None);
     };
     let components = identity.split('/').collect::<Vec<_>>();
@@ -930,9 +930,12 @@ fn parse_volume_restore_target(
     let runtime = if let Some(value) = runtime_override {
         serde_json::from_value(value.clone()).context("volume restore runtime is invalid")?
     } else {
-        match BackupSource::parse(&job.source)? {
-            BackupSource::AppVolume(source) => source.quiesce_runtime.unwrap_or_default(),
-            _ => Default::default(),
+        match job {
+            Some(job) => match BackupSource::parse(&job.source)? {
+                BackupSource::AppVolume(source) => source.quiesce_runtime.unwrap_or_default(),
+                _ => Default::default(),
+            },
+            None => Default::default(),
         }
     };
     let target = AppVolumeRestoreTarget {
@@ -940,6 +943,7 @@ fn parse_volume_restore_target(
         storage_root_id: components[0].to_owned(),
         container: components[1].to_owned(),
         volume: components[2].to_owned(),
+        shared_scope,
     };
     Ok(Some(target))
 }
@@ -1739,7 +1743,7 @@ impl Plugin for BackupPlugin {
             PluginOperation {
                 id: "restore".into(),
                 title: "Restore backup".into(),
-                description: "Restore one verified version into a new managed directory or replace a private app volume through a protected Btrfs transaction. Shared Compose volumes are currently refused because all consumers cannot yet be stopped together. Volume replacement requires its exact confirmation phrase.".into(),
+                description: "Restore one verified version into a managed directory or replace an app volume through a protected Btrfs transaction. Shared Compose volumes are restored only after all Docker and Podman consumers are identified and coordinated. Volume replacement requires its exact confirmation phrase.".into(),
                 kind: OperationKind::Command,
                 capability: "backup.restore".into(),
                 input_example: serde_json::json!({"id":"documents","version":"00000000000000000001","destination":"volume:default/jellyfin/config","runtime":"podman","confirmation":"RESTORE BACKUP documents VERSION 00000000000000000001 TO VOLUME:default/jellyfin/config"}),
@@ -1768,12 +1772,31 @@ impl Plugin for BackupPlugin {
                 capability: "backup.restore".into(),
                 input_example: serde_json::json!({"id":"documents","destination":"volume:default/jellyfin/config","runtime":"podman","restore_id":"01234567-89ab-cdef-0123-456789abcdef"}),
             },
+            PluginOperation {
+                id: "list_volume_restore_recoveries".into(),
+                title: "Inspect interrupted volume restores".into(),
+                description: "Show pending volume restores that you are authorized to manage, including the state of each original Docker or Podman consumer.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "resume_volume_restore".into(),
+                title: "Resume volume restore".into(),
+                description: "Retry stopping or restarting the exact container identities recorded by an interrupted restore. The original volume remains retained until finalization.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"destination":"volume-shared:fast/media-stack/database","runtime":"podman","restore_id":"01234567-89ab-cdef-0123-456789abcdef"}),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:backup.core".into()),
+            "list_volume_restore_recoveries" | "resume_volume_restore" => {
+                Ok("plugin:backup.core".into())
+            }
             "upsert"
             | "remove"
             | "run"
@@ -1957,8 +1980,58 @@ impl Plugin for BackupPlugin {
                 | "list_restore_staging"
                 | "recover_restore_staging"
                 | "finalize_volume_restore"
+                | "list_volume_restore_recoveries"
+                | "resume_volume_restore"
         ) {
             return self.invoke(operation, input).await;
+        }
+        if matches!(
+            operation,
+            "list_volume_restore_recoveries" | "resume_volume_restore"
+        ) && !context.can("plugin:backup.core", "backup.restore").await?
+        {
+            bail!("backup.restore denied for volume-restore recovery")
+        }
+        if operation == "list_volume_restore_recoveries" {
+            let manager = self
+                .restore_manager
+                .clone()
+                .context("direct app-volume restore requires the privileged Btrfs helper")?;
+            let mut visible = Vec::new();
+            for restore in manager.list_pending().await? {
+                let resource = volume_restore_acl_resource(&restore.target);
+                if context.can(&resource, "storage.manage").await? {
+                    visible.push(restore);
+                }
+            }
+            return Ok(serde_json::to_value(visible)?);
+        }
+        if operation == "resume_volume_restore" {
+            let destination = input
+                .get("destination")
+                .and_then(serde_json::Value::as_str)
+                .context("restore destination is required")?;
+            let target = parse_volume_restore_target(destination, input.get("runtime"), None)?;
+            let target = target.context("volume restore destination is required")?;
+            if target.shared_scope.is_none() {
+                bail!("only shared Compose-volume restores can be resumed")
+            }
+            let restore_id = input
+                .get("restore_id")
+                .and_then(serde_json::Value::as_str)
+                .context("volume restore ID is required")?;
+            if !context
+                .can(&volume_restore_acl_resource(&target), "storage.manage")
+                .await?
+            {
+                bail!("storage.manage denied while resuming volume restore")
+            }
+            let manager = self
+                .restore_manager
+                .clone()
+                .context("direct app-volume restore requires the privileged Btrfs helper")?;
+            manager.resume(&target, restore_id).await?;
+            return Ok(serde_json::json!({"restore_id": restore_id, "resumed": true}));
         }
         let id = input
             .get("id")
@@ -1980,8 +2053,9 @@ impl Plugin for BackupPlugin {
             .to_owned();
         let job = self.job(id)?;
         if operation == "finalize_volume_restore" {
-            let target = parse_volume_restore_target(&destination, input.get("runtime"), &job)?
-                .context("volume restore destination is required")?;
+            let target =
+                parse_volume_restore_target(&destination, input.get("runtime"), Some(&job))?
+                    .context("volume restore destination is required")?;
             let manager = self
                 .restore_manager
                 .clone()
@@ -1998,16 +2072,12 @@ impl Plugin for BackupPlugin {
             manager.finalize(&target, &restore_id).await?;
             return Ok(serde_json::json!({"restore_id": restore_id, "finalized": true}));
         }
-        if destination.starts_with("volume-shared:") {
-            bail!(
-                "direct restore to a Compose shared volume is refused until all stack consumers can be quiesced together"
-            )
-        }
         let _lease = self.begin_data_operation()?;
         let source_root = self.source_root.clone();
         let files_root = self.files_root.clone();
         let backup_root = self.backup_root.clone();
-        if let Some(target) = parse_volume_restore_target(&destination, input.get("runtime"), &job)?
+        if let Some(target) =
+            parse_volume_restore_target(&destination, input.get("runtime"), Some(&job))?
         {
             let manager = self
                 .restore_manager
@@ -2022,9 +2092,19 @@ impl Plugin for BackupPlugin {
                 .and_then(serde_json::Value::as_str)
                 .context("exact app-volume restore confirmation is required")?
                 .to_owned();
+            let destination_kind = if target.shared_scope.is_some() {
+                "VOLUME-SHARED"
+            } else {
+                "VOLUME"
+            };
             let expected_confirmation = format!(
-                "RESTORE BACKUP {} VERSION {} TO VOLUME:{}/{}/{}",
-                job.id, version, target.storage_root_id, target.container, target.volume
+                "RESTORE BACKUP {} VERSION {} TO {}:{}/{}/{}",
+                job.id,
+                version,
+                destination_kind,
+                target.storage_root_id,
+                target.container,
+                target.volume
             );
             if confirmation != expected_confirmation {
                 bail!("app-volume restore confirmation does not match the target")
@@ -2127,6 +2207,12 @@ impl Plugin for BackupPlugin {
                 .commit(&target, &lease.restore_id, &job.id, &version, &confirmation)
                 .await
             {
+                if target.shared_scope.is_some() {
+                    return Err(error).context(format!(
+                        "shared-volume restore {} remains recoverable; inspect and resume it with `list_volume_restore_recoveries` and `resume_volume_restore`",
+                        lease.restore_id
+                    ));
+                }
                 return match manager.abort(&target, &lease.restore_id).await {
                     Ok(()) => Err(error),
                     Err(abort_error) => Err(error).context(format!(
@@ -2304,9 +2390,41 @@ mod tests {
         }
     }
 
+    struct AllowVolumeRestorePolicy;
+
+    #[async_trait]
+    impl InvocationAuthorizer for AllowVolumeRestorePolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            anyhow::ensure!(
+                resource == "storage:workload-volume/media-server/config"
+                    && action == "storage.manage",
+                "unexpected app-volume restore ACL check"
+            );
+            Ok(true)
+        }
+    }
+
+    struct VolumeRecoveryPolicy {
+        allow_storage_manage: bool,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for VolumeRecoveryPolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            match (resource, action) {
+                ("plugin:backup.core", "backup.restore") => Ok(true),
+                ("storage:workload-volume/media-stack/database", "storage.manage") => {
+                    Ok(self.allow_storage_manage)
+                }
+                _ => anyhow::bail!("unexpected volume recovery ACL check"),
+            }
+        }
+    }
+
     struct VolumeRestoreFixture {
         path: PathBuf,
         calls: std::sync::Mutex<Vec<String>>,
+        pending: Vec<homekhelper_backup_source::AppVolumeRestoreStatus>,
     }
 
     #[async_trait]
@@ -2347,6 +2465,17 @@ mod tests {
             self.calls.lock().unwrap().push("abort".into());
             fs::remove_dir_all(&self.path).context("remove test restore staging")?;
             Ok(())
+        }
+
+        async fn resume(&self, _: &AppVolumeRestoreTarget, _: &str) -> Result<()> {
+            self.calls.lock().unwrap().push("resume".into());
+            Ok(())
+        }
+
+        async fn list_pending(
+            &self,
+        ) -> Result<Vec<homekhelper_backup_source::AppVolumeRestoreStatus>> {
+            Ok(self.pending.clone())
         }
     }
 
@@ -2501,17 +2630,18 @@ mod tests {
     }
 
     #[test]
-    fn direct_volume_restore_destination_is_typed_and_private_only() {
+    fn direct_volume_restore_destinations_are_typed_and_stack_scoped() {
         let target = parse_volume_restore_target(
             "volume:fast-btrfs/media-server/config",
             Some(&serde_json::json!("podman")),
-            &job(),
+            Some(&job()),
         )
         .unwrap()
         .unwrap();
         assert_eq!(target.storage_root_id, "fast-btrfs");
         assert_eq!(target.container, "media-server");
         assert_eq!(target.volume, "config");
+        assert_eq!(target.shared_scope, None);
         assert_eq!(
             volume_restore_acl_resource(&target),
             "storage:workload-volume/media-server/config"
@@ -2520,17 +2650,22 @@ mod tests {
             parse_volume_restore_target(
                 "volume:fast-btrfs/../etc/passwd",
                 Some(&serde_json::json!("podman")),
-                &job(),
+                Some(&job()),
             )
             .is_err()
         );
-        assert!(
-            parse_volume_restore_target(
-                "volume-shared:fast-btrfs/media-stack/database",
-                Some(&serde_json::json!("podman")),
-                &job(),
-            )
-            .is_err()
+        let shared = parse_volume_restore_target(
+            "volume-shared:fast-btrfs/media-stack/database",
+            Some(&serde_json::json!("podman")),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(shared.container, "media-stack");
+        assert_eq!(shared.shared_scope.as_deref(), Some("media-stack"));
+        assert_eq!(
+            volume_restore_acl_resource(&shared),
+            "storage:workload-volume/media-stack/database"
         );
     }
 
@@ -2633,6 +2768,7 @@ mod tests {
         let manager = Arc::new(VolumeRestoreFixture {
             path: stage.clone(),
             calls: std::sync::Mutex::new(Vec::new()),
+            pending: Vec::new(),
         });
         let plugin =
             BackupPlugin::new(&source_root, &backup_root).with_restore_manager(manager.clone());
@@ -2674,6 +2810,158 @@ mod tests {
         assert!(!calls.iter().any(|call| call == "commit"));
         assert!(!stage.exists());
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_compose_volume_restore_uses_recoverable_helper_transaction() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-shared-volume-restore-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let backup_root = root.join("backups");
+        let stage = root.join("helper-staging");
+        fs::create_dir_all(source_root.join("documents"))?;
+        fs::write(source_root.join("documents/settings.ini"), b"shared data")?;
+        let result = run_local_backup(source_root.clone(), backup_root.clone(), job())?;
+        let version = result["version"]
+            .as_str()
+            .context("backup version missing")?;
+
+        let manager = Arc::new(VolumeRestoreFixture {
+            path: stage.clone(),
+            calls: std::sync::Mutex::new(Vec::new()),
+            pending: Vec::new(),
+        });
+        let plugin =
+            BackupPlugin::new(&source_root, &backup_root).with_restore_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        plugin
+            .invoke("upsert", serde_json::to_value(job())?)
+            .await?;
+
+        let confirmation = format!(
+            "RESTORE BACKUP documents VERSION {version} TO VOLUME-SHARED:fast-btrfs/media-server/config"
+        );
+        let result = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"volume-shared:fast-btrfs/media-server/config",
+                    "runtime":"podman",
+                    "confirmation":confirmation,
+                }),
+                InvocationContext::new(
+                    Subject::bootstrap_admin(),
+                    Arc::new(AllowVolumeRestorePolicy),
+                ),
+            )
+            .await?;
+
+        assert_eq!(result["files"], 1);
+        assert_eq!(
+            manager.calls.lock().unwrap().as_slice(),
+            ["prepare:media-server/config", "commit", "finalize"]
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn volume_restore_recovery_listing_and_resume_are_acl_protected() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-restore-recovery-acl-{}",
+            Uuid::new_v4().simple()
+        ));
+        let target = AppVolumeRestoreTarget {
+            runtime: serde_json::from_value(serde_json::json!("docker"))?,
+            storage_root_id: "fast-btrfs".to_owned(),
+            container: "media-stack".to_owned(),
+            volume: "database".to_owned(),
+            shared_scope: Some("media-stack".to_owned()),
+        };
+        let manager = Arc::new(VolumeRestoreFixture {
+            path: root.join("staging"),
+            calls: std::sync::Mutex::new(Vec::new()),
+            pending: vec![homekhelper_backup_source::AppVolumeRestoreStatus {
+                restore_id: "01234567-89ab-cdef-0123-456789abcdef".to_owned(),
+                target: target.clone(),
+                state: "restart_incomplete".to_owned(),
+                consumers: vec![],
+            }],
+        });
+        let plugin = BackupPlugin::new(root.join("data"), root.join("backups"))
+            .with_restore_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        let denied = InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(VolumeRecoveryPolicy {
+                allow_storage_manage: false,
+            }),
+        );
+        let denied_listing = plugin
+            .invoke_with_context(
+                "list_volume_restore_recoveries",
+                serde_json::json!({}),
+                denied.clone(),
+            )
+            .await?;
+        assert!(denied_listing.as_array().unwrap().is_empty());
+        assert!(
+            plugin
+                .invoke_with_context(
+                    "resume_volume_restore",
+                    serde_json::json!({
+                        "destination":"volume-shared:fast-btrfs/media-stack/database",
+                        "restore_id":"01234567-89ab-cdef-0123-456789abcdef"
+                    }),
+                    denied,
+                )
+                .await
+                .is_err()
+        );
+        assert!(manager.calls.lock().unwrap().is_empty());
+
+        let allowed = InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(VolumeRecoveryPolicy {
+                allow_storage_manage: true,
+            }),
+        );
+        let listing = plugin
+            .invoke_with_context(
+                "list_volume_restore_recoveries",
+                serde_json::json!({}),
+                allowed.clone(),
+            )
+            .await?;
+        assert_eq!(listing.as_array().unwrap().len(), 1);
+        assert_eq!(listing[0]["state"], "restart_incomplete");
+        plugin
+            .invoke_with_context(
+                "resume_volume_restore",
+                serde_json::json!({
+                    "destination":"volume-shared:fast-btrfs/media-stack/database",
+                    "restore_id":"01234567-89ab-cdef-0123-456789abcdef"
+                }),
+                allowed,
+            )
+            .await?;
+        assert_eq!(manager.calls.lock().unwrap().as_slice(), ["resume"]);
+        fs::remove_dir_all(root).ok();
         Ok(())
     }
 

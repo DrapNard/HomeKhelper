@@ -84,6 +84,7 @@ impl DockerPlugin {
             network,
             confirmation,
             None,
+            None,
         )
         .await
     }
@@ -103,9 +104,10 @@ impl DockerPlugin {
         network: Option<String>,
         confirmation: Option<String>,
         expected_runtime_id: Option<String>,
+        expected_runtime_state: Option<homekhelper_privileged::ContainerRuntimeState>,
     ) -> Result<serde_json::Value> {
         #[cfg(target_os = "macos")]
-        if expected_runtime_id.is_some() {
+        if expected_runtime_id.is_some() || expected_runtime_state.is_some() {
             bail!("runtime-identity guarded Compose mutations are unavailable for macOS Docker")
         }
         let timeout = homekhelper_privileged::container_client_timeout(&action);
@@ -123,6 +125,7 @@ impl DockerPlugin {
             network,
             confirmation,
             expected_runtime_id,
+            expected_runtime_state,
         })?;
         let response = tokio::time::timeout(timeout, async {
             let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
@@ -732,6 +735,27 @@ impl DockerPlugin {
                     .to_owned(),
             ),
         };
+        let expected_runtime_state = match input.get("expected_runtime_state") {
+            None => None,
+            Some(value) => Some(
+                match value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("expected runtime state must be a string"))?
+                {
+                    "running" => homekhelper_privileged::ContainerRuntimeState::Running,
+                    "stopped" => homekhelper_privileged::ContainerRuntimeState::Stopped,
+                    _ => bail!("expected runtime state must be running or stopped"),
+                },
+            ),
+        };
+        if expected_runtime_state.is_some() {
+            if !matches!(operation, "stop" | "remove" | "rename") {
+                bail!("expected runtime state is only valid for Compose stop, remove, or rename")
+            }
+            if expected_runtime_id.is_none() {
+                bail!("expected runtime state requires an expected runtime identity")
+            }
+        }
         if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
             if !matches!(operation, "stop" | "remove" | "rename") {
                 bail!("expected runtime identity is only valid for Compose stop, remove, or rename")
@@ -787,6 +811,7 @@ impl DockerPlugin {
                     environment,
                     command,
                     network,
+                    None,
                     None,
                     None,
                 )
@@ -890,6 +915,7 @@ impl DockerPlugin {
                     None,
                     None,
                     expected_runtime_id,
+                    expected_runtime_state,
                 )
                 .await
             }
@@ -919,17 +945,21 @@ impl DockerPlugin {
                     None,
                     None,
                     expected_runtime_id,
+                    expected_runtime_state,
                 )
                 .await
             }
             "rename" => {
                 if input.as_object().is_none_or(|object| {
-                    object
-                        .keys()
-                        .any(|key| !matches!(key.as_str(), "id" | "new_id" | "expected_runtime_id"))
+                    object.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "id" | "new_id" | "expected_runtime_id" | "expected_runtime_state"
+                        )
+                    })
                 }) {
                     bail!(
-                        "container rename accepts only id, new_id, and optional expected_runtime_id"
+                        "container rename accepts only id, new_id, and optional runtime identity/state expectations"
                     )
                 }
                 let id = id.ok_or_else(|| anyhow!("container id is required"))?;
@@ -952,6 +982,7 @@ impl DockerPlugin {
                     None,
                     None,
                     expected_runtime_id,
+                    expected_runtime_state,
                 )
                 .await
             }
@@ -1034,13 +1065,15 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn compose_stop_and_remove_forward_the_expected_runtime_identity() {
-        use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+    async fn compose_mutations_forward_expected_runtime_identity_and_state() {
+        use homekhelper_privileged::{
+            ContainerRuntime, ContainerRuntimeState, PrivilegedRequest, PrivilegedResponse,
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
         let runtime_id = "a".repeat(64);
-        for operation in ["stop", "remove"] {
+        for operation in ["stop", "remove", "rename"] {
             let socket = std::env::temp_dir().join(format!(
                 "hk-docker-identity-{}-{}-{operation}.sock",
                 std::process::id(),
@@ -1061,8 +1094,9 @@ mod tests {
                     PrivilegedRequest::Container {
                         runtime: ContainerRuntime::Docker,
                         expected_runtime_id: Some(id),
+                        expected_runtime_state: Some(state),
                         ..
-                    } if id == expected_id
+                } if id == expected_id && state == ContainerRuntimeState::Running
                 ));
                 stream
                     .write_all(
@@ -1078,12 +1112,42 @@ mod tests {
             plugin
                 .invoke(
                     operation,
-                    serde_json::json!({"id":"media-app","expected_runtime_id":runtime_id}),
+                    serde_json::json!({
+                        "id":"media-app",
+                        "new_id":"media-app-old",
+                        "expected_runtime_id":runtime_id,
+                        "expected_runtime_state":"running"
+                    }),
                 )
                 .await
                 .unwrap();
             helper.await.unwrap();
             std::fs::remove_file(socket).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn compose_runtime_state_guards_reject_malformed_or_unscoped_values() {
+        let plugin = DockerPlugin::new("/no-such-socket");
+        for (operation, input) in [
+            (
+                "stop",
+                serde_json::json!({"id":"media-app","expected_runtime_state":17}),
+            ),
+            (
+                "stop",
+                serde_json::json!({"id":"media-app","expected_runtime_state":"restarting"}),
+            ),
+            (
+                "stop",
+                serde_json::json!({"id":"media-app","expected_runtime_state":"running"}),
+            ),
+            (
+                "list",
+                serde_json::json!({"expected_runtime_id":"a".repeat(64),"expected_runtime_state":"running"}),
+            ),
+        ] {
+            assert!(plugin.invoke(operation, input).await.is_err());
         }
     }
 

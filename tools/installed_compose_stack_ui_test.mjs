@@ -1021,8 +1021,8 @@ assert.throws(
       firstDeployEntries.map((entry) => ({ id: entry.id })),
       {
         output: JSON.stringify([
-          { Names: ['media-web'], State: 'running' },
-          { Names: ['media-db'], State: 'exited' },
+          { ID: 'a'.repeat(64), Names: ['media-web'], State: 'running' },
+          { ID: 'b'.repeat(64), Names: ['media-db'], State: 'exited' },
         ]),
       },
       [firstDeployPlan.nextStack],
@@ -1044,6 +1044,72 @@ assert.deepEqual(
     enabled: true,
   },
   'first Compose deployment creates managed stack metadata when all services already share a network',
+);
+
+const composePreflightStart = source.indexOf('async function preflightComposeReconciliation(');
+const composePreflightEnd = source.indexOf(
+  '\nasync function verifyComposeReconciliationApplied(',
+  composePreflightStart,
+);
+assert.ok(composePreflightStart >= 0 && composePreflightEnd > composePreflightStart);
+vm.runInContext(
+  source.slice(composePreflightStart, composePreflightEnd),
+  runtimeContext,
+);
+runtimeContext.prepareSharedStackVolumeMigrations = () => [];
+runtimeContext.visiblePluginIds = new Set();
+const identityCatalog = firstDeployEntries.map((entry) =>
+  runtimeContext.composeReconciliationEntry(entry, entry, [firstDeployPlan.nextStack]),
+);
+const identityApps = firstDeployEntries.map((entry) => ({ id: entry.id }));
+const originalRuntimeIds = ['c'.repeat(64), 'd'.repeat(64)];
+const identityInventory = {
+  output: JSON.stringify([
+    { ID: originalRuntimeIds[0], Names: ['media-web'], State: 'running' },
+    { ID: originalRuntimeIds[1], Names: ['media-db'], State: 'running' },
+  ]),
+};
+const identityNetworkInventory = { output: JSON.stringify([{ Name: 'media-default' }]) };
+const identityPlan = runtimeContext.planComposeWorkloadChanges(
+  firstDeployEntries,
+  'docker',
+  identityCatalog,
+  identityApps,
+  identityInventory,
+  [firstDeployPlan.nextStack],
+  'media',
+  identityNetworkInventory,
+);
+assert.equal(identityPlan.actions[0].expectedRuntimeId, originalRuntimeIds[1]);
+const preflightOperations = [];
+runtimeContext.pluginOperation = async (plugin, operation) => {
+  preflightOperations.push(`${plugin}/${operation}`);
+  if (plugin === 'apps.core' && operation === 'list_catalog') return identityCatalog;
+  if (plugin === 'apps.core' && operation === 'list') return identityApps;
+  if (plugin === 'apps.core' && operation === 'list_stacks') return [firstDeployPlan.nextStack];
+  if (plugin === 'containers.docker' && operation === 'list') {
+    return {
+      output: JSON.stringify([
+        { ID: originalRuntimeIds[0], Names: ['media-web'], State: 'running' },
+        { ID: 'e'.repeat(64), Names: ['media-db'], State: 'running' },
+      ]),
+    };
+  }
+  if (plugin === 'containers.docker' && operation === 'list_networks') {
+    return identityNetworkInventory;
+  }
+  if (operation.startsWith('preflight_')) return { authorized: true };
+  throw new Error(`Unexpected stale-identity preflight operation ${plugin}/${operation}`);
+};
+await assert.rejects(
+  runtimeContext.preflightComposeReconciliation(identityPlan, new Set()),
+  /Runtime identity for media-db changed after preview/,
+  'Compose refuses a same-name, same-state replacement before runtime mutation preflights',
+);
+assert.equal(
+  preflightOperations.some((operation) => operation.includes('preflight_')),
+  false,
+  'an identity replacement is refused before mutation authorization preflights',
 );
 const separatedNetworkPlan = runtimeContext.planComposeWorkloadChanges(
   firstDeployEntries.map((entry, index) => ({

@@ -66,6 +66,10 @@ readonly container_name='homekhelper-podman-e2e'
 readonly port_container_name='homekhelper-podman-port-e2e'
 readonly volume_container_name='homekhelper-podman-volume-e2e'
 readonly rollback_volume_container_name='homekhelper-podman-volume-rollback-e2e'
+readonly shared_volume_scope="homekhelper-podman-shared-e2e-$$"
+readonly shared_volume_name='shared-data'
+readonly shared_volume_consumer_one="homekhelper-podman-shared-consumer-one-e2e-$$"
+readonly shared_volume_consumer_two="homekhelper-podman-shared-consumer-two-e2e-$$"
 readonly network_name='homekhelper-podman-network-e2e'
 readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly removable_network_name='homekhelper-podman-network-e2e-removable'
@@ -73,6 +77,8 @@ readonly stack_network_name='homekhelper-podman-stack-network-e2e'
 readonly backup_job_id="podman-volume-backup-e2e-$$"
 readonly backup_destination="$backup_job_id"
 readonly backup_restore_directory="$backup_job_id-restored"
+readonly shared_backup_job_id="podman-shared-volume-backup-e2e-$$"
+readonly shared_backup_destination="$shared_backup_job_id"
 readonly backup_data_root='/var/lib/homekhelper/data'
 readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
 readonly pull_test_image=$(printf '%s' "${HOMEKHELPER_E2E_PULL_TEST_IMAGE_BASE64:-}" | base64 --decode)
@@ -85,6 +91,7 @@ readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
 managed_volume_mount_owned=false
 managed_volume_mount_temporarily_removed=false
 backup_job_created=false
+shared_backup_job_created=false
 readonly cookie_jar=$(mktemp)
 readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
 
@@ -97,7 +104,8 @@ cleanup() {
   fi
   if [ -n "${csrf:-}" ]; then
     for id in "$container_name" "$port_container_name" "$volume_container_name" \
-      "$rollback_volume_container_name"; do
+      "$rollback_volume_container_name" "$shared_volume_consumer_one" \
+      "$shared_volume_consumer_two"; do
       curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
         --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
         --data "{\"id\":\"$id\"}" \
@@ -110,6 +118,8 @@ cleanup() {
   podman rm --force "$port_container_name" >/dev/null 2>&1 || true
   podman rm --force "$volume_container_name" >/dev/null 2>&1 || true
   podman rm --force "$rollback_volume_container_name" >/dev/null 2>&1 || true
+  podman rm --force "$shared_volume_consumer_one" >/dev/null 2>&1 || true
+  podman rm --force "$shared_volume_consumer_two" >/dev/null 2>&1 || true
   podman network rm "$network_name" >/dev/null 2>&1 || true
   podman network rm "$secondary_network_name" >/dev/null 2>&1 || true
   podman network rm "$removable_network_name" >/dev/null 2>&1 || true
@@ -122,12 +132,21 @@ cleanup() {
     rm -rf -- "$backup_data_root/$backup_restore_directory" \
       "$backup_data_root/backups/$backup_destination"
   fi
+  if [ "$shared_backup_job_created" = true ] && [ -n "${csrf:-}" ]; then
+    curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+      --data "{\"id\":\"$shared_backup_job_id\"}" \
+      http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/remove || true
+    rm -rf -- "$backup_data_root/backups/$shared_backup_destination"
+  fi
   if [ "$skip_btrfs_phase" != 1 ]; then
     btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$volume_container_name/retained-data" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
+    btrfs subvolume delete "$managed_volume_root/.homekhelper-shared/$shared_volume_scope/$shared_volume_name" >/dev/null 2>&1 || true
+    rmdir "$managed_volume_root/.homekhelper-shared/$shared_volume_scope" >/dev/null 2>&1 || true
     rmdir "$managed_volume_root/.homekhelper-backup-snapshots" >/dev/null 2>&1 || true
   fi
   rm -f -- "$override_file" "$cookie_jar"
@@ -524,6 +543,89 @@ record = ledger['restores'].get(restore_id)
 assert record is not None, 'finalized restore journal entry is missing'
 assert record['state'] == 'committed', 'restore journal was not finalized'
 PY
+
+  step 'create two Podman consumers of one stack-scoped Btrfs volume'
+  shared_volume_path="$managed_volume_root/.homekhelper-shared/$shared_volume_scope/$shared_volume_name"
+  test ! -e "$shared_volume_path" && test ! -L "$shared_volume_path"
+  shared_volume_spec="[{\"name\":\"$shared_volume_name\",\"mount_path\":\"/var/lib/shared\",\"shared_scope\":\"$shared_volume_scope\"}]"
+  for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+    invoke create "{\"id\":\"$shared_consumer\",\"image\":\"$image_digest\",\"command\":[\"sh\",\"-c\",\"trap 'exit 0' TERM; while true; do sleep 1; done\"],\"volumes\":$shared_volume_spec}" >/dev/null
+  done
+  btrfs subvolume show "$shared_volume_path" >/dev/null
+  invoke start "{\"id\":\"$shared_volume_consumer_one\"}" >/dev/null
+  invoke start "{\"id\":\"$shared_volume_consumer_two\"}" >/dev/null
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_one")" = true
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_two")" = true
+  for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+    podman inspect --format '{{range .Mounts}}{{.Source}} {{end}}' "$shared_consumer" \
+      | grep --fixed-strings --quiet "$shared_volume_path"
+  done
+  podman exec "$shared_volume_consumer_one" sh -c \
+    'printf %s shared-volume-original > /var/lib/shared/restore-marker'
+  test "$(podman exec "$shared_volume_consumer_two" cat /var/lib/shared/restore-marker)" = \
+    shared-volume-original
+
+  step 'back up shared volume while both consumers are running'
+  ! test -e "$backup_data_root/backups/$shared_backup_destination"
+  ! test -L "$backup_data_root/backups/$shared_backup_destination"
+  shared_backup_job_created=true
+  backup_invoke upsert "{\"id\":\"$shared_backup_job_id\",\"name\":\"Podman shared volume restore E2E\",\"source\":\"shared-volumes/default/$shared_volume_scope/$shared_volume_name\",\"destination\":\"$shared_backup_destination\",\"enabled\":true,\"keep_versions\":2}" >/dev/null
+  shared_backup_result=$(backup_invoke run "{\"id\":\"$shared_backup_job_id\"}")
+  shared_backup_version=$(printf '%s' "$shared_backup_result" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin)["version"])')
+  [[ $shared_backup_version =~ ^[0-9]{20}$ ]]
+  test "$(cat "$backup_data_root/backups/$shared_backup_destination/$shared_backup_version/restore-marker")" = \
+    shared-volume-original
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_one")" = true
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_two")" = true
+
+  step 'restore shared volume and coordinate both original consumers'
+  podman exec "$shared_volume_consumer_one" sh -c \
+    'printf %s shared-volume-modified > /var/lib/shared/restore-marker'
+  test "$(podman exec "$shared_volume_consumer_two" cat /var/lib/shared/restore-marker)" = \
+    shared-volume-modified
+  shared_restore_confirmation="RESTORE BACKUP $shared_backup_job_id VERSION $shared_backup_version TO VOLUME-SHARED:default/$shared_volume_scope/$shared_volume_name"
+  shared_restore_payload=$(HOMEKHELPER_E2E_JOB="$shared_backup_job_id" \
+    HOMEKHELPER_E2E_VERSION="$shared_backup_version" \
+    HOMEKHELPER_E2E_SCOPE="$shared_volume_scope" \
+    HOMEKHELPER_E2E_VOLUME="$shared_volume_name" \
+    HOMEKHELPER_E2E_CONFIRMATION="$shared_restore_confirmation" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'id': os.environ['HOMEKHELPER_E2E_JOB'],
+    'version': os.environ['HOMEKHELPER_E2E_VERSION'],
+    'destination': 'volume-shared:default/' + os.environ['HOMEKHELPER_E2E_SCOPE'] + '/' + os.environ['HOMEKHELPER_E2E_VOLUME'],
+    'runtime': 'podman',
+    'confirmation': os.environ['HOMEKHELPER_E2E_CONFIRMATION'],
+}))
+PY
+  )
+  shared_restore_result=$(backup_invoke restore "$shared_restore_payload")
+  shared_restore_id=$(printf '%s' "$shared_restore_result" | python3 -c \
+    'import json,sys; result=json.load(sys.stdin); assert result["published"] is True; print(result["restore_id"])')
+  test -n "$shared_restore_id"
+  test "$(cat "$shared_volume_path/restore-marker")" = shared-volume-original
+  test "$(podman exec "$shared_volume_consumer_one" cat /var/lib/shared/restore-marker)" = \
+    shared-volume-original
+  test "$(podman exec "$shared_volume_consumer_two" cat /var/lib/shared/restore-marker)" = \
+    shared-volume-original
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_one")" = true
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_two")" = true
+  if [ -d "$restore_snapshot_root" ]; then
+    test ! -e "$restore_snapshot_root/restore-$shared_restore_id"
+    test ! -e "$restore_snapshot_root/restore-$shared_restore_id.previous"
+  fi
+  backup_invoke finalize_volume_restore \
+    "{\"id\":\"$shared_backup_job_id\",\"destination\":\"volume-shared:default/$shared_volume_scope/$shared_volume_name\",\"runtime\":\"podman\",\"restore_id\":\"$shared_restore_id\"}" >/dev/null
+  backup_invoke resume_volume_restore \
+    "{\"destination\":\"volume-shared:default/$shared_volume_scope/$shared_volume_name\",\"runtime\":\"podman\",\"restore_id\":\"$shared_restore_id\"}" >/dev/null
+  recoveries=$(backup_invoke list_volume_restore_recoveries '{}')
+  ! printf '%s' "$recoveries" | grep --fixed-strings --quiet "$shared_restore_id"
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_one")" = true
+  test "$(podman inspect --format '{{.State.Running}}' "$shared_volume_consumer_two")" = true
+  step 'shared-volume restore and consumer recovery checks complete'
 
   invoke stop "{\"id\":\"$volume_container_name\"}" >/dev/null
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs

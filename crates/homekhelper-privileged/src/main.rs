@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use ed25519_dalek::{Signature, VerifyingKey};
 use homekhelper_privileged::{
-    ContainerAction, ContainerCommand, ContainerRuntime, ContainerVolume,
+    ContainerAction, ContainerCommand, ContainerRuntime, ContainerRuntimeState, ContainerVolume,
     ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths,
     HostFilesystemArchiveRequest, HostFilesystemEntry, LibvirtAuthorityCheckCommand,
     LibvirtFenceCommand, LibvirtFenceReceipt, LuksBootUnlockProvisionCommand,
@@ -20,7 +20,8 @@ use homekhelper_privileged::{
     LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand, LuksStatusCommand,
     ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
     ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeRestore,
-    ManagedBackupVolumeRestoreLease, ManagedBackupVolumeSource, ManagedStorageFilesystem,
+    ManagedBackupVolumeRestoreConsumer, ManagedBackupVolumeRestoreLease,
+    ManagedBackupVolumeRestoreSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
     ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyReceiptSummary,
     ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
     ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand, MdRaidMemberIdentity,
@@ -240,6 +241,8 @@ struct ManagedBackupVolumeRestoreRecord {
     state: ManagedBackupVolumeRestoreState,
     #[serde(default)]
     was_running: bool,
+    #[serde(default)]
+    consumers: Vec<ManagedBackupVolumeRestoreConsumerRecord>,
 }
 
 #[cfg(target_os = "linux")]
@@ -248,9 +251,37 @@ struct ManagedBackupVolumeRestoreRecord {
 enum ManagedBackupVolumeRestoreState {
     #[default]
     Prepared,
+    Quiescing,
     Swapping,
     Published,
+    Finalizing,
+    RestartIncomplete,
     Committed,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManagedBackupVolumeRestoreConsumerRecord {
+    runtime: ContainerRuntime,
+    container_id: String,
+    container_name: String,
+    was_running: bool,
+    #[serde(default)]
+    state: ManagedBackupVolumeRestoreConsumerState,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ManagedBackupVolumeRestoreConsumerState {
+    #[default]
+    PendingStop,
+    StopIntent,
+    Stopped,
+    StartIntent,
+    Started,
+    UnchangedStopped,
 }
 
 #[cfg(target_os = "linux")]
@@ -3666,6 +3697,7 @@ impl SystemActions for LinuxActions {
             network,
             confirmation: _,
             expected_runtime_id,
+            expected_runtime_state,
         } = request;
         let (binary, display_name) = match runtime {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
@@ -3689,6 +3721,13 @@ impl SystemActions for LinuxActions {
         } else {
             None
         };
+        if let Some(expected_state) = expected_runtime_state {
+            let id = id.context("expected runtime state requires a container id")?;
+            let runtime_id = resolved_runtime_id
+                .as_deref()
+                .context("expected runtime state requires a resolved runtime identity")?;
+            verify_expected_container_state(binary, id, runtime_id, expected_state)?;
+        }
         let rollback_after_failure = matches!(action, ContainerAction::Create);
         let container_id_for_rollback = id.map(str::to_owned);
         let command_timeout = homekhelper_privileged::container_action_timeout(action);
@@ -3872,6 +3911,14 @@ impl SystemActions for LinuxActions {
                 ContainerAction::Stop => {
                     let id = id.expect("validated container id");
                     let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    if let Some(expected_state) = expected_runtime_state {
+                        verify_expected_container_state(
+                            binary,
+                            id,
+                            expected_runtime_id.unwrap_or(runtime_id),
+                            expected_state,
+                        )?;
+                    }
                     let exists = container_runtime_target_exists(
                         binary,
                         id,
@@ -3916,6 +3963,14 @@ impl SystemActions for LinuxActions {
                 ContainerAction::Remove => {
                     let id = id.expect("validated container id");
                     let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    if let Some(expected_state) = expected_runtime_state {
+                        verify_expected_container_state(
+                            binary,
+                            id,
+                            expected_runtime_id.unwrap_or(runtime_id),
+                            expected_state,
+                        )?;
+                    }
                     let exists = container_runtime_target_exists(
                         binary,
                         id,
@@ -3934,9 +3989,13 @@ impl SystemActions for LinuxActions {
                     command.args(["rm", "--force", runtime_id]);
                 }
                 ContainerAction::Rename => {
+                    let id = id.expect("validated container id");
                     let runtime_id = resolved_runtime_id
                         .as_deref()
                         .context("container identity was not captured before rename")?;
+                    if let Some(expected_state) = expected_runtime_state {
+                        verify_expected_container_state(binary, id, runtime_id, expected_state)?;
+                    }
                     command.args([
                         "rename",
                         runtime_id,
@@ -4565,6 +4624,20 @@ impl SystemActions for LinuxActions {
         restore_id: &str,
     ) -> Result<bool> {
         abort_managed_backup_volume_restore(target, restore_id)
+    }
+
+    fn resume_managed_backup_volume_restore(
+        &self,
+        target: &ManagedBackupVolumeRestore,
+        restore_id: &str,
+    ) -> Result<()> {
+        resume_managed_backup_volume_restore(target, restore_id)
+    }
+
+    fn list_managed_backup_volume_restores(
+        &self,
+    ) -> Result<Vec<ManagedBackupVolumeRestoreSummary>> {
+        list_managed_backup_volume_restores()
     }
 
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
@@ -8774,6 +8847,30 @@ fn container_runtime_is_running(binary: &str, id: &str) -> Result<bool> {
     )?)
 }
 
+fn verify_expected_container_state(
+    binary: &str,
+    name: &str,
+    expected_runtime_id: &str,
+    expected_state: &ContainerRuntimeState,
+) -> Result<()> {
+    let actual_runtime_id = container_runtime_full_id(binary, name)?;
+    verify_container_runtime_identity(expected_runtime_id, &actual_runtime_id)?;
+    let actual_running = container_runtime_is_running(binary, &actual_runtime_id)?;
+    validate_expected_container_running_state(expected_state, actual_running)
+}
+
+fn validate_expected_container_running_state(
+    expected_state: &ContainerRuntimeState,
+    actual_running: bool,
+) -> Result<()> {
+    let expected_running = matches!(expected_state, ContainerRuntimeState::Running);
+    if actual_running == expected_running {
+        Ok(())
+    } else {
+        bail!("container runtime state changed since the Compose operation was planned")
+    }
+}
+
 fn parse_container_runtime_running_state(output: &str) -> Result<bool> {
     match output.trim() {
         "true" => Ok(true),
@@ -12318,29 +12415,218 @@ fn recover_managed_volume_copies(recovery: &ManagedVolumeCopyRecovery) -> Result
     })
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct RestoreRuntimeMount {
+    #[serde(rename = "Type")]
+    mount_type: String,
+    #[serde(rename = "Source")]
+    source: String,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct RestoreRuntimeInspect {
+    id: String,
+    name: String,
+    running: bool,
+    mounts: Vec<RestoreRuntimeMount>,
+}
+
+#[cfg(target_os = "linux")]
+fn restore_runtime_binary(runtime: &ContainerRuntime) -> &'static str {
+    match runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_runtime_inspect(
+    runtime: &ContainerRuntime,
+    container_id: &str,
+) -> Result<RestoreRuntimeInspect> {
+    let binary = restore_runtime_binary(runtime);
+    let raw = container_runtime_inspect(
+        binary,
+        r#"{"id":{{json .Id}},"name":{{json .Name}},"running":{{.State.Running}},"mounts":{{json .Mounts}}}"#,
+        container_id,
+    )?;
+    let mut inspect: RestoreRuntimeInspect =
+        serde_json::from_str(raw.trim()).context("parse exact container restore identity")?;
+    inspect.name = inspect.name.trim_start_matches('/').to_owned();
+    if !restore_runtime_id_is_valid(&inspect.id)
+        || inspect.id != container_id
+        || !valid_restore_container_name(&inspect.name)
+    {
+        bail!("container runtime returned an invalid or changed restore identity")
+    }
+    Ok(inspect)
+}
+
+#[cfg(target_os = "linux")]
+fn restore_runtime_id_is_valid(value: &str) -> bool {
+    (12..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(target_os = "linux")]
+fn valid_restore_container_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+#[cfg(target_os = "linux")]
+fn list_restore_runtime_ids(runtime: &ContainerRuntime) -> Result<Vec<String>> {
+    let binary = restore_runtime_binary(runtime);
+    if !Path::new(binary).is_file() {
+        return Ok(Vec::new());
+    }
+    let mut child = system_command(binary)
+        .args(["ps", "--all", "--no-trunc", "--format", "{{.ID}}"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("list containers for shared-volume restore")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("container restore inventory stdout was not captured")?;
+    let capture = std::thread::spawn(move || drain_bounded(stdout, 256 * 1024));
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        Duration::from_secs(30),
+        "list containers for shared-volume restore",
+    )?;
+    let capture = join_capture(capture, "container restore inventory")?;
+    if !status.success() || capture.exceeded {
+        bail!("container runtime could not provide a bounded restore inventory")
+    }
+    let text =
+        std::str::from_utf8(&capture.bytes).context("container restore inventory is not UTF-8")?;
+    let ids = text.lines().map(str::trim).filter(|id| !id.is_empty());
+    let mut result = Vec::new();
+    for id in ids {
+        if !restore_runtime_id_is_valid(id) || result.len() >= 4096 {
+            bail!("container restore inventory contains an invalid or excessive identity")
+        }
+        result.push(id.to_owned());
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_shared_volume_consumers(
+    target: &ManagedBackupVolumeRestore,
+    volume_path: &Path,
+) -> Result<Vec<ManagedBackupVolumeRestoreConsumerRecord>> {
+    if target.shared_scope.is_none() {
+        return Ok(Vec::new());
+    }
+    let canonical_volume = match fs::canonicalize(volume_path) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = volume_path
+                .parent()
+                .context("shared-volume restore target has no parent")?;
+            fs::canonicalize(parent)
+                .context("resolve shared-volume parent during restore recovery")?
+                .join(
+                    volume_path
+                        .file_name()
+                        .context("shared-volume restore target has no name")?,
+                )
+        }
+        Err(error) => return Err(error).context("resolve shared-volume restore target"),
+    };
+    let mut consumers = Vec::new();
+    for runtime in [ContainerRuntime::Docker, ContainerRuntime::Podman] {
+        for id in list_restore_runtime_ids(&runtime)? {
+            let inspect = restore_runtime_inspect(&runtime, &id)?;
+            let mut consumes = false;
+            for mount in &inspect.mounts {
+                if mount.mount_type != "bind" {
+                    continue;
+                }
+                let source = PathBuf::from(&mount.source);
+                if !source.is_absolute() {
+                    bail!("container runtime returned a relative bind mount")
+                }
+                if source.starts_with(&canonical_volume) {
+                    let source = match fs::canonicalize(&source) {
+                        Ok(canonical) => canonical,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => source,
+                        Err(error) => {
+                            return Err(error)
+                                .context("resolve a possible shared-volume consumer mount");
+                        }
+                    };
+                    if source.starts_with(&canonical_volume) {
+                        consumes = true;
+                        break;
+                    }
+                }
+            }
+            if consumes {
+                if consumers.len() >= 1024 {
+                    bail!("shared-volume consumer inventory exceeds its safety limit")
+                }
+                consumers.push(ManagedBackupVolumeRestoreConsumerRecord {
+                    runtime: runtime.clone(),
+                    container_id: inspect.id,
+                    container_name: inspect.name,
+                    was_running: inspect.running,
+                    state: if inspect.running {
+                        ManagedBackupVolumeRestoreConsumerState::PendingStop
+                    } else {
+                        ManagedBackupVolumeRestoreConsumerState::UnchangedStopped
+                    },
+                });
+            }
+        }
+    }
+    consumers.sort_by(|left, right| {
+        let runtime_order = |runtime: &ContainerRuntime| match runtime {
+            ContainerRuntime::Docker => 0,
+            ContainerRuntime::Podman => 1,
+        };
+        (runtime_order(&left.runtime), &left.container_id)
+            .cmp(&(runtime_order(&right.runtime), &right.container_id))
+    });
+    Ok(consumers)
+}
+
+#[cfg(target_os = "linux")]
 fn prepare_managed_backup_volume_restore(
     target: &ManagedBackupVolumeRestore,
     restore_id: &str,
 ) -> Result<ManagedBackupVolumeRestoreLease> {
     homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
     homekhelper_privileged::validate_managed_backup_volume_restore_target(target)?;
+    let operation_scope = target.shared_scope.as_deref().unwrap_or(&target.container);
+    let _operation_locks = managed_container_operation_locks(&[operation_scope])?;
     with_container_volume_registry_lock(|| {
         let root = managed_volume_root(Some(&target.storage_root_id))?;
         if !filesystem_is_btrfs(&root)? {
             bail!("direct app-volume restore requires a registered Btrfs root")
         }
         let source = restore_source_identity(target);
-        let possible_shared = root
-            .join(".homekhelper-shared")
-            .join(&target.container)
-            .join(&target.volume);
-        match fs::symlink_metadata(&possible_shared) {
-            Ok(_) => bail!(
-                "restore target also exists in the Compose shared-volume namespace; shared-volume restore is refused until all consumers can be stopped together"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).context("inspect possible Compose shared-volume restore target");
+        if target.shared_scope.is_none() {
+            let possible_shared = root
+                .join(".homekhelper-shared")
+                .join(&target.container)
+                .join(&target.volume);
+            match fs::symlink_metadata(&possible_shared) {
+                Ok(_) => bail!(
+                    "restore target also exists in the Compose shared-volume namespace; shared-volume restore requires a shared-scoped destination"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .context("inspect possible Compose shared-volume restore target");
+                }
             }
         }
         let container_root = managed_backup_source_container_root(&root, &source)?;
@@ -12384,12 +12670,14 @@ fn prepare_managed_backup_volume_restore(
         let finalized = (|| -> Result<ManagedBackupVolumeRestoreLease> {
             validate_existing_managed_subvolume(&stage, &restore_root)?;
             grant_backup_restore_write_access(&stage)?;
+            let consumers = discover_shared_volume_consumers(target, &volume_path)?;
             let record = ManagedBackupVolumeRestoreRecord {
                 target: target.clone(),
                 staging_uuid: btrfs_subvolume_uuid(&stage)?,
                 original_uuid: btrfs_subvolume_uuid(&volume_path)?,
                 state: ManagedBackupVolumeRestoreState::Prepared,
                 was_running: false,
+                consumers,
             };
             ledger.restores.insert(restore_id.to_owned(), record);
             write_managed_backup_volume_restore_ledger(&ledger)?;
@@ -12420,6 +12708,9 @@ fn commit_managed_backup_volume_restore(
         version,
         confirmation,
     )?;
+    if target.shared_scope.is_some() {
+        return advance_shared_backup_volume_restore(target, restore_id);
+    }
     let _operation_lock = managed_container_operation_locks(&[target.container.as_str()])?;
     with_container_volume_registry_lock(|| {
         let mut ledger = read_managed_backup_volume_restore_ledger()?;
@@ -12519,12 +12810,452 @@ fn commit_managed_backup_volume_restore(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn advance_shared_backup_volume_restore(
+    target: &ManagedBackupVolumeRestore,
+    restore_id: &str,
+) -> Result<()> {
+    let scope = target
+        .shared_scope
+        .as_deref()
+        .context("shared-volume restore has no stack scope")?;
+    let _operation_locks = managed_container_operation_locks(&[scope])?;
+    with_container_volume_registry_lock(|| {
+        let mut ledger = read_managed_backup_volume_restore_ledger()?;
+        let record = ledger
+            .restores
+            .get(restore_id)
+            .cloned()
+            .context("shared-volume restore transaction does not exist")?;
+        if record.target != *target {
+            bail!("shared-volume restore ID is bound to a different target")
+        }
+        let root = managed_volume_root(Some(&target.storage_root_id))?;
+        let restore_root = managed_backup_snapshot_root(&target.storage_root_id, &root)?;
+        validate_backup_snapshot_root(&restore_root)?;
+        let source = restore_source_identity(target);
+        let container_root = managed_backup_source_container_root(&root, &source)?;
+        let volume_path = container_root.join(&target.volume);
+        let stage = restore_root.join(format!("restore-{restore_id}"));
+        let previous = restore_root.join(format!("restore-{restore_id}.previous"));
+        let current_uuid = managed_subvolume_uuid_if_present(&volume_path, &container_root)?;
+        let previous_uuid = managed_subvolume_uuid_if_present(&previous, &restore_root)?;
+        let stage_uuid = managed_subvolume_uuid_if_present(&stage, &restore_root)?;
+        if current_uuid.is_some() {
+            validate_existing_managed_subvolume(&volume_path, &container_root)?;
+            ensure_no_nested_btrfs_subvolumes(&volume_path)?;
+        } else if record.state != ManagedBackupVolumeRestoreState::Swapping
+            || previous_uuid.as_deref() != Some(record.original_uuid.as_str())
+        {
+            bail!("shared-volume restore target is absent without a recoverable swap journal")
+        }
+        if stage_uuid
+            .as_deref()
+            .is_some_and(|uuid| uuid != record.staging_uuid)
+        {
+            bail!("shared-volume restore stage no longer matches its durable journal")
+        }
+
+        if record.state == ManagedBackupVolumeRestoreState::Committed {
+            if btrfs_subvolume_uuid(&volume_path)? != record.staging_uuid {
+                bail!("completed shared-volume restore target changed after finalization")
+            }
+            return Ok(());
+        }
+        if current_uuid.is_some() {
+            verify_shared_restore_consumer_set(target, &volume_path, &record.consumers)?;
+        }
+
+        let mut volume_published = matches!(
+            record.state,
+            ManagedBackupVolumeRestoreState::RestartIncomplete
+                | ManagedBackupVolumeRestoreState::Published
+        ) || (record.state == ManagedBackupVolumeRestoreState::Swapping
+            && current_uuid.as_deref() == Some(record.staging_uuid.as_str())
+            && previous_uuid.as_deref() == Some(record.original_uuid.as_str()));
+        if volume_published && record.state == ManagedBackupVolumeRestoreState::Swapping {
+            if let Some(saved) = ledger.restores.get_mut(restore_id) {
+                saved.state = ManagedBackupVolumeRestoreState::RestartIncomplete;
+            }
+            write_managed_backup_volume_restore_ledger(&ledger)?;
+            volume_published = true;
+        }
+        if volume_published {
+            if btrfs_subvolume_uuid(&volume_path)? != record.staging_uuid
+                || btrfs_subvolume_uuid(&previous)? != record.original_uuid
+            {
+                bail!("published shared-volume restore no longer matches its durable subvolumes")
+            }
+        } else {
+            if record.state == ManagedBackupVolumeRestoreState::Prepared {
+                if let Some(saved) = ledger.restores.get_mut(restore_id) {
+                    saved.state = ManagedBackupVolumeRestoreState::Quiescing;
+                }
+                write_managed_backup_volume_restore_ledger(&ledger)?;
+            }
+
+            for index in 0..record.consumers.len() {
+                let consumer = ledger
+                    .restores
+                    .get(restore_id)
+                    .and_then(|restore| restore.consumers.get(index))
+                    .cloned()
+                    .context("shared-volume restore consumer disappeared from its journal")?;
+                if !consumer.was_running {
+                    let live = restore_runtime_inspect(&consumer.runtime, &consumer.container_id)?;
+                    verify_restore_consumer_identity(&consumer, &live)?;
+                    if live.running {
+                        bail!(
+                            "a container originally stopped is now running; refusing shared-volume restore"
+                        )
+                    }
+                    continue;
+                }
+                if consumer.state == ManagedBackupVolumeRestoreConsumerState::Stopped {
+                    let live = restore_runtime_inspect(&consumer.runtime, &consumer.container_id)?;
+                    verify_restore_consumer_identity(&consumer, &live)?;
+                    if live.running {
+                        bail!("a shared-volume consumer restarted during the restore transaction")
+                    }
+                    continue;
+                }
+                if consumer.state == ManagedBackupVolumeRestoreConsumerState::Started {
+                    bail!(
+                        "shared-volume restore already restarted a consumer; resume the pending restart"
+                    )
+                }
+                if let Some(saved) = ledger
+                    .restores
+                    .get_mut(restore_id)
+                    .and_then(|restore| restore.consumers.get_mut(index))
+                {
+                    saved.state = ManagedBackupVolumeRestoreConsumerState::StopIntent;
+                }
+                write_managed_backup_volume_restore_ledger(&ledger)?;
+                set_restore_consumer_running(&consumer, false)?;
+                if let Some(saved) = ledger
+                    .restores
+                    .get_mut(restore_id)
+                    .and_then(|restore| restore.consumers.get_mut(index))
+                {
+                    saved.state = ManagedBackupVolumeRestoreConsumerState::Stopped;
+                }
+                write_managed_backup_volume_restore_ledger(&ledger)?;
+            }
+
+            verify_shared_restore_consumer_set(target, &volume_path, &record.consumers)?;
+            for consumer in &record.consumers {
+                let live = restore_runtime_inspect(&consumer.runtime, &consumer.container_id)?;
+                verify_restore_consumer_identity(consumer, &live)?;
+                if live.running {
+                    bail!("a shared-volume consumer is still running before publication")
+                }
+            }
+
+            let owner_path = if current_uuid.as_deref() == Some(record.original_uuid.as_str()) {
+                &volume_path
+            } else if previous_uuid.as_deref() == Some(record.original_uuid.as_str()) {
+                &previous
+            } else {
+                bail!("shared-volume owner cannot be identified before restore publication")
+            };
+            let owner_metadata = fs::symlink_metadata(owner_path)
+                .context("inspect shared-volume owner before restore publication")?;
+            if owner_metadata.file_type().is_symlink() || !owner_metadata.is_dir() {
+                bail!("shared app-volume owner source is not a real directory")
+            }
+            apply_restore_stage_owner(&stage, owner_metadata.uid(), owner_metadata.gid())?;
+            revoke_backup_restore_write_access(&stage)?;
+            if let Some(saved) = ledger.restores.get_mut(restore_id) {
+                saved.state = ManagedBackupVolumeRestoreState::Swapping;
+            }
+            write_managed_backup_volume_restore_ledger(&ledger)?;
+            publish_managed_backup_volume_restore(
+                &mut ledger,
+                target,
+                restore_id,
+                &volume_path,
+                &stage,
+                &previous,
+                &record,
+            )?;
+            if let Some(saved) = ledger.restores.get_mut(restore_id) {
+                saved.state = ManagedBackupVolumeRestoreState::RestartIncomplete;
+            }
+            write_managed_backup_volume_restore_ledger(&ledger)?;
+        }
+
+        for index in 0..record.consumers.len() {
+            let consumer = ledger
+                .restores
+                .get(restore_id)
+                .and_then(|restore| restore.consumers.get(index))
+                .cloned()
+                .context("shared-volume restore consumer disappeared from its journal")?;
+            if !consumer.was_running {
+                continue;
+            }
+            let live = restore_runtime_inspect(&consumer.runtime, &consumer.container_id)?;
+            verify_restore_consumer_identity(&consumer, &live)?;
+            if live.running {
+                if let Some(saved) = ledger
+                    .restores
+                    .get_mut(restore_id)
+                    .and_then(|restore| restore.consumers.get_mut(index))
+                {
+                    saved.state = ManagedBackupVolumeRestoreConsumerState::Started;
+                }
+                write_managed_backup_volume_restore_ledger(&ledger)?;
+                continue;
+            }
+            if let Some(saved) = ledger
+                .restores
+                .get_mut(restore_id)
+                .and_then(|restore| restore.consumers.get_mut(index))
+            {
+                saved.state = ManagedBackupVolumeRestoreConsumerState::StartIntent;
+            }
+            write_managed_backup_volume_restore_ledger(&ledger)?;
+            if let Err(error) = set_restore_consumer_running(&consumer, true) {
+                if let Some(saved) = ledger.restores.get_mut(restore_id) {
+                    saved.state = ManagedBackupVolumeRestoreState::RestartIncomplete;
+                }
+                write_managed_backup_volume_restore_ledger(&ledger)?;
+                return Err(error).context(format!(
+                    "shared volume is published and its original is retained; resume restore {restore_id} to retry remaining consumers"
+                ));
+            }
+            if let Some(saved) = ledger
+                .restores
+                .get_mut(restore_id)
+                .and_then(|restore| restore.consumers.get_mut(index))
+            {
+                saved.state = ManagedBackupVolumeRestoreConsumerState::Started;
+            }
+            write_managed_backup_volume_restore_ledger(&ledger)?;
+        }
+
+        if let Some(saved) = ledger.restores.get_mut(restore_id) {
+            saved.state = ManagedBackupVolumeRestoreState::Published;
+        }
+        write_managed_backup_volume_restore_ledger(&ledger)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn verify_restore_consumer_identity(
+    expected: &ManagedBackupVolumeRestoreConsumerRecord,
+    live: &RestoreRuntimeInspect,
+) -> Result<()> {
+    if live.id != expected.container_id || live.name != expected.container_name {
+        bail!("shared-volume consumer identity changed; refusing to operate on a replacement")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_shared_restore_consumer_set(
+    target: &ManagedBackupVolumeRestore,
+    volume_path: &Path,
+    expected: &[ManagedBackupVolumeRestoreConsumerRecord],
+) -> Result<()> {
+    let current = discover_shared_volume_consumers(target, volume_path)?;
+    let key = |consumer: &ManagedBackupVolumeRestoreConsumerRecord| {
+        (
+            match &consumer.runtime {
+                ContainerRuntime::Docker => 0,
+                ContainerRuntime::Podman => 1,
+            },
+            consumer.container_id.clone(),
+            consumer.container_name.clone(),
+        )
+    };
+    let mut expected_keys = expected.iter().map(key).collect::<Vec<_>>();
+    let mut current_keys = current.iter().map(key).collect::<Vec<_>>();
+    expected_keys.sort_unstable();
+    current_keys.sort_unstable();
+    if expected_keys != current_keys {
+        bail!("shared-volume consumer set changed during restore; refusing publication")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_restore_consumer_running(
+    consumer: &ManagedBackupVolumeRestoreConsumerRecord,
+    running: bool,
+) -> Result<()> {
+    let before = restore_runtime_inspect(&consumer.runtime, &consumer.container_id)?;
+    verify_restore_consumer_identity(consumer, &before)?;
+    if before.running == running {
+        return Ok(());
+    }
+    let unit = container_supervision::unit_name(&consumer.container_name)?;
+    let unit_loaded = container_supervision_unit_is_loaded(&unit)?;
+    if unit_loaded {
+        if running {
+            systemd_container_action("start", &unit)?;
+        } else {
+            if !systemd_container_unit_is_active(&unit)? {
+                bail!("shared-volume consumer is running while its supervisor unit is inactive")
+            }
+            systemd_container_action("stop", &unit)?;
+        }
+    } else {
+        let binary = restore_runtime_binary(&consumer.runtime);
+        let mut command = system_command(binary);
+        if running {
+            command.args(["start", &consumer.container_id]);
+        } else {
+            command.args(["stop", "--time", "120", &consumer.container_id]);
+        }
+        run_bounded_status(command, Duration::from_secs(if running { 45 } else { 130 }))
+            .context("change shared-volume consumer runtime state")?;
+    }
+    let after = restore_runtime_inspect(&consumer.runtime, &consumer.container_id)?;
+    verify_restore_consumer_identity(consumer, &after)?;
+    if after.running != running {
+        bail!("container runtime did not reach the requested shared-volume restore state")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn container_supervision_unit_is_loaded(unit: &str) -> Result<bool> {
+    let output = system_command("/usr/bin/systemctl")
+        .args(["show", "--property=LoadState", "--value", unit])
+        .output()
+        .context("inspect HomeKhelper supervisor unit")?;
+    if !output.status.success() {
+        bail!("could not inspect HomeKhelper supervisor unit")
+    }
+    match std::str::from_utf8(&output.stdout)
+        .context("systemd returned non-UTF-8 supervisor state")?
+        .trim()
+    {
+        "loaded" => Ok(true),
+        "not-found" => Ok(false),
+        state => bail!("HomeKhelper supervisor has unexpected load state {state:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_bounded_status(mut command: Command, timeout: Duration) -> Result<()> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .context("start container restore lifecycle command")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("capture runtime command stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("capture runtime command stderr")?;
+    let out_capture = std::thread::spawn(move || drain_bounded(stdout, 4096));
+    let err_capture = std::thread::spawn(move || drain_bounded(stderr, 4096));
+    let status =
+        wait_for_child_with_timeout(&mut child, timeout, "container restore lifecycle command")?;
+    let out_capture = join_capture(out_capture, "container restore stdout")?;
+    let err_capture = join_capture(err_capture, "container restore stderr")?;
+    if out_capture.exceeded || err_capture.exceeded {
+        bail!("container restore lifecycle command exceeded its output limit")
+    }
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&err_capture.bytes);
+        bail!(
+            "container restore lifecycle command failed: {}",
+            detail.trim()
+        )
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn resume_managed_backup_volume_restore(
+    target: &ManagedBackupVolumeRestore,
+    restore_id: &str,
+) -> Result<()> {
+    if target.shared_scope.is_none() {
+        bail!("only a coordinated shared-volume restore can be resumed")
+    }
+    if read_managed_backup_volume_restore_ledger()?
+        .restores
+        .get(restore_id)
+        .is_some_and(|record| record.state == ManagedBackupVolumeRestoreState::Finalizing)
+    {
+        return finalize_managed_backup_volume_restore(target, restore_id);
+    }
+    advance_shared_backup_volume_restore(target, restore_id)
+}
+
+#[cfg(target_os = "linux")]
+fn list_managed_backup_volume_restores() -> Result<Vec<ManagedBackupVolumeRestoreSummary>> {
+    let ledger = read_managed_backup_volume_restore_ledger()?;
+    Ok(summarize_managed_backup_volume_restores(ledger))
+}
+
+#[cfg(target_os = "linux")]
+fn summarize_managed_backup_volume_restores(
+    ledger: ManagedBackupVolumeRestoreLedger,
+) -> Vec<ManagedBackupVolumeRestoreSummary> {
+    ledger
+        .restores
+        .into_iter()
+        .filter(|(_, record)| {
+            record.target.shared_scope.is_some()
+                && record.state != ManagedBackupVolumeRestoreState::Committed
+        })
+        .map(|(restore_id, record)| ManagedBackupVolumeRestoreSummary {
+            restore_id,
+            target: record.target,
+            state: match record.state {
+                ManagedBackupVolumeRestoreState::Prepared => "prepared",
+                ManagedBackupVolumeRestoreState::Quiescing => "quiescing",
+                ManagedBackupVolumeRestoreState::Swapping => "swapping",
+                ManagedBackupVolumeRestoreState::Published => "published",
+                ManagedBackupVolumeRestoreState::Finalizing => "finalizing",
+                ManagedBackupVolumeRestoreState::RestartIncomplete => "restart_incomplete",
+                ManagedBackupVolumeRestoreState::Committed => "committed",
+            }
+            .to_owned(),
+            consumers: record
+                .consumers
+                .into_iter()
+                .map(|consumer| ManagedBackupVolumeRestoreConsumer {
+                    runtime: consumer.runtime,
+                    container_id: consumer.container_id,
+                    container_name: consumer.container_name,
+                    was_running: consumer.was_running,
+                    state: match consumer.state {
+                        ManagedBackupVolumeRestoreConsumerState::PendingStop => "pending_stop",
+                        ManagedBackupVolumeRestoreConsumerState::StopIntent => "stop_intent",
+                        ManagedBackupVolumeRestoreConsumerState::Stopped => "stopped",
+                        ManagedBackupVolumeRestoreConsumerState::StartIntent => "start_intent",
+                        ManagedBackupVolumeRestoreConsumerState::Started => "started",
+                        ManagedBackupVolumeRestoreConsumerState::UnchangedStopped => {
+                            "unchanged_stopped"
+                        }
+                    }
+                    .to_owned(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 fn finalize_managed_backup_volume_restore(
     target: &ManagedBackupVolumeRestore,
     restore_id: &str,
 ) -> Result<()> {
     homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
     homekhelper_privileged::validate_managed_backup_volume_restore_target(target)?;
+    let _operation_locks = target
+        .shared_scope
+        .as_deref()
+        .map(managed_container_operation_lock)
+        .transpose()?;
     with_container_volume_registry_lock(|| {
         let mut ledger = read_managed_backup_volume_restore_ledger()?;
         let record = ledger
@@ -12544,30 +13275,122 @@ fn finalize_managed_backup_volume_restore(
         if btrfs_subvolume_uuid(&volume_path)? != record.staging_uuid {
             bail!("published app-volume no longer matches its durable restore lease")
         }
+        if target.shared_scope.is_some()
+            && record.state == ManagedBackupVolumeRestoreState::Finalizing
+            && matches!(fs::symlink_metadata(&previous), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            if let Some(committed) = ledger.restores.get_mut(restore_id) {
+                committed.state = ManagedBackupVolumeRestoreState::Committed;
+            }
+            return write_managed_backup_volume_restore_ledger(&ledger)
+                .context("complete restore journal after original volume was already removed");
+        }
+        if target.shared_scope.is_some() {
+            if !matches!(
+                record.state,
+                ManagedBackupVolumeRestoreState::Published
+                    | ManagedBackupVolumeRestoreState::Finalizing
+                    | ManagedBackupVolumeRestoreState::Committed
+            ) {
+                bail!("shared-volume restore has not restarted every original consumer")
+            }
+            for consumer in &record.consumers {
+                if consumer.was_running
+                    && consumer.state != ManagedBackupVolumeRestoreConsumerState::Started
+                {
+                    bail!("shared-volume restore still has a consumer that needs recovery")
+                }
+            }
+        }
         if record.state != ManagedBackupVolumeRestoreState::Committed {
             if btrfs_subvolume_uuid(&previous)? != record.original_uuid {
                 bail!("preserved original app-volume no longer matches its restore lease")
             }
-            if let Some(committed) = ledger.restores.get_mut(restore_id) {
-                committed.state = ManagedBackupVolumeRestoreState::Committed;
+            if target.shared_scope.is_some() {
+                with_shared_restore_consumers_running(
+                    &record.consumers,
+                    |consumer| restore_runtime_inspect(&consumer.runtime, &consumer.container_id),
+                    || Ok(()),
+                )?;
             }
-            write_managed_backup_volume_restore_ledger(&ledger)
-                .context("record durable restore before deleting the original volume")?;
+            if let Some(committed) = ledger.restores.get_mut(restore_id) {
+                committed.state = if target.shared_scope.is_some() {
+                    ManagedBackupVolumeRestoreState::Finalizing
+                } else {
+                    ManagedBackupVolumeRestoreState::Committed
+                };
+            }
+            write_managed_backup_volume_restore_ledger(&ledger).context(
+                "record durable restore-finalization intent before deleting the original volume",
+            )?;
         }
         match fs::symlink_metadata(&previous) {
             Ok(_) => {
-                if btrfs_subvolume_uuid(&previous)? != record.original_uuid {
-                    bail!("preserved original volume changed; refusing final cleanup")
+                let delete_previous = || {
+                    if btrfs_subvolume_uuid(&previous)? != record.original_uuid {
+                        bail!("preserved original volume changed; refusing final cleanup")
+                    }
+                    delete_managed_subvolume(&previous)
+                };
+                if target.shared_scope.is_some() {
+                    with_shared_restore_consumers_running(
+                        &record.consumers,
+                        |consumer| {
+                            restore_runtime_inspect(&consumer.runtime, &consumer.container_id)
+                        },
+                        delete_previous,
+                    )?;
+                } else {
+                    delete_previous()?;
                 }
-                delete_managed_subvolume(&previous)?;
+                if target.shared_scope.is_some() {
+                    if let Some(committed) = ledger.restores.get_mut(restore_id) {
+                        committed.state = ManagedBackupVolumeRestoreState::Committed;
+                    }
+                    write_managed_backup_volume_restore_ledger(&ledger)
+                        .context("record completed shared-volume restore finalization")?;
+                }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if target.shared_scope.is_some()
+                    && record.state == ManagedBackupVolumeRestoreState::Finalizing
+                {
+                    if let Some(committed) = ledger.restores.get_mut(restore_id) {
+                        committed.state = ManagedBackupVolumeRestoreState::Committed;
+                    }
+                    write_managed_backup_volume_restore_ledger(&ledger)
+                        .context("complete restore journal after original volume was removed")?;
+                }
+            }
             Err(error) => {
                 return Err(error).context("inspect preserved app-volume before final cleanup");
             }
         }
         Ok(())
     })
+}
+
+#[cfg(target_os = "linux")]
+fn with_shared_restore_consumers_running<I, D>(
+    consumers: &[ManagedBackupVolumeRestoreConsumerRecord],
+    mut inspect: I,
+    after_check: D,
+) -> Result<()>
+where
+    I: FnMut(&ManagedBackupVolumeRestoreConsumerRecord) -> Result<RestoreRuntimeInspect>,
+    D: FnOnce() -> Result<()>,
+{
+    for consumer in consumers.iter().filter(|consumer| consumer.was_running) {
+        if consumer.state != ManagedBackupVolumeRestoreConsumerState::Started {
+            bail!("shared-volume restore still has a consumer that needs recovery")
+        }
+        let live = inspect(consumer)?;
+        verify_restore_consumer_identity(consumer, &live)?;
+        if !live.running {
+            bail!("a shared-volume consumer stopped before the original volume could be deleted")
+        }
+    }
+    after_check()
 }
 
 fn publish_managed_backup_volume_restore(
@@ -12666,6 +13489,13 @@ fn abort_managed_backup_volume_restore(
         if record.state == ManagedBackupVolumeRestoreState::Committed {
             bail!("committed app-volume restore cannot be aborted")
         }
+        if target.shared_scope.is_some()
+            && record.state != ManagedBackupVolumeRestoreState::Prepared
+        {
+            bail!(
+                "shared-volume restore has started quiescing consumers; use resume recovery instead of abort"
+            )
+        }
         let root = managed_volume_root(Some(&target.storage_root_id))?;
         let restore_root = managed_backup_snapshot_root(&target.storage_root_id, &root)?;
         let stage = restore_root.join(format!("restore-{restore_id}"));
@@ -12722,7 +13552,7 @@ fn abort_managed_backup_volume_restore(
 fn restore_source_identity(target: &ManagedBackupVolumeRestore) -> ManagedBackupVolumeSource {
     ManagedBackupVolumeSource {
         storage_root_id: target.storage_root_id.clone(),
-        shared_scope: None,
+        shared_scope: target.shared_scope.clone(),
         app_id: target.container.clone(),
         volume_id: target.volume.clone(),
         quiesce_runtime: Some(target.runtime.clone()),
@@ -12807,6 +13637,30 @@ fn read_managed_backup_volume_restore_ledger() -> Result<ManagedBackupVolumeRest
         homekhelper_privileged::validate_managed_backup_volume_restore_target(&record.target)?;
         uuid::Uuid::parse_str(&record.staging_uuid).context("restore staging UUID is invalid")?;
         uuid::Uuid::parse_str(&record.original_uuid).context("restore original UUID is invalid")?;
+        if record.consumers.len() > 1024
+            || (record.target.shared_scope.is_none() && !record.consumers.is_empty())
+        {
+            bail!("managed backup volume restore consumer inventory is invalid")
+        }
+        let mut consumer_keys = BTreeSet::new();
+        for consumer in &record.consumers {
+            if !restore_runtime_id_is_valid(&consumer.container_id)
+                || !valid_restore_container_name(&consumer.container_name)
+                || (!consumer.was_running
+                    && consumer.state != ManagedBackupVolumeRestoreConsumerState::UnchangedStopped)
+                || (consumer.was_running
+                    && consumer.state == ManagedBackupVolumeRestoreConsumerState::UnchangedStopped)
+            {
+                bail!("managed backup volume restore consumer identity or state is invalid")
+            }
+            let runtime = match &consumer.runtime {
+                ContainerRuntime::Docker => "docker",
+                ContainerRuntime::Podman => "podman",
+            };
+            if !consumer_keys.insert((runtime, consumer.container_id.as_str())) {
+                bail!("managed backup volume restore ledger repeats a consumer identity")
+            }
+        }
     }
     Ok(ledger)
 }
@@ -14594,7 +15448,9 @@ fn main() -> Result<()> {
                 | PrivilegedResponse::ManagedBackupVolumeRestorePrepared { .. }
                 | PrivilegedResponse::ManagedBackupVolumeRestoreCommitted { .. }
                 | PrivilegedResponse::ManagedBackupVolumeRestoreFinalized { .. }
-                | PrivilegedResponse::ManagedBackupVolumeRestoreAborted { .. }) => {
+                | PrivilegedResponse::ManagedBackupVolumeRestoreAborted { .. }
+                | PrivilegedResponse::ManagedBackupVolumeRestoreResumed { .. }
+                | PrivilegedResponse::ManagedBackupVolumeRestores { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 PrivilegedResponse::TpmCredential { .. } => {
@@ -14648,6 +15504,124 @@ mod tests {
         assert_eq!(app_parent, root);
         assert_ne!(app_root.join("database"), stack_root.join("database"));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restore_recovery_listing_includes_only_pending_shared_transactions() {
+        let target = |shared_scope: Option<&str>| ManagedBackupVolumeRestore {
+            runtime: ContainerRuntime::Docker,
+            storage_root_id: "fast-btrfs".to_owned(),
+            container: "media-stack".to_owned(),
+            volume: "database".to_owned(),
+            shared_scope: shared_scope.map(str::to_owned),
+        };
+        let consumer = ManagedBackupVolumeRestoreConsumerRecord {
+            runtime: ContainerRuntime::Podman,
+            container_id: "a".repeat(64),
+            container_name: "media-stack-db".to_owned(),
+            was_running: true,
+            state: ManagedBackupVolumeRestoreConsumerState::StartIntent,
+        };
+        let record = |target, state, consumers| ManagedBackupVolumeRestoreRecord {
+            target,
+            staging_uuid: "11111111-1111-4111-8111-111111111111".to_owned(),
+            original_uuid: "22222222-2222-4222-8222-222222222222".to_owned(),
+            state,
+            was_running: true,
+            consumers,
+        };
+        let ledger = ManagedBackupVolumeRestoreLedger {
+            version: 1,
+            restores: BTreeMap::from([
+                (
+                    "private-restore".to_owned(),
+                    record(
+                        target(None),
+                        ManagedBackupVolumeRestoreState::Prepared,
+                        Vec::new(),
+                    ),
+                ),
+                (
+                    "pending-shared".to_owned(),
+                    record(
+                        target(Some("media-stack")),
+                        ManagedBackupVolumeRestoreState::RestartIncomplete,
+                        vec![consumer],
+                    ),
+                ),
+                (
+                    "finalizing-shared".to_owned(),
+                    record(
+                        target(Some("media-stack")),
+                        ManagedBackupVolumeRestoreState::Finalizing,
+                        Vec::new(),
+                    ),
+                ),
+                (
+                    "complete-shared".to_owned(),
+                    record(
+                        target(Some("media-stack")),
+                        ManagedBackupVolumeRestoreState::Committed,
+                        Vec::new(),
+                    ),
+                ),
+            ]),
+        };
+
+        let summaries = summarize_managed_backup_volume_restores(ledger);
+        assert_eq!(summaries.len(), 2);
+        let pending = summaries
+            .iter()
+            .find(|summary| summary.restore_id == "pending-shared")
+            .unwrap();
+        assert_eq!(pending.state, "restart_incomplete");
+        assert_eq!(pending.consumers.len(), 1);
+        assert_eq!(pending.consumers[0].state, "start_intent");
+        let finalizing = summaries
+            .iter()
+            .find(|summary| summary.restore_id == "finalizing-shared")
+            .unwrap();
+        assert_eq!(finalizing.state, "finalizing");
+        let serialized = serde_json::to_string(pending).unwrap();
+        assert!(!serialized.contains("/srv/"));
+        assert!(!serialized.contains("/var/"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_restore_finalization_never_deletes_original_for_stopped_or_replaced_consumer() {
+        let expected_id = "a".repeat(64);
+        let consumer = ManagedBackupVolumeRestoreConsumerRecord {
+            runtime: ContainerRuntime::Docker,
+            container_id: expected_id.clone(),
+            container_name: "media-stack-db".to_owned(),
+            was_running: true,
+            state: ManagedBackupVolumeRestoreConsumerState::Started,
+        };
+
+        for (actual_id, running) in [(expected_id.clone(), false), ("b".repeat(64), true)] {
+            let deleted_original = Cell::new(false);
+            let actual_id = actual_id.clone();
+            let result = with_shared_restore_consumers_running(
+                std::slice::from_ref(&consumer),
+                |_| {
+                    Ok(RestoreRuntimeInspect {
+                        id: actual_id.clone(),
+                        name: "media-stack-db".to_owned(),
+                        running,
+                        mounts: Vec::new(),
+                    })
+                },
+                || {
+                    deleted_original.set(true);
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert!(!deleted_original.get());
+        }
+    }
+
     use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14749,6 +15723,26 @@ mod tests {
             verify_container_runtime_identity(&expected, &expected.to_ascii_uppercase()).is_ok()
         );
         assert!(verify_container_runtime_identity(&expected, &"b".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn expected_container_runtime_state_rejects_stale_compose_plan() {
+        assert!(
+            validate_expected_container_running_state(&ContainerRuntimeState::Running, true,)
+                .is_ok()
+        );
+        assert!(
+            validate_expected_container_running_state(&ContainerRuntimeState::Running, false,)
+                .is_err()
+        );
+        assert!(
+            validate_expected_container_running_state(&ContainerRuntimeState::Stopped, false,)
+                .is_ok()
+        );
+        assert!(
+            validate_expected_container_running_state(&ContainerRuntimeState::Stopped, true,)
+                .is_err()
+        );
     }
 
     #[test]

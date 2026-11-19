@@ -181,8 +181,14 @@ function createFailureFixture(providerId, publications) {
       return { applied: true };
     }
     if (plugin === 'network.external-exposure') {
-      if (name === 'upsert') exposures.push(input);
+      if (name === 'replace_compose_state') {
+        // Compose now routes external publications through the coordinator. Model its provider
+        // apply failure before publishing either the route or exposure intent.
+        exposureApplyCount += 1;
+        await operation(providerId, 'apply', {});
+      } else if (name === 'upsert') exposures.push(input);
       else if (name === 'list') return [...exposures];
+      else if (name === 'list_compose_recoveries') return { pending: false };
       else if (name === 'apply') {
         exposureApplyCount += 1;
         throw new Error(`injected ${providerId} apply failure`);

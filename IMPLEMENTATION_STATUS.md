@@ -4,6 +4,18 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Single-node Podman/Btrfs final acceptance — 2026-11-19
 
+- Follow-up source hardening now protects Compose update/recreate and removal with the captured
+  runtime ID plus the expected running/stopped state at the privileged boundary. A same-name
+  replacement is refused before mutation. Shared Compose-volume restore now coordinates Docker and
+  Podman consumers through a durable helper journal, verifies the consumer set before publication,
+  and preserves the previous subvolume until every originally-running consumer is live again.
+  Interrupted restart/finalization states can be listed and resumed under `backup.restore` and
+  `storage.manage` ACL checks. The browser/API fixture, Docker/Podman adapters, backup module,
+  backup-source crate and privileged helper suites pass on one core (9 + 32 + 12 + 11 + 135 tests).
+- The new shared-volume transaction has not yet been run against live Docker/Podman consumers on a
+  Btrfs guest. The prior signed VM acceptance below proves private-volume backup/restore only; it
+  does not prove shared-volume restore or the latest Compose CAS changes.
+
 - Commit `69167af` binds Compose stack removal to each full runtime ID, rechecks identity and
   state after preflight, and sends the same ID through Docker/Podman plugins to the privileged
   helper. Helper lookups and stop/remove actions target the captured immutable ID.
@@ -30,9 +42,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Source validations passed on one CPU: privileged helper library 102/102 and binary 132/132,
   Docker plugin 11/11, Podman plugin 10/10, Compose preflight/installed-stack/web elevation UI
   checks, installer recovery, release packaging, formatting, syntax and `git diff --check`.
-- Not covered here: Compose update/recreate identity races, direct restore of shared Compose
-  volumes (still explicitly refused), macOS, public router/DNS/firewall integration, or physical
-  disks. No physical disk or external network was used.
+- Not covered by the signed VM acceptance: live shared Compose-volume restore, latest Compose CAS
+  behavior, macOS, public router/DNS/firewall integration, or physical disks. No physical disk or
+  external network was used.
 
 ## Single-node Podman/Compose removal identity — 2026-11-19
 
@@ -49,8 +61,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   web elevation UI harness, JavaScript syntax, formatting and `git diff --check`.
 - The real Debian Podman/Btrfs acceptance has not yet been rerun against this change. Guarded
   Compose removal is deliberately unavailable on macOS until that platform has an equivalent
-  immutable-ID implementation; macOS was not tested. Update/recreate race protection is separate
-  work. Shared Compose-volume restore remains refused.
+  immutable-ID implementation; macOS was not tested. Update/recreate CAS is covered by later
+  source tests, but not by a fresh signed VM candidate in this historical acceptance.
 
 ## Single-node Compose shared volumes — 2026-11-19
 
@@ -75,7 +87,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   publication. The backup UI can choose between a new folder and an installed app's private volume;
   volume choices are joined against runtime inventory, registered roots, and exact Btrfs mounts.
   The destructive path shows its full target and requires the backend's exact confirmation phrase.
-  Shared Compose volumes are refused because all consumers are not yet quiesced as a group.
+  Shared Compose restore now uses a durable cross-runtime consumer transaction and ACL-checked
+  list/resume/finalize operations. It remains unverified against a live Btrfs guest; the source and
+  failure-state tests pass. Shared Compose volumes remain unsupported by Apple Container.
 - Compose import now offers Docker/Podman only when the runtime exposes the full preview, deploy,
   update, rollback, network, and removal operation set. Without a complete runtime it explains the
   gap and disables import/preview.

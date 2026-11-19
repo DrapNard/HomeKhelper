@@ -421,6 +421,29 @@ pub struct ManagedBackupVolumeRestore {
     pub storage_root_id: String,
     pub container: String,
     pub volume: String,
+    /// Set for a shared Compose volume; must equal `container` (the stable stack scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
+}
+
+/// Safe, path-free consumer status exposed to the unprivileged daemon for ACL filtering.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupVolumeRestoreConsumer {
+    pub runtime: ContainerRuntime,
+    pub container_id: String,
+    pub container_name: String,
+    pub was_running: bool,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupVolumeRestoreSummary {
+    pub restore_id: String,
+    pub target: ManagedBackupVolumeRestore,
+    pub state: String,
+    pub consumers: Vec<ManagedBackupVolumeRestoreConsumer>,
 }
 
 /// Helper-issued writable staging lease. The path is helper-derived and exists only for the
@@ -494,6 +517,14 @@ pub enum ContainerRuntime {
     #[default]
     Docker,
     Podman,
+}
+
+/// Expected coarse runtime state captured during a Compose compare-and-swap plan.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerRuntimeState {
+    Running,
+    Stopped,
 }
 
 /// One transient environment variable supplied from SecretStore for a single container create.
@@ -1904,6 +1935,10 @@ pub enum PrivilegedRequest {
         /// remove, and rename; the helper rechecks and targets this exact ID before mutation.
         #[serde(default)]
         expected_runtime_id: Option<String>,
+        /// Optional running/stopped state captured in the same Compose plan. When provided it
+        /// must match at the privileged mutation boundary; only stop/remove/rename accept it.
+        #[serde(default)]
+        expected_runtime_state: Option<ContainerRuntimeState>,
     },
     /// OpenVSCode uses a dedicated allowlisted profile and fixed workspace root. This protocol
     /// cannot express devices, arbitrary mounts, env, networking, capabilities or extra flags.
@@ -1998,6 +2033,13 @@ pub enum PrivilegedRequest {
         restore_id: String,
         target: ManagedBackupVolumeRestore,
     },
+    /// Resume a previously confirmed shared-volume restore without repeating its confirmation.
+    ResumeManagedBackupVolumeRestore {
+        restore_id: String,
+        target: ManagedBackupVolumeRestore,
+    },
+    /// List recoverable restore transactions without exposing staging or host filesystem paths.
+    ListManagedBackupVolumeRestores,
     /// Read-only directory discovery for the explicit host-files provider. This is intentionally
     /// not an arbitrary filesystem API: mutations and file contents use separate reviewed
     /// request variants when their symlink-safe implementations are ready.
@@ -2185,6 +2227,12 @@ pub enum PrivilegedResponse {
     ManagedBackupVolumeRestoreAborted {
         restore_id: String,
         already_aborted: bool,
+    },
+    ManagedBackupVolumeRestoreResumed {
+        restore_id: String,
+    },
+    ManagedBackupVolumeRestores {
+        restores: Vec<ManagedBackupVolumeRestoreSummary>,
     },
     HostFilesystemEntries {
         entries: Vec<HostFilesystemEntry>,
@@ -2485,6 +2533,7 @@ pub struct ContainerCommand<'a> {
     /// Immutable runtime instance identity captured by a Compose plan. If present, destructive
     /// lifecycle actions must target this exact ID rather than resolving the reusable name.
     pub expected_runtime_id: Option<&'a str>,
+    pub expected_runtime_state: Option<&'a ContainerRuntimeState>,
 }
 
 pub struct OpenVsCodeCommand<'a> {
@@ -2679,6 +2728,18 @@ pub trait SystemActions {
         _: &str,
     ) -> Result<bool> {
         bail!("managed app-volume restore recovery is unavailable")
+    }
+    fn resume_managed_backup_volume_restore(
+        &self,
+        _: &ManagedBackupVolumeRestore,
+        _: &str,
+    ) -> Result<()> {
+        bail!("managed app-volume restore resume is unavailable")
+    }
+    fn list_managed_backup_volume_restores(
+        &self,
+    ) -> Result<Vec<ManagedBackupVolumeRestoreSummary>> {
+        bail!("managed app-volume restore inventory is unavailable")
     }
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -3111,6 +3172,7 @@ pub fn handle_request(
             network,
             confirmation,
             expected_runtime_id,
+            expected_runtime_state,
         } => match validate_container_environment(environment).and_then(|()| {
             if !matches!(action, ContainerAction::Create) && !environment.is_empty() {
                 bail!("container environment is only valid during create")
@@ -3125,6 +3187,11 @@ pub fn handle_request(
                 }
                 validate_expected_container_runtime_id(expected_runtime_id)?;
             }
+            validate_container_runtime_state_precondition(
+                action,
+                expected_runtime_id.as_deref(),
+                expected_runtime_state.as_ref(),
+            )?;
             validate_container_request_with_new_id_and_confirmation(
                 action,
                 id.as_deref(),
@@ -3153,6 +3220,7 @@ pub fn handle_request(
                     network: network.as_deref(),
                     confirmation: confirmation.as_deref(),
                     expected_runtime_id: expected_runtime_id.as_deref(),
+                    expected_runtime_state: expected_runtime_state.as_ref(),
                 }) {
                     Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
                         PrivilegedResponse::Containers { output }
@@ -3520,6 +3588,31 @@ pub fn handle_request(
                         message: bounded_response_message(error.to_string()),
                     },
                 },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ResumeManagedBackupVolumeRestore { restore_id, target } => {
+            match validate_managed_backup_snapshot_lease_id(restore_id)
+                .and_then(|()| validate_managed_backup_volume_restore_target(target))
+            {
+                Ok(()) => match actions.resume_managed_backup_volume_restore(target, restore_id) {
+                    Ok(()) => PrivilegedResponse::ManagedBackupVolumeRestoreResumed {
+                        restore_id: restore_id.clone(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ListManagedBackupVolumeRestores => {
+            match actions.list_managed_backup_volume_restores() {
+                Ok(restores) => PrivilegedResponse::ManagedBackupVolumeRestores { restores },
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
                 },
@@ -4375,6 +4468,9 @@ pub fn validate_managed_backup_volume_restore_target(
         || validate_managed_volume_root_id(&target.storage_root_id).is_ok())
         || !valid_container_identifier(&target.container)
         || !valid_managed_volume_identifier(&target.volume)
+        || target.shared_scope.as_deref().is_some_and(|scope| {
+            !valid_container_identifier(scope) || scope != target.container.as_str()
+        })
     {
         bail!("managed app-volume restore target identity is invalid")
     }
@@ -4393,8 +4489,13 @@ pub fn validate_managed_backup_volume_restore_confirmation(
     {
         bail!("backup restore confirmation identity is invalid")
     }
+    let destination_kind = if target.shared_scope.is_some() {
+        "VOLUME-SHARED"
+    } else {
+        "VOLUME"
+    };
     let expected = format!(
-        "RESTORE BACKUP {job_id} VERSION {version} TO VOLUME:{}/{}/{}",
+        "RESTORE BACKUP {job_id} VERSION {version} TO {destination_kind}:{}/{}/{}",
         target.storage_root_id, target.container, target.volume
     );
     if confirmation != expected {
@@ -4847,6 +4948,25 @@ pub fn validate_expected_container_runtime_id(value: &str) -> Result<()> {
         bail!("expected container runtime ID must be a full 64-character hexadecimal ID")
     }
     Ok(())
+}
+
+pub fn validate_container_runtime_state_precondition(
+    action: &ContainerAction,
+    expected_runtime_id: Option<&str>,
+    expected_runtime_state: Option<&ContainerRuntimeState>,
+) -> Result<()> {
+    if expected_runtime_state.is_none() {
+        return Ok(());
+    }
+    if !matches!(
+        action,
+        ContainerAction::Stop | ContainerAction::Remove | ContainerAction::Rename
+    ) {
+        bail!("expected runtime state is only valid for stop, remove, or rename")
+    }
+    let runtime_id =
+        expected_runtime_id.context("expected runtime state requires an expected runtime ID")?;
+    validate_expected_container_runtime_id(runtime_id)
 }
 
 fn valid_managed_volume_identifier(value: &str) -> bool {
@@ -7182,6 +7302,7 @@ mod tests {
             storage_root_id: "fast-btrfs".into(),
             container: "media-server".into(),
             volume: "config".into(),
+            shared_scope: None,
         };
         assert!(validate_managed_backup_volume_restore_target(&restore).is_ok());
         let confirmation = "RESTORE BACKUP documents VERSION 00000000000000000001 TO VOLUME:fast-btrfs/media-server/config";
@@ -7201,6 +7322,27 @@ mod tests {
             "RESTORE BACKUP documents VERSION 00000000000000000001 TO VOLUME:fast-btrfs/other/config",
         )
         .is_err());
+        let shared = ManagedBackupVolumeRestore {
+            runtime: ContainerRuntime::Podman,
+            storage_root_id: "fast-btrfs".into(),
+            container: "media-stack".into(),
+            volume: "database".into(),
+            shared_scope: Some("media-stack".into()),
+        };
+        assert!(validate_managed_backup_volume_restore_target(&shared).is_ok());
+        assert!(validate_managed_backup_volume_restore_confirmation(
+            &shared,
+            "documents",
+            "00000000000000000001",
+            "RESTORE BACKUP documents VERSION 00000000000000000001 TO VOLUME-SHARED:fast-btrfs/media-stack/database",
+        ).is_ok());
+        assert!(
+            validate_managed_backup_volume_restore_target(&ManagedBackupVolumeRestore {
+                shared_scope: Some("another-stack".into()),
+                ..shared
+            })
+            .is_err()
+        );
         assert!(
             validate_managed_backup_volume_restore_target(&ManagedBackupVolumeRestore {
                 container: "../outside".into(),
@@ -8267,6 +8409,7 @@ mod tests {
                 network: _,
                 confirmation: _,
                 expected_runtime_id: _,
+                expected_runtime_state: _,
             }
         ));
         let podman = PrivilegedRequest::Container {
@@ -8283,6 +8426,7 @@ mod tests {
             network: None,
             confirmation: None,
             expected_runtime_id: None,
+            expected_runtime_state: None,
         };
         assert!(
             serde_json::to_string(&podman)
@@ -8297,6 +8441,44 @@ mod tests {
         assert!(validate_expected_container_runtime_id(&"A".repeat(64)).is_ok());
         assert!(validate_expected_container_runtime_id(&"a".repeat(63)).is_err());
         assert!(validate_expected_container_runtime_id(&format!("{}z", "a".repeat(63))).is_err());
+    }
+
+    #[test]
+    fn expected_container_state_is_limited_to_cas_lifecycle_actions() {
+        let runtime_id = "a".repeat(64);
+        let running = ContainerRuntimeState::Running;
+        assert!(
+            validate_container_runtime_state_precondition(
+                &ContainerAction::Stop,
+                Some(&runtime_id),
+                Some(&running),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_container_runtime_state_precondition(
+                &ContainerAction::Remove,
+                Some(&runtime_id),
+                Some(&ContainerRuntimeState::Stopped),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_container_runtime_state_precondition(
+                &ContainerAction::Start,
+                Some(&runtime_id),
+                Some(&running),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_container_runtime_state_precondition(
+                &ContainerAction::Rename,
+                None,
+                Some(&running),
+            )
+            .is_err()
+        );
     }
 
     #[test]

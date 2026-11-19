@@ -1,8 +1,9 @@
 //! Unix socket adapter for the root-owned managed Btrfs snapshot helper.
 
 use crate::{
-    AppVolumeRestoreLease, AppVolumeRestoreManager, AppVolumeRestoreTarget,
-    AppVolumeSnapshotManager, AppVolumeSource, BackupSnapshotLease,
+    AppVolumeRestoreConsumerStatus, AppVolumeRestoreLease, AppVolumeRestoreManager,
+    AppVolumeRestoreStatus, AppVolumeRestoreTarget, AppVolumeSnapshotManager, AppVolumeSource,
+    BackupSnapshotLease,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -14,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = homekhelper_privileged::MAX_REQUEST_BYTES as usize;
 
 /// Creates and releases helper-owned app-volume snapshot leases over the privileged socket.
 ///
@@ -238,6 +239,64 @@ impl AppVolumeRestoreManager for UnixSocketAppVolumeSnapshotManager {
             _ => bail!("unexpected response to app-volume restore cleanup"),
         }
     }
+
+    async fn resume(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()> {
+        if !canonical_uuid(restore_id) {
+            bail!("restore lease identifier is not a canonical UUID")
+        }
+        match self
+            .call(&PrivilegedRequest::ResumeManagedBackupVolumeRestore {
+                restore_id: restore_id.to_owned(),
+                target: helper_restore_target(target),
+            })
+            .await?
+        {
+            PrivilegedResponse::ManagedBackupVolumeRestoreResumed {
+                restore_id: resumed,
+            } if resumed == restore_id => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("helper rejected app-volume restore recovery: {message}")
+            }
+            _ => bail!("unexpected response to app-volume restore recovery"),
+        }
+    }
+
+    async fn list_pending(&self) -> Result<Vec<AppVolumeRestoreStatus>> {
+        let response = self
+            .call(&PrivilegedRequest::ListManagedBackupVolumeRestores)
+            .await?;
+        match response {
+            PrivilegedResponse::ManagedBackupVolumeRestores { restores } => Ok(restores
+                .into_iter()
+                .map(|restore| AppVolumeRestoreStatus {
+                    restore_id: restore.restore_id,
+                    target: AppVolumeRestoreTarget {
+                        runtime: restore.target.runtime,
+                        storage_root_id: restore.target.storage_root_id,
+                        container: restore.target.container,
+                        volume: restore.target.volume,
+                        shared_scope: restore.target.shared_scope,
+                    },
+                    state: restore.state,
+                    consumers: restore
+                        .consumers
+                        .into_iter()
+                        .map(|consumer| AppVolumeRestoreConsumerStatus {
+                            runtime: consumer.runtime,
+                            container_id: consumer.container_id,
+                            container_name: consumer.container_name,
+                            was_running: consumer.was_running,
+                            state: consumer.state,
+                        })
+                        .collect(),
+                })
+                .collect()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("helper rejected app-volume restore inventory: {message}")
+            }
+            _ => bail!("unexpected response to app-volume restore inventory"),
+        }
+    }
 }
 
 fn helper_restore_target(target: &AppVolumeRestoreTarget) -> ManagedBackupVolumeRestore {
@@ -246,6 +305,7 @@ fn helper_restore_target(target: &AppVolumeRestoreTarget) -> ManagedBackupVolume
         storage_root_id: target.storage_root_id.clone(),
         container: target.container.clone(),
         volume: target.volume.clone(),
+        shared_scope: target.shared_scope.clone(),
     }
 }
 
