@@ -11560,14 +11560,13 @@ fn with_container_gracefully_stopped<T>(
         );
     }
 
-    let snapshot_result = snapshot();
-    let restart_result = control.start().and_then(|()| {
+    let snapshot_result = snapshot().and_then(|value| {
         if control.is_running()? {
-            Ok(())
-        } else {
-            bail!("container did not return to its prior running state")
+            bail!("container restarted while its app-consistent snapshot was being created")
         }
+        Ok(value)
     });
+    let restart_result = restart_container_if_stopped(control);
     match (snapshot_result, restart_result) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(snapshot_error), Ok(())) => Err(snapshot_error),
@@ -11585,13 +11584,7 @@ fn restore_container_after_snapshot_error<T>(
 ) -> Result<T> {
     match control.is_running() {
         Ok(true) => Err(primary),
-        Ok(false) => match control.start().and_then(|()| {
-            if control.is_running()? {
-                Ok(())
-            } else {
-                bail!("container did not return to its prior running state")
-            }
-        }) {
+        Ok(false) => match restart_container_if_stopped(control) {
             Ok(()) => Err(primary),
             Err(restart) => Err(primary).context(format!(
                 "workload restart also failed and must be repaired: {restart:#}"
@@ -11600,6 +11593,17 @@ fn restore_container_after_snapshot_error<T>(
         Err(state_error) => Err(primary).context(format!(
             "cannot determine workload state after stop failure; inspect it manually: {state_error:#}"
         )),
+    }
+}
+
+fn restart_container_if_stopped(control: &impl SnapshotContainerControl) -> Result<()> {
+    if !control.is_running()? {
+        control.start()?;
+    }
+    if control.is_running()? {
+        Ok(())
+    } else {
+        bail!("container did not return to its prior running state")
     }
 }
 
@@ -14342,6 +14346,21 @@ mod tests {
         );
         assert!(failed_snapshot.running.get());
         assert!(failed_snapshot.calls.borrow().contains(&"start"));
+    }
+
+    #[test]
+    fn app_consistent_snapshot_rejects_a_workload_restarted_during_snapshot_creation() {
+        let restarted = fake_snapshot_container(true, 0);
+        let error = with_container_gracefully_stopped(&restarted, || {
+            assert!(!restarted.running.get());
+            restarted.running.set(true);
+            Ok("snapshot-lease")
+        })
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("restarted while its app-consistent snapshot"));
+        assert!(restarted.running.get());
+        assert!(!restarted.calls.borrow().contains(&"start"));
     }
 
     #[test]
