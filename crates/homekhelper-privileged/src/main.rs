@@ -3621,6 +3621,14 @@ impl SystemActions for LinuxActions {
                     command.args(["image", "pull", image.expect("validated container image")]);
                 }
                 ContainerAction::Create => {
+                    let id = id.expect("validated container id");
+                    // Refuse a known runtime-name collision before provisioning managed storage.
+                    // The rollback path intentionally preserves volumes when runtime state is
+                    // ambiguous; allocating them first would strand a fresh subvolume beside an
+                    // unrelated container that already owns this name.
+                    if container_runtime_has_id(binary, id)? {
+                        bail!("{display_name} container {id} already exists")
+                    }
                     if let Some(network) = network
                         && container_network_is_homekhelper_owned(binary, network)? != Some(true)
                     {
@@ -3628,13 +3636,7 @@ impl SystemActions for LinuxActions {
                             "container network {network} is not a verified HomeKhelper-managed network"
                         )
                     }
-                    command.args([
-                        "create",
-                        "--pull",
-                        "never",
-                        "--name",
-                        id.expect("validated container id"),
-                    ]);
+                    command.args(["create", "--pull", "never", "--name", id]);
                     if let Some(network) = network {
                         command.args(["--network", network]);
                     }
@@ -3655,8 +3657,7 @@ impl SystemActions for LinuxActions {
                         command.arg("--publish").arg(port.publish_argument());
                     }
                     for volume in volumes {
-                        let source =
-                            managed_volume_path(id.expect("validated container id"), volume)?;
+                        let source = managed_volume_path(id, volume)?;
                         newly_created_volumes.extend(source.created);
                         let mode = if volume.read_only { ",readonly" } else { "" };
                         command.arg("--mount").arg(format!(

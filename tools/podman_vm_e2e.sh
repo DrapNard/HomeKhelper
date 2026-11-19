@@ -52,7 +52,13 @@ readonly password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
     "HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_E2E_PULL_TEST_IMAGE_BASE64='$pull_test_image_base64' HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64='$btrfs_vm_device_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' HOMEKHELPER_PODMAN_SKIP_BTRFS='$skip_btrfs_phase' HOMEKHELPER_PODMAN_SKIP_PULL='$skip_image_pull' bash -s" <<'REMOTE'
-set -euo pipefail
+set -Eeuo pipefail
+e2e_stage='guest setup'
+step() {
+  e2e_stage=$1
+  printf 'Podman VM E2E stage: %s\n' "$e2e_stage"
+}
+trap 'status=$?; printf "Podman VM E2E failed during %s at line %s (status %s)\\n" "$e2e_stage" "$LINENO" "$status" >&2; exit "$status"' ERR
 
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
 readonly override_file="$override_directory/podman-e2e.conf"
@@ -207,6 +213,7 @@ printf '%s' "$(invoke list '{}')" | grep --fixed-strings --quiet "$container_nam
 # The normal smoke path tests the endpoint with a cached digest. Set
 # HOMEKHELPER_PODMAN_PULL_TEST_IMAGE to an uncached immutable digest to exercise actual registry
 # transfer through the daemon/helper IPC path; the guest must be able to reach that registry.
+e2e_stage='image pull through API and helper'
 if [ "$skip_image_pull" = 1 ]; then
   podman image inspect "$image_digest" >/dev/null
 elif [ -n "$pull_test_image" ]; then
@@ -220,6 +227,7 @@ elif [ -n "$pull_test_image" ]; then
 else
   invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
 fi
+e2e_stage='container runtime and network lifecycle'
 invoke start "{\"id\":\"$container_name\"}" >/dev/null
 test "$(podman inspect --format '{{.State.Running}}' "$container_name")" = true
 invoke restart "{\"id\":\"$container_name\"}" >/dev/null
@@ -309,6 +317,7 @@ unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --co
 test "$unsafe_status" = 400
 
 if [ "$skip_btrfs_phase" != 1 ]; then
+  step 'managed Btrfs volume creation and compression'
 # API-side purge requires an exact app-catalog volume declaration. Register the typed plan for
 # this disposable workload so the test reaches the Podman helper's confirmed purge path.
 volume_catalog_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
@@ -335,9 +344,11 @@ print(json.dumps({
 PY
 )
 invoke_apps upsert_catalog "$volume_catalog_payload" >/dev/null
+step 'create container with managed Btrfs subvolumes'
 invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"command\":[\"sleep\",\"600\"],\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 retained_volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/retained-data"
+step 'verify managed subvolumes and requested compression'
 btrfs subvolume show "$volume_path" >/dev/null
 btrfs subvolume show "$retained_volume_path" >/dev/null
 printf '%s' 'preserve-this-sibling-volume' > "$retained_volume_path/purge-sibling-marker"
@@ -345,6 +356,7 @@ retained_volume_sha256=$(sha256sum "$retained_volume_path/purge-sibling-marker" 
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=zstd'
 podman inspect "$volume_container_name" | grep --fixed-strings --quiet "$volume_path"
 if [ -n "$btrfs_vm_device" ]; then
+  step 'Btrfs mount-loss refusal and recovery'
   invoke start "{\"id\":\"$volume_container_name\"}" >/dev/null
   test "$(podman inspect --format '{{.State.Running}}' "$volume_container_name")" = true
   podman exec "$volume_container_name" sh -c 'printf %s btrfs-live-mount > /var/lib/app/live-mount-marker'
@@ -372,9 +384,11 @@ if [ -n "$btrfs_vm_device" ]; then
   btrfs subvolume show "$volume_path" >/dev/null
   test "$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')" = "$live_marker_sha256"
 fi
+step 'managed volume compression update and recompression'
 dd if=/dev/zero of="$volume_path/recompress-fixture" bs=1M count=2 status=none
 fixture_sha256=$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')
 # Even a stopped-but-existing container must be removed before its volume can be recompressed.
+step 'confirm recompression refuses an existing stopped container'
 if invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data zstd\"}" >/dev/null 2>&1; then
   printf '%s\n' 'Podman managed-volume recompression unexpectedly succeeded while the container existed' >&2
   exit 1
@@ -382,36 +396,76 @@ fi
 
 # Runtime removal deliberately keeps data. The distinct purge operation needs the repeated
 # identifier-bound phrase and refuses to operate until the runtime no longer owns the workload.
+step 'remove stopped container while retaining volume data'
 invoke remove "{\"id\":\"$volume_container_name\"}" >/dev/null
 test -d "$volume_path"
+step 'update retained volume compression policy'
 invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data lzo\"}" >/dev/null
 btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
-invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data lzo\"}" >/dev/null
-btrfs property get "$volume_path" compression | grep --fixed-strings --quiet 'compression=lzo'
-test "$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')" = "$fixture_sha256"
+step 'recompress retained volume data'
+if ! invoke recompress_managed_volume "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"RECOMPRESS MANAGED VOLUME $volume_container_name/app-data lzo\"}" >/dev/null; then
+  printf '%s\n' 'Podman failed to recompress the retained Btrfs volume.' >&2
+  exit 1
+fi
+step 'verify recompressed volume policy and data'
+compression_after_recompress=$(btrfs property get "$volume_path" compression)
+printf 'Compression property after recompression: %s\n' "$compression_after_recompress"
+printf '%s' "$compression_after_recompress" | grep --fixed-strings --quiet 'compression=lzo'
+fixture_sha256_after_recompress=$(sha256sum "$volume_path/recompress-fixture" | awk '{print $1}')
+printf 'Fixture SHA-256 before/after recompression: %s / %s\n' \
+  "$fixture_sha256" "$fixture_sha256_after_recompress"
+test "$fixture_sha256_after_recompress" = "$fixture_sha256"
+step 'restore default compression policy'
 invoke set_managed_volume_compression "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\"}],\"confirmation\":\"SET MANAGED VOLUME COMPRESSION $volume_container_name/app-data default\"}" >/dev/null
 test -z "$(btrfs property get "$volume_path" compression)"
+step 'purge selected managed volume and retain sibling'
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
+step 'verify selected volume purge and sibling preservation'
 # A retry after a lost success response is safe, and an exact-volume purge must preserve every
 # unselected sibling subvolume and its contents.
-! test -e "$volume_path"
-btrfs subvolume show "$retained_volume_path" >/dev/null
-test "$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')" = "$retained_volume_sha256"
-test "$(find "/var/lib/homekhelper-privileged/containers/$volume_container_name" -mindepth 1 -maxdepth 1 -printf '%f\n')" = retained-data
+if test -e "$volume_path"; then
+  printf 'Purged managed volume still exists: %s\n' "$volume_path" >&2
+  exit 1
+fi
+if ! btrfs subvolume show "$retained_volume_path" >/dev/null; then
+  printf 'Sibling managed volume was not preserved: %s\n' "$retained_volume_path" >&2
+  exit 1
+fi
+retained_volume_sha256_after_purge=$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')
+if [ "$retained_volume_sha256_after_purge" != "$retained_volume_sha256" ]; then
+  printf 'Sibling volume marker changed after purge: %s / %s\n' \
+    "$retained_volume_sha256" "$retained_volume_sha256_after_purge" >&2
+  exit 1
+fi
+remaining_volume_names=$(find "/var/lib/homekhelper-privileged/containers/$volume_container_name" -mindepth 1 -maxdepth 1 -printf '%f\n')
+if [ "$remaining_volume_names" != retained-data ]; then
+  printf 'Unexpected managed volumes remain after exact purge: %s\n' "$remaining_volume_names" >&2
+  exit 1
+fi
+step 'retry exact purge idempotently'
 invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"lzo\"}],\"confirmation\":\"PURGE MANAGED VOLUMES $volume_container_name\"}" >/dev/null
-! test -e "$volume_path"
+if test -e "$volume_path"; then
+  printf 'Repeated purge recreated or retained the target volume: %s\n' "$volume_path" >&2
+  exit 1
+fi
+step 'remove managed catalog entry'
 btrfs subvolume show "$retained_volume_path" >/dev/null
 test "$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')" = "$retained_volume_sha256"
 invoke_apps remove_catalog "{\"id\":\"$volume_container_name\"}" >/dev/null
 
-# A runtime-side name collision occurs after the helper has provisioned the bind source.  Verify
-# the request is compensated without removing any existing managed volume.
+# A runtime-side name collision must be rejected before the helper provisions any bind source.
+# Verify it leaves the unrelated container and the managed-volume tree untouched.
+step 'verify failed Podman create compensates Btrfs volume allocation'
 podman create --name "$rollback_volume_container_name" --network none --restart=no "$image" sleep 600 >/dev/null
 if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null 2>&1; then
   printf '%s\n' 'duplicate Podman create unexpectedly succeeded' >&2
   exit 1
 fi
-! test -e "/var/lib/homekhelper-privileged/containers/$rollback_volume_container_name/app-data"
+if test -e "/var/lib/homekhelper-privileged/containers/$rollback_volume_container_name/app-data"; then
+  printf '%s\n' 'Failed Podman create left its newly allocated Btrfs volume behind.' >&2
+  exit 1
+fi
+step 'Podman and managed-volume checks complete'
 
 fi
 REMOTE
