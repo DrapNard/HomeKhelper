@@ -1447,6 +1447,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "homekhelper-auth",
  "homekhelper-backup-source",
  "homekhelper-events",
  "homekhelper-plugin-api",
@@ -1986,6 +1987,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-auth",
  "homekhelper-plugin-api",
  "homekhelper-privileged",
  "serde_json",

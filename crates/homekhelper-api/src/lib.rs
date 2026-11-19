@@ -4796,6 +4796,7 @@ fn validate_acl_identity_subject(core: &Core, rule: &AclRule) -> anyhow::Result<
             .list_users()?
             .iter()
             .any(|user| user.username == *username)),
+        AclSubject::Group(name) if is_namespaced_oidc_group(name) => Ok(true),
         AclSubject::Group(name) => Ok(core
             .auth
             .list_groups()?
@@ -4803,6 +4804,28 @@ fn validate_acl_identity_subject(core: &Core, rule: &AclRule) -> anyhow::Result<
             .any(|group| group.name == *name)),
         _ => Ok(true),
     }
+}
+
+fn is_namespaced_oidc_group(value: &str) -> bool {
+    if value.len() > 96 {
+        return false;
+    }
+    let mut parts = value.split(':');
+    let (Some("oidc"), Some(provider), Some(group), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let portable = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 64
+            && part.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'_' | b'-')
+            })
+    };
+    portable(provider) && portable(group)
 }
 
 fn reject_missing_acl_identity(core: &Core, rule: &AclRule) -> Option<Response> {
@@ -8128,6 +8151,7 @@ mod tests {
         MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES, OperationKind, Plugin, PluginMetadata,
         PluginOperation, PluginTier,
     };
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -9199,6 +9223,64 @@ mod tests {
         )
         .await;
         assert_eq!(stale_group_rejected.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn oidc_namespaced_group_can_receive_local_resource_acl() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let administrator = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", administrator.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&administrator.csrf_token).unwrap(),
+        );
+        let state = State(ApiState::new(Arc::clone(&core), false, true));
+        let rule = AclRule {
+            id: "authentik-family-jellyfin".into(),
+            priority: 100,
+            subject: AclSubject::Group("oidc:authentik:family".into()),
+            resource: "app:jellyfin".into(),
+            action: "app.open".into(),
+            effect: homekhelper_core::AclEffect::Allow,
+        };
+        let response = upsert_acl_rule(state, headers, Json(rule)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let external_user = core
+            .auth
+            .authenticate_external_identity(
+                "https://auth.example",
+                "user-123",
+                Some("Family User"),
+                BTreeSet::from(["oidc:authentik:family".into()]),
+            )
+            .unwrap();
+        let decision = core
+            .policy
+            .evaluate(
+                &external_user.subject,
+                &PolicyRequest {
+                    resource: "app:jellyfin".into(),
+                    action: "app.open".into(),
+                    context: BTreeMap::new(),
+                },
+            )
+            .await;
+        assert!(decision.allowed, "{}", decision.reason);
+
+        assert!(!is_namespaced_oidc_group("oidc:../admin"));
+        assert!(!is_namespaced_oidc_group("oidc:provider:group:extra"));
+        assert!(!is_namespaced_oidc_group("oidc:Provider:family"));
     }
 
     #[tokio::test]

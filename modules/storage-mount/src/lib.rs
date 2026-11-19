@@ -4,7 +4,8 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier,
+    UiContribution,
 };
 use homekhelper_privileged::{
     ManagedStorageMount, PrivilegedRequest, PrivilegedResponse, StorageMountCommand,
@@ -242,6 +243,23 @@ impl Plugin for StorageMountPlugin {
         Ok(format!("storage:volume:{id}"))
     }
 
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        self.operation_resource(operation, &input)?;
+        if operation != "list" {
+            return self.invoke(operation, input).await;
+        }
+
+        let mounts = self.manager.list().await?;
+        Ok(serde_json::to_value(
+            filter_visible_mounts(mounts, &context).await?,
+        )?)
+    }
+
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
             "list" => {
@@ -249,7 +267,7 @@ impl Plugin for StorageMountPlugin {
                 {
                     bail!("list requires an empty object")
                 }
-                Ok(serde_json::to_value(self.manager.list().await?)?)
+                bail!("storage mount inventory requires an invocation authorization context")
             }
             "mount" => {
                 let command = Self::mount_command(&input)?;
@@ -287,6 +305,20 @@ impl Plugin for StorageMountPlugin {
             _ => bail!("unknown storage mount operation"),
         }
     }
+}
+
+async fn filter_visible_mounts(
+    mounts: Vec<ManagedStorageMount>,
+    context: &InvocationContext,
+) -> Result<Vec<ManagedStorageMount>> {
+    let mut visible = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        let resource = format!("storage:volume:{}", mount.id);
+        if context.can(&resource, "storage.view").await? {
+            visible.push(mount);
+        }
+    }
+    Ok(visible)
 }
 
 #[cfg(test)]
@@ -408,11 +440,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_operation_exposes_only_the_helper_mount_inventory() {
+    async fn list_operation_requires_authorization_context() {
         let plugin = StorageMountPlugin::new(Arc::new(MockManager(Mutex::new(Vec::new()))));
+        assert!(plugin.invoke("list", serde_json::json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mount_inventory_filters_volume_ids_and_paths_by_acl() {
+        use homekhelper_auth::Subject;
+        use homekhelper_plugin_api::{
+            InvocationAuthorizationDecision, InvocationAuthorizer, InvocationContext,
+        };
+
+        struct DenyAll;
+        #[async_trait]
+        impl InvocationAuthorizer for DenyAll {
+            async fn can(&self, _: &str, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        struct InventoryManager;
+        #[async_trait]
+        impl StorageMountManager for InventoryManager {
+            async fn mount(&self, _: StorageMountCommand) -> Result<PathBuf> {
+                bail!("not used")
+            }
+
+            async fn unmount(&self, _: StorageUnmountCommand) -> Result<bool> {
+                bail!("not used")
+            }
+
+            async fn recover(&self, _: StorageMountRecoveryCommand) -> Result<(PathBuf, bool)> {
+                bail!("not used")
+            }
+
+            async fn list(&self) -> Result<Vec<ManagedStorageMount>> {
+                Ok(vec![
+                    ManagedStorageMount {
+                        id: "family".into(),
+                        filesystem_uuid: "12345678-abcd-90ef-1234-567890abcdef".into(),
+                        filesystem: homekhelper_privileged::ManagedStorageFilesystem::Btrfs,
+                        mount_path: "/mnt/homekhelper/storage/family".into(),
+                        mounted: true,
+                    },
+                    ManagedStorageMount {
+                        id: "private".into(),
+                        filesystem_uuid: "abcdef12-abcd-90ef-1234-567890abcdef".into(),
+                        filesystem: homekhelper_privileged::ManagedStorageFilesystem::Ext4,
+                        mount_path: "/mnt/homekhelper/storage/private".into(),
+                        mounted: false,
+                    },
+                ])
+            }
+        }
+
+        let context = InvocationContext::new(Subject::bootstrap_admin(), Arc::new(DenyAll))
+            .with_authorized_decisions([
+                InvocationAuthorizationDecision {
+                    resource: "storage:volume:family".into(),
+                    action: "storage.view".into(),
+                    allowed: true,
+                },
+                InvocationAuthorizationDecision {
+                    resource: "storage:volume:private".into(),
+                    action: "storage.view".into(),
+                    allowed: false,
+                },
+            ])
+            .unwrap();
+        let plugin = StorageMountPlugin::new(Arc::new(InventoryManager));
+        let visible = plugin
+            .invoke_with_context("list", serde_json::json!({}), context)
+            .await
+            .unwrap();
+
+        assert_eq!(visible.as_array().unwrap().len(), 1);
+        assert_eq!(visible[0]["id"], "family");
+        assert_eq!(visible[0]["mount_path"], "/mnt/homekhelper/storage/family");
         assert_eq!(
-            plugin.invoke("list", serde_json::json!({})).await.unwrap(),
-            serde_json::json!([])
+            visible[0]["filesystem_uuid"],
+            "12345678-abcd-90ef-1234-567890abcdef"
         );
     }
 
