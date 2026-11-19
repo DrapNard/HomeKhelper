@@ -176,7 +176,9 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
         | PrivilegedResponse::ManagedBackupVolumeRestorePrepared { .. }
         | PrivilegedResponse::ManagedBackupVolumeRestoreCommitted { .. }
         | PrivilegedResponse::ManagedBackupVolumeRestoreFinalized { .. }
-        | PrivilegedResponse::ManagedBackupVolumeRestoreAborted { .. } => {
+        | PrivilegedResponse::ManagedBackupVolumeRestoreAborted { .. }
+        | PrivilegedResponse::ManagedBackupVolumeRestoreResumed { .. }
+        | PrivilegedResponse::ManagedBackupVolumeRestores { .. } => {
             bail!("privileged share helper returned an unexpected storage response")
         }
         PrivilegedResponse::PowerScheduled { .. } => {
@@ -2430,15 +2432,23 @@ mod tests {
     }
 
     #[test]
-    fn share_apply_transport_rejects_managed_volume_copy_inventory_response() {
-        let error = validate_share_apply_response(PrivilegedResponse::ManagedVolumeCopies {
-            copies: Vec::new(),
-        })
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "privileged share helper returned an unexpected storage response"
-        );
+    fn share_apply_transport_rejects_unexpected_storage_responses() {
+        let responses = [
+            PrivilegedResponse::ManagedVolumeCopies { copies: Vec::new() },
+            PrivilegedResponse::ManagedBackupVolumeRestoreResumed {
+                restore_id: "restore-1".into(),
+            },
+            PrivilegedResponse::ManagedBackupVolumeRestores {
+                restores: Vec::new(),
+            },
+        ];
+        for response in responses {
+            let error = validate_share_apply_response(response).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "privileged share helper returned an unexpected storage response"
+            );
+        }
     }
 
     #[test]
