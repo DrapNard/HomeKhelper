@@ -93,7 +93,7 @@ readonly release_attester="$candidate_packaging/homekhelper-release-attest.sh"
     || fail 'signed candidate omits the license or release attester'
 for relative_path in packaging/install-debian.sh packaging/install-verified-debian.sh \
     packaging/release-inputs.sh packaging/recover-debian-install.sh \
-    packaging/verify-release.sh packaging/README.md; do
+    packaging/verify-release.sh packaging/installer-health.sh packaging/README.md; do
     cmp --silent -- "$source_root/$relative_path" "$candidate_root/$relative_path" \
         || fail "candidate packaging differs from the current worktree: $relative_path"
 done
@@ -126,6 +126,7 @@ cp -- "$candidate_packaging/install-debian.sh" \
     "$candidate_packaging/release-inputs.sh" \
     "$candidate_packaging/recover-debian-install.sh" \
     "$candidate_packaging/verify-release.sh" \
+    "$candidate_packaging/installer-health.sh" \
     "$candidate_packaging/README.md" \
     "$candidate_packaging/homekhelper-release-attest.sh" \
     "$candidate_packaging/homekhelper-diagnostics.sh" \

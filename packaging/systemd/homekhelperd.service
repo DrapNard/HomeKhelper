@@ -32,6 +32,10 @@ StateDirectory=homekhelper
 # mount's ownership or mode.
 ReadWritePaths=/mnt/homekhelper/storage
 ReadWritePaths=/run/homekhelper-wasm-auth
+# Direct app-volume restore writes only into a helper-created staging subvolume below the default
+# container root. The helper grants the daemon rwX ACLs on that exact lease and revokes them before
+# publication; the root itself and sibling workloads stay inaccessible to the unprivileged daemon.
+ReadWritePaths=/var/lib/homekhelper-privileged/containers
 # Receive storage-provider mount changes from the host without propagating daemon mounts back.
 MountFlags=slave
 NoNewPrivileges=yes

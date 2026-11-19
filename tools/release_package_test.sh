@@ -73,6 +73,14 @@ test -x "$extracted_package/packaging/homekhelper-builder-setup.sh"
 test -f "$extracted_package/packaging/reverse-proxy/nginx/homekhelper-builder.conf"
 test -x "$extracted_package/packaging/homekhelper-release-attest.sh"
 test -f "$extracted_package/packaging/systemd/homekhelper-luks-boot@.service"
+if grep --fixed-strings --quiet 'RestrictSUIDSGID=yes' \
+    "$extracted_package/packaging/systemd/homekhelper-privileged.service"; then
+    printf '%s\n' 'privileged helper must permit the OCI runtime to prepare container rootfs entries' >&2
+    exit 1
+fi
+grep --fixed-strings --quiet \
+    'ReadWritePaths=/var/lib/homekhelper-privileged/containers' \
+    "$extracted_package/packaging/systemd/homekhelperd.service"
 test -f "$extracted_package/LICENSE"
 (
     cd -- "$extracted_package"

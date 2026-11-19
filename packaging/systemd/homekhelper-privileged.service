@@ -50,7 +50,10 @@ ProtectKernelTunables=no
 # sandbox feature enabled makes runc fail before the container starts.
 ProtectHostname=no
 ProtectProc=invisible
-RestrictSUIDSGID=yes
+# Do not enable RestrictSUIDSGID here: the typed Podman lifecycle invokes crun, which must create
+# OCI rootfs device entries. Restricting setuid/setgid changes makes crun fail while resolving
+# `/dev/null` under the container rootfs. This permission is confined to the helper's already
+# typed, fixed-argument runtime operations; it does not expose arbitrary host commands.
 # Podman launches OCI workloads through runc, which must create their PID/mount/network
 # namespaces. The helper protocol remains typed and does not expose a namespace or command API.
 RestrictNamespaces=no

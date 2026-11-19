@@ -85,7 +85,10 @@ migrate_legacy_container_directory() {
     elif [[ ! -e $destination && ! -L $destination ]]; then
         install --directory --owner root --group root --mode 0700 "$destination"
     fi
-    validate_root_0700_directory "$destination"
+    # The daemon receives only the exact traverse ACL on this private root. Backup restore adds
+    # temporary rwX ACLs to one helper-created staging subvolume below it; allow that reviewed
+    # traversal mode during upgrade without broadening the daemon's access to sibling volumes.
+    validate_root_0700_directory "$destination" true
 }
 
 wait_for_daemon_health() {

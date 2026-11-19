@@ -2,6 +2,38 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Podman/Btrfs final acceptance — 2026-11-19
+
+- Commit `69167af` binds Compose stack removal to each full runtime ID, rechecks identity and
+  state after preflight, and sends the same ID through Docker/Podman plugins to the privileged
+  helper. Helper lookups and stop/remove actions target the captured immutable ID.
+- The signed Debian 13 candidate exposed two real single-node runtime issues. `RestrictSUIDSGID`
+  prevented crun from starting rootful Podman containers, so it is not applied to the typed
+  privileged helper. `ProtectSystem=strict` made the daemon's Btrfs restore staging path read-only,
+  so the daemon may write within the managed container-root mount; the helper still grants exact
+  temporary `rwX` ACLs only on the restore lease and revokes them before publication. The installer
+  now accepts the exact root-owned `homekhelper:--x` traverse ACL on that root during upgrades.
+- A fresh signed candidate from the resulting worktree was installed and upgrade/recovery checked
+  in a disposable Debian 13 KVM guest. The complete Podman API/helper E2E then passed with a
+  separate guest-only Btrfs QCOW: create/start/restart/stop, networks and Compose metadata, managed
+  Btrfs subvolumes and compression, mount-loss refusal/recovery, backup, folder restore, rejected
+  bad confirmation, direct restore to an existing private volume, restore finalization, content
+  hashes, recompression, idempotent exact-volume purge with sibling preservation, and failed-create
+  compensation. Cleanup left no test containers or managed test subvolumes; the guest was shut
+  down and the Btrfs QCOW UUID was unchanged. The VM root was ext4, so this does not validate root
+  SnapshotFS.
+- Candidate archive SHA-256:
+  `abc791a52dde61f80c4f1bfa4372ee924c98c9e355cf94a2ac73522d18f5b95e`. Signed candidate and
+  acceptance evidence are retained under `/var/tmp/homekhelper-single-node-acceptance-20261119-evidence`.
+  The stopped guest QCOWs remain under `/var/tmp/homekhelper-single-node-acceptance-20261119`;
+  automated cleanup rejected their removal, so they were left untouched.
+- Source validations passed on one CPU: privileged helper library 102/102 and binary 132/132,
+  Docker plugin 11/11, Podman plugin 10/10, Compose preflight/installed-stack/web elevation UI
+  checks, installer recovery, release packaging, formatting, syntax and `git diff --check`.
+- Not covered here: Compose update/recreate identity races, direct restore of shared Compose
+  volumes (still explicitly refused), macOS, public router/DNS/firewall integration, or physical
+  disks. No physical disk or external network was used.
+
 ## Single-node Podman/Compose removal identity — 2026-11-19
 
 - Compose decommission plans now bind each Docker/Podman workload to its full 64-character
