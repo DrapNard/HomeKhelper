@@ -424,6 +424,7 @@ impl Plugin for DockerHubStorePlugin {
                     return Ok(serde_json::json!({"image":image}));
                 }
                 let image = self.api.resolve(&repository, tag).await?;
+                validate_resolved_image(&repository, &image)?;
                 self.cache(key, CachedValue::Resolve(image.clone()));
                 Ok(serde_json::json!({"image":image}))
             }
@@ -537,6 +538,17 @@ fn valid_digest(digest: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn validate_resolved_image(repository: &str, image: &str) -> Result<()> {
+    let prefix = format!("{repository}@");
+    let digest = image
+        .strip_prefix(&prefix)
+        .ok_or_else(|| anyhow!("Docker Hub resolved an image for a different repository"))?;
+    if !valid_digest(digest) {
+        bail!("Docker Hub returned an invalid immutable image digest")
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +579,23 @@ mod tests {
                 .unwrap()
                 .push(format!("resolve:{repository}:{tag}"));
             Ok(format!("{repository}@sha256:{}", "a".repeat(64)))
+        }
+    }
+
+    struct ResolveResponse(String);
+
+    #[async_trait]
+    impl DockerHubApi for ResolveResponse {
+        async fn search(&self, _: &str) -> Result<Vec<HubResult>> {
+            Ok(Vec::new())
+        }
+
+        async fn tags(&self, _: &str) -> Result<Vec<HubTag>> {
+            Ok(Vec::new())
+        }
+
+        async fn resolve(&self, _: &str, _: &str) -> Result<String> {
+            Ok(self.0.clone())
         }
     }
 
@@ -667,6 +696,30 @@ mod tests {
             },
         );
         assert!(plugin.cached(&expired_key).is_none());
+    }
+
+    #[tokio::test]
+    async fn resolution_rejects_a_different_repository_or_mutable_digest_before_catalog_use() {
+        let invalid_images = [
+            format!("attacker/image@sha256:{}", "a".repeat(64)),
+            "library/nginx@sha256:not-a-digest".to_owned(),
+            "library/nginx:latest".to_owned(),
+        ];
+
+        for image in invalid_images {
+            let plugin = DockerHubStorePlugin::new(ResolveResponse(image));
+            let error = plugin
+                .invoke(
+                    "resolve",
+                    serde_json::json!({"repository":"nginx","tag":"latest"}),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("repository") || error.to_string().contains("digest"),
+                "unexpected resolution error: {error}"
+            );
+        }
     }
 
     #[test]
