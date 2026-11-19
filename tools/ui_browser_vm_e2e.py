@@ -17,6 +17,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from urllib.parse import urlsplit
@@ -34,6 +35,13 @@ CONTAINER_FAILURE_IMAGE = (
     f"{CONTAINER_IMAGE.split('@sha256:')[0]}@sha256:{'0' * 64}" if CONTAINER_IMAGE else None
 )
 CONTAINER_RUNTIME = os.environ.get("HOMEKHELPER_UI_CONTAINER_RUNTIME", "docker")
+UI_TEMP_ROOT_ENV = "HOMEKHELPER_UI_TEMP_ROOT"
+UI_TEMP_ROOT_DEFAULT = "/var/tmp"
+UI_TEMP_DIRECTORY_PREFIXES = {
+    "browser": "homekhelper-ui-browser-",
+    "restricted": "homekhelper-ui-browser-restricted-",
+    "archive": "homekhelper-ui-archive-",
+}
 
 WEBSOCKET_CLOSE_MONITOR_SCRIPT = """(() => {
   const NativeWebSocket = window.WebSocket;
@@ -72,6 +80,84 @@ WEBSOCKET_CLOSE_MONITOR_SCRIPT = """(() => {
 
 if CONTAINER_RUNTIME not in {"docker", "podman", "apple_container"}:
     raise RuntimeError("container UI test runtime must be docker, podman, or apple_container")
+
+
+def ui_temporary_root() -> Path:
+    """Return the configured private-test parent without following a symlink at its leaf."""
+    configured_root = Path(os.environ.get(UI_TEMP_ROOT_ENV, UI_TEMP_ROOT_DEFAULT)).expanduser()
+    if not configured_root.is_absolute() or configured_root.is_symlink():
+        raise RuntimeError(f"{UI_TEMP_ROOT_ENV} must name an absolute, non-symlink directory")
+    try:
+        root = configured_root.resolve(strict=True)
+    except OSError as error:
+        raise RuntimeError(f"UI temporary root is unavailable: {configured_root}") from error
+    if not root.is_dir():
+        raise RuntimeError(f"UI temporary root is not a directory: {root}")
+    return root
+
+
+def create_ui_temporary_directory(kind: str) -> Path:
+    """Create a unique mode-0700 directory below the configured UI test root."""
+    try:
+        prefix = UI_TEMP_DIRECTORY_PREFIXES[kind]
+    except KeyError as error:
+        raise ValueError(f"unsupported UI temporary directory kind: {kind}") from error
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=ui_temporary_root()))
+    os.chmod(path, stat.S_IRWXU)
+    return path
+
+
+def cleanup_ui_temporary_directory(path: Path, kind: str) -> None:
+    """Remove only an owned private directory directly below the configured root."""
+    try:
+        prefix = UI_TEMP_DIRECTORY_PREFIXES[kind]
+    except KeyError as error:
+        raise ValueError(f"unsupported UI temporary directory kind: {kind}") from error
+    if path.is_symlink() or not path.is_absolute() or not path.name.startswith(prefix):
+        raise RuntimeError(f"refusing to clean an unexpected UI temporary path: {path}")
+    root = ui_temporary_root()
+    if path.parent.resolve(strict=True) != root:
+        raise RuntimeError(f"refusing to clean a UI temporary path outside {root}")
+    try:
+        details = path.lstat()
+    except FileNotFoundError:
+        return
+    if (
+        not stat.S_ISDIR(details.st_mode)
+        or details.st_uid != os.geteuid()
+        or stat.S_IMODE(details.st_mode) != stat.S_IRWXU
+        or path.resolve(strict=True).parent != root
+    ):
+        raise RuntimeError(f"refusing to clean a non-private UI temporary directory: {path}")
+    shutil.rmtree(path)
+
+
+def self_test_ui_temporary_directories() -> None:
+    """Exercise unique allocation and strict cleanup without starting Chromium or a VM."""
+    with tempfile.TemporaryDirectory(
+        prefix="homekhelper-ui-temp-parent-", dir=UI_TEMP_ROOT_DEFAULT
+    ) as parent:
+        os.environ[UI_TEMP_ROOT_ENV] = parent
+        first = create_ui_temporary_directory("browser")
+        second = create_ui_temporary_directory("archive")
+        assert first != second
+        assert first.parent == Path(parent)
+        assert second.parent == Path(parent)
+        assert stat.S_IMODE(first.stat().st_mode) == stat.S_IRWXU
+        assert stat.S_IMODE(second.stat().st_mode) == stat.S_IRWXU
+        (first / "profile-data").write_text("fixture", encoding="utf-8")
+        try:
+            cleanup_ui_temporary_directory(Path(parent), "browser")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("cleanup accepted its parent instead of a created child")
+        cleanup_ui_temporary_directory(first, "browser")
+        assert not first.exists()
+        assert second.is_dir(), "cleanup removed a sibling temporary directory"
+        cleanup_ui_temporary_directory(second, "archive")
+        assert not second.exists()
+    print("UI temporary directory allocation and bounded cleanup checks passed.")
 
 
 def office_docx_fixture_base64() -> str:
@@ -1295,7 +1381,7 @@ def verify_restricted_apps_workspace(
     This deliberately does not reuse the administrator's cookie.  It proves the UI quick-access
     path grants the Apps workspace and exposes only the specifically allowed launchers.
     """
-    profile = Path(f"/tmp/homekhelper-ui-browser-restricted-{secrets.token_hex(12)}")
+    profile = create_ui_temporary_directory("restricted")
     reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     reservation.bind(("127.0.0.1", DEBUG_PORT))
     debug_port = reservation.getsockname()[1]
@@ -1450,14 +1536,13 @@ def verify_restricted_apps_workspace(
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-        shutil.rmtree(profile, ignore_errors=True)
+        cleanup_ui_temporary_directory(profile, "restricted")
 
 
 def main() -> None:
     password = os.environ["HOMEKHELPER_UI_PASSWORD"]
-    profile = Path(f"/tmp/homekhelper-ui-browser-{secrets.token_hex(12)}")
-    archive_download_directory = Path(f"/tmp/homekhelper-ui-archive-{secrets.token_hex(12)}")
-    archive_download_directory.mkdir(mode=0o700)
+    profile = create_ui_temporary_directory("browser")
+    archive_download_directory = create_ui_temporary_directory("archive")
     reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     reservation.bind(("127.0.0.1", DEBUG_PORT))
     debug_port = reservation.getsockname()[1]
@@ -4404,9 +4489,14 @@ def main() -> None:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-        shutil.rmtree(profile, ignore_errors=True)
-        shutil.rmtree(archive_download_directory, ignore_errors=True)
+        cleanup_ui_temporary_directory(profile, "browser")
+        cleanup_ui_temporary_directory(archive_download_directory, "archive")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--self-test-temp-paths"]:
+        self_test_ui_temporary_directories()
+    elif sys.argv[1:]:
+        raise SystemExit(f"unexpected arguments: {' '.join(sys.argv[1:])}")
+    else:
+        main()
