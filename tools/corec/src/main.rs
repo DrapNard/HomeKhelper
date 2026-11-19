@@ -536,19 +536,36 @@ fn safe_plugin_payload(source_manifest: &Path, relative: &Path) -> Result<PathBu
     if relative.is_absolute()
         || relative
             .components()
-            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+            .any(|component| !matches!(component, Component::Normal(_)))
     {
         bail!("external plugin payload must be a relative non-traversing path")
     }
-    let path = source_manifest
+    let source_root = source_manifest
         .parent()
         .context("external plugin manifest has no parent")?
-        .join(relative);
+        .canonicalize()
+        .context("resolve external plugin source directory")?;
+    let mut path = source_root.clone();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            unreachable!("relative payload components were validated above")
+        };
+        path.push(name);
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspect external plugin payload {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("external plugin payload path cannot contain symbolic links")
+        }
+    }
     let metadata = fs::symlink_metadata(&path)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() {
         bail!("external plugin payload must be a regular file")
     }
-    Ok(path)
+    let canonical_path = fs::canonicalize(&path).context("resolve external plugin payload")?;
+    if !canonical_path.starts_with(&source_root) {
+        bail!("external plugin payload escaped its source directory")
+    }
+    Ok(canonical_path)
 }
 
 fn registry_now_unix() -> Result<u64> {
@@ -3749,7 +3766,7 @@ fn assemble_generation_from(
             .unwrap_or("bin");
         let payload_name = format!("{}.{}", source.id, extension);
         let bundled_payload = payload_dir.join(&payload_name);
-        fs::copy(payload, &bundled_payload)?;
+        copy_regular_payload(&payload, &bundled_payload)?;
         let bundled = ExternalPluginSource {
             payload: PathBuf::from(format!("plugins/payloads/{payload_name}")),
             ..source.clone()
@@ -4310,6 +4327,39 @@ mod tests {
         let manifest_path = directory.join("plugin.json");
         fs::write(&manifest_path, serde_json::to_vec(source).unwrap()).unwrap();
         manifest_path
+    }
+
+    #[test]
+    fn external_plugin_payload_stays_inside_its_manifest_directory() {
+        let root = temp_dir("plugin-payload-confinement");
+        let source = root.join("source");
+        let outside = root.join("outside");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let manifest = source.join("plugin.json");
+        fs::write(&manifest, b"{}").unwrap();
+        fs::write(source.join("plugin.wasm"), b"payload").unwrap();
+        fs::write(outside.join("secret.wasm"), b"outside").unwrap();
+
+        assert_eq!(
+            safe_plugin_payload(&manifest, Path::new("plugin.wasm")).unwrap(),
+            fs::canonicalize(source.join("plugin.wasm")).unwrap()
+        );
+        assert!(safe_plugin_payload(&manifest, Path::new("../outside/secret.wasm")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            symlink(&outside, source.join("linked-directory")).unwrap();
+            symlink(outside.join("secret.wasm"), source.join("linked-file")).unwrap();
+            assert!(
+                safe_plugin_payload(&manifest, Path::new("linked-directory/secret.wasm")).is_err()
+            );
+            assert!(safe_plugin_payload(&manifest, Path::new("linked-file")).is_err());
+        }
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

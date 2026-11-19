@@ -17,22 +17,26 @@ line_for() {
     match=$(grep -nF -- "$1" "$installer_script")
     printf '%s\n' "${match%%:*}"
 }
-snapshot_flush_line=$(line_for 'sync -f "$rollback_directory/$key"')
+snapshot_flush_line=$(line_for 'sync -f "$rollback_staging_directory/$key"')
 inventory_flush_line=$(line_for 'sync -f "$inventory_source"')
 manifest_flush_line=$(line_for 'sync -f "$manifest_temporary"')
-manifest_rename_line=$(line_for 'mv -f -- "$manifest_temporary" "$rollback_directory/manifest"')
+manifest_rename_line=$(line_for 'mv -f -- "$manifest_temporary" "$rollback_staging_directory/manifest"')
+publish_line=$(line_for 'mv -T -- "$rollback_staging_directory" "$rollback_directory"')
+parent_flush_line=$(line_for 'sync -f /var/tmp')
 first_replacement_line=$(line_for 'install_atomically "$recovery_helper" "$recovery_target" 0755')
-mapfile -t journal_directory_flush_lines < <(
-    grep -nF -- 'sync -f "$rollback_directory"' "$installer_script" | cut -d: -f1
+mapfile -t staging_directory_flush_lines < <(
+    grep -nF -- 'sync -f "$rollback_staging_directory"' "$installer_script" | cut -d: -f1
 )
-[[ ${#journal_directory_flush_lines[@]} == 2 ]] \
-    || { printf '%s\n' 'installer must durably flush rollback directory before and after journal rename' >&2; exit 1; }
-(( snapshot_flush_line < journal_directory_flush_lines[0] \
-    && journal_directory_flush_lines[0] < inventory_flush_line \
+[[ ${#staging_directory_flush_lines[@]} == 2 ]] \
+    || { printf '%s\n' 'installer must flush its staging directory before and after manifest publication' >&2; exit 1; }
+(( snapshot_flush_line < staging_directory_flush_lines[0] \
+    && staging_directory_flush_lines[0] < inventory_flush_line \
     && inventory_flush_line < manifest_flush_line \
     && manifest_flush_line < manifest_rename_line \
-    && manifest_rename_line < journal_directory_flush_lines[1] \
-    && journal_directory_flush_lines[1] < first_replacement_line )) \
+    && manifest_rename_line < staging_directory_flush_lines[1] \
+    && staging_directory_flush_lines[1] < publish_line \
+    && publish_line < parent_flush_line \
+    && parent_flush_line < first_replacement_line )) \
     || { printf '%s\n' 'installer can replace targets before its recovery snapshot is durable' >&2; exit 1; }
 
 # The candidate artifact inventory is needed as an install source but is not a rollback snapshot.
@@ -504,6 +508,35 @@ if "$recovery_helper" --recover --root "$ambiguous_root" > /dev/null 2>&1; then
     exit 1
 fi
 test -f "$ambiguous_directory/_usr_bin_homekhelperd"
+
+# A pre-publication staging snapshot cannot correspond to changed install targets. Recovery
+# safely removes this private staging directory instead of blocking every later install.
+readonly staging_root="$temporary_root/staging-root"
+readonly staging_directory="$staging_root/var/tmp/.homekhelper-installer-staging.fixture01"
+mkdir -p -- "$staging_root/usr/bin" "$staging_directory"
+chmod 0700 "$staging_directory"
+printf '%s\n' 'current daemon remains untouched' > "$staging_root/usr/bin/homekhelperd"
+printf '%s\n' 'partial snapshot bytes' > "$staging_directory/_usr_bin_homekhelperd"
+: > "$staging_directory/manifest.tmp"
+"$recovery_helper" --recover --root "$staging_root" > "$temporary_root/staging-recovery.out"
+[[ ! -e $staging_directory ]]
+grep -Fxq 'current daemon remains untouched' "$staging_root/usr/bin/homekhelperd"
+grep -Fq 'HomeKhelper installer recovery: discarded 1 incomplete, unpublished installer staging directory.' \
+    "$temporary_root/staging-recovery.out"
+
+readonly staging_conflict_root="$temporary_root/staging-conflict-root"
+readonly staging_conflict_directory="$staging_conflict_root/var/tmp/.homekhelper-installer-staging.fixture02"
+mkdir -p -- "$staging_conflict_directory"
+chmod 0700 "$staging_conflict_directory"
+printf '%s\n' 'preserve operator evidence' > "$staging_conflict_directory/operator-note"
+if "$recovery_helper" --recover --root "$staging_conflict_root" \
+    > "$temporary_root/staging-conflict.out" 2>&1; then
+    printf '%s\n' 'recovery deleted unexpected data from an incomplete installer staging directory' >&2
+    exit 1
+fi
+grep -Fq 'incomplete installer staging directory contains an unexpected entry; preserving it: operator-note' \
+    "$temporary_root/staging-conflict.out"
+grep -Fxq 'preserve operator evidence' "$staging_conflict_directory/operator-note"
 
 # Interrupted-install evidence must be reported before an inventory mismatch caused by a partial
 # binary replacement, so the diagnostic directs the operator to recovery.

@@ -451,8 +451,9 @@ struct ComposeServiceOptions {
 }
 
 /// Parse services, numeric ports, declared service dependencies, named networks, and managed volumes from a safe
-/// Compose subset. Host bind mounts, environment literals, command overrides, privileged mode,
-/// and extension keys are intentionally not accepted; they need typed HomeKhelper equivalents.
+/// Compose subset. Host bind mounts, environment literals, command overrides, explicit container
+/// names, privileged mode, and extension keys are intentionally not accepted; they need typed
+/// HomeKhelper equivalents.
 pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     if document.len() > 1024 * 1024 {
         return Err(anyhow!("Compose document must contain at most 1 MiB"));
@@ -520,6 +521,9 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     validate_dependency_graph(&dependency_graph)?;
     let mut services = Vec::with_capacity(parsed.services.len());
     for (id, service) in parsed.services {
+        if service.container_name.is_some() {
+            bail!("Compose container_name is unsupported; HomeKhelper assigns workload identities")
+        }
         if !portable_identifier(&id)
             || service
                 .container_name
@@ -3196,6 +3200,14 @@ mod tests {
         let import = parse_compose_subset(&valid).unwrap();
         assert_eq!(import.services[0].ports[0].container_port, 80);
         assert_eq!(import.networks, vec!["private"]);
+
+        let named_container = valid.replace("  web:\n", "  web:\n    container_name: custom-web\n");
+        assert!(
+            parse_compose_subset(&named_container)
+                .unwrap_err()
+                .to_string()
+                .contains("HomeKhelper assigns workload identities")
+        );
 
         let mapped_network = format!(
             "services:\n  web:\n    image: {image}\n    networks:\n      private: {{}}\n  worker:\n    image: {image}\n    networks:\n      private: null\nnetworks:\n  private: {{}}\n"

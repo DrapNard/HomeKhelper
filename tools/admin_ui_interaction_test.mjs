@@ -1603,7 +1603,7 @@ async function aclRuleEditFlow() {
     },
   });
   vm.runInContext(
-    `${functionSource('updateAclSubjectFields')}\n${assignmentSource('function openRuleDialog(', 'function openAccessRuleForResource(')}\nthis.open = openRuleDialog;`,
+    `${functionSource('updateAclSubjectFields')}\n${assignmentSource('function openRuleDialog(', 'async function openAccessRuleForResource(')}\nthis.open = openRuleDialog;`,
     editorContext,
   );
   editorContext.open(seeds[0]);

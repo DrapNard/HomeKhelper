@@ -3514,23 +3514,66 @@ function openRuleDialog(seed = {}) {
   dialog.showModal();
 }
 
-function openAccessRuleForResource({ id, resource, action, label }) {
+async function openAccessRuleForResource({ id, resource, action, label }) {
   const selected = accessSubjects()[0];
   if (!selected) {
     toast('Create a user or group before assigning access.');
     return;
   }
-  const safeId = `${selected.kind}-${selected.value}-${id}-allow`.replace(/[^A-Za-z0-9._-]/g, '-');
+  let rules;
+  try {
+    rules = await json('/api/v1/policy/rules');
+  } catch (error) {
+    toast(errorMessage(error, 'Could not check existing access rules.'));
+    return;
+  }
+  if (!Array.isArray(rules)) {
+    toast('Could not check existing access rules.');
+    return;
+  }
+  const existingRules = rules
+    .filter((rule) => {
+      const entries = Object.entries(rule.subject || {});
+      return (
+        entries.length === 1 &&
+        entries[0][0] === selected.kind &&
+        entries[0][1] === selected.value &&
+        rule.resource === resource &&
+        rule.action === action
+      );
+    })
+    .sort(
+      (left, right) =>
+        right.priority - left.priority ||
+        Number(right.effect === 'deny') - Number(left.effect === 'deny'),
+    );
+  const existing = existingRules[0];
+  const baseId = `${selected.kind}-${selected.value}-${id}-allow`.replace(/[^A-Za-z0-9._-]/g, '-');
+  let safeId = baseId.slice(0, 128);
+  if (!existing && rules.some((rule) => rule.id === safeId)) {
+    const stem = baseId.slice(0, 112);
+    let suffix = 2;
+    do {
+      safeId = `${stem}-${suffix}`;
+      suffix += 1;
+    } while (rules.some((rule) => rule.id === safeId));
+  }
   openRuleDialog({
-    id: safeId.slice(0, 128),
+    editing: Boolean(existing),
+    id: existing?.id || safeId,
+    priority: existing?.priority,
     subjectKind: selected.kind,
     subjectValue: selected.value,
     resource,
     action,
-    effect: 'allow',
+    effect: existing?.effect || 'allow',
     ensureAppsWorkspace: resource.startsWith('app:') && action === 'app.view',
   });
-  toast(`Choose the subject and access effect for ${label}.`);
+  toast(
+    existing
+      ? `Edit the existing ${existing.effect} rule for ${label}.`
+      : `Choose the subject and access effect for ${label}.`,
+  );
 }
 
 function renderQuickAccess() {

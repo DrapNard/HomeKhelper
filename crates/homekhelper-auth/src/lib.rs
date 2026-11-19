@@ -1035,12 +1035,42 @@ impl AuthService {
 
     pub fn delete_user(&self, username: &str) -> Result<()> {
         let username = normalize_username(username)?;
-        let stored = self.load_user_by_username(&username)?;
-        if stored.user.roles.contains("administrator") && stored.user.enabled {
-            self.ensure_another_enabled_administrator(stored.user.id)?;
-        }
-        self.state.delete(USERS_NAMESPACE, &username)?;
-        self.revoke_sessions_for_user(stored.user.id)
+        self.state.transaction(|transaction| {
+            let value: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (USERS_NAMESPACE, &username),
+                    |row| row.get(0),
+                )
+                .context("user does not exist")?;
+            let stored: StoredUser =
+                serde_json::from_str(&value).context("stored user is invalid")?;
+            if stored.user.enabled && stored.user.roles.contains("administrator") {
+                let mut statement = transaction
+                    .prepare("SELECT key,value FROM kv WHERE namespace=?1 AND key<>?2")?;
+                let candidates = statement
+                    .query_map((USERS_NAMESPACE, &username), |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(statement);
+                let mut has_another_enabled_administrator = false;
+                for value in candidates {
+                    let candidate: StoredUser =
+                        serde_json::from_str(&value).context("stored user is invalid")?;
+                    if candidate.user.enabled && candidate.user.roles.contains("administrator") {
+                        has_another_enabled_administrator = true;
+                        break;
+                    }
+                }
+                if !has_another_enabled_administrator {
+                    bail!("cannot disable or delete the final enabled administrator")
+                }
+            }
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (USERS_NAMESPACE, &username),
+            )?;
+            Self::revoke_user_credentials_in_transaction(transaction, stored.user.id)
+        })
     }
 
     pub fn authenticate_password(&self, username: &str, password: &str) -> Result<Session> {
@@ -1524,16 +1554,6 @@ impl AuthService {
             )?;
             Ok(())
         })
-    }
-
-    fn ensure_another_enabled_administrator(&self, excluded_user_id: Uuid) -> Result<()> {
-        let has_another = self.list_users()?.into_iter().any(|user| {
-            user.id != excluded_user_id && user.enabled && user.roles.contains("administrator")
-        });
-        if !has_another {
-            bail!("cannot disable or delete the final enabled administrator")
-        }
-        Ok(())
     }
 
     fn issue_session(&self, user: &UserRecord) -> Result<Session> {
@@ -2870,5 +2890,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn deleting_an_administrator_atomically_revokes_its_sessions_and_tokens() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        auth.create_user("second", "Second", "correct horse battery staple", true)
+            .unwrap();
+
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let api_token = auth.issue_api_token(session.subject.id).unwrap();
+        assert!(auth.authenticate_session(&session.token).is_ok());
+        assert!(auth.authenticate_api_token(&api_token.token).is_ok());
+
+        auth.delete_user("admin").unwrap();
+
+        assert!(auth.authenticate_session(&session.token).is_err());
+        assert!(auth.authenticate_api_token(&api_token.token).is_err());
+        assert!(auth.user_by_username("admin").is_err());
+        assert!(auth.user_by_username("second").is_ok());
     }
 }

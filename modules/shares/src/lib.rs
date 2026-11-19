@@ -464,7 +464,7 @@ impl SharesPlugin {
             .await
     }
 
-    async fn rotate_samba_account(&self, username: &str, new_secret_key: &str) -> Result<()> {
+    async fn rotate_samba_account(&self, username: &str, new_secret_key: &str) -> Result<bool> {
         if !samba_username(username) {
             bail!("Samba account username is invalid")
         }
@@ -480,6 +480,16 @@ impl SharesPlugin {
         if previous.password_secret_key == new_secret_key {
             bail!("choose a new SecretStore key before rotating a Samba password")
         }
+        // Determine ownership before changing passdb. The serialized mutation gate ensures no
+        // other share-core account can begin referencing this key during the rotation.
+        let previous_secret_is_shared = store
+            .list(SAMBA_ACCOUNTS_NAMESPACE)?
+            .into_iter()
+            .filter(|(other_username, _)| other_username != username)
+            .map(|(_, value)| serde_json::from_str::<SambaAccountPlan>(&value))
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .any(|other| other.password_secret_key == previous.password_secret_key);
         let secrets = self
             .secrets
             .as_ref()
@@ -541,7 +551,18 @@ impl SharesPlugin {
                 )),
             };
         }
-        Ok(())
+        // Keep the old SecretStore value only if another managed Samba account still uses it.
+        // A cleanup failure must not turn a committed password rotation into an apparent
+        // failure: callers could otherwise retry with the same key and be told it is already
+        // active. Report the pending cleanup in the operation result instead.
+        if previous_secret_is_shared {
+            return Ok(false);
+        }
+        let cleanup_pending = secrets
+            .delete("shares.samba", &previous.password_secret_key)
+            .await
+            .is_err();
+        Ok(cleanup_pending)
     }
 
     async fn set_samba_account_enabled(&self, username: &str, enabled: bool) -> Result<()> {
@@ -1102,9 +1123,13 @@ impl Plugin for SharesPlugin {
                     .get("password_secret_key")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("new Samba password secret reference is required"))?;
-                self.rotate_samba_account(username, password_secret_key)
+                let old_secret_cleanup_pending = self
+                    .rotate_samba_account(username, password_secret_key)
                     .await?;
-                Ok(serde_json::json!({"rotated": username}))
+                Ok(serde_json::json!({
+                    "rotated": username,
+                    "old_secret_cleanup_pending": old_secret_cleanup_pending
+                }))
             }
             "set_samba_account_enabled" => {
                 let username = input
@@ -1544,7 +1569,7 @@ mod tests {
         let plugin = SharesPlugin::with_share_and_samba_appliers(
             root(),
             Arc::new(RejectingApplier),
-            secrets,
+            secrets.clone(),
             accounts.clone(),
         );
         plugin
@@ -1610,11 +1635,95 @@ mod tests {
         .unwrap();
         assert_eq!(stored.password_secret_key, "new-key");
         assert!(!stored.enabled);
+        assert!(
+            secrets
+                .get("shares.samba", "old-key")
+                .await
+                .unwrap()
+                .is_none(),
+            "unreferenced prior Samba credentials should be removed after a committed rotation"
+        );
         let request = accounts.provisioned.lock().unwrap().last().unwrap().clone();
         assert_eq!(request.previous_password.as_deref(), Some("old-password"));
         assert_eq!(request.password, "new-password");
         assert!(!request.enabled);
         assert_eq!(request.previous_enabled, Some(false));
+    }
+
+    #[tokio::test]
+    async fn samba_rotation_reports_secret_cleanup_failure_without_reverting_password() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets(
+            Mutex::new(BTreeMap::new()),
+            AtomicBool::new(false),
+        ));
+        secrets
+            .put("shares.samba", "old", b"old-pass")
+            .await
+            .unwrap();
+        secrets
+            .put("shares.samba", "new", b"new-pass")
+            .await
+            .unwrap();
+        let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+        accounts
+            .active
+            .lock()
+            .unwrap()
+            .insert("family".into(), "old-pass".into());
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                "family",
+                &serde_json::to_string(&SambaAccountPlan {
+                    username: "family".into(),
+                    password_secret_key: "old".into(),
+                    enabled: true,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            secrets.clone(),
+            accounts.clone(),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        secrets.1.store(true, Ordering::SeqCst);
+        let result = plugin
+            .invoke(
+                "rotate_samba_account",
+                serde_json::json!({"username":"family","password_secret_key":"new"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["old_secret_cleanup_pending"], true);
+        assert_eq!(
+            accounts
+                .active
+                .lock()
+                .unwrap()
+                .get("family")
+                .map(String::as_str),
+            Some("new-pass")
+        );
+        let stored: SambaAccountPlan = serde_json::from_str(
+            &state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "family")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.password_secret_key, "new");
+        assert!(secrets.get("shares.samba", "old").await.unwrap().is_some());
     }
 
     #[tokio::test]

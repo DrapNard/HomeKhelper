@@ -4958,8 +4958,9 @@ fn ensure_storage_device_is_unmounted(device: &Path) -> Result<()> {
     let output = system_command("/usr/bin/lsblk")
         .args([
             "--json",
+            "--tree",
             "--output",
-            "PATH,MOUNTPOINTS,FSTYPE",
+            "PATH,MAJ:MIN,MOUNTPOINTS,FSTYPE",
             "--",
             &device.display().to_string(),
         ])
@@ -4975,7 +4976,58 @@ fn ensure_storage_device_is_unmounted(device: &Path) -> Result<()> {
     if storage_mounts_present(&value) {
         bail!("refusing to alter mounted or active-swap storage")
     }
+    ensure_storage_inventory_has_no_active_holders(&value, Path::new("/sys/dev/block"))?;
     Ok(())
+}
+
+fn ensure_storage_inventory_has_no_active_holders(
+    inventory: &serde_json::Value,
+    sysfs_devices: &Path,
+) -> Result<()> {
+    fn inspect_device(device: &serde_json::Value, sysfs_devices: &Path) -> Result<()> {
+        let device_number = device
+            .get("maj:min")
+            .and_then(serde_json::Value::as_str)
+            .context("storage device inventory omitted its major:minor identity")?;
+        let Some((major, minor)) = device_number.split_once(':') else {
+            bail!("storage device inventory has an invalid major:minor identity")
+        };
+        if major.is_empty()
+            || minor.is_empty()
+            || !major.bytes().all(|byte| byte.is_ascii_digit())
+            || !minor.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            bail!("storage device inventory has an invalid major:minor identity")
+        }
+
+        let sysfs_path = sysfs_devices.join(device_number);
+        let resolved = fs::canonicalize(&sysfs_path)
+            .with_context(|| format!("resolve block device {} in sysfs", sysfs_path.display()))?;
+        let holders_path = resolved.join("holders");
+        let mut holders = fs::read_dir(&holders_path).with_context(|| {
+            format!("inspect active block holders at {}", holders_path.display())
+        })?;
+        if holders.next().transpose()?.is_some() {
+            bail!("refusing to format storage with active block-device holders")
+        }
+
+        if let Some(children) = device.get("children") {
+            let children = children
+                .as_array()
+                .context("storage device inventory has invalid children")?;
+            for child in children {
+                inspect_device(child, sysfs_devices)?;
+            }
+        }
+        Ok(())
+    }
+
+    let devices = inventory
+        .get("blockdevices")
+        .and_then(serde_json::Value::as_array)
+        .filter(|devices| devices.len() == 1)
+        .context("storage device inventory did not identify exactly one device")?;
+    inspect_device(&devices[0], sysfs_devices)
 }
 
 #[cfg(target_os = "linux")]
@@ -9329,6 +9381,10 @@ fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Resul
     set_btrfs_compression(path.to_str().context("managed volume path")?, algorithm)?;
 
     let arguments = managed_volume_recompression_arguments(&path, algorithm)?;
+    run_managed_volume_recompression(arguments)
+}
+
+fn run_managed_volume_recompression(arguments: Vec<OsString>) -> Result<()> {
     let mut child = system_command("/usr/bin/btrfs")
         .args(arguments)
         .stdin(Stdio::null())
@@ -9347,6 +9403,24 @@ fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Resul
         )
     }
     Ok(())
+}
+
+/// An explicit compression choice during migration applies to received data as well as future
+/// writes. The subvolume property alone affects only new extents, so recompress the staged copy
+/// before publishing it. The source remains untouched and can be retained as a rollback copy.
+fn managed_volume_copy_recompression_arguments(
+    path: &Path,
+    compression: Option<&ContainerVolumeBtrfsCompression>,
+) -> Result<Option<Vec<OsString>>> {
+    let Some(compression) = compression else {
+        return Ok(None);
+    };
+    let algorithm = match compression {
+        ContainerVolumeBtrfsCompression::Zstd => "zstd",
+        ContainerVolumeBtrfsCompression::Lzo => "lzo",
+        ContainerVolumeBtrfsCompression::Zlib => "zlib",
+    };
+    managed_volume_recompression_arguments(path, algorithm).map(Some)
 }
 
 fn managed_volume_recompression_arguments(path: &Path, algorithm: &str) -> Result<Vec<OsString>> {
@@ -10597,12 +10671,16 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
                 Some(ContainerVolumeBtrfsCompression::Zlib) => "zlib",
                 None => "",
             };
-            set_btrfs_compression(
-                received_snapshot
-                    .to_str()
-                    .context("managed destination volume path")?,
-                compression,
-            )?;
+            let received_path = received_snapshot
+                .to_str()
+                .context("managed destination volume path")?;
+            set_btrfs_compression(received_path, compression)?;
+            if let Some(arguments) = managed_volume_copy_recompression_arguments(
+                &received_snapshot,
+                copy.compression.as_ref(),
+            )? {
+                run_managed_volume_recompression(arguments)?;
+            }
             let target_subvolume_uuid = btrfs_subvolume_uuid(&received_snapshot)?;
             // Do not publish a migration receipt until the destination data and subvolume
             // metadata have reached stable storage. A directory fsync after rename only persists
@@ -16133,6 +16211,45 @@ mod tests {
     }
 
     #[test]
+    fn storage_format_preflight_rejects_active_sysfs_holders_recursively() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-storage-holders-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sysfs_devices = root.join("sys/dev/block");
+        for device_number in ["252:16", "252:17"] {
+            fs::create_dir_all(sysfs_devices.join(device_number).join("holders")).unwrap();
+        }
+        let inventory = serde_json::json!({
+            "blockdevices": [{
+                "path": "/dev/vdb",
+                "maj:min": "252:16",
+                "children": [{
+                    "path": "/dev/vdb1",
+                    "maj:min": "252:17",
+                    "children": []
+                }]
+            }]
+        });
+
+        assert!(ensure_storage_inventory_has_no_active_holders(&inventory, &sysfs_devices).is_ok());
+        fs::write(
+            sysfs_devices.join("252:17/holders/dm-0"),
+            "active mapper holder",
+        )
+        .unwrap();
+        let error =
+            ensure_storage_inventory_has_no_active_holders(&inventory, &sysfs_devices).unwrap_err();
+        assert!(error.to_string().contains("active block-device holders"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn bounded_capture_drains_without_retaining_unbounded_runtime_output() {
         let output = drain_bounded(std::io::Cursor::new(vec![b'x'; 32]), 8).unwrap();
         assert!(output.exceeded);
@@ -17237,6 +17354,47 @@ mod tests {
         }
         assert!(managed_volume_recompression_arguments(Path::new("relative"), "zstd").is_err());
         assert!(managed_volume_recompression_arguments(Path::new("/volume"), "fast").is_err());
+    }
+
+    #[test]
+    fn managed_volume_migration_recompresses_only_explicit_policies() {
+        let path = Path::new("/srv/containers/.homekhelper/containers/jellyfin/config");
+        assert!(
+            managed_volume_copy_recompression_arguments(path, None)
+                .unwrap()
+                .is_none()
+        );
+
+        for (compression, algorithm) in [
+            (ContainerVolumeBtrfsCompression::Zstd, "zstd"),
+            (ContainerVolumeBtrfsCompression::Lzo, "lzo"),
+            (ContainerVolumeBtrfsCompression::Zlib, "zlib"),
+        ] {
+            let arguments = managed_volume_copy_recompression_arguments(path, Some(&compression))
+                .unwrap()
+                .unwrap();
+            let arguments = arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                arguments,
+                vec![
+                    "filesystem".to_owned(),
+                    "defragment".to_owned(),
+                    "-r".to_owned(),
+                    format!("-c{algorithm}"),
+                    path.to_str().unwrap().to_owned(),
+                ]
+            );
+        }
+        assert!(
+            managed_volume_copy_recompression_arguments(
+                Path::new("relative"),
+                Some(&ContainerVolumeBtrfsCompression::Zstd)
+            )
+            .is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -97,7 +97,10 @@ const managedRow = admin.root.children.find((child) => child.className === 'sett
 const accessButton = managedRow.children[1];
 const openAccessButton = managedRow.children[2];
 assert.equal(accessButton.label, 'Access');
-assert.equal(accessButton.attributes['aria-label'], 'Manage launcher visibility for Offline dashboard');
+assert.equal(
+  accessButton.attributes['aria-label'],
+  'Manage launcher visibility for Offline dashboard',
+);
 accessButton.onclick();
 assert.equal(openAccessButton.label, 'Open access');
 assert.equal(openAccessButton.attributes['aria-label'], 'Manage open access for Offline dashboard');
@@ -119,6 +122,82 @@ assert.equal(
     },
   ]),
 );
+
+const accessRuleSource = appSource.slice(
+  appSource.indexOf('async function openAccessRuleForResource('),
+  appSource.indexOf('function renderQuickAccess('),
+);
+assert.notEqual(accessRuleSource.indexOf('async function openAccessRuleForResource('), -1);
+
+async function runAccessRuleEditor({ rules, failRead = false }) {
+  const opened = [];
+  const notices = [];
+  const context = {
+    accessSubjects: () => [{ kind: 'group', value: 'family' }],
+    json: async (url) => {
+      assert.equal(url, '/api/v1/policy/rules');
+      if (failRead) throw new Error('Policy service unavailable');
+      return rules;
+    },
+    openRuleDialog: (seed) => opened.push(seed),
+    toast: (message) => notices.push(message),
+    errorMessage: (error, fallback) => error.message || fallback,
+  };
+  vm.runInNewContext(`${accessRuleSource}; this.open = openAccessRuleForResource`, context);
+  await context.open({
+    id: 'app-media',
+    resource: 'app:media',
+    action: 'app.view',
+    label: 'Media launcher visibility',
+  });
+  return { opened, notices };
+}
+
+const existingDeny = await runAccessRuleEditor({
+  rules: [
+    {
+      id: 'family-media-allow',
+      priority: 100,
+      subject: { group: 'family' },
+      resource: 'app:media',
+      action: 'app.view',
+      effect: 'allow',
+    },
+    {
+      id: 'family-media-deny',
+      priority: 100,
+      subject: { group: 'family' },
+      resource: 'app:media',
+      action: 'app.view',
+      effect: 'deny',
+    },
+  ],
+});
+assert.equal(existingDeny.opened.length, 1);
+assert.equal(existingDeny.opened[0].editing, true);
+assert.equal(existingDeny.opened[0].id, 'family-media-deny');
+assert.equal(existingDeny.opened[0].effect, 'deny');
+assert.equal(existingDeny.opened[0].ensureAppsWorkspace, true);
+assert.match(existingDeny.notices[0], /existing deny rule/);
+
+const collision = await runAccessRuleEditor({
+  rules: [
+    {
+      id: 'group-family-app-media-allow',
+      priority: 100,
+      subject: { user: 'someone-else' },
+      resource: 'app:other',
+      action: 'app.view',
+      effect: 'allow',
+    },
+  ],
+});
+assert.equal(collision.opened[0].editing, false);
+assert.equal(collision.opened[0].id, 'group-family-app-media-allow-2');
+
+const unavailablePolicy = await runAccessRuleEditor({ rules: [], failRead: true });
+assert.equal(unavailablePolicy.opened.length, 0);
+assert.deepEqual(unavailablePolicy.notices, ['Policy service unavailable']);
 
 const viewer = await runRenderer({ operationError: { status: 403 } });
 assert.equal(viewer.calls.length, 1);

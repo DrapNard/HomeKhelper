@@ -328,24 +328,35 @@ install_targets+=("$health_helper_target")
 target_sources[$health_helper_target]="$template_directory/installer-health.sh"
 install_targets+=("$installed_inventory")
 
-# Snapshot every destination before replacing any executable or service file. Only regular files
-# are replaceable; symlinks and special files are refused so rollback never has to guess what a
-# destination aliases. The private backup lives on the system temp filesystem and is removed on
-# either commit or rollback.
-readonly rollback_directory=$(mktemp -d /var/tmp/homekhelper-installer-rollback.XXXXXXXX)
-chmod 0700 "$rollback_directory"
+# Snapshot every destination before replacing any executable or service file. Keep the incomplete
+# snapshot under a name the recovery scanner does not treat as committed. The final transaction
+# name is published with one same-filesystem rename only after every backup and the complete
+# recovery manifest are durable. Thus a crash while copying a backup cannot strand recovery behind
+# an ambiguous `homekhelper-installer-rollback.*` directory before any target has changed.
+readonly rollback_staging_directory=$(mktemp -d /var/tmp/.homekhelper-installer-staging.XXXXXXXX)
+readonly rollback_directory="/var/tmp/homekhelper-installer-rollback.${rollback_staging_directory##*.}"
+[[ ! -e $rollback_directory && ! -L $rollback_directory ]] \
+    || fail 'recovery transaction destination already exists'
+chmod 0700 "$rollback_staging_directory"
 inventory_source=''
+transaction_started=false
+transaction_committed=false
+legacy_container_migrated=false
+rollback_published=false
 cleanup_staging() {
     local status=$?
     trap - EXIT
     [[ -z $inventory_source ]] || rm -f -- "$inventory_source"
-    rm -rf -- "$rollback_directory"
+    if [[ $transaction_started != true ]]; then
+        if [[ $rollback_published == true ]]; then
+            rm -rf -- "$rollback_directory"
+        else
+            rm -rf -- "$rollback_staging_directory"
+        fi
+    fi
     exit "$status"
 }
 trap cleanup_staging EXIT
-transaction_started=false
-transaction_committed=false
-legacy_container_migrated=false
 declare -A target_was_present=()
 declare -A active_before=()
 declare -A enabled_before=()
@@ -355,7 +366,7 @@ for target in "${install_targets[@]}"; do
     [[ ! -e $target || -f $target ]] || fail "refusing to replace a non-file install destination: $target"
     key=${target//\//_}
     if [[ -f $target ]]; then
-        cp -a -- "$target" "$rollback_directory/$key"
+        cp -a -- "$target" "$rollback_staging_directory/$key"
         target_was_present[$target]=true
     else
         target_was_present[$target]=false
@@ -366,10 +377,10 @@ done
 for target in "${install_targets[@]}"; do
     if [[ ${target_was_present[$target]} == true ]]; then
         key=${target//\//_}
-        sync -f "$rollback_directory/$key"
+        sync -f "$rollback_staging_directory/$key"
     fi
 done
-sync -f "$rollback_directory"
+sync -f "$rollback_staging_directory"
 state_units=(homekhelper-privileged.service homekhelperd.service homekhelper-builder.service)
 buildd_units=()
 capture_active_buildd_units() {
@@ -436,7 +447,7 @@ chmod 0600 "$inventory_source"
 sync -f "$inventory_source"
 target_sources[$installed_inventory]="$inventory_source"
 
-manifest_temporary="$rollback_directory/manifest.tmp"
+manifest_temporary="$rollback_staging_directory/manifest.tmp"
 {
     printf '%s\n' 'format homekhelper-installer-recovery-v2'
     for target in "${install_targets[@]}"; do
@@ -444,7 +455,7 @@ manifest_temporary="$rollback_directory/manifest.tmp"
         key=${target//\//_}
         source_digest=$(sha256sum -- "${target_sources[$target]}" | cut -d' ' -f1)
         if [[ ${target_was_present[$target]} == true ]]; then
-            backup_digest=$(sha256sum -- "$rollback_directory/$key" | cut -d' ' -f1)
+            backup_digest=$(sha256sum -- "$rollback_staging_directory/$key" | cut -d' ' -f1)
             printf 'file %s present %s %s\n' "$relative_target" "$source_digest" "$backup_digest"
         else
             printf 'file %s absent %s -\n' "$relative_target" "$source_digest"
@@ -458,8 +469,11 @@ manifest_temporary="$rollback_directory/manifest.tmp"
     printf '%s\n' ready
 } > "$manifest_temporary"
 sync -f "$manifest_temporary"
-mv -f -- "$manifest_temporary" "$rollback_directory/manifest"
-sync -f "$rollback_directory"
+mv -f -- "$manifest_temporary" "$rollback_staging_directory/manifest"
+sync -f "$rollback_staging_directory"
+mv -T -- "$rollback_staging_directory" "$rollback_directory"
+rollback_published=true
+sync -f /var/tmp
 
 stop_transaction_units() {
     local index unit load_state stop_failed=false

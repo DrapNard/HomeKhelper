@@ -1100,6 +1100,12 @@ fn verify_backup(backup: &Path) -> Result<BackupManifest> {
     let manifest_bytes = read_bounded_backup_manifest(&manifest_path)?;
     let manifest: BackupManifest =
         serde_json::from_slice(&manifest_bytes).context("parse backup integrity manifest")?;
+    validate_backup_manifest(&manifest)?;
+    verify_payload(backup, &manifest)?;
+    Ok(manifest)
+}
+
+fn validate_backup_manifest(manifest: &BackupManifest) -> Result<()> {
     if manifest.schema_version != BACKUP_MANIFEST_VERSION {
         bail!("backup integrity manifest version is unsupported")
     }
@@ -1121,8 +1127,7 @@ fn verify_backup(backup: &Path) -> Result<BackupManifest> {
     if expected.windows(2).any(|pair| pair[0] == pair[1]) {
         bail!("backup integrity manifest contains duplicate paths")
     }
-    verify_payload(backup, &manifest)?;
-    Ok(manifest)
+    Ok(())
 }
 
 fn read_bounded_backup_manifest(path: &Path) -> Result<Vec<u8>> {
@@ -1251,16 +1256,23 @@ fn apply_retention(destination: &Path, keep_versions: u32) -> Result<u64> {
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             bail!("backup version path is not a regular directory")
         }
-        versions.push((name, entry.path()));
-    }
-    versions.sort_by(|left, right| right.0.cmp(&left.0));
-    let mut removed = 0;
-    for (_, path) in versions.into_iter().skip(keep_versions as usize) {
+        let path = entry.path();
         let canonical = fs::canonicalize(&path).context("resolve backup version for retention")?;
         if canonical.parent() != Some(destination.as_path()) {
             bail!("backup retention target escapes destination")
         }
-        fs::remove_dir_all(&canonical).context("remove expired backup version")?;
+        let manifest_bytes = read_bounded_backup_manifest(&canonical.join(BACKUP_MANIFEST))
+            .with_context(|| format!("refuse retention of unverified backup version {name}"))?;
+        let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
+            .with_context(|| format!("parse backup version manifest {name} for retention"))?;
+        validate_backup_manifest(&manifest)
+            .with_context(|| format!("validate backup version manifest {name} for retention"))?;
+        versions.push((name, canonical));
+    }
+    versions.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut removed = 0;
+    for (_, path) in versions.into_iter().skip(keep_versions as usize) {
+        fs::remove_dir_all(&path).context("remove expired backup version")?;
         removed += 1;
     }
     Ok(removed)
@@ -2625,7 +2637,7 @@ mod tests {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root = std::env::temp_dir().join(format!("homekhelper-backup-volume-{nonce}"));
         let snapshot = root
-            .join("backup-snapshots")
+            .join(".homekhelper-backup-snapshots")
             .join("123e4567-e89b-42d3-a456-426614174000");
         let publication_root = root.join("backups/app-data");
         fs::create_dir_all(&snapshot)?;
@@ -2673,7 +2685,7 @@ mod tests {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let root = std::env::temp_dir().join(format!("homekhelper-backup-volume-failure-{nonce}"));
         let snapshot = root
-            .join("backup-snapshots")
+            .join(".homekhelper-backup-snapshots")
             .join("123e4567-e89b-42d3-a456-426614174000");
         let publication_root = root.join("backups/app-data");
         fs::create_dir_all(&snapshot)?;
@@ -2797,14 +2809,23 @@ mod tests {
 
     #[test]
     fn retention_removes_only_the_oldest_provider_versions() {
+        fn create_empty_backup(path: &Path) {
+            fs::create_dir_all(path).unwrap();
+            fs::write(
+                path.join(BACKUP_MANIFEST),
+                br#"{"schema_version":1,"files":[]}"#,
+            )
+            .unwrap();
+        }
+
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!("homekhelper-backup-retention-{nonce}"));
-        fs::create_dir_all(root.join("00000000000000000001")).unwrap();
-        fs::create_dir_all(root.join("00000000000000000002")).unwrap();
-        fs::create_dir_all(root.join("00000000000000000003")).unwrap();
+        create_empty_backup(&root.join("00000000000000000001"));
+        create_empty_backup(&root.join("00000000000000000002"));
+        create_empty_backup(&root.join("00000000000000000003"));
         fs::create_dir_all(root.join("manual-not-a-version")).unwrap();
         assert_eq!(apply_retention(&root, 2).unwrap(), 1);
         assert!(!root.join("00000000000000000001").exists());
@@ -2832,14 +2853,51 @@ mod tests {
             b"outside managed destination",
         )
         .unwrap();
-        fs::create_dir_all(root.join("00000000000000000001")).unwrap();
-        fs::create_dir_all(root.join("00000000000000000002")).unwrap();
+        for version in ["00000000000000000001", "00000000000000000002"] {
+            let path = root.join(version);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join(BACKUP_MANIFEST),
+                br#"{"schema_version":1,"files":[]}"#,
+            )
+            .unwrap();
+        }
         symlink(&external, root.join("00000000000000000003")).unwrap();
 
         assert!(apply_retention(&root, 1).is_err());
         assert!(root.join("00000000000000000001").exists());
         assert!(root.join("00000000000000000002").exists());
         assert!(external.join("must-not-delete").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_rejects_unverified_numeric_directories_before_deleting_versions() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-backup-retention-legacy-{nonce}"));
+        for version in ["00000000000000000001", "00000000000000000002"] {
+            let path = root.join(version);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join(BACKUP_MANIFEST),
+                br#"{"schema_version":1,"files":[]}"#,
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(root.join("00000000000000000000")).unwrap();
+
+        assert!(apply_retention(&root, 1).is_err());
+        for version in [
+            "00000000000000000000",
+            "00000000000000000001",
+            "00000000000000000002",
+        ] {
+            assert!(root.join(version).exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

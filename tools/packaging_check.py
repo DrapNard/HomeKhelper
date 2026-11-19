@@ -620,8 +620,9 @@ def check_debian_installer() -> None:
         "systemctl list-units --all --type=service --no-legend 'homekhelper-luks-boot@*.service'",
         "Preserved recovery snapshot:",
         "install_atomically \"$recovery_helper\" \"$recovery_target\" 0755",
-        "readonly rollback_directory=$(mktemp -d /var/tmp/homekhelper-installer-rollback.XXXXXXXX)",
-        'cp -a -- "$target" "$rollback_directory/$key"',
+        'readonly rollback_staging_directory=$(mktemp -d /var/tmp/.homekhelper-installer-staging.XXXXXXXX)',
+        'cp -a -- "$target" "$rollback_staging_directory/$key"',
+        'mv -T -- "$rollback_staging_directory" "$rollback_directory"',
         'rm -rf -- "$rollback_directory"',
         'refusing to replace a symbolic-link install destination',
         "HomeKhelper installer rollback restored the previous files and service state.",
@@ -637,14 +638,14 @@ def check_debian_installer() -> None:
         raise RuntimeError(
             "daemon health checker must return failure so the installer EXIT rollback can finish"
         )
-    if not installer.index('cp -a -- "$target" "$rollback_directory/$key"') < installer.index(
+    if not installer.index('cp -a -- "$target" "$rollback_staging_directory/$key"') < installer.index(
         "transaction_started=true"
     ):
         raise RuntimeError("installer must capture existing targets before beginning replacement")
-    if not installer.index('mv -f -- "$manifest_temporary" "$rollback_directory/manifest"') < installer.index(
-        "transaction_started=true"
-    ):
-        raise RuntimeError("installer must persist a complete recovery manifest before replacing targets")
+    if not installer.index('mv -f -- "$manifest_temporary" "$rollback_staging_directory/manifest"') < installer.index(
+        'mv -T -- "$rollback_staging_directory" "$rollback_directory"'
+    ) < installer.index("transaction_started=true"):
+        raise RuntimeError("installer must atomically publish a complete recovery journal before replacing targets")
     mutation_start = installer.index("transaction_started=true")
     if not mutation_start < installer.index(
         'install_atomically "$recovery_helper" "$recovery_target" 0755', mutation_start

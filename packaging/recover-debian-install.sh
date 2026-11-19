@@ -125,6 +125,58 @@ fi
 rollback_parent=$(rooted_path var/tmp)
 ensure_real_directory_chain "$rollback_parent"
 [[ -d $rollback_parent && ! -L $rollback_parent ]] || exit 0
+# A staging directory is created before any install target changes. The installer promotes it
+# atomically to `homekhelper-installer-rollback.*` only after the complete journal is durable.
+# Therefore an interrupted staging directory is safe to discard, while an incomplete published
+# rollback directory remains ambiguous and is preserved below.
+capture_find_results staging_directories "$rollback_parent" -mindepth 1 -maxdepth 1 \
+    -type d -name '.homekhelper-installer-staging.*' -print0
+discarded_staging_count=0
+for staging in "${staging_directories[@]}"; do
+    staging_name=${staging##*/}
+    [[ $staging_name =~ ^\.homekhelper-installer-staging\.[A-Za-z0-9]+$ ]] \
+        || fail 'installer staging directory has an invalid name; preserving it'
+    staging_owner=$(stat -c '%u' "$staging" 2>/dev/null || stat -f '%u' "$staging")
+    staging_mode=$(stat -c '%a' "$staging" 2>/dev/null || stat -f '%Lp' "$staging")
+    [[ $staging_owner == "$EUID" && $staging_mode == 700 && ! -L $staging ]] \
+        || fail 'incomplete installer staging directory is not caller-owned and private'
+    capture_find_results staging_entries "$staging" -mindepth 1 -maxdepth 1 -printf '%f\0'
+    for entry in "${staging_entries[@]}"; do
+        case "$entry" in
+            manifest.tmp|manifest|\
+            _usr_bin_homekhelperd|_usr_bin_homekhelper-privileged|\
+            _usr_bin_homekhelper-webdav|_usr_bin_homekhelper-generation-resolver|\
+            _usr_bin_homekhelper-buildd|_usr_bin_homekhelper-wasm-component-worker|\
+            _usr_bin_homectl|_usr_bin_corec|\
+            _usr_lib_homekhelper_installed-artifacts.sha256|\
+            _usr_lib_homekhelper_recover-debian-install.sh|\
+            _usr_lib_homekhelper_installer-health.sh|\
+            _etc_systemd_system_homekhelperd.service|\
+            _etc_systemd_system_homekhelper-privileged.service|\
+            _etc_systemd_system_homekhelper-webdav.service|\
+            _etc_systemd_system_homekhelper-buildd@.service|\
+            _etc_systemd_system_homekhelper-builder.service|\
+            _etc_systemd_system_homekhelper-openvpn@.service|\
+            _etc_systemd_system_homekhelper-openvpn-client@.service|\
+            _etc_systemd_system_homekhelper-luks-boot@.service|\
+            _etc_systemd_system_mnt-homekhelper-storage.mount|\
+            _etc_systemd_system_homekhelper-wasm-component-worker.service|\
+            _etc_systemd_system_homekhelper-wasm-component-worker.socket) ;;
+            *) fail "incomplete installer staging directory contains an unexpected entry; preserving it: $entry" ;;
+        esac
+        [[ -f $staging/$entry && ! -L $staging/$entry ]] \
+            || fail "incomplete installer staging entry is not a regular file; preserving it: $entry"
+    done
+    for entry in "${staging_entries[@]}"; do rm -- "$staging/$entry"; done
+    rmdir -- "$staging" || fail 'could not remove incomplete installer staging directory'
+    discarded_staging_count=$((discarded_staging_count + 1))
+done
+if ((discarded_staging_count > 0)); then
+    if ((discarded_staging_count == 1)); then staging_suffix=y; else staging_suffix=ies; fi
+    printf 'HomeKhelper installer recovery: discarded %d incomplete, unpublished installer staging director%s.\n' \
+        "$discarded_staging_count" "$staging_suffix"
+    sync -f "$rollback_parent" || fail 'could not flush removal of incomplete installer staging'
+fi
 capture_find_results pending_directories "$rollback_parent" -mindepth 1 -maxdepth 1 \
     -type d -name 'homekhelper-installer-rollback.*' -print0
 if ((${#pending_directories[@]} == 0)); then
