@@ -12653,7 +12653,7 @@ fn serve_connection(
     let should_restart_after_reply =
         podman_runtime_change_prepared && matches!(&response, PrivilegedResponse::Applied);
     if should_restart_after_reply {
-        let restart_result = write_reply_then(stream, &response, || {
+        let restart_result = write_reply_then_or_restart(stream, &response, || {
             // Let the daemon return from the helper RPC and flush its browser response before
             // systemd stops it. The browser still confirms the new state with a fresh query.
             std::thread::sleep(Duration::from_secs(2));
@@ -12712,6 +12712,28 @@ fn write_reply_then(
         .context("close privileged helper response")?;
     after_reply();
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_reply_then_or_restart(
+    stream: &mut UnixStream,
+    response: &PrivilegedResponse,
+    after_reply: impl FnOnce(),
+) -> Result<()> {
+    let mut after_reply = Some(after_reply);
+    let result = write_reply_then(stream, response, || {
+        after_reply
+            .take()
+            .expect("restart callback runs at most once")();
+    });
+    if result.is_err()
+        && let Some(restart) = after_reply.take()
+    {
+        // A caller disconnect after the helper accepted the request must not strand a changed
+        // drop-in in an uncommitted state. Complete the transaction; the UI reconciles by status.
+        restart();
+    }
+    result
 }
 
 fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
@@ -12968,6 +12990,22 @@ mod tests {
         .unwrap();
 
         reader.join().unwrap();
+        assert!(restarted.get());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn podman_request_disconnect_still_finishes_prepared_transaction() {
+        let (mut helper, daemon) = UnixStream::pair().unwrap();
+        drop(daemon);
+        let restarted = Cell::new(false);
+
+        assert!(
+            write_reply_then_or_restart(&mut helper, &PrivilegedResponse::Applied, || {
+                restarted.set(true);
+            })
+            .is_err()
+        );
         assert!(restarted.get());
     }
 
