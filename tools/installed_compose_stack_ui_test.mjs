@@ -625,6 +625,16 @@ assert.ok(
     ),
   'the first Compose deploy persists its stack metadata before final-state verification',
 );
+assert.ok(
+  reconcile.includes("expected_runtime_id: consumerAction.expectedRuntimeId") &&
+    reconcile.includes("expected_runtime_state: 'running'"),
+  'shared-volume quiescing stops each original consumer by its planned runtime identity and state',
+);
+assert.ok(
+  reconcile.includes("expected_runtime_state: 'stopped'") &&
+    reconcile.includes('stoppedSharedConsumers.set(item.id, runtimeId)'),
+  'shared-volume migration keeps replacements stopped and starts their latest full runtime IDs only after the stack update',
+);
 assert.ok(editor.includes('This editor never purges volume data'));
 assert.ok(editor.includes('Omitted managed volumes are retained'));
 assert.ok(source.includes("deploymentEditorControl('Owner UID (new volume)'"));

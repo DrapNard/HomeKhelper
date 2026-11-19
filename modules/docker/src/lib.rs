@@ -749,16 +749,20 @@ impl DockerPlugin {
             ),
         };
         if expected_runtime_state.is_some() {
-            if !matches!(operation, "stop" | "remove" | "rename") {
-                bail!("expected runtime state is only valid for Compose stop, remove, or rename")
+            if !matches!(operation, "start" | "stop" | "remove" | "rename") {
+                bail!(
+                    "expected runtime state is only valid for Compose start, stop, remove, or rename"
+                )
             }
             if expected_runtime_id.is_none() {
                 bail!("expected runtime state requires an expected runtime identity")
             }
         }
         if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
-            if !matches!(operation, "stop" | "remove" | "rename") {
-                bail!("expected runtime identity is only valid for Compose stop, remove, or rename")
+            if !matches!(operation, "start" | "stop" | "remove" | "rename") {
+                bail!(
+                    "expected runtime identity is only valid for Compose start, stop, remove, or rename"
+                )
             }
             homekhelper_privileged::validate_expected_container_runtime_id(expected_runtime_id)?;
         }
@@ -890,14 +894,20 @@ impl DockerPlugin {
                 .await
             }
             "start" => {
-                self.call(
+                self.call_with_environment(
                     ContainerAction::Start,
                     id,
                     None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     None,
+                    None,
+                    expected_runtime_id,
+                    expected_runtime_state,
                 )
                 .await
             }
@@ -1073,7 +1083,12 @@ mod tests {
         use tokio::net::UnixListener;
 
         let runtime_id = "a".repeat(64);
-        for operation in ["stop", "remove", "rename"] {
+        for operation in ["start", "stop", "remove", "rename"] {
+            let expected_state = if operation == "start" {
+                ContainerRuntimeState::Stopped
+            } else {
+                ContainerRuntimeState::Running
+            };
             let socket = std::env::temp_dir().join(format!(
                 "hk-docker-identity-{}-{}-{operation}.sock",
                 std::process::id(),
@@ -1096,7 +1111,7 @@ mod tests {
                         expected_runtime_id: Some(id),
                         expected_runtime_state: Some(state),
                         ..
-                } if id == expected_id && state == ContainerRuntimeState::Running
+                } if id == expected_id && state == expected_state
                 ));
                 stream
                     .write_all(
@@ -1116,7 +1131,7 @@ mod tests {
                         "id":"media-app",
                         "new_id":"media-app-old",
                         "expected_runtime_id":runtime_id,
-                        "expected_runtime_state":"running"
+                        "expected_runtime_state":if operation == "start" { "stopped" } else { "running" }
                     }),
                 )
                 .await

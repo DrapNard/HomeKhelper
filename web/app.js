@@ -2028,6 +2028,10 @@ function renderPluginBuilderInstall(root) {
           'Plugin installation is unavailable until an administrator configures a trusted builder on the server.';
         return;
       }
+      const installedPlugins = await json('/api/v1/plugins/external');
+      if (!Array.isArray(installedPlugins)) {
+        throw new Error('The installed plugin inventory is malformed.');
+      }
       state.remove();
       renderPluginBuilderTrust(root, builder.trusted_keys || []);
       const form = document.createElement('form');
@@ -2040,7 +2044,6 @@ function renderPluginBuilderInstall(root) {
       noUpdate.value = '';
       noUpdate.textContent = 'Install a new plugin';
       updatePlugin.append(noUpdate);
-      const installedPlugins = await json('/api/v1/plugins/external').catch(() => []);
       const installedPluginIds = new Set(
         installedPlugins.map((plugin) => plugin.id).filter((id) => typeof id === 'string'),
       );
@@ -2218,7 +2221,10 @@ function renderPluginBuilderInstall(root) {
       }
     })
     .catch((error) => {
-      state.textContent = errorMessage(error, 'Trusted builder status is unavailable.');
+      state.textContent = errorMessage(
+        error,
+        'The trusted builder or installed plugin inventory is unavailable.',
+      );
     });
 }
 
@@ -12325,6 +12331,9 @@ async function reconcileComposeWorkloads(
   const applied = [];
   const migratedSharedKeys = new Set();
   const sharedCopyReceipts = [];
+  // Shared volume moves stop all readers as one stack transaction. Keep the full runtime ID for
+  // each stopped consumer and update it whenever a replacement gets created; name-only starts
+  // could otherwise wake a same-name container installed by another actor during the move.
   const stoppedSharedConsumers = new Map();
   let stackWriteAttempted = false;
   const nextStack = composeStackAfterSelectedRemovals(plan.nextStack, selectedRemovals);
@@ -12333,8 +12342,18 @@ async function reconcileComposeWorkloads(
     for (const migration of sharedMigrations) {
       for (const consumer of migration.consumers) {
         if (!consumer.wasRunning || stoppedSharedConsumers.has(consumer.id)) continue;
-        stoppedSharedConsumers.set(consumer.id, true);
-        await pluginOperation(runtimePlugin, 'stop', { id: consumer.id });
+        const consumerAction = plan.actions.find((item) => item.id === consumer.id);
+        if (!consumerAction?.expectedRuntimeId || consumerAction.runtimeState !== 'running') {
+          throw new Error(
+            `Runtime identity for shared-volume consumer ${consumer.id} is unavailable; refusing to stop it.`,
+          );
+        }
+        stoppedSharedConsumers.set(consumer.id, consumerAction.expectedRuntimeId);
+        await pluginOperation(runtimePlugin, 'stop', {
+          id: consumer.id,
+          expected_runtime_id: consumerAction.expectedRuntimeId,
+          expected_runtime_state: 'running',
+        });
       }
     }
     for (const [index, copy] of sharedCopies.entries()) {
@@ -12406,9 +12425,15 @@ async function reconcileComposeWorkloads(
             stackSharedMigration: true,
             migratedSharedKeys,
             expectedRuntimeId: item.expectedRuntimeId,
-            expectedRuntimeState: item.runtimeState,
+            // The stack transaction already quiesced every shared-volume consumer. This
+            // replacement remains stopped until the entire stack is coherent and the parent
+            // transaction starts the current runtime IDs together.
+            expectedRuntimeState: item.sharedMigrationMember ? 'stopped' : item.runtimeState,
             onReplacementRuntimeId: (runtimeId) => {
               item.appliedRuntimeId = runtimeId;
+              if (item.sharedMigrationMember && stoppedSharedConsumers.has(item.id)) {
+                stoppedSharedConsumers.set(item.id, runtimeId);
+              }
             },
           },
         );
@@ -12456,8 +12481,12 @@ async function reconcileComposeWorkloads(
       await retireComposeWorkload(candidate, runtimePlugin);
       applied.push({ action: 'remove', ...candidate });
     }
-    for (const id of stoppedSharedConsumers.keys()) {
-      await pluginOperation(runtimePlugin, 'start', { id });
+    for (const [id, expectedRuntimeId] of stoppedSharedConsumers) {
+      await pluginOperation(runtimePlugin, 'start', {
+        id,
+        expected_runtime_id: expectedRuntimeId,
+        expected_runtime_state: 'stopped',
+      });
     }
     await verifyComposeLauncherUpdates(plan);
     if (nextStack && JSON.stringify(plan.previousStack) !== JSON.stringify(nextStack)) {
@@ -12530,7 +12559,12 @@ async function reconcileComposeWorkloads(
             stackSharedMigration: true,
             migratedSharedKeys,
             expectedRuntimeId: item.appliedRuntimeId,
-            expectedRuntimeState: item.runtimeState,
+            expectedRuntimeState: item.sharedMigrationMember ? 'stopped' : item.runtimeState,
+            onReplacementRuntimeId: (runtimeId) => {
+              if (item.sharedMigrationMember && stoppedSharedConsumers.has(item.id)) {
+                stoppedSharedConsumers.set(item.id, runtimeId);
+              }
+            },
           });
         } else if (item.action === 'catalog') {
           await upsertComposeCatalogAndConfirm(item.previous);
@@ -12561,9 +12595,13 @@ async function reconcileComposeWorkloads(
         );
       }
     }
-    for (const id of stoppedSharedConsumers.keys()) {
+    for (const [id, expectedRuntimeId] of stoppedSharedConsumers) {
       try {
-        await pluginOperation(runtimePlugin, 'start', { id });
+        await pluginOperation(runtimePlugin, 'start', {
+          id,
+          expected_runtime_id: expectedRuntimeId,
+          expected_runtime_state: 'stopped',
+        });
       } catch (rollbackError) {
         rollbackErrors.push(
           `${id} restart: ${errorMessage(rollbackError, 'workload restart failed')}`,

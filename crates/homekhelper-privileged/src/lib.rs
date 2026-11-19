@@ -3181,9 +3181,12 @@ pub fn handle_request(
             if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
                 if !matches!(
                     action,
-                    ContainerAction::Stop | ContainerAction::Remove | ContainerAction::Rename
+                    ContainerAction::Start
+                        | ContainerAction::Stop
+                        | ContainerAction::Remove
+                        | ContainerAction::Rename
                 ) {
-                    bail!("expected runtime ID is only valid for stop, remove, or rename")
+                    bail!("expected runtime ID is only valid for start, stop, remove, or rename")
                 }
                 validate_expected_container_runtime_id(expected_runtime_id)?;
             }
@@ -4960,9 +4963,12 @@ pub fn validate_container_runtime_state_precondition(
     }
     if !matches!(
         action,
-        ContainerAction::Stop | ContainerAction::Remove | ContainerAction::Rename
+        ContainerAction::Start
+            | ContainerAction::Stop
+            | ContainerAction::Remove
+            | ContainerAction::Rename
     ) {
-        bail!("expected runtime state is only valid for stop, remove, or rename")
+        bail!("expected runtime state is only valid for start, stop, remove, or rename")
     }
     let runtime_id =
         expected_runtime_id.context("expected runtime state requires an expected runtime ID")?;
@@ -8467,9 +8473,9 @@ mod tests {
             validate_container_runtime_state_precondition(
                 &ContainerAction::Start,
                 Some(&runtime_id),
-                Some(&running),
+                Some(&ContainerRuntimeState::Stopped),
             )
-            .is_err()
+            .is_ok()
         );
         assert!(
             validate_container_runtime_state_precondition(

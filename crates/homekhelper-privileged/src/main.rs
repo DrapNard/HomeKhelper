@@ -3710,7 +3710,10 @@ impl SystemActions for LinuxActions {
             Some(expected_runtime_id.to_ascii_lowercase())
         } else if matches!(
             action,
-            ContainerAction::Stop | ContainerAction::Remove | ContainerAction::Rename
+            ContainerAction::Start
+                | ContainerAction::Stop
+                | ContainerAction::Remove
+                | ContainerAction::Rename
         ) {
             match id {
                 Some(id) if container_runtime_has_id(binary, id)? => {
@@ -3884,9 +3887,14 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::Start => {
                     let id = id.expect("validated container id");
-                    let exists = container_runtime_has_id(binary, id)?;
+                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    let exists = container_runtime_target_exists(
+                        binary,
+                        id,
+                        resolved_runtime_id.as_deref(),
+                    )?;
                     let running = if exists {
-                        container_runtime_is_running(binary, id)?
+                        container_runtime_is_running(binary, runtime_id)?
                     } else {
                         false
                     };
@@ -3897,13 +3905,11 @@ impl SystemActions for LinuxActions {
                         && let Some(mount_units) =
                             managed_container_supervisor_mount_units(binary, id)?
                     {
-                        let runtime_id = container_runtime_full_id(binary, id)?;
-                        start_supervised_container(id, runtime, &runtime_id, &mount_units)?;
+                        start_supervised_container(id, runtime, runtime_id, &mount_units)?;
                         return Ok(String::new());
                     }
                     if exists {
-                        let runtime_id = container_runtime_full_id(binary, id)?;
-                        command.args(["start", runtime_id.as_str()]);
+                        command.args(["start", runtime_id]);
                     } else {
                         command.args(["start", id]);
                     }

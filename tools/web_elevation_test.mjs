@@ -281,6 +281,12 @@ assert.ok(
   'plugin installation UI must send only a typed plugin ID and SemVer requirement to the trusted builder API',
 );
 assert.ok(
+  pluginBuilderUi.includes("const installedPlugins = await json('/api/v1/plugins/external');") &&
+    pluginBuilderUi.includes('if (!Array.isArray(installedPlugins))') &&
+    !pluginBuilderUi.includes("json('/api/v1/plugins/external').catch(() => [])"),
+  'plugin installation must stop when its installed-plugin inventory is unavailable instead of misclassifying updates as installs',
+);
+assert.ok(
   pluginBuilderUi.includes('Update an installed plugin') &&
     pluginBuilderUi.includes('Build plugin update') &&
     pluginBuilderUi.includes("updatePlugin.addEventListener('change'") &&
@@ -612,6 +618,44 @@ pluginUpdateSelect.value = 'example.notify';
 pluginUpdateSelect.listeners.get('change')();
 assert.equal(pluginIdInput.value, 'example.notify');
 assert.equal(pluginBuildButton.textContent, 'Build plugin update');
+
+const failedPluginInventoryRoot = new TestElement();
+const failedPluginInventoryContext = vm.createContext({
+  document: { createElement: (tagName) => new TestElement(tagName) },
+  ui: { card: () => new TestElement('article') },
+  json: async (path) => {
+    if (path.endsWith('/plugin-builder')) return { configured: true };
+    if (path.endsWith('/plugins/external')) throw new Error('plugin inventory unavailable');
+    throw new Error(`unexpected request: ${path}`);
+  },
+  settingsLaunchButton: (label) => {
+    const button = new TestElement('button');
+    button.textContent = label;
+    return button;
+  },
+  errorMessage: (error) => error.message,
+});
+vm.runInContext(pluginBuilderUi, failedPluginInventoryContext);
+failedPluginInventoryContext.renderPluginBuilderInstall(failedPluginInventoryRoot);
+await new Promise((resolve) => setTimeout(resolve, 0));
+const failedPluginInventoryElements = [];
+const collectFailedPluginInventoryElements = (element) => {
+  failedPluginInventoryElements.push(element);
+  for (const child of element.children) {
+    if (child instanceof TestElement) collectFailedPluginInventoryElements(child);
+  }
+};
+collectFailedPluginInventoryElements(failedPluginInventoryRoot);
+assert.ok(
+  failedPluginInventoryElements.some((element) =>
+    element.textContent.includes('plugin inventory unavailable'),
+  ),
+  'the plugin builder UI must report an unavailable installed-plugin inventory',
+);
+assert.ok(
+  !failedPluginInventoryElements.some((element) => element.tagName === 'FORM'),
+  'the UI must not offer install/update/removal while installed plugin state is unknown',
+);
 assert.ok(
   s3DestinationUi.includes('Older remote backup data will be deleted'),
   'enabling S3 retention must warn about remote version deletion',
