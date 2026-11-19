@@ -2056,25 +2056,55 @@ impl Plugin for BackupRemovablePlugin {
                     .and_then(serde_json::Value::as_str)
                     .context("removable-media backup plan id is required")?;
                 let plan = self.plan(id)?;
-                let mount =
-                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
-                let Some(destination) = existing_destination_directory(&mount, &plan.destination)?
-                else {
-                    return Ok(serde_json::json!([]));
-                };
-                let mut versions = Vec::new();
-                for entry in fs::read_dir(destination)? {
-                    let entry = entry?;
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if is_version(&name) {
-                        let metadata = fs::symlink_metadata(entry.path())?;
-                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                            bail!("removable-media backup version path is not a regular directory")
+                let mount_root = self.mount_root.clone();
+                let mount_id = plan.mount_id.clone();
+                let destination_path = plan.destination.clone();
+                let inspector = self.inspector.clone();
+                let versions = tokio::task::spawn_blocking(move || {
+                    let (mount, identity) =
+                        removable_mount_with_identity(&mount_root, &mount_id, inspector.as_ref())?;
+                    let Some(destination) =
+                        existing_destination_directory(&mount, &destination_path)?
+                    else {
+                        verify_removable_mount_identity(
+                            &mount_root,
+                            &mount_id,
+                            inspector.as_ref(),
+                            &identity,
+                        )?;
+                        return Ok(Vec::new());
+                    };
+                    // Keep enumeration relative to an open directory on the verified mount.
+                    // If the removable volume is unplugged or replaced during the scan, do not
+                    // return names collected from the old or replacement filesystem.
+                    let destination = RetentionDirectory::open(&destination, Some(&identity))?;
+                    let mut versions = Vec::new();
+                    for entry in fs::read_dir(destination.path())? {
+                        let entry = entry?;
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if is_version(&name) {
+                            let metadata = fs::symlink_metadata(entry.path())?;
+                            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                                bail!(
+                                    "removable-media backup version path is not a regular directory"
+                                )
+                            }
+                            versions.push(RemovableBackupVersion { version: name });
                         }
-                        versions.push(RemovableBackupVersion { version: name });
                     }
-                }
-                versions.sort_by(|left, right| right.version.cmp(&left.version));
+                    verify_removable_mount_identity(
+                        &mount_root,
+                        &mount_id,
+                        inspector.as_ref(),
+                        &identity,
+                    )?;
+                    versions.sort_by(|left, right| right.version.cmp(&left.version));
+                    Ok(versions)
+                })
+                .await
+                .map_err(|_| {
+                    anyhow!("removable-media version-list worker terminated unexpectedly")
+                })??;
                 Ok(serde_json::to_value(versions)?)
             }
             "verify" => {
@@ -2089,29 +2119,43 @@ impl Plugin for BackupRemovablePlugin {
                     .filter(|version| is_version(version))
                     .context("removable-media backup version is invalid")?;
                 let plan = self.plan(id)?;
-                let mount =
-                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
-                let Some(destination) = existing_destination_directory(&mount, &plan.destination)?
-                else {
-                    bail!("removable-media backup destination is unavailable")
-                };
-                let version_root = destination.join(version);
-                let manifest =
-                    tokio::task::spawn_blocking(move || verify_backup_version(&version_root))
-                        .await
-                        .map_err(|_| {
-                            anyhow!("removable-media verification worker terminated unexpectedly")
-                        })??;
-                let bytes = manifest.files.iter().try_fold(0_u64, |total, file| {
-                    total
-                        .checked_add(file.size)
-                        .context("removable-media verified byte count overflow")
-                })?;
-                Ok(serde_json::json!({
-                    "version": version,
-                    "files_verified": manifest.files.len(),
-                    "bytes_verified": bytes,
-                }))
+                let mount_root = self.mount_root.clone();
+                let mount_id = plan.mount_id.clone();
+                let destination_path = plan.destination.clone();
+                let version = version.to_owned();
+                let inspector = self.inspector.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let (mount, identity) =
+                        removable_mount_with_identity(&mount_root, &mount_id, inspector.as_ref())?;
+                    let Some(destination) =
+                        existing_destination_directory(&mount, &destination_path)?
+                    else {
+                        bail!("removable-media backup destination is unavailable")
+                    };
+                    let destination = RetentionDirectory::open(&destination, Some(&identity))?;
+                    let manifest = verify_backup_version(&destination.version_path(&version))?;
+                    let bytes = manifest.files.iter().try_fold(0_u64, |total, file| {
+                        total
+                            .checked_add(file.size)
+                            .context("removable-media verified byte count overflow")
+                    })?;
+                    verify_removable_mount_identity(
+                        &mount_root,
+                        &mount_id,
+                        inspector.as_ref(),
+                        &identity,
+                    )?;
+                    Ok(serde_json::json!({
+                        "version": version,
+                        "files_verified": manifest.files.len(),
+                        "bytes_verified": bytes,
+                    }))
+                })
+                .await
+                .map_err(|_| {
+                    anyhow!("removable-media verification worker terminated unexpectedly")
+                })??;
+                Ok(result)
             }
             "restore" => {
                 bail!("removable-media restore requires an invocation authorization context")
@@ -3205,6 +3249,69 @@ mod tests {
                 .is_none()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removable_version_readers_refuse_a_mount_replaced_during_inspection() {
+        for operation in ["list_versions", "verify"] {
+            let root = root(&format!("version-reader-mount-swap-{operation}"));
+            let source_root = root.join("source");
+            let mount_root = root.join("mounts");
+            let plan = plan();
+            let version_root = mount_root
+                .join(&plan.mount_id)
+                .join(&plan.destination)
+                .join("00000000000000000001");
+            fs::create_dir_all(&source_root).unwrap();
+            fs::create_dir_all(&version_root).unwrap();
+            fs::write(version_root.join("payload.txt"), b"version payload").unwrap();
+            let manifest = BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                files: vec![BackupManifestFile {
+                    path: "payload.txt".into(),
+                    size: b"version payload".len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(b"version payload")),
+                }],
+            };
+            fs::write(
+                version_root.join(MANIFEST_NAME),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let plugin = BackupRemovablePlugin::with_mount_inspector(
+                source_root,
+                mount_root,
+                Arc::new(ReplaceWithSameDeviceNumber(AtomicUsize::new(0))),
+            );
+            plugin
+                .init(PluginContext {
+                    events: EventBus::default(),
+                    state: StateStore::open(":memory:").unwrap(),
+                })
+                .await
+                .unwrap();
+            plugin
+                .invoke("upsert", serde_json::to_value(plan).unwrap())
+                .await
+                .unwrap();
+
+            let input = if operation == "list_versions" {
+                serde_json::json!({"id":"usb-documents"})
+            } else {
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":"00000000000000000001"
+                })
+            };
+            let error = plugin.invoke(operation, input).await.unwrap_err();
+
+            assert!(
+                format!("{error:#}").contains("identity changed")
+                    || format!("{error:#}").contains("replaced mount"),
+                "{operation} did not report a replaced removable mount: {error:#}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[tokio::test]
