@@ -36,6 +36,23 @@ const BUILDER_TOKEN_LENGTH: usize = 43;
 #[cfg(test)]
 const TEST_BUILDER_TOKEN: &str = "1234567890123456789012345678901234567890123";
 
+#[derive(Debug)]
+enum BuilderCapacityError {
+    Unavailable,
+    Insufficient,
+}
+
+impl std::fmt::Display for BuilderCapacityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Unavailable => "builder state capacity is unavailable",
+            Self::Insufficient => "builder state filesystem has insufficient free space",
+        })
+    }
+}
+
+impl std::error::Error for BuilderCapacityError {}
+
 #[derive(Clone)]
 pub(super) struct BuilderConfig {
     pub bind: SocketAddr,
@@ -787,6 +804,28 @@ fn has_minimum_state_headroom(state_available_bytes: u64) -> bool {
     state_available_bytes >= MINIMUM_STATE_HEADROOM_BYTES
 }
 
+fn ensure_builder_capacity(state_directory: &Path) -> Result<()> {
+    let state_available_bytes = available_disk_bytes(state_directory).map_err(|error| {
+        eprintln!("corec builder state capacity check failed: {error:#}");
+        BuilderCapacityError::Unavailable
+    })?;
+    if !has_minimum_state_headroom(state_available_bytes) {
+        return Err(BuilderCapacityError::Insufficient.into());
+    }
+    Ok(())
+}
+
+fn cached_response_before_capacity_check(
+    cached_response: Option<Vec<u8>>,
+    check_capacity: impl FnOnce() -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    if cached_response.is_some() {
+        return Ok(cached_response);
+    }
+    check_capacity()?;
+    Ok(None)
+}
+
 fn available_disk_bytes(path: &Path) -> Result<u64> {
     #[cfg(unix)]
     {
@@ -950,22 +989,6 @@ async fn handle_request(
             );
         }
     };
-    let state_available_bytes = match available_disk_bytes(&state.config.state_directory) {
-        Ok(available_bytes) => available_bytes,
-        Err(error) => {
-            eprintln!("corec builder state capacity check failed: {error:#}");
-            return failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "builder state capacity is unavailable",
-            );
-        }
-    };
-    if !has_minimum_state_headroom(state_available_bytes) {
-        return failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "builder state filesystem has insufficient free space",
-        );
-    }
     match handle_request_inner(&state, &body).await {
         Ok(bytes) => Response::builder()
             .status(StatusCode::OK)
@@ -975,6 +998,15 @@ async fn handle_request(
         Err(error) => {
             // Keep the wire error intentionally generic; detailed diagnostics stay in the service log.
             eprintln!("corec builder request failed: {error:#}");
+            if let Some(capacity_error) = error.downcast_ref::<BuilderCapacityError>() {
+                let message = match capacity_error {
+                    BuilderCapacityError::Unavailable => "builder state capacity is unavailable",
+                    BuilderCapacityError::Insufficient => {
+                        "builder state filesystem has insufficient free space"
+                    }
+                };
+                return failure(StatusCode::SERVICE_UNAVAILABLE, message);
+            }
             failure(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "builder could not produce a verified artifact",
@@ -1121,9 +1153,10 @@ async fn cached_or_build_install(
     request: &InstallRequest,
     request_hash: &str,
 ) -> Result<Vec<u8>> {
-    if let Some(response) =
-        load_cached_response(state, "install", request.request_id, request_hash)?
-    {
+    if let Some(response) = cached_response_before_capacity_check(
+        load_cached_response(state, "install", request.request_id, request_hash)?,
+        || ensure_builder_capacity(&state.config.state_directory),
+    )? {
         return Ok(response);
     }
     let generation_id =
@@ -1180,9 +1213,10 @@ async fn cached_or_build_remove(
     request: &RemoveRequest,
     request_hash: &str,
 ) -> Result<Vec<u8>> {
-    if let Some(response) =
-        load_cached_response(state, "remove_plugin", request.request_id, request_hash)?
-    {
+    if let Some(response) = cached_response_before_capacity_check(
+        load_cached_response(state, "remove_plugin", request.request_id, request_hash)?,
+        || ensure_builder_capacity(&state.config.state_directory),
+    )? {
         return Ok(response);
     }
     let (generation, files) =
@@ -2502,6 +2536,26 @@ mod tests {
             .is_ok()
         );
         fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn cached_builder_response_does_not_require_free_build_headroom() {
+        let cached_response = b"{\"signed\":true}".to_vec();
+        let mut capacity_check_called = false;
+        let replay = cached_response_before_capacity_check(Some(cached_response.clone()), || {
+            capacity_check_called = true;
+            Err(BuilderCapacityError::Insufficient.into())
+        })
+        .unwrap();
+
+        assert_eq!(replay, Some(cached_response));
+        assert!(!capacity_check_called);
+
+        let error = cached_response_before_capacity_check(None, || {
+            Err(BuilderCapacityError::Insufficient.into())
+        })
+        .unwrap_err();
+        assert!(error.downcast_ref::<BuilderCapacityError>().is_some());
     }
 
     #[test]
