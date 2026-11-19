@@ -192,7 +192,8 @@ async function createUserFlow() {
   await context.handler(event);
   assert.equal(dialog.closed, true);
   assert.equal(
-    requests.filter(([url, options]) => url === '/api/v1/users' && options.method === 'POST').length,
+    requests.filter(([url, options]) => url === '/api/v1/users' && options.method === 'POST')
+      .length,
     2,
     'failed creation is reported once and the retry submits once',
   );
@@ -1623,9 +1624,13 @@ async function filePermissionRulesHaveIndependentIds() {
 
   const file = { name: 'shared.txt', directory: false, bytes: 12, modified_unix: 0 };
   await context.open('family/shared.txt', file);
-  rulesRoot.children.at(-1).onclick();
+  rulesRoot.children
+    .find((button) => button.attributes['aria-label'] === 'Add read access for shared.txt')
+    .onclick();
   await context.open('family/shared.txt', file);
-  rulesRoot.children.at(-1).onclick();
+  rulesRoot.children
+    .find((button) => button.attributes['aria-label'] === 'Add read access for shared.txt')
+    .onclick();
 
   assert.equal(seeds.length, 2);
   assert.notEqual(
@@ -1690,7 +1695,9 @@ async function openVsCodeLaunchUsesAuthenticatedApiAndIsolatedOriginLink() {
   assert.deepEqual(JSON.parse(requests[0][1].body), { selected_file: 'notes/e2e.txt' });
   assert.equal(context.current().path, 'notes/e2e.txt');
   assert.equal(saved[0][0], 'homekhelper.openvscode-session');
-  const launch = editor.children.flatMap((child) => child.children || []).find((child) => child.tagName === 'a');
+  const launch = editor.children
+    .flatMap((child) => child.children || [])
+    .find((child) => child.tagName === 'a');
   assert.ok(launch, 'Files exposes the editor launch in a separate tab');
   assert.equal(launch.href, launchUrl);
   assert.equal(launch.target, '_blank');
@@ -1698,7 +1705,16 @@ async function openVsCodeLaunchUsesAuthenticatedApiAndIsolatedOriginLink() {
 }
 
 async function filePermissionDeleteFailureStaysInProperties() {
-  const dialog = { opened: false, closed: false, showModal() { this.opened = true; }, close() { this.closed = true; } };
+  const dialog = {
+    opened: false,
+    closed: false,
+    showModal() {
+      this.opened = true;
+    },
+    close() {
+      this.closed = true;
+    },
+  };
   const title = new ElementStub('h2');
   const path = new ElementStub('p');
   const rulesRoot = new ElementStub('section');

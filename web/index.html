@@ -395,8 +395,57 @@
       </div>
       <div class="dialog-actions">
         <button id="account-close" class="link-button" type="button">Close</button>
+        <button id="account-change-password" class="link-button" type="button">
+          Change password
+        </button>
         <button id="account-logout" class="soft-button" type="button">Sign out</button>
       </div>
+    </dialog>
+    <dialog id="change-own-password-dialog" aria-label="Change password">
+      <form id="change-own-password-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">Account security</div>
+            <h2>Change password</h2>
+          </div>
+          <button class="icon-button" type="button" data-action="close-own-password">×</button>
+        </div>
+        <p>
+          Enter your current password to change it. Your other sessions and API tokens will be
+          revoked.
+        </p>
+        <p id="change-own-password-error" class="login-error" hidden></p>
+        <label class="field-label">
+          Current password
+          <input name="current_password" type="password" autocomplete="current-password" required />
+        </label>
+        <label class="field-label">
+          New password
+          <input
+            name="new_password"
+            type="password"
+            autocomplete="new-password"
+            minlength="12"
+            maxlength="1024"
+            required
+          />
+        </label>
+        <label class="field-label">
+          Confirm new password
+          <input
+            name="password_confirmation"
+            type="password"
+            autocomplete="new-password"
+            minlength="12"
+            maxlength="1024"
+            required
+          />
+        </label>
+        <div class="dialog-actions">
+          <button class="link-button" type="button" data-action="close-own-password">Cancel</button>
+          <button class="soft-button" type="submit">Change password</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="rename-file-dialog">
       <form id="rename-file-form">

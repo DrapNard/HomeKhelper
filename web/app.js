@@ -4364,6 +4364,57 @@ async function signOut() {
 document.querySelector('#logout').onclick = openAccountMenu;
 document.querySelector('#account-close').onclick = () =>
   document.querySelector('#account-dialog').close();
+document.querySelector('#account-change-password').onclick = () => {
+  document.querySelector('#account-dialog').close();
+  document.querySelector('#change-own-password-form').reset();
+  document.querySelector('#change-own-password-error').hidden = true;
+  document.querySelector('#change-own-password-dialog').showModal();
+  document.querySelector('#change-own-password-form').elements.current_password.focus();
+};
+document.querySelectorAll('[data-action="close-own-password"]').forEach((button) => {
+  button.onclick = () => document.querySelector('#change-own-password-dialog').close();
+});
+document.querySelector('#change-own-password-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = new FormData(form);
+  const error = document.querySelector('#change-own-password-error');
+  const submit = form.querySelector('[type="submit"]');
+  error.hidden = true;
+  if (values.get('new_password') !== values.get('password_confirmation')) {
+    error.textContent = 'New passwords do not match.';
+    error.hidden = false;
+    return;
+  }
+  const username = currentSubject?.username || '';
+  submit.disabled = true;
+  try {
+    await json('/api/v1/auth/password', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        current_password: values.get('current_password'),
+        new_password: values.get('new_password'),
+      }),
+    });
+    form.reset();
+    document.querySelector('#change-own-password-dialog').close();
+    sessionStorage.removeItem(csrfKey);
+    clearHostFilesystemElevation();
+    preferencesLoaded = false;
+    resetWorkspaceForSession();
+    setCurrentSubject(null);
+    document.querySelector('#login-username').value = username;
+    showLogin();
+    toast('Password changed. Sign in again with your new password.');
+  } catch (reason) {
+    error.textContent = errorMessage(reason, 'The password could not be changed.');
+    error.hidden = false;
+    focusAdminError(error);
+  } finally {
+    submit.disabled = false;
+  }
+};
 document.querySelector('#account-logout').onclick = signOut;
 
 function renderPluginNav() {

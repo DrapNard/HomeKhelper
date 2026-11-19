@@ -880,6 +880,13 @@ struct LoginRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeOwnPasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Deserialize)]
 struct BrowserRecoveryRequest {
     username: String,
     recovery_code: String,
@@ -3272,6 +3279,115 @@ async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
         Json(serde_json::json!({"logged_out":true})),
     )
         .into_response()
+}
+
+/// Change the authenticated user's own local password. Requiring both the user's identity and
+/// their current password prevents this convenience route from becoming an ACL bypass for
+/// resetting somebody else's credentials. The auth service revokes all sessions and API tokens
+/// as part of the password update.
+async fn change_own_password(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<ChangeOwnPasswordRequest>,
+) -> Response {
+    let subject =
+        match subject_from_headers(&headers, state.dev_bootstrap_auth, &state.core.auth, true) {
+            Ok(subject) => subject,
+            Err(error) => {
+                let _ = state.core.audit.record(
+                    "anonymous",
+                    "auth.password",
+                    "auth.password.change",
+                    false,
+                    &error.error,
+                );
+                return error.into_response();
+            }
+        };
+    let resource = format!("user:{}", subject.username);
+    let verified_user = match state
+        .core
+        .auth
+        .verify_password(&subject.username, &request.current_password)
+    {
+        Ok(user) if user.id == subject.id => user,
+        _ => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                &resource,
+                "auth.password.change",
+                false,
+                "current password reauthentication failed",
+            );
+            return ApiErrorResponse::new(
+                StatusCode::FORBIDDEN,
+                "current password is incorrect or unavailable",
+            )
+            .into_response();
+        }
+    };
+    if state
+        .core
+        .audit
+        .record(
+            &subject.username,
+            &resource,
+            "auth.password.change.intent",
+            true,
+            "user reauthenticated to change their own password",
+        )
+        .is_err()
+    {
+        return ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not record password change intent",
+        )
+        .into_response();
+    }
+    match state.core.auth.update_user(
+        &verified_user.username,
+        UserUpdate {
+            password: Some(request.new_password),
+            ..UserUpdate::default()
+        },
+    ) {
+        Ok(_) => {
+            if state
+                .core
+                .audit
+                .record(
+                    &subject.username,
+                    &resource,
+                    "auth.password.change",
+                    true,
+                    "local password changed; existing credentials revoked",
+                )
+                .is_err()
+            {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "password changed but could not record the audit event",
+                )
+                .into_response();
+            }
+            Json(serde_json::json!({
+                "password_changed": true,
+                "sessions_revoked": true,
+            }))
+            .into_response()
+        }
+        Err(_) => {
+            let _ = state.core.audit.record(
+                &subject.username,
+                &resource,
+                "auth.password.change",
+                false,
+                "password update rejected by local account policy",
+            );
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not change password")
+                .into_response()
+        }
+    }
 }
 
 /// Return a raw opaque credential exactly once for CLI/automation use. Browser authentication and
@@ -7674,6 +7790,7 @@ pub fn router(state: ApiState) -> Router {
             delete(revoke_oidc_provider_consent),
         )
         .route("/api/v1/auth/logout", post(logout))
+        .route("/api/v1/auth/password", post(change_own_password))
         .route("/api/v1/auth/tokens", post(create_api_token))
         .route(
             "/api/v1/auth/host-access-token",
@@ -7839,6 +7956,75 @@ mod tests {
         PluginOperation, PluginTier,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn own_password_change_requires_csrf_and_current_password_then_revokes_credentials() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "password-owner",
+                "Password Owner",
+                "current password for owner",
+                false,
+            )
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("password-owner", "current password for owner")
+            .unwrap();
+        let api_token = core.auth.issue_api_token(user.id).unwrap();
+        let state = State(ApiState::new(core.clone(), false, false));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        let request = || {
+            Json(ChangeOwnPasswordRequest {
+                current_password: "current password for owner".into(),
+                new_password: "replacement password for owner".into(),
+            })
+        };
+
+        let missing_csrf = change_own_password(state.clone(), headers.clone(), request()).await;
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let wrong_current_password = change_own_password(
+            state.clone(),
+            headers.clone(),
+            Json(ChangeOwnPasswordRequest {
+                current_password: "wrong password for owner".into(),
+                new_password: "replacement password for owner".into(),
+            }),
+        )
+        .await;
+        assert_eq!(wrong_current_password.status(), StatusCode::FORBIDDEN);
+        assert!(core.auth.authenticate_session(&session.token).is_ok());
+
+        let changed = change_own_password(state, headers, request()).await;
+        assert_eq!(changed.status(), StatusCode::OK);
+        let body = to_bytes(changed.into_body(), 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["password_changed"], true);
+        assert_eq!(body["sessions_revoked"], true);
+        assert!(core.auth.authenticate_session(&session.token).is_err());
+        assert!(core.auth.authenticate_api_token(&api_token.token).is_err());
+        assert!(
+            core.auth
+                .authenticate_password("password-owner", "current password for owner")
+                .is_err()
+        );
+        assert!(
+            core.auth
+                .authenticate_password("password-owner", "replacement password for owner")
+                .is_ok()
+        );
+    }
 
     #[test]
     fn remote_power_context_uses_mapped_local_uuid_not_source_username() {
