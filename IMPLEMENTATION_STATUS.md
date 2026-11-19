@@ -9,8 +9,15 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   service health remained good, and an actual managed-subvolume snapshot/restore/delete smoke passed.
   This exposed that Linux capability detection inspected `/` instead of HomeKhelper's managed
   state directory. The detector now inspects `/var/lib/homekhelper`; its focused unit tests,
-  Clippy, formatting and diff checks pass. The VM still ran the pre-fix daemon, so API reporting
-  with a rebuilt candidate remains to be verified.
+-  Clippy, formatting and diff checks pass. A fresh signed candidate from commit `073d1d78689e64e9766cb0398b2b484fd3d26d5f`
+  was then installed in a clone with `/var/lib` on Btrfs. The API returned `status=ok`,
+  `snapshot_fs=btrfs`, and `capabilities.snapshot_fs=true`; all 19 install artifacts and both
+  services verified. The installed/running daemon SHA-256 was
+  `ac7fdb1009b6e9821056d1154713faeab662502910259933b965f5ee4631749c`; candidate archive SHA-256:
+  `a0f05dee075fe45408ab09dec3b3c34ef09e009cf9eb87e5847daf79fc86abfc`. Six QCOW files in the
+  disposable backing chain passed `qemu-img check`; the guest shut down cleanly. No host disk or
+  external network was used. This validates the detector and installation path, not a full Podman
+  E2E on this exact candidate; the full Podman/Btrfs acceptance above remains on `14f454f`.
 
 - Follow-up source hardening now protects Compose update/recreate and removal with the captured
   runtime ID plus the expected running/stopped state at the privileged boundary. A same-name
