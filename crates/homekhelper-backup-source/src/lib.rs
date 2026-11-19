@@ -84,6 +84,23 @@ pub struct BackupSnapshotLease {
     pub read_only_path: PathBuf,
 }
 
+/// Exact target for direct restoration of an app-managed volume. The helper resolves the
+/// filesystem location from its registered storage-root table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppVolumeRestoreTarget {
+    pub runtime: homekhelper_privileged::ContainerRuntime,
+    pub storage_root_id: String,
+    pub container: String,
+    pub volume: String,
+}
+
+/// Writable helper-owned staging area for one verified backup restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppVolumeRestoreLease {
+    pub restore_id: String,
+    pub staging_path: PathBuf,
+}
+
 /// Backend contract implemented by the daemon's privileged-helper adapter.
 #[async_trait]
 pub trait AppVolumeSnapshotManager: Send + Sync {
@@ -91,6 +108,23 @@ pub trait AppVolumeSnapshotManager: Send + Sync {
     /// Release is idempotent. The helper must derive the snapshot path from its root-owned lease
     /// registry and accept no path from the caller.
     async fn release(&self, lease_id: &str) -> Result<()>;
+}
+
+/// Privileged transaction lifecycle for restoring one app volume. The helper binds the lease
+/// identifier to the exact target and never accepts an arbitrary filesystem path.
+#[async_trait]
+pub trait AppVolumeRestoreManager: Send + Sync {
+    async fn prepare(&self, target: &AppVolumeRestoreTarget) -> Result<AppVolumeRestoreLease>;
+    async fn commit(
+        &self,
+        target: &AppVolumeRestoreTarget,
+        restore_id: &str,
+        job_id: &str,
+        version: &str,
+        confirmation: &str,
+    ) -> Result<()>;
+    async fn finalize(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()>;
+    async fn abort(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()>;
 }
 
 /// An ordinary path or a leased snapshot path prepared for a provider operation.

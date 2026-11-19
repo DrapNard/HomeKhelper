@@ -172,7 +172,11 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
         | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }
         | PrivilegedResponse::ManagedBackupSnapshots { .. }
         | PrivilegedResponse::ManagedBackupSnapshotOrphans { .. }
-        | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. } => {
+        | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. }
+        | PrivilegedResponse::ManagedBackupVolumeRestorePrepared { .. }
+        | PrivilegedResponse::ManagedBackupVolumeRestoreCommitted { .. }
+        | PrivilegedResponse::ManagedBackupVolumeRestoreFinalized { .. }
+        | PrivilegedResponse::ManagedBackupVolumeRestoreAborted { .. } => {
             bail!("privileged share helper returned an unexpected storage response")
         }
         PrivilegedResponse::PowerScheduled { .. } => {

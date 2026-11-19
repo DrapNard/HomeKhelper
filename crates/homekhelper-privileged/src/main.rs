@@ -19,7 +19,8 @@ use homekhelper_privileged::{
     LuksKeyMaterial, LuksOpenAndMountCommand, LuksOpenCommand, LuksRemoveRecoveryKeyCommand,
     LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand, LuksStatusCommand,
     ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
-    ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
+    ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeRestore,
+    ManagedBackupVolumeRestoreLease, ManagedBackupVolumeSource, ManagedStorageFilesystem,
     ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyReceiptSummary,
     ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
     ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand, MdRaidMemberIdentity,
@@ -75,6 +76,8 @@ const DEFAULT_CONTAINER_VOLUME_ROOT: &str = "/var/lib/homekhelper-privileged/con
 /// before publishing the destination so a retry after a lost response can identify it safely.
 const MANAGED_VOLUME_COPY_RECEIPTS_FILE: &str =
     "/var/lib/homekhelper-privileged/managed-volume-copy-receipts.json";
+const MANAGED_BACKUP_VOLUME_RESTORES_FILE: &str =
+    "/var/lib/homekhelper-privileged/managed-backup-volume-restores.json";
 #[cfg(target_os = "linux")]
 const PODMAN_RUNTIME_OVERRIDE_FILE: &str =
     "/etc/systemd/system/homekhelperd.service.d/99-homekhelper-podman.conf";
@@ -128,6 +131,7 @@ struct ContainerVolumeRootRegistryWrite<'a> {
     roots: BTreeMap<&'a str, &'a Path>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ManagedVolumeCopyReceipt {
@@ -223,6 +227,38 @@ struct BackupSnapshotLeaseRecord {
     source: ManagedBackupVolumeSource,
     #[serde(default)]
     created_at_unix_seconds: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManagedBackupVolumeRestoreRecord {
+    target: ManagedBackupVolumeRestore,
+    staging_uuid: String,
+    original_uuid: String,
+    #[serde(default)]
+    state: ManagedBackupVolumeRestoreState,
+    #[serde(default)]
+    was_running: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ManagedBackupVolumeRestoreState {
+    #[default]
+    Prepared,
+    Swapping,
+    Published,
+    Committed,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedBackupVolumeRestoreLedger {
+    version: u32,
+    restores: BTreeMap<String, ManagedBackupVolumeRestoreRecord>,
 }
 
 #[derive(Deserialize)]
@@ -4449,6 +4485,41 @@ impl SystemActions for LinuxActions {
         cleanup: &ManagedBackupSnapshotCleanup,
     ) -> Result<bool> {
         cleanup_managed_backup_snapshot(cleanup)
+    }
+
+    fn prepare_managed_backup_volume_restore(
+        &self,
+        target: &ManagedBackupVolumeRestore,
+        restore_id: &str,
+    ) -> Result<ManagedBackupVolumeRestoreLease> {
+        prepare_managed_backup_volume_restore(target, restore_id)
+    }
+
+    fn commit_managed_backup_volume_restore(
+        &self,
+        target: &ManagedBackupVolumeRestore,
+        restore_id: &str,
+        job_id: &str,
+        version: &str,
+        confirmation: &str,
+    ) -> Result<()> {
+        commit_managed_backup_volume_restore(target, restore_id, job_id, version, confirmation)
+    }
+
+    fn finalize_managed_backup_volume_restore(
+        &self,
+        target: &ManagedBackupVolumeRestore,
+        restore_id: &str,
+    ) -> Result<()> {
+        finalize_managed_backup_volume_restore(target, restore_id)
+    }
+
+    fn abort_managed_backup_volume_restore(
+        &self,
+        target: &ManagedBackupVolumeRestore,
+        restore_id: &str,
+    ) -> Result<bool> {
+        abort_managed_backup_volume_restore(target, restore_id)
     }
 
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
@@ -12001,6 +12072,545 @@ fn recover_managed_volume_copies(recovery: &ManagedVolumeCopyRecovery) -> Result
     })
 }
 
+fn prepare_managed_backup_volume_restore(
+    target: &ManagedBackupVolumeRestore,
+    restore_id: &str,
+) -> Result<ManagedBackupVolumeRestoreLease> {
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
+    homekhelper_privileged::validate_managed_backup_volume_restore_target(target)?;
+    with_container_volume_registry_lock(|| {
+        let root = managed_volume_root(Some(&target.storage_root_id))?;
+        if !filesystem_is_btrfs(&root)? {
+            bail!("direct app-volume restore requires a registered Btrfs root")
+        }
+        let source = restore_source_identity(target);
+        let possible_shared = root
+            .join(".homekhelper-shared")
+            .join(&target.container)
+            .join(&target.volume);
+        match fs::symlink_metadata(&possible_shared) {
+            Ok(_) => bail!(
+                "restore target also exists in the Compose shared-volume namespace; shared-volume restore is refused until all consumers can be stopped together"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context("inspect possible Compose shared-volume restore target");
+            }
+        }
+        let container_root = managed_backup_source_container_root(&root, &source)?;
+        let volume_path = container_root.join(&target.volume);
+        validate_existing_managed_subvolume(&volume_path, &container_root)?;
+        ensure_no_nested_btrfs_subvolumes(&volume_path)?;
+        let restore_root = managed_backup_snapshot_root(&target.storage_root_id, &root)?;
+        ensure_backup_snapshot_root(&restore_root)?;
+        let stage = restore_root.join(format!("restore-{restore_id}"));
+        let mut ledger = read_managed_backup_volume_restore_ledger()?;
+        if let Some(existing) = ledger.restores.get(restore_id) {
+            if existing.target != *target {
+                bail!("restore lease is already bound to a different volume target")
+            }
+            if existing.state != ManagedBackupVolumeRestoreState::Prepared {
+                bail!("restore lease is already being published; resume or recover it first")
+            }
+            let current_target_uuid = btrfs_subvolume_uuid(&volume_path)?;
+            if current_target_uuid != existing.original_uuid {
+                bail!("restore target changed after staging was prepared")
+            }
+            let current_stage_uuid = btrfs_subvolume_uuid(&stage)?;
+            if current_stage_uuid != existing.staging_uuid {
+                bail!("restore staging subvolume no longer matches its durable lease")
+            }
+            return Ok(ManagedBackupVolumeRestoreLease {
+                restore_id: restore_id.to_owned(),
+                staging_path: stage,
+            });
+        }
+        match fs::symlink_metadata(&stage) {
+            Ok(_) => bail!("restore staging path exists without a matching durable lease"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect app-volume restore staging path"),
+        }
+        run_btrfs([
+            "subvolume",
+            "create",
+            stage.to_str().context("restore staging path")?,
+        ])?;
+        let finalized = (|| -> Result<ManagedBackupVolumeRestoreLease> {
+            validate_existing_managed_subvolume(&stage, &restore_root)?;
+            grant_backup_restore_write_access(&stage)?;
+            let record = ManagedBackupVolumeRestoreRecord {
+                target: target.clone(),
+                staging_uuid: btrfs_subvolume_uuid(&stage)?,
+                original_uuid: btrfs_subvolume_uuid(&volume_path)?,
+                state: ManagedBackupVolumeRestoreState::Prepared,
+                was_running: false,
+            };
+            ledger.restores.insert(restore_id.to_owned(), record);
+            write_managed_backup_volume_restore_ledger(&ledger)?;
+            Ok(ManagedBackupVolumeRestoreLease {
+                restore_id: restore_id.to_owned(),
+                staging_path: stage.clone(),
+            })
+        })();
+        if finalized.is_err() {
+            let _ = delete_managed_subvolume(&stage);
+        }
+        finalized
+    })
+}
+
+fn commit_managed_backup_volume_restore(
+    target: &ManagedBackupVolumeRestore,
+    restore_id: &str,
+    job_id: &str,
+    version: &str,
+    confirmation: &str,
+) -> Result<()> {
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
+    homekhelper_privileged::validate_managed_backup_volume_restore_target(target)?;
+    homekhelper_privileged::validate_managed_backup_volume_restore_confirmation(
+        target,
+        job_id,
+        version,
+        confirmation,
+    )?;
+    let _operation_lock = managed_container_operation_locks(&[target.container.as_str()])?;
+    with_container_volume_registry_lock(|| {
+        let mut ledger = read_managed_backup_volume_restore_ledger()?;
+        let record = ledger
+            .restores
+            .get(restore_id)
+            .cloned()
+            .context("managed app-volume restore lease does not exist")?;
+        if record.target != *target {
+            bail!("restore lease is bound to a different volume target")
+        }
+        let root = managed_volume_root(Some(&target.storage_root_id))?;
+        let restore_root = managed_backup_snapshot_root(&target.storage_root_id, &root)?;
+        validate_backup_snapshot_root(&restore_root)?;
+        let stage = restore_root.join(format!("restore-{restore_id}"));
+        let previous = restore_root.join(format!("restore-{restore_id}.previous"));
+        let container_root =
+            managed_backup_source_container_root(&root, &restore_source_identity(target))?;
+        let volume_path = container_root.join(&target.volume);
+        if record.state == ManagedBackupVolumeRestoreState::Committed {
+            if btrfs_subvolume_uuid(&volume_path)? != record.staging_uuid {
+                bail!("committed restore target no longer matches its recorded subvolume UUID")
+            }
+            match fs::symlink_metadata(&previous) {
+                Ok(_) => {
+                    if btrfs_subvolume_uuid(&previous)? != record.original_uuid {
+                        bail!("preserved app-volume UUID changed; refusing cleanup")
+                    }
+                    delete_managed_subvolume(&previous)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).context("inspect preserved app-volume before cleanup");
+                }
+            }
+            return Ok(());
+        }
+        validate_existing_managed_subvolume(
+            &container_root,
+            container_root.parent().unwrap_or(&root),
+        )?;
+        let control = LinuxSnapshotContainerControl {
+            runtime: target.runtime.clone(),
+            container: &target.container,
+        };
+        with_container_gracefully_stopped(&control, || {
+            if control.is_running()? {
+                bail!("runtime restarted the workload during volume restore publication")
+            }
+            let owner_metadata = match fs::symlink_metadata(&volume_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::symlink_metadata(&previous)
+                        .context("inspect preserved app-volume owner before restore publication")?
+                }
+                Err(error) => {
+                    return Err(error)
+                        .context("inspect app-volume owner before restore publication");
+                }
+            };
+            if owner_metadata.file_type().is_symlink() || !owner_metadata.is_dir() {
+                bail!("app-volume owner source is not a real directory")
+            }
+            let owner_uid = owner_metadata.uid();
+            let owner_gid = owner_metadata.gid();
+            match fs::symlink_metadata(&stage) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        bail!("app-volume restore staging path is not a real directory")
+                    }
+                    ensure_no_nested_btrfs_subvolumes(&stage)?;
+                    apply_restore_stage_owner(&stage, owner_uid, owner_gid)?;
+                    revoke_backup_restore_write_access(&stage)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ensure_no_nested_btrfs_subvolumes(&volume_path)?;
+                }
+                Err(error) => {
+                    return Err(error).context("inspect app-volume restore staging before publish");
+                }
+            }
+            publish_managed_backup_volume_restore(
+                &mut ledger,
+                target,
+                restore_id,
+                &volume_path,
+                &stage,
+                &previous,
+                &record,
+            )
+        })?;
+        let final_uuid = btrfs_subvolume_uuid(&volume_path)?;
+        if final_uuid != record.staging_uuid {
+            bail!("published app-volume UUID does not match verified restore staging")
+        }
+        Ok(())
+    })
+}
+
+fn finalize_managed_backup_volume_restore(
+    target: &ManagedBackupVolumeRestore,
+    restore_id: &str,
+) -> Result<()> {
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
+    homekhelper_privileged::validate_managed_backup_volume_restore_target(target)?;
+    with_container_volume_registry_lock(|| {
+        let mut ledger = read_managed_backup_volume_restore_ledger()?;
+        let record = ledger
+            .restores
+            .get(restore_id)
+            .cloned()
+            .context("managed app-volume restore lease does not exist")?;
+        if record.target != *target {
+            bail!("restore lease is bound to a different volume target")
+        }
+        let root = managed_volume_root(Some(&target.storage_root_id))?;
+        let restore_root = managed_backup_snapshot_root(&target.storage_root_id, &root)?;
+        let previous = restore_root.join(format!("restore-{restore_id}.previous"));
+        let container_root =
+            managed_backup_source_container_root(&root, &restore_source_identity(target))?;
+        let volume_path = container_root.join(&target.volume);
+        if btrfs_subvolume_uuid(&volume_path)? != record.staging_uuid {
+            bail!("published app-volume no longer matches its durable restore lease")
+        }
+        if record.state != ManagedBackupVolumeRestoreState::Committed {
+            if btrfs_subvolume_uuid(&previous)? != record.original_uuid {
+                bail!("preserved original app-volume no longer matches its restore lease")
+            }
+            if let Some(committed) = ledger.restores.get_mut(restore_id) {
+                committed.state = ManagedBackupVolumeRestoreState::Committed;
+            }
+            write_managed_backup_volume_restore_ledger(&ledger)
+                .context("record durable restore before deleting the original volume")?;
+        }
+        match fs::symlink_metadata(&previous) {
+            Ok(_) => {
+                if btrfs_subvolume_uuid(&previous)? != record.original_uuid {
+                    bail!("preserved original volume changed; refusing final cleanup")
+                }
+                delete_managed_subvolume(&previous)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context("inspect preserved app-volume before final cleanup");
+            }
+        }
+        Ok(())
+    })
+}
+
+fn publish_managed_backup_volume_restore(
+    ledger: &mut ManagedBackupVolumeRestoreLedger,
+    target: &ManagedBackupVolumeRestore,
+    restore_id: &str,
+    volume_path: &Path,
+    stage: &Path,
+    previous: &Path,
+    record: &ManagedBackupVolumeRestoreRecord,
+) -> Result<()> {
+    let root = volume_path
+        .parent()
+        .context("managed app-volume has no parent")?;
+    let current = managed_subvolume_uuid_if_present(volume_path, root)?;
+    let previous_uuid =
+        managed_subvolume_uuid_if_present(previous, previous.parent().unwrap_or(root))?;
+    let stage_uuid = managed_subvolume_uuid_if_present(stage, stage.parent().unwrap_or(root))?;
+    if current.as_deref() == Some(record.staging_uuid.as_str()) {
+        if previous_uuid.as_deref() != Some(record.original_uuid.as_str()) {
+            bail!("published restore has no matching preserved original subvolume")
+        }
+        if let Some(saved) = ledger.restores.get_mut(restore_id) {
+            saved.state = ManagedBackupVolumeRestoreState::Published;
+        }
+        return write_managed_backup_volume_restore_ledger(ledger);
+    }
+    if stage_uuid.as_deref() != Some(record.staging_uuid.as_str()) {
+        bail!("restore staging UUID does not match its durable lease")
+    }
+    match (current.as_deref(), previous_uuid.as_deref()) {
+        (Some(current), None) if current == record.original_uuid => {}
+        (None, Some(previous)) if previous == record.original_uuid => {}
+        _ => bail!("restore target and rollback subvolume do not match the durable journal"),
+    }
+    if let Some(saved) = ledger.restores.get_mut(restore_id) {
+        saved.state = ManagedBackupVolumeRestoreState::Swapping;
+    }
+    write_managed_backup_volume_restore_ledger(ledger)?;
+    if current.as_deref() == Some(record.original_uuid.as_str()) {
+        fs::rename(volume_path, previous).context("preserve original app-volume subvolume")?;
+        sync_directory(volume_path.parent().context("app-volume has no parent")?)?;
+        sync_directory(
+            previous
+                .parent()
+                .context("restore transaction has no parent")?,
+        )?;
+    }
+    let rename_new = fs::rename(stage, volume_path).context("publish verified app-volume restore");
+    if let Err(error) = rename_new {
+        let rollback = (|| -> Result<()> {
+            fs::rename(previous, volume_path)
+                .context("roll back original app-volume subvolume after publication failure")?;
+            sync_directory(volume_path.parent().context("app-volume has no parent")?)?;
+            sync_directory(
+                previous
+                    .parent()
+                    .context("restore transaction has no parent")?,
+            )?;
+            Ok(())
+        })();
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(error).context(format!(
+                "original app-volume rollback also failed and needs recovery: {rollback_error:#}"
+            )),
+        };
+    }
+    sync_directory(volume_path.parent().context("app-volume has no parent")?)?;
+    if btrfs_subvolume_uuid(volume_path)? != record.staging_uuid {
+        bail!("published app-volume does not match the verified staging UUID")
+    }
+    if let Some(saved) = ledger.restores.get_mut(restore_id) {
+        saved.state = ManagedBackupVolumeRestoreState::Published;
+    }
+    write_managed_backup_volume_restore_ledger(ledger)?;
+    let _ = target;
+    Ok(())
+}
+
+fn abort_managed_backup_volume_restore(
+    target: &ManagedBackupVolumeRestore,
+    restore_id: &str,
+) -> Result<bool> {
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
+    homekhelper_privileged::validate_managed_backup_volume_restore_target(target)?;
+    let _operation_lock = managed_container_operation_locks(&[target.container.as_str()])?;
+    with_container_volume_registry_lock(|| {
+        let mut ledger = read_managed_backup_volume_restore_ledger()?;
+        let Some(record) = ledger.restores.get(restore_id).cloned() else {
+            return Ok(true);
+        };
+        if record.target != *target {
+            bail!("restore lease is bound to a different volume target")
+        }
+        if record.state == ManagedBackupVolumeRestoreState::Committed {
+            bail!("committed app-volume restore cannot be aborted")
+        }
+        let root = managed_volume_root(Some(&target.storage_root_id))?;
+        let restore_root = managed_backup_snapshot_root(&target.storage_root_id, &root)?;
+        let stage = restore_root.join(format!("restore-{restore_id}"));
+        let previous = restore_root.join(format!("restore-{restore_id}.previous"));
+        let source = restore_source_identity(target);
+        let container_root = managed_backup_source_container_root(&root, &source)?;
+        let volume_path = container_root.join(&target.volume);
+        let current = managed_subvolume_uuid_if_present(&volume_path, &container_root)?;
+        let old = managed_subvolume_uuid_if_present(&previous, &restore_root)?;
+        let staged = managed_subvolume_uuid_if_present(&stage, &restore_root)?;
+        if current.as_deref() == Some(record.staging_uuid.as_str()) {
+            if old.as_deref() != Some(record.original_uuid.as_str()) {
+                bail!("published restore has no matching original subvolume to roll back")
+            }
+            let control = LinuxSnapshotContainerControl {
+                runtime: target.runtime.clone(),
+                container: &target.container,
+            };
+            with_container_gracefully_stopped(&control, || {
+                fs::rename(&volume_path, &stage).context("stage restored volume for rollback")?;
+                fs::rename(&previous, &volume_path).context("restore original app-volume")?;
+                sync_directory(container_root.as_path())?;
+                sync_directory(restore_root.as_path())?;
+                Ok(())
+            })?;
+        } else if current.as_deref() != Some(record.original_uuid.as_str()) && current.is_some() {
+            bail!("app-volume changed during restore recovery; refusing rollback")
+        }
+        if old.as_deref() == Some(record.original_uuid.as_str()) && volume_path.exists() {
+            bail!("original app-volume exists at both live and rollback paths")
+        }
+        if staged
+            .as_deref()
+            .is_some_and(|uuid| uuid != record.staging_uuid.as_str())
+        {
+            bail!("restore staging path no longer matches its durable lease")
+        }
+        if staged.is_some() {
+            delete_managed_subvolume(&stage)?;
+        }
+        if old.as_deref() == Some(record.original_uuid.as_str()) {
+            if !volume_path.exists() {
+                fs::rename(&previous, &volume_path).context("recover original app-volume")?;
+            } else {
+                delete_managed_subvolume(&previous)?;
+            }
+        }
+        ledger.restores.remove(restore_id);
+        write_managed_backup_volume_restore_ledger(&ledger)?;
+        Ok(false)
+    })
+}
+
+fn restore_source_identity(target: &ManagedBackupVolumeRestore) -> ManagedBackupVolumeSource {
+    ManagedBackupVolumeSource {
+        storage_root_id: target.storage_root_id.clone(),
+        shared_scope: None,
+        app_id: target.container.clone(),
+        volume_id: target.volume.clone(),
+        quiesce_runtime: Some(target.runtime.clone()),
+    }
+}
+
+fn apply_restore_stage_owner(stage: &Path, owner_uid: u32, owner_gid: u32) -> Result<()> {
+    let metadata = fs::symlink_metadata(stage).context("inspect restore staging subvolume")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("restore staging path is not a real directory")
+    }
+    ensure_restore_tree_has_no_links_or_special_files(stage)?;
+    let owner = format!("{owner_uid}:{owner_gid}");
+    let status = system_command("/usr/bin/chown")
+        .args(["--recursive", "--no-dereference", "--", &owner])
+        .arg(stage)
+        .status()
+        .context("assign restored files to the existing app-volume owner")?;
+    if !status.success() {
+        bail!("could not apply the existing app-volume owner to restored data")
+    }
+    let updated = fs::symlink_metadata(stage)?;
+    if updated.uid() != owner_uid || updated.gid() != owner_gid {
+        bail!("restored app-volume root owner could not be verified")
+    }
+    Ok(())
+}
+
+fn ensure_restore_tree_has_no_links_or_special_files(path: &Path) -> Result<()> {
+    for entry in fs::read_dir(path).context("read staged app-volume restore")? {
+        let entry = entry.context("read staged app-volume restore entry")?;
+        let child = entry.path();
+        let metadata =
+            fs::symlink_metadata(&child).context("inspect staged app-volume restore entry")?;
+        if metadata.file_type().is_symlink() {
+            bail!("staged app-volume restore contains a symbolic link")
+        }
+        if metadata.is_dir() {
+            ensure_restore_tree_has_no_links_or_special_files(&child)?;
+        } else if !metadata.is_file() {
+            bail!("staged app-volume restore contains a special file")
+        }
+    }
+    Ok(())
+}
+
+fn read_managed_backup_volume_restore_ledger() -> Result<ManagedBackupVolumeRestoreLedger> {
+    let path = Path::new(MANAGED_BACKUP_VOLUME_RESTORES_FILE);
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ManagedBackupVolumeRestoreLedger {
+                version: 1,
+                restores: BTreeMap::new(),
+            });
+        }
+        Err(error) => return Err(error).context("read managed backup volume restore ledger"),
+    };
+    let metadata = file
+        .metadata()
+        .context("inspect managed backup volume restore ledger")?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+        bail!("managed backup volume restore ledger has unsafe ownership or permissions")
+    }
+    if metadata.len() > 1024 * 1024 {
+        bail!("managed backup volume restore ledger exceeds its size limit")
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)
+        .context("read managed backup volume restore ledger contents")?;
+    let ledger: ManagedBackupVolumeRestoreLedger =
+        serde_json::from_slice(&bytes).context("decode managed backup volume restore ledger")?;
+    if ledger.version != 1 || ledger.restores.len() > 4096 {
+        bail!("managed backup volume restore ledger version or size is invalid")
+    }
+    for (restore_id, record) in &ledger.restores {
+        homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
+        homekhelper_privileged::validate_managed_backup_volume_restore_target(&record.target)?;
+        uuid::Uuid::parse_str(&record.staging_uuid).context("restore staging UUID is invalid")?;
+        uuid::Uuid::parse_str(&record.original_uuid).context("restore original UUID is invalid")?;
+    }
+    Ok(ledger)
+}
+
+fn write_managed_backup_volume_restore_ledger(
+    ledger: &ManagedBackupVolumeRestoreLedger,
+) -> Result<()> {
+    if ledger.version != 1 || ledger.restores.len() > 4096 {
+        bail!("managed backup volume restore ledger version or size is invalid")
+    }
+    write_root_owned_atomic(
+        Path::new(MANAGED_BACKUP_VOLUME_RESTORES_FILE),
+        &serde_json::to_vec(ledger)?,
+        0o600,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn grant_backup_restore_write_access(stage: &Path) -> Result<()> {
+    let status = system_command("/usr/bin/setfacl")
+        .args([
+            "-R",
+            "-m",
+            "u:homekhelper:rwX",
+            "-m",
+            "d:u:homekhelper:rwX",
+            "--",
+        ])
+        .arg(stage)
+        .status()
+        .context("grant daemon access to the exact managed restore staging subvolume")?;
+    if !status.success() {
+        bail!("could not grant daemon access to managed restore staging subvolume")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn revoke_backup_restore_write_access(stage: &Path) -> Result<()> {
+    let status = system_command("/usr/bin/setfacl")
+        .args(["-R", "-b", "--"])
+        .arg(stage)
+        .status()
+        .context("remove temporary daemon ACLs from app-volume restore staging")?;
+    if !status.success() {
+        bail!("could not remove temporary daemon ACLs from app-volume restore staging")
+    }
+    Ok(())
+}
+
 fn create_managed_backup_snapshot(
     source: &ManagedBackupVolumeSource,
     lease_id: &str,
@@ -13734,7 +14344,11 @@ fn main() -> Result<()> {
                 }
                 response @ (PrivilegedResponse::ManagedBackupSnapshots { .. }
                 | PrivilegedResponse::ManagedBackupSnapshotOrphans { .. }
-                | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. }) => {
+                | PrivilegedResponse::ManagedBackupSnapshotCleaned { .. }
+                | PrivilegedResponse::ManagedBackupVolumeRestorePrepared { .. }
+                | PrivilegedResponse::ManagedBackupVolumeRestoreCommitted { .. }
+                | PrivilegedResponse::ManagedBackupVolumeRestoreFinalized { .. }
+                | PrivilegedResponse::ManagedBackupVolumeRestoreAborted { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 PrivilegedResponse::TpmCredential { .. } => {

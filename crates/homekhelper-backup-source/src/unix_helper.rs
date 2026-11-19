@@ -1,9 +1,14 @@
 //! Unix socket adapter for the root-owned managed Btrfs snapshot helper.
 
-use crate::{AppVolumeSnapshotManager, AppVolumeSource, BackupSnapshotLease};
+use crate::{
+    AppVolumeRestoreLease, AppVolumeRestoreManager, AppVolumeRestoreTarget,
+    AppVolumeSnapshotManager, AppVolumeSource, BackupSnapshotLease,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_privileged::{ManagedBackupVolumeSource, PrivilegedRequest, PrivilegedResponse};
+use homekhelper_privileged::{
+    ManagedBackupVolumeRestore, ManagedBackupVolumeSource, PrivilegedRequest, PrivilegedResponse,
+};
 use std::{path::PathBuf, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -130,6 +135,117 @@ impl AppVolumeSnapshotManager for UnixSocketAppVolumeSnapshotManager {
             bail!("snapshot lease identifier is not a canonical UUID")
         }
         self.release_best_effort(lease_id).await
+    }
+}
+
+#[async_trait]
+impl AppVolumeRestoreManager for UnixSocketAppVolumeSnapshotManager {
+    async fn prepare(&self, target: &AppVolumeRestoreTarget) -> Result<AppVolumeRestoreLease> {
+        let restore_id = Uuid::new_v4().to_string();
+        let target = helper_restore_target(target);
+        let response = self
+            .call(&PrivilegedRequest::PrepareManagedBackupVolumeRestore {
+                restore_id: restore_id.clone(),
+                target,
+            })
+            .await?;
+        match response {
+            PrivilegedResponse::ManagedBackupVolumeRestorePrepared { lease }
+                if lease.restore_id == restore_id && lease.staging_path.is_absolute() =>
+            {
+                Ok(AppVolumeRestoreLease {
+                    restore_id,
+                    staging_path: lease.staging_path,
+                })
+            }
+            PrivilegedResponse::Rejected { message } => {
+                bail!("helper rejected app-volume restore preparation: {message}")
+            }
+            _ => bail!("unexpected response to app-volume restore preparation"),
+        }
+    }
+
+    async fn commit(
+        &self,
+        target: &AppVolumeRestoreTarget,
+        restore_id: &str,
+        job_id: &str,
+        version: &str,
+        confirmation: &str,
+    ) -> Result<()> {
+        if !canonical_uuid(restore_id) {
+            bail!("restore lease identifier is not a canonical UUID")
+        }
+        match self
+            .call(&PrivilegedRequest::CommitManagedBackupVolumeRestore {
+                restore_id: restore_id.to_owned(),
+                job_id: job_id.to_owned(),
+                version: version.to_owned(),
+                confirmation: confirmation.to_owned(),
+                target: helper_restore_target(target),
+            })
+            .await?
+        {
+            PrivilegedResponse::ManagedBackupVolumeRestoreCommitted {
+                restore_id: committed,
+            } if committed == restore_id => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("helper rejected app-volume restore publication: {message}")
+            }
+            _ => bail!("unexpected response to app-volume restore publication"),
+        }
+    }
+
+    async fn finalize(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()> {
+        if !canonical_uuid(restore_id) {
+            bail!("restore lease identifier is not a canonical UUID")
+        }
+        match self
+            .call(&PrivilegedRequest::FinalizeManagedBackupVolumeRestore {
+                restore_id: restore_id.to_owned(),
+                target: helper_restore_target(target),
+            })
+            .await?
+        {
+            PrivilegedResponse::ManagedBackupVolumeRestoreFinalized {
+                restore_id: finalized,
+            } if finalized == restore_id => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("helper rejected app-volume restore finalization: {message}")
+            }
+            _ => bail!("unexpected response to app-volume restore finalization"),
+        }
+    }
+
+    async fn abort(&self, target: &AppVolumeRestoreTarget, restore_id: &str) -> Result<()> {
+        if !canonical_uuid(restore_id) {
+            bail!("restore lease identifier is not a canonical UUID")
+        }
+        match self
+            .call(&PrivilegedRequest::AbortManagedBackupVolumeRestore {
+                restore_id: restore_id.to_owned(),
+                target: helper_restore_target(target),
+            })
+            .await?
+        {
+            PrivilegedResponse::ManagedBackupVolumeRestoreAborted {
+                restore_id: aborted,
+                ..
+            } if aborted == restore_id => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("helper rejected app-volume restore cleanup: {message}")
+            }
+            _ => bail!("unexpected response to app-volume restore cleanup"),
+        }
+    }
+}
+
+fn helper_restore_target(target: &AppVolumeRestoreTarget) -> ManagedBackupVolumeRestore {
+    ManagedBackupVolumeRestore {
+        runtime: target.runtime.clone(),
+        storage_root_id: target.storage_root_id.clone(),
+        container: target.container.clone(),
+        volume: target.volume.clone(),
     }
 }
 

@@ -16,9 +16,9 @@ use homekhelper_api::{
     PluginBuilderTrustKeyStatus, router,
 };
 use homekhelper_auth::HostAccessPolicy;
-use homekhelper_backup_source::AppVolumeSnapshotManager;
 #[cfg(target_os = "linux")]
 use homekhelper_backup_source::unix_helper::UnixSocketAppVolumeSnapshotManager;
+use homekhelper_backup_source::{AppVolumeRestoreManager, AppVolumeSnapshotManager};
 use homekhelper_config::Config;
 use homekhelper_core::Core;
 #[cfg(target_os = "macos")]
@@ -2427,10 +2427,34 @@ async fn main() -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let app_volume_snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>> = None;
 
+    #[cfg(target_os = "linux")]
+    let app_volume_restore_manager: Option<Arc<dyn AppVolumeRestoreManager>> =
+        if config.backup_app_volume_snapshots {
+            use std::os::unix::fs::FileTypeExt;
+            match config.privileged_socket.as_ref() {
+                Some(socket)
+                    if std::fs::symlink_metadata(socket)
+                        .is_ok_and(|metadata| metadata.file_type().is_socket()) =>
+                {
+                    Some(Arc::new(UnixSocketAppVolumeSnapshotManager::new(
+                        socket.clone(),
+                    )))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+    #[cfg(not(target_os = "linux"))]
+    let app_volume_restore_manager: Option<Arc<dyn AppVolumeRestoreManager>> = None;
+
     let mut backup = BackupPlugin::new(&managed_data_root, &backup_data_root)
         .with_files_root(&managed_files_root);
     if let Some(manager) = app_volume_snapshot_manager.clone() {
         backup = backup.with_snapshot_manager(manager);
+    }
+    if let Some(manager) = app_volume_restore_manager {
+        backup = backup.with_restore_manager(manager);
     }
     core.plugins.register(Arc::new(backup)).await?;
     let sftp_secrets_root = config

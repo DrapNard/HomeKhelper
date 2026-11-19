@@ -412,6 +412,26 @@ pub struct ManagedBackupVolumeSource {
     pub quiesce_runtime: Option<ContainerRuntime>,
 }
 
+/// Exact target for a direct restore. The storage root and volume identities are resolved from
+/// the helper's registry; no filesystem path crosses the protocol.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupVolumeRestore {
+    pub runtime: ContainerRuntime,
+    pub storage_root_id: String,
+    pub container: String,
+    pub volume: String,
+}
+
+/// Helper-issued writable staging lease. The path is helper-derived and exists only for the
+/// lifetime of this transaction.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedBackupVolumeRestoreLease {
+    pub restore_id: String,
+    pub staging_path: PathBuf,
+}
+
 /// Root-owned lease handle for one helper-created read-only app-volume snapshot.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1951,6 +1971,29 @@ pub enum PrivilegedRequest {
     CleanupManagedBackupSnapshot {
         cleanup: ManagedBackupSnapshotCleanup,
     },
+    /// Create a writable staging subvolume for one exact managed-volume restore.
+    PrepareManagedBackupVolumeRestore {
+        restore_id: String,
+        target: ManagedBackupVolumeRestore,
+    },
+    /// Atomically publish a previously prepared, helper-owned staging subvolume.
+    CommitManagedBackupVolumeRestore {
+        restore_id: String,
+        job_id: String,
+        version: String,
+        confirmation: String,
+        target: ManagedBackupVolumeRestore,
+    },
+    /// Remove the retained original only after the daemon received the durable publish reply.
+    FinalizeManagedBackupVolumeRestore {
+        restore_id: String,
+        target: ManagedBackupVolumeRestore,
+    },
+    /// Remove an unpublished helper-owned staging subvolume after explicit recovery.
+    AbortManagedBackupVolumeRestore {
+        restore_id: String,
+        target: ManagedBackupVolumeRestore,
+    },
     /// Read-only directory discovery for the explicit host-files provider. This is intentionally
     /// not an arbitrary filesystem API: mutations and file contents use separate reviewed
     /// request variants when their symlink-safe implementations are ready.
@@ -2125,6 +2168,19 @@ pub enum PrivilegedResponse {
     ManagedBackupSnapshotCleaned {
         lease_id: String,
         already_released: bool,
+    },
+    ManagedBackupVolumeRestorePrepared {
+        lease: ManagedBackupVolumeRestoreLease,
+    },
+    ManagedBackupVolumeRestoreCommitted {
+        restore_id: String,
+    },
+    ManagedBackupVolumeRestoreFinalized {
+        restore_id: String,
+    },
+    ManagedBackupVolumeRestoreAborted {
+        restore_id: String,
+        already_aborted: bool,
     },
     HostFilesystemEntries {
         entries: Vec<HostFilesystemEntry>,
@@ -2585,6 +2641,37 @@ pub trait SystemActions {
     }
     fn cleanup_managed_backup_snapshot(&self, _: &ManagedBackupSnapshotCleanup) -> Result<bool> {
         bail!("managed app-volume backup snapshot recovery is unavailable")
+    }
+    fn prepare_managed_backup_volume_restore(
+        &self,
+        _: &ManagedBackupVolumeRestore,
+        _: &str,
+    ) -> Result<ManagedBackupVolumeRestoreLease> {
+        bail!("managed app-volume restore staging is unavailable")
+    }
+    fn commit_managed_backup_volume_restore(
+        &self,
+        _: &ManagedBackupVolumeRestore,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<()> {
+        bail!("managed app-volume restore publication is unavailable")
+    }
+    fn finalize_managed_backup_volume_restore(
+        &self,
+        _: &ManagedBackupVolumeRestore,
+        _: &str,
+    ) -> Result<()> {
+        bail!("managed app-volume restore finalization is unavailable")
+    }
+    fn abort_managed_backup_volume_restore(
+        &self,
+        _: &ManagedBackupVolumeRestore,
+        _: &str,
+    ) -> Result<bool> {
+        bail!("managed app-volume restore recovery is unavailable")
     }
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
@@ -3313,6 +3400,103 @@ pub fn handle_request(
                     Ok(already_released) => PrivilegedResponse::ManagedBackupSnapshotCleaned {
                         lease_id: cleanup.lease_id.clone(),
                         already_released,
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::PrepareManagedBackupVolumeRestore { restore_id, target } => {
+            match validate_managed_backup_snapshot_lease_id(restore_id)
+                .and_then(|()| validate_managed_backup_volume_restore_target(target))
+            {
+                Ok(()) => match actions.prepare_managed_backup_volume_restore(target, restore_id) {
+                    Ok(lease)
+                        if lease.restore_id == *restore_id
+                            && lease.staging_path.is_absolute()
+                            && lease.staging_path.to_str().is_some() =>
+                    {
+                        PrivilegedResponse::ManagedBackupVolumeRestorePrepared { lease }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "helper returned an invalid app-volume restore lease".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::CommitManagedBackupVolumeRestore {
+            restore_id,
+            job_id,
+            version,
+            confirmation,
+            target,
+        } => {
+            match validate_managed_backup_snapshot_lease_id(restore_id)
+                .and_then(|()| validate_managed_backup_volume_restore_target(target))
+                .and_then(|()| {
+                    validate_managed_backup_volume_restore_confirmation(
+                        target,
+                        job_id,
+                        version,
+                        confirmation,
+                    )
+                }) {
+                Ok(()) => match actions.commit_managed_backup_volume_restore(
+                    target,
+                    restore_id,
+                    job_id,
+                    version,
+                    confirmation,
+                ) {
+                    Ok(()) => PrivilegedResponse::ManagedBackupVolumeRestoreCommitted {
+                        restore_id: restore_id.clone(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::FinalizeManagedBackupVolumeRestore { restore_id, target } => {
+            match validate_managed_backup_snapshot_lease_id(restore_id)
+                .and_then(|()| validate_managed_backup_volume_restore_target(target))
+            {
+                Ok(()) => {
+                    match actions.finalize_managed_backup_volume_restore(target, restore_id) {
+                        Ok(()) => PrivilegedResponse::ManagedBackupVolumeRestoreFinalized {
+                            restore_id: restore_id.clone(),
+                        },
+                        Err(error) => PrivilegedResponse::Rejected {
+                            message: bounded_response_message(error.to_string()),
+                        },
+                    }
+                }
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::AbortManagedBackupVolumeRestore { restore_id, target } => {
+            match validate_managed_backup_snapshot_lease_id(restore_id)
+                .and_then(|()| validate_managed_backup_volume_restore_target(target))
+            {
+                Ok(()) => match actions.abort_managed_backup_volume_restore(target, restore_id) {
+                    Ok(already_aborted) => PrivilegedResponse::ManagedBackupVolumeRestoreAborted {
+                        restore_id: restore_id.clone(),
+                        already_aborted,
                     },
                     Err(error) => PrivilegedResponse::Rejected {
                         message: bounded_response_message(error.to_string()),
@@ -4162,6 +4346,41 @@ pub fn validate_managed_backup_volume_source(source: &ManagedBackupVolumeSource)
         || !valid_managed_volume_identifier(&source.volume_id)
     {
         bail!("managed app-volume backup source identity is invalid")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_backup_volume_restore_target(
+    target: &ManagedBackupVolumeRestore,
+) -> Result<()> {
+    if !(target.storage_root_id == "default"
+        || validate_managed_volume_root_id(&target.storage_root_id).is_ok())
+        || !valid_container_identifier(&target.container)
+        || !valid_managed_volume_identifier(&target.volume)
+    {
+        bail!("managed app-volume restore target identity is invalid")
+    }
+    Ok(())
+}
+
+pub fn validate_managed_backup_volume_restore_confirmation(
+    target: &ManagedBackupVolumeRestore,
+    job_id: &str,
+    version: &str,
+    confirmation: &str,
+) -> Result<()> {
+    if !valid_container_identifier(job_id)
+        || version.len() != 20
+        || !version.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        bail!("backup restore confirmation identity is invalid")
+    }
+    let expected = format!(
+        "RESTORE BACKUP {job_id} VERSION {version} TO VOLUME:{}/{}/{}",
+        target.storage_root_id, target.container, target.volume
+    );
+    if confirmation != expected {
+        bail!("backup volume restore confirmation does not match the target")
     }
     Ok(())
 }
@@ -6930,6 +7149,38 @@ mod tests {
         ] {
             assert!(validate_managed_backup_volume_source(&invalid).is_err());
         }
+
+        let restore = ManagedBackupVolumeRestore {
+            runtime: ContainerRuntime::Podman,
+            storage_root_id: "fast-btrfs".into(),
+            container: "media-server".into(),
+            volume: "config".into(),
+        };
+        assert!(validate_managed_backup_volume_restore_target(&restore).is_ok());
+        let confirmation = "RESTORE BACKUP documents VERSION 00000000000000000001 TO VOLUME:fast-btrfs/media-server/config";
+        assert!(
+            validate_managed_backup_volume_restore_confirmation(
+                &restore,
+                "documents",
+                "00000000000000000001",
+                confirmation,
+            )
+            .is_ok()
+        );
+        assert!(validate_managed_backup_volume_restore_confirmation(
+            &restore,
+            "documents",
+            "00000000000000000001",
+            "RESTORE BACKUP documents VERSION 00000000000000000001 TO VOLUME:fast-btrfs/other/config",
+        )
+        .is_err());
+        assert!(
+            validate_managed_backup_volume_restore_target(&ManagedBackupVolumeRestore {
+                container: "../outside".into(),
+                ..restore
+            })
+            .is_err()
+        );
 
         assert!(
             validate_managed_backup_snapshot_lease_id("123e4567-e89b-42d3-a456-426614174000")

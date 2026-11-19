@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupSource};
+use homekhelper_backup_source::{
+    AppVolumeRestoreManager, AppVolumeRestoreTarget, AppVolumeSnapshotManager, BackupSource,
+};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier, UiContribution,
@@ -87,6 +89,9 @@ struct BackupManifestFile {
     path: String,
     size: u64,
     sha256: String,
+    /// Missing in schema-v1 manifests written before permission preservation was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
 }
 
 pub struct BackupPlugin {
@@ -96,6 +101,7 @@ pub struct BackupPlugin {
     state: RwLock<Option<StateStore>>,
     operation_active: Arc<AtomicBool>,
     snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
+    restore_manager: Option<Arc<dyn AppVolumeRestoreManager>>,
 }
 
 struct BackupOperationLease(Arc<AtomicBool>);
@@ -162,6 +168,7 @@ impl BackupPlugin {
             state: RwLock::new(None),
             operation_active: Arc::new(AtomicBool::new(false)),
             snapshot_manager: None,
+            restore_manager: None,
         }
     }
 
@@ -174,6 +181,11 @@ impl BackupPlugin {
 
     pub fn with_snapshot_manager(mut self, manager: Arc<dyn AppVolumeSnapshotManager>) -> Self {
         self.snapshot_manager = Some(manager);
+        self
+    }
+
+    pub fn with_restore_manager(mut self, manager: Arc<dyn AppVolumeRestoreManager>) -> Self {
+        self.restore_manager = Some(manager);
         self
     }
 
@@ -893,6 +905,52 @@ fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Res
     Ok(resources)
 }
 
+fn parse_volume_restore_target(
+    destination: &str,
+    runtime_override: Option<&serde_json::Value>,
+    job: &BackupJob,
+) -> Result<Option<AppVolumeRestoreTarget>> {
+    if destination.starts_with("volume-shared:") {
+        bail!(
+            "shared Compose volume restore requires coordinated consumer quiescing and is not available yet"
+        )
+    }
+    let Some(identity) = destination.strip_prefix("volume:") else {
+        return Ok(None);
+    };
+    let components = identity.split('/').collect::<Vec<_>>();
+    if components.len() != 3
+        || components
+            .iter()
+            .any(|component| !portable_identifier(component))
+        || (components[0] != "default" && components[0].len() > 48)
+    {
+        bail!("volume restore destination must be volume:<root>/<container>/<volume>")
+    }
+    let runtime = if let Some(value) = runtime_override {
+        serde_json::from_value(value.clone()).context("volume restore runtime is invalid")?
+    } else {
+        match BackupSource::parse(&job.source)? {
+            BackupSource::AppVolume(source) => source.quiesce_runtime.unwrap_or_default(),
+            _ => Default::default(),
+        }
+    };
+    let target = AppVolumeRestoreTarget {
+        runtime,
+        storage_root_id: components[0].to_owned(),
+        container: components[1].to_owned(),
+        volume: components[2].to_owned(),
+    };
+    Ok(Some(target))
+}
+
+fn volume_restore_acl_resource(target: &AppVolumeRestoreTarget) -> String {
+    format!(
+        "storage:workload-volume:{}/{}",
+        target.container, target.volume
+    )
+}
+
 fn validate_acl_relative_path(value: &str, label: &str) -> Result<()> {
     validate_relative_path(value, label)?;
     if value.contains('\\')
@@ -1006,6 +1064,7 @@ fn copy_regular_file(
     if !before.is_file() {
         bail!("backup source changed to a non-regular file")
     }
+    let mode = backup_file_mode(&before)?;
 
     let mut destination_options = fs::OpenOptions::new();
     destination_options.write(true).create_new(true);
@@ -1042,12 +1101,30 @@ fn copy_regular_file(
     destination_file
         .sync_all()
         .context("synchronize staged backup file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(destination, fs::Permissions::from_mode(mode))
+            .context("preserve backup file mode")?;
+    }
 
     Ok(BackupManifestFile {
         path: relative,
         size,
         sha256: format!("{:x}", hasher.finalize()),
+        mode: Some(mode),
     })
+}
+
+#[cfg(unix)]
+fn backup_file_mode(metadata: &fs::Metadata) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn backup_file_mode(_: &fs::Metadata) -> Result<u32> {
+    Ok(0o600)
 }
 
 fn source_metadata_stable(before: &fs::Metadata, after: &fs::Metadata) -> Result<bool> {
@@ -1118,6 +1195,7 @@ fn validate_backup_manifest(manifest: &BackupManifest) -> Result<()> {
         if file.path == BACKUP_MANIFEST
             || file.sha256.len() != 64
             || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || file.mode.is_some_and(|mode| mode & !0o777 != 0)
         {
             bail!("backup integrity manifest contains an invalid file entry")
         }
@@ -1217,7 +1295,15 @@ fn verify_payload(root: &Path, manifest: &BackupManifest) -> Result<()> {
         validate_relative_path(&file.path, "backup manifest path")?;
         let path = root.join(&file.path);
         let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != file.size {
+        let mode_matches = match file.mode {
+            Some(expected_mode) => backup_file_mode(&metadata)? == expected_mode,
+            None => true,
+        };
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() != file.size
+            || !mode_matches
+        {
             bail!("backup file metadata does not match the integrity manifest")
         }
         let mut reader = fs::File::open(path)?;
@@ -1652,11 +1738,11 @@ impl Plugin for BackupPlugin {
             },
             PluginOperation {
                 id: "restore".into(),
-                title: "Restore backup into a new directory".into(),
-                description: "Restore one completed version into a new managed directory. Prefix the destination with files/ to restore into the file-explorer root. Existing source data is never overwritten.".into(),
+                title: "Restore backup".into(),
+                description: "Restore one verified version into a new managed directory or replace a private app volume through a protected Btrfs transaction. Shared Compose volumes are currently refused because all consumers cannot yet be stopped together. Volume replacement requires its exact confirmation phrase.".into(),
                 kind: OperationKind::Command,
                 capability: "backup.restore".into(),
-                input_example: serde_json::json!({"id":"documents","version":"00000000000000000001","destination":"files/restored-documents"}),
+                input_example: serde_json::json!({"id":"documents","version":"00000000000000000001","destination":"volume:default/jellyfin/config","runtime":"podman","confirmation":"RESTORE BACKUP documents VERSION 00000000000000000001 TO VOLUME:default/jellyfin/config"}),
             },
             PluginOperation {
                 id: "list_restore_staging".into(),
@@ -1674,6 +1760,14 @@ impl Plugin for BackupPlugin {
                 capability: "backup.restore".into(),
                 input_example: serde_json::json!({"id":"documents","destination":"files/restored-documents","restore_id":"0123456789abcdef0123456789abcdef","confirmation":"DISCARD BACKUP RESTORE documents 0123456789abcdef0123456789abcdef files/restored-documents"}),
             },
+            PluginOperation {
+                id: "finalize_volume_restore".into(),
+                title: "Finish a published volume restore".into(),
+                description: "Remove the preserved original after a published restore. Use the restore ID returned if final cleanup was interrupted.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"id":"documents","destination":"volume:default/jellyfin/config","runtime":"podman","restore_id":"01234567-89ab-cdef-0123-456789abcdef"}),
+            },
         ]
     }
 
@@ -1689,7 +1783,8 @@ impl Plugin for BackupPlugin {
             | "verify"
             | "restore"
             | "list_restore_staging"
-            | "recover_restore_staging" => {
+            | "recover_restore_staging"
+            | "finalize_volume_restore" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -1843,7 +1938,7 @@ impl Plugin for BackupPlugin {
                 .map_err(|_| anyhow!("backup verification worker terminated unexpectedly"))?
             }
             "restore" => bail!("backup restore requires an invocation authorization context"),
-            "list_restore_staging" | "recover_restore_staging" => {
+            "list_restore_staging" | "recover_restore_staging" | "finalize_volume_restore" => {
                 bail!("restore staging recovery requires an invocation authorization context")
             }
             _ => bail!("unknown operation {operation}"),
@@ -1858,7 +1953,10 @@ impl Plugin for BackupPlugin {
     ) -> Result<serde_json::Value> {
         if !matches!(
             operation,
-            "restore" | "list_restore_staging" | "recover_restore_staging"
+            "restore"
+                | "list_restore_staging"
+                | "recover_restore_staging"
+                | "finalize_volume_restore"
         ) {
             return self.invoke(operation, input).await;
         }
@@ -1881,10 +1979,181 @@ impl Plugin for BackupPlugin {
             .context("restore destination is required")?
             .to_owned();
         let job = self.job(id)?;
+        if operation == "finalize_volume_restore" {
+            let target = parse_volume_restore_target(&destination, input.get("runtime"), &job)?
+                .context("volume restore destination is required")?;
+            let manager = self
+                .restore_manager
+                .clone()
+                .context("direct app-volume restore requires the privileged Btrfs helper")?;
+            let restore_id = input
+                .get("restore_id")
+                .and_then(serde_json::Value::as_str)
+                .context("volume restore id is required")?
+                .to_owned();
+            let resource = volume_restore_acl_resource(&target);
+            if !context.revalidate(&resource, "storage.manage").await? {
+                bail!("storage.manage denied while finalizing app-volume restore")
+            }
+            manager.finalize(&target, &restore_id).await?;
+            return Ok(serde_json::json!({"restore_id": restore_id, "finalized": true}));
+        }
+        if destination.starts_with("volume-shared:") {
+            bail!(
+                "direct restore to a Compose shared volume is refused until all stack consumers can be quiesced together"
+            )
+        }
         let _lease = self.begin_data_operation()?;
         let source_root = self.source_root.clone();
         let files_root = self.files_root.clone();
         let backup_root = self.backup_root.clone();
+        if let Some(target) = parse_volume_restore_target(&destination, input.get("runtime"), &job)?
+        {
+            let manager = self
+                .restore_manager
+                .clone()
+                .context("direct app-volume restore requires the privileged Btrfs helper")?;
+            let resource = volume_restore_acl_resource(&target);
+            if !context.can(&resource, "storage.manage").await? {
+                bail!("storage.manage denied for managed app-volume restore")
+            }
+            let confirmation = input
+                .get("confirmation")
+                .and_then(serde_json::Value::as_str)
+                .context("exact app-volume restore confirmation is required")?
+                .to_owned();
+            let expected_confirmation = format!(
+                "RESTORE BACKUP {} VERSION {} TO VOLUME:{}/{}/{}",
+                job.id, version, target.storage_root_id, target.container, target.volume
+            );
+            if confirmation != expected_confirmation {
+                bail!("app-volume restore confirmation does not match the target")
+            }
+            let verify_root = backup_root.clone();
+            let verify_job = job.clone();
+            let verify_version = version.clone();
+            tokio::task::spawn_blocking(move || {
+                let backup = backup_version_directory(&verify_root, &verify_job, &verify_version)?;
+                let manifest = verify_backup(&backup)?;
+                Ok::<usize, anyhow::Error>(manifest.files.len())
+            })
+            .await
+            .map_err(|_| anyhow!("backup verification worker terminated unexpectedly"))??;
+
+            // Authorization is checked before the privileged helper grants a writable staging
+            // area. The helper returns only its own path, never a caller-supplied destination.
+            let lease = manager.prepare(&target).await?;
+            let stage_path = lease.staging_path.clone();
+            let restore_root = backup_root.clone();
+            let restore_job = job.clone();
+            let restore_version = version.clone();
+            let staged = tokio::task::spawn_blocking(move || -> Result<u64> {
+                let backup =
+                    backup_version_directory(&restore_root, &restore_job, &restore_version)?;
+                let manifest =
+                    verify_backup(&backup).context("verify backup before volume restore")?;
+                let mut ignored_manifest = Vec::new();
+                let count = copy_tree(
+                    &backup,
+                    &stage_path,
+                    Path::new(""),
+                    &mut ignored_manifest,
+                    true,
+                )?;
+                verify_payload(&stage_path, &manifest)
+                    .context("verify staged Btrfs restore before publication")?;
+                sync_restore_tree_with(&stage_path, &mut |entry| {
+                    fs::File::open(entry)
+                        .with_context(|| format!("open staged restore entry {}", entry.display()))?
+                        .sync_all()
+                        .with_context(|| {
+                            format!("synchronize staged restore entry {}", entry.display())
+                        })
+                })?;
+                Ok(count)
+            })
+            .await;
+            let staged = match staged {
+                Ok(result) => result,
+                Err(join_error) => {
+                    let error = anyhow!(
+                        "app-volume restore extraction worker terminated unexpectedly: {join_error}"
+                    );
+                    return match manager.abort(&target, &lease.restore_id).await {
+                        Ok(()) => Err(error),
+                        Err(abort_error) => Err(error).context(format!(
+                            "restore staging lease {} needs helper recovery: {abort_error:#}",
+                            lease.restore_id
+                        )),
+                    };
+                }
+            };
+            let staged_files = match staged {
+                Ok(files) => files,
+                Err(error) => {
+                    return match manager.abort(&target, &lease.restore_id).await {
+                        Ok(()) => Err(error),
+                        Err(abort_error) => Err(error).context(format!(
+                            "restore staging lease {} needs helper recovery: {abort_error:#}",
+                            lease.restore_id
+                        )),
+                    };
+                }
+            };
+            let revalidated = match context.revalidate(&resource, "storage.manage").await {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    return match manager.abort(&target, &lease.restore_id).await {
+                        Ok(()) => Err(error),
+                        Err(abort_error) => Err(error).context(format!(
+                            "restore staging lease {} needs helper recovery: {abort_error:#}",
+                            lease.restore_id
+                        )),
+                    };
+                }
+            };
+            if !revalidated {
+                let error =
+                    anyhow!("storage.manage was revoked before app-volume restore publication");
+                return match manager.abort(&target, &lease.restore_id).await {
+                    Ok(()) => Err(error),
+                    Err(abort_error) => Err(error).context(format!(
+                        "restore staging lease {} needs helper recovery: {abort_error:#}",
+                        lease.restore_id
+                    )),
+                };
+            }
+            if let Err(error) = manager
+                .commit(&target, &lease.restore_id, &job.id, &version, &confirmation)
+                .await
+            {
+                return match manager.abort(&target, &lease.restore_id).await {
+                    Ok(()) => Err(error),
+                    Err(abort_error) => Err(error).context(format!(
+                        "restore publication failed and lease {} needs helper recovery: {abort_error:#}",
+                        lease.restore_id
+                    )),
+                };
+            }
+            manager
+                .finalize(&target, &lease.restore_id)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "restore is published; original volume retained; retry finalize_volume_restore with restore_id {}",
+                        lease.restore_id
+                    ))
+                })?;
+            return Ok(serde_json::json!({
+                "job_id": job.id,
+                "version": version,
+                "destination": destination,
+                "verified": true,
+                "files": staged_files,
+                "restore_id": lease.restore_id,
+                "published": true,
+            }));
+        }
         if operation == "list_restore_staging" {
             let parent_resource = restore_acl_resources(&destination, &[])?;
             if !context.can(&parent_resource[0], "file.read").await? {
@@ -2019,6 +2288,68 @@ mod tests {
         )
     }
 
+    struct VolumeRestorePolicy {
+        checks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for VolumeRestorePolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            anyhow::ensure!(
+                resource == "storage:workload-volume:media-server/config"
+                    && action == "storage.manage",
+                "unexpected app-volume restore ACL check"
+            );
+            Ok(self.checks.fetch_add(1, Ordering::AcqRel) == 0)
+        }
+    }
+
+    struct VolumeRestoreFixture {
+        path: PathBuf,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl AppVolumeRestoreManager for VolumeRestoreFixture {
+        async fn prepare(
+            &self,
+            target: &AppVolumeRestoreTarget,
+        ) -> Result<homekhelper_backup_source::AppVolumeRestoreLease> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("prepare:{}/{}", target.container, target.volume));
+            create_private_directory(&self.path)?;
+            Ok(homekhelper_backup_source::AppVolumeRestoreLease {
+                restore_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+                staging_path: self.path.clone(),
+            })
+        }
+
+        async fn commit(
+            &self,
+            _: &AppVolumeRestoreTarget,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<()> {
+            self.calls.lock().unwrap().push("commit".into());
+            Ok(())
+        }
+
+        async fn finalize(&self, _: &AppVolumeRestoreTarget, _: &str) -> Result<()> {
+            self.calls.lock().unwrap().push("finalize".into());
+            Ok(())
+        }
+
+        async fn abort(&self, _: &AppVolumeRestoreTarget, _: &str) -> Result<()> {
+            self.calls.lock().unwrap().push("abort".into());
+            fs::remove_dir_all(&self.path).context("remove test restore staging")?;
+            Ok(())
+        }
+    }
+
     struct SnapshotFixture {
         path: PathBuf,
         publication_root: PathBuf,
@@ -2098,6 +2429,34 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn schema_v1_backup_without_recorded_modes_remains_restorable() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-legacy-mode-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let payload = b"legacy backup payload";
+        fs::write(root.join("settings.ini"), payload).unwrap();
+        let manifest = serde_json::json!({
+            "schema_version": BACKUP_MANIFEST_VERSION,
+            "files": [{
+                "path": "settings.ini",
+                "size": payload.len(),
+                "sha256": format!("{:x}", Sha256::digest(payload)),
+            }]
+        });
+        fs::write(
+            root.join(BACKUP_MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let verified = verify_backup(&root).unwrap();
+        assert_eq!(verified.files[0].mode, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_backup_manifest_reader_rejects_symlinks() {
@@ -2122,6 +2481,7 @@ mod tests {
             path: "nested/note.txt".into(),
             size: 4,
             sha256: "a".repeat(64),
+            mode: Some(0o600),
         }];
         assert_eq!(
             restore_acl_resources("files/restored", &files).unwrap(),
@@ -2135,8 +2495,43 @@ mod tests {
             path: "nested/../outside.txt".into(),
             size: 1,
             sha256: "b".repeat(64),
+            mode: Some(0o600),
         };
         assert!(restore_acl_resources("restored", &[invalid_file]).is_err());
+    }
+
+    #[test]
+    fn direct_volume_restore_destination_is_typed_and_private_only() {
+        let target = parse_volume_restore_target(
+            "volume:fast-btrfs/media-server/config",
+            Some(&serde_json::json!("podman")),
+            &job(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(target.storage_root_id, "fast-btrfs");
+        assert_eq!(target.container, "media-server");
+        assert_eq!(target.volume, "config");
+        assert_eq!(
+            volume_restore_acl_resource(&target),
+            "storage:workload-volume:media-server/config"
+        );
+        assert!(
+            parse_volume_restore_target(
+                "volume:fast-btrfs/../etc/passwd",
+                Some(&serde_json::json!("podman")),
+                &job(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_volume_restore_target(
+                "volume-shared:fast-btrfs/media-stack/database",
+                Some(&serde_json::json!("podman")),
+                &job(),
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2216,6 +2611,68 @@ mod tests {
             fs::read(files_root.join("restored/nested/note.txt"))?,
             b"safe"
         );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_volume_restore_aborts_staging_when_acl_is_revoked_before_commit() -> Result<()>
+    {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-restore-acl-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let backup_root = root.join("backups");
+        let stage = root.join("helper-staging");
+        fs::create_dir_all(source_root.join("documents"))?;
+        fs::write(source_root.join("documents/settings.ini"), b"volume data")?;
+        let result = run_local_backup(source_root.clone(), backup_root.clone(), job())?;
+        let version = result["version"].as_str().unwrap();
+
+        let manager = Arc::new(VolumeRestoreFixture {
+            path: stage.clone(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let plugin =
+            BackupPlugin::new(&source_root, &backup_root).with_restore_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        plugin
+            .invoke("upsert", serde_json::to_value(job())?)
+            .await?;
+
+        let confirmation = format!(
+            "RESTORE BACKUP documents VERSION {version} TO VOLUME:fast-btrfs/media-server/config"
+        );
+        let context = InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(VolumeRestorePolicy {
+                checks: AtomicUsize::new(0),
+            }),
+        );
+        let result = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"volume:fast-btrfs/media-server/config",
+                    "runtime":"podman",
+                    "confirmation":confirmation,
+                }),
+                context,
+            )
+            .await;
+        assert!(result.is_err());
+        let calls = manager.calls.lock().unwrap().clone();
+        assert_eq!(calls, ["prepare:media-server/config", "abort"]);
+        assert!(!calls.iter().any(|call| call == "commit"));
+        assert!(!stage.exists());
         fs::remove_dir_all(root)?;
         Ok(())
     }

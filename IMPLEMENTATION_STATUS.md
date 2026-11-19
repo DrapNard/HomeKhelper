@@ -18,9 +18,19 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Validation passed on one CPU: locked/offline workspace `cargo check`; Apps tests (41), privileged
   shared-volume identity and backup-source contract tests, API purge authorization test, Node
   Compose editor/decommission tests, formatting and `git diff --check`. No VM or disk was used.
-- Remaining for this feature: move a shared volume to another storage root, restore directly into
-  an app volume, and live Debian Podman VM acceptance of shared mounts/purge. Shared Compose volumes
-  remain unsupported by Apple Container.
+- Private app-volume restore is now wired from `backup.core` to the privileged Btrfs helper. It
+  verifies the backup and staging tree, revalidates `storage.manage`, stops the workload, publishes
+  with a durable rollback journal, and preserves the old volume until explicit finalization. A
+  lost cleanup response can be retried by restore ID. Temporary daemon ACLs are removed before
+  publication. Shared Compose volumes are refused because all consumers are not yet quiesced as a
+  group.
+- The restore path passed the backup module suite (30/30), targeted helper contract test, targeted
+  daemon/helper/source/plugin `cargo check`, formatting, and `git diff --check`, all Rust checks
+  and Clippy limited to one CPU. The privileged helper suite passed 128/128. The backup suite
+  includes legacy schema-v1 backups without mode metadata and ACL revocation after staging. No
+  live Btrfs restore or VM was used for this change.
+- Remaining for this feature: live Debian Podman VM acceptance of shared mounts/purge and direct
+  app-volume restore. Shared Compose volumes remain unsupported by Apple Container.
 
 ## Single-node Podman/Btrfs backup acceptance — 2026-11-19
 
