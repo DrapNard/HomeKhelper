@@ -1,6 +1,6 @@
 # Docker Hub app discovery
 
-`docker-hub.store` is a compile-time provider registered only when the Docker runtime is enabled and its local executable is available. It adds repository discovery to the Applications workspace without changing `apps.core` catalog behavior.
+`docker-hub.store` is a compile-time provider registered when either the Docker or Podman runtime is enabled and its local executable is available. It adds repository discovery to the Applications workspace without changing `apps.core` catalog behavior. A Podman-only installation can resolve an image digest and select Podman as the deployment runtime without installing Docker.
 
 The provider searches public images by free-text phrase through Docker Hub's fixed `/v2/search/repositories/` HTTPS endpoint. It requests only page 1 with a page size of 25, caps response bytes, and never follows Docker Hub's returned `next` URL. User text is encoded as a query parameter; it cannot choose an endpoint or pagination target. Redirects are disabled and requests have bounded timeouts.
 

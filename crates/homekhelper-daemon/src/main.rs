@@ -2081,6 +2081,13 @@ fn external_public_dns_provider_from_environment() -> Result<Option<String>> {
     }
 }
 
+fn docker_hub_store_should_register(
+    docker_runtime_available: bool,
+    podman_runtime_available: bool,
+) -> bool {
+    docker_runtime_available || podman_runtime_available
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -2606,8 +2613,9 @@ async fn main() -> Result<()> {
             ))))
             .await?;
     }
+    let docker_runtime_available = config.docker_runtime && DockerPlugin::is_available();
     if config.docker_runtime {
-        if DockerPlugin::is_available() {
+        if docker_runtime_available {
             let secrets_root = config
                 .state_path
                 .parent()
@@ -2622,15 +2630,13 @@ async fn main() -> Result<()> {
                     Arc::from(platform_default(secrets_root)),
                 )))
                 .await?;
-            core.plugins
-                .register(Arc::new(DockerHubStorePlugin::default()))
-                .await?;
         } else {
             tracing::warn!("Docker runtime was requested but /usr/bin/docker is unavailable");
         }
     }
+    let podman_runtime_available = config.podman_runtime && PodmanPlugin::is_available();
     if config.podman_runtime {
-        if PodmanPlugin::is_available() {
+        if podman_runtime_available {
             let secrets_root = config
                 .state_path
                 .parent()
@@ -2647,6 +2653,11 @@ async fn main() -> Result<()> {
                 "Podman runtime was requested but its reviewed executable is unavailable"
             );
         }
+    }
+    if docker_hub_store_should_register(docker_runtime_available, podman_runtime_available) {
+        core.plugins
+            .register(Arc::new(DockerHubStorePlugin::default()))
+            .await?;
     }
     #[cfg(target_os = "macos")]
     if config.apple_container_runtime {
@@ -2942,6 +2953,14 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn docker_hub_store_is_available_for_either_supported_container_runtime() {
+        assert!(docker_hub_store_should_register(true, false));
+        assert!(docker_hub_store_should_register(false, true));
+        assert!(docker_hub_store_should_register(true, true));
+        assert!(!docker_hub_store_should_register(false, false));
     }
 
     fn temporary_root() -> PathBuf {
