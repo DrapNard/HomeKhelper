@@ -49,6 +49,8 @@ inventory_source_assignment=$(grep -F 'inventory_source=$(mktemp ' "$installer_s
     || { printf '%s\n' 'candidate inventory staging file is still inside the rollback journal' >&2; exit 1; }
 grep -Fq 'for helper in recover-debian-install.sh installer-health.sh; do' "$installer_script" \
     || { printf '%s\n' 'installed artifact inventory omits privileged recovery helpers' >&2; exit 1; }
+grep -Fq "printf '%s  usr/bin/homekhelper-diagnostics\\n' \"\$digest\"" "$installer_script" \
+    || { printf '%s\n' 'installed artifact inventory omits the diagnostics command' >&2; exit 1; }
 grep -Fq "printf '%s  usr/lib/homekhelper/%s\\n' \"\$digest\" \"\$helper\"" "$installer_script" \
     || { printf '%s\n' 'installed artifact inventory does not digest privileged recovery helpers' >&2; exit 1; }
 
@@ -128,6 +130,12 @@ make_fixture() {
     printf '%s\n' 'new daemon' > "$root/usr/bin/homekhelperd"
     chmod 0755 "$root/usr/bin/homekhelperd"
 
+    printf '%s\n' 'previous diagnostics command' > "$root/usr/bin/homekhelper-diagnostics"
+    chmod 0711 "$root/usr/bin/homekhelper-diagnostics"
+    cp -a -- "$root/usr/bin/homekhelper-diagnostics" "$directory/_usr_bin_homekhelper-diagnostics"
+    printf '%s\n' 'new diagnostics command' > "$root/usr/bin/homekhelper-diagnostics"
+    chmod 0755 "$root/usr/bin/homekhelper-diagnostics"
+
     printf '%s\n' 'new resolver' > "$root/usr/bin/homekhelper-generation-resolver"
     chmod 0755 "$root/usr/bin/homekhelper-generation-resolver"
 
@@ -152,6 +160,9 @@ make_fixture() {
         printf '%s\n' 'format homekhelper-installer-recovery-v1'
         printf 'file usr/bin/homekhelperd present %s %s\n' \
             "$(sha "$root/usr/bin/homekhelperd")" "$(sha "$directory/_usr_bin_homekhelperd")"
+        printf 'file usr/bin/homekhelper-diagnostics present %s %s\n' \
+            "$(sha "$root/usr/bin/homekhelper-diagnostics")" \
+            "$(sha "$directory/_usr_bin_homekhelper-diagnostics")"
         printf 'file usr/bin/homekhelper-generation-resolver absent %s -\n' \
             "$(sha "$root/usr/bin/homekhelper-generation-resolver")"
         printf 'file usr/lib/homekhelper/installed-artifacts.sha256 present %s %s\n' \
@@ -244,6 +255,8 @@ make_fixture "$success_root" "$success_transaction"
 "$recovery_helper" --recover --root "$success_root" > "$temporary_root/recovery.out"
 grep -Fxq 'previous daemon' "$success_root/usr/bin/homekhelperd"
 [[ $(stat -c '%a' "$success_root/usr/bin/homekhelperd") == 711 ]]
+grep -Fxq 'previous diagnostics command' "$success_root/usr/bin/homekhelper-diagnostics"
+[[ $(stat -c '%a' "$success_root/usr/bin/homekhelper-diagnostics") == 711 ]]
 grep -Fxq 'old daemon unit' "$success_root/etc/systemd/system/homekhelperd.service"
 [[ ! -e $success_root/etc/systemd/system/mnt-homekhelper-storage.mount ]]
 grep -Fxq 'previous artifact inventory' \

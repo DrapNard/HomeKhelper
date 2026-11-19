@@ -13,6 +13,7 @@ verify_linux_install_inventory() {
     local -a required_paths=(
         usr/bin/homekhelperd usr/bin/homekhelper-privileged usr/bin/homekhelper-webdav
         usr/bin/homekhelper-generation-resolver usr/bin/homekhelper-buildd
+        usr/bin/homekhelper-diagnostics
         usr/bin/homectl usr/bin/corec
         usr/lib/homekhelper/recover-debian-install.sh
         usr/lib/homekhelper/installer-health.sh
@@ -42,6 +43,7 @@ verify_linux_install_inventory() {
         case "$relative" in
             usr/bin/homekhelperd|usr/bin/homekhelper-privileged|usr/bin/homekhelper-webdav|\
             usr/bin/homekhelper-generation-resolver|usr/bin/homekhelper-buildd|\
+            usr/bin/homekhelper-diagnostics|\
             usr/bin/homekhelper-wasm-component-worker|usr/bin/homectl|usr/bin/corec)
                 expected_mode=755
                 [[ $relative == usr/bin/homekhelper-wasm-component-worker ]] && worker_binary=true

@@ -311,7 +311,7 @@ public key. Do not install an artifact that fails verification:
 corec verify /path/to/generation --trusted-public-key /path/to/ed25519-public-key
 ```
 
-After installation, run the packaged read-only diagnostic check first. It verifies installed
+After installation, run the installed read-only diagnostic check first. It verifies installed
 binary and systemd-unit digests against the root-owned inventory written by the installer, then
 reports service state and the API's OS/architecture health summary. When the optional remote
 builder client is configured, it also checks the HTTPS endpoint entry, required key/token files,
@@ -321,7 +321,7 @@ the diagnostic rejects a public bind, unhealthy HTTP response, or full cache. It
 logs, credentials, cookies, or configuration values:
 
 ```bash
-packaging/homekhelper-diagnostics.sh
+sudo /usr/bin/homekhelper-diagnostics
 ```
 
 If the check fails, inspect the local service manager and a narrow recent journal window yourself;

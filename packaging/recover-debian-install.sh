@@ -147,7 +147,7 @@ for staging in "${staging_directories[@]}"; do
             _usr_bin_homekhelperd|_usr_bin_homekhelper-privileged|\
             _usr_bin_homekhelper-webdav|_usr_bin_homekhelper-generation-resolver|\
             _usr_bin_homekhelper-buildd|_usr_bin_homekhelper-wasm-component-worker|\
-            _usr_bin_homectl|_usr_bin_corec|\
+            _usr_bin_homectl|_usr_bin_corec|_usr_bin_homekhelper-diagnostics|\
             _usr_lib_homekhelper_installed-artifacts.sha256|\
             _usr_lib_homekhelper_recover-debian-install.sh|\
             _usr_lib_homekhelper_installer-health.sh|\
@@ -270,6 +270,7 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
                 usr/bin/homekhelperd|usr/bin/homekhelper-privileged|usr/bin/homekhelper-webdav|\
                 usr/bin/homekhelper-generation-resolver|usr/bin/homekhelper-buildd|\
                 usr/bin/homekhelper-wasm-component-worker|usr/bin/homectl|usr/bin/corec|\
+                usr/bin/homekhelper-diagnostics|\
                 usr/lib/homekhelper/installed-artifacts.sha256|\
                 etc/systemd/system/homekhelperd.service|\
                 etc/systemd/system/homekhelper-privileged.service|\

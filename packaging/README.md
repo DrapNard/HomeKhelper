@@ -32,11 +32,19 @@ backup snapshots to the daemon service account.
 
 Before replacing binaries or units, the installer writes a private, digest-checked snapshot and
 recovery manifest. If power loss or a forced termination interrupts an upgrade, the next signed
-installer run replays that snapshot before starting a new transaction. The packaged read-only
-diagnostic reports a pending snapshot. An administrator can also request recovery explicitly:
+installer run replays that snapshot before starting a new transaction. The read-only diagnostic
+command is installed at `/usr/bin/homekhelper-diagnostics`; it checks installed file digests,
+service health and pending recovery state. It is covered by the same transactional rollback journal
+as the daemon and systemd units. An administrator can request recovery explicitly:
 
 ```bash
 sudo /usr/lib/homekhelper/recover-debian-install.sh --recover
+```
+
+Run the installed diagnostic check after installation or upgrade:
+
+```bash
+sudo /usr/bin/homekhelper-diagnostics
 ```
 
 Recovery restores captured file contents, modes, unit enablement and active state, then checks the

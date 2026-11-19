@@ -324,7 +324,7 @@ for binary in "${binaries[@]}"; do
 done
 printf 'HomeKhelper %s verified install health: ' "$version"
 wait_for_health
-"$root/diagnostics.sh" > "$root/diagnostics-initial.log"
+"/usr/bin/homekhelper-diagnostics" > "$root/diagnostics-initial.log"
 grep --fixed-strings --quiet 'health: ok' "$root/diagnostics-initial.log"
 grep --fixed-strings --quiet 'installed artifacts: verified (' "$root/diagnostics-initial.log"
 
@@ -381,7 +381,7 @@ systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
 printf 'Post-upgrade service health (%s): ' "$upgrade_version"
 wait_for_health
-"$root/diagnostics.sh" > "$root/diagnostics-upgraded.log"
+"/usr/bin/homekhelper-diagnostics" > "$root/diagnostics-upgraded.log"
 grep --fixed-strings --quiet 'installed artifacts: verified (' "$root/diagnostics-upgraded.log"
 readonly installed_recovery_hash=$(sha256sum /usr/lib/homekhelper/recover-debian-install.sh | cut -d ' ' -f 1)
 test "$(stat --format '%U:%G:%a' /usr/lib/homekhelper/recover-debian-install.sh)" = root:root:755
@@ -548,7 +548,7 @@ printf '\n# interrupted-update recovery fixture\n' >> /etc/systemd/system/homekh
     printf '%s\n' ready
 } > "$recovery_transaction/manifest"
 chmod 0600 "$recovery_transaction/manifest"
-if "$root/diagnostics.sh" > "$root/diagnostics-pending.log" 2>&1; then
+if /usr/bin/homekhelper-diagnostics > "$root/diagnostics-pending.log" 2>&1; then
     printf '%s\n' 'diagnostics failed to flag an interrupted installer transaction' >&2
     exit 1
 fi
@@ -566,7 +566,7 @@ for unit in "${!installed_unit_hashes[@]}"; do
 done
 test ! -e "$recovery_transaction"
 wait_for_health
-"$root/diagnostics.sh" > "$root/diagnostics-recovered.log"
+"/usr/bin/homekhelper-diagnostics" > "$root/diagnostics-recovered.log"
 grep --fixed-strings --quiet 'health: ok' "$root/diagnostics-recovered.log"
 test -z "$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-installer-rollback.*' -print -quit)"
 printf '%s\n' 'signed candidate install, same-payload successful upgrade, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed'

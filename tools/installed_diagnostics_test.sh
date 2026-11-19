@@ -15,6 +15,7 @@ inventory="$diagnostics_root/usr/lib/homekhelper/installed-artifacts.sha256"
 for relative in \
     usr/bin/homekhelperd usr/bin/homekhelper-privileged usr/bin/homekhelper-webdav \
     usr/bin/homekhelper-generation-resolver usr/bin/homekhelper-buildd \
+    usr/bin/homekhelper-diagnostics \
     usr/bin/homectl usr/bin/corec \
     usr/lib/homekhelper/recover-debian-install.sh \
     usr/lib/homekhelper/installer-health.sh \
@@ -120,7 +121,7 @@ HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" \
     > "$temporary_directory/linux.out"
 grep -Fxq 'health: ok' "$temporary_directory/linux.out"
-grep -Fxq 'installed artifacts: verified (18 files)' "$temporary_directory/linux.out"
+grep -Fxq 'installed artifacts: verified (19 files)' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder service: disabled' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder client: disabled' "$temporary_directory/linux.out"
 luks_unit="$diagnostics_root/etc/systemd/system/homekhelper-luks-boot@.service"
@@ -265,6 +266,16 @@ if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     exit 1
 fi
 printf 'diagnostic fixture: usr/bin/homekhelperd\n' > "$diagnostics_root/usr/bin/homekhelperd"
+
+diagnostics_command="$diagnostics_root/usr/bin/homekhelper-diagnostics"
+cp -- "$diagnostics_command" "$temporary_directory/homekhelper-diagnostics.backup"
+printf '%s\n' 'tampered diagnostic command' >> "$diagnostics_command"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+    printf '%s\n' 'diagnostics accepted its own installed command with a changed digest' >&2
+    exit 1
+fi
+mv -- "$temporary_directory/homekhelper-diagnostics.backup" "$diagnostics_command"
 
 for helper in recover-debian-install.sh installer-health.sh; do
     helper_path="$diagnostics_root/usr/lib/homekhelper/$helper"

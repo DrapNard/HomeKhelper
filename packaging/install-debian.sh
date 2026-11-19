@@ -139,6 +139,10 @@ chmod 0600 "$install_lock_path"
 flock --nonblock "$install_lock_fd" \
     || fail 'another HomeKhelper install or recovery transaction is already running'
 template_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+diagnostics_source="$template_directory/homekhelper-diagnostics.sh"
+if [[ ! -f $diagnostics_source || -L $diagnostics_source ]]; then
+    diagnostics_source="$(dirname -- "$template_directory")/tools/installed_diagnostics.sh"
+fi
 # shellcheck source=packaging/installer-health.sh
 source "$template_directory/installer-health.sh"
 recovery_helper="$template_directory/recover-debian-install.sh"
@@ -150,6 +154,8 @@ if [[ $recover_only == true ]]; then
     "$recovery_helper" --recover --lock-held
     exit 0
 fi
+[[ -f $diagnostics_source && ! -L $diagnostics_source && -x $diagnostics_source ]] \
+    || fail 'read-only diagnostics command is missing'
 # A previous process may have been killed after replacing a file. Replay its saved snapshot
 # before preparing a new transaction or touching any installation paths.
 "$recovery_helper" --recover --lock-held
@@ -315,6 +321,9 @@ for binary in "${managed_binaries[@]}"; do
     install_targets+=("$target")
     target_sources[$target]="$artifacts/$binary"
 done
+diagnostics_target="$binary_directory/homekhelper-diagnostics"
+install_targets+=("$diagnostics_target")
+target_sources[$diagnostics_target]="$diagnostics_source"
 for unit in "${managed_units[@]}"; do
     target="$unit_directory/$unit"
     install_targets+=("$target")
@@ -438,6 +447,8 @@ inventory_source=$(mktemp "$install_lock_directory/installed-artifacts.XXXXXXXX"
         digest=$(sha256sum -- "${target_sources[$binary_directory/$binary]}" | cut -d' ' -f1)
         printf '%s  usr/bin/%s\n' "$digest" "$binary"
     done
+    digest=$(sha256sum -- "${target_sources[$diagnostics_target]}" | cut -d' ' -f1)
+    printf '%s  usr/bin/homekhelper-diagnostics\n' "$digest"
     for unit in "${managed_units[@]}"; do
         digest=$(sha256sum -- "${target_sources[$unit_directory/$unit]}" | cut -d' ' -f1)
         printf '%s  etc/systemd/system/%s\n' "$digest" "$unit"
@@ -638,6 +649,7 @@ fi
 # migration is always interpreted by a recovery helper that understands that marker.
 install_atomically "$recovery_helper" "$recovery_target" 0755
 install_atomically "$template_directory/installer-health.sh" "$health_helper_target" 0644
+install_atomically "$diagnostics_source" "$diagnostics_target" 0755
 # The legacy directory's parent was daemon-writable, so stop both services before inspecting or
 # moving it. The old tree is accepted only with a root-owned, mode-0700 top directory and the new
 # root must be absent. The move preserves all data; rollback moves it back if installation fails.

@@ -260,8 +260,9 @@ test "$(stat --format '%a %U %G' /mnt/homekhelper/storage)" = '750 root homekhel
 test -S /run/homekhelper/privileged.sock
 test "$(stat --format '%a %U %G' /run/homekhelper/privileged.sock)" = '660 root homekhelper'
 
-# The shipped read-only diagnostic reports only active service state and the health summary.
-"$root/packaging/homekhelper-diagnostics.sh"
+# The installed read-only diagnostic is part of the digest-checked package transaction.
+test -x /usr/bin/homekhelper-diagnostics
+/usr/bin/homekhelper-diagnostics
 
 # Missing artifacts are rejected before any replacement. The already-running install must stay
 # healthy after this preflight failure.
@@ -279,7 +280,7 @@ grep --fixed-strings --quiet 'missing executable artifact:' "$root/upgrade-refus
 test "$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)" = "$installed_daemon_before"
 systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
-"$root/packaging/homekhelper-diagnostics.sh"
+"/usr/bin/homekhelper-diagnostics"
 
 # Re-applying the same verified package exercises the installer upgrade/restart path and verifies
 # that an existing state/database remains usable after the service replacement.
@@ -295,7 +296,7 @@ wait_for_homekhelperd
 systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
 verify_installed_daemon_digest
-"$root/packaging/homekhelper-diagnostics.sh"
+"/usr/bin/homekhelper-diagnostics"
 
 # Keep a real systemd evaluation around the checked-in settings. The helper necessarily carries
 # more exposure than the unprivileged daemon, but a future unit edit must not silently undo the
