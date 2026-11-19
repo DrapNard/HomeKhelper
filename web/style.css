@@ -3028,6 +3028,9 @@ object.file-media-preview__content {
   #server-users .setting-row-actions,
   #server-groups .setting-row-actions {
     flex: 1 1 100%;
+    display: grid;
+    min-width: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     justify-content: flex-start;
   }
   #server-users .setting-row-actions > button,
@@ -3035,6 +3038,13 @@ object.file-media-preview__content {
   #server-acl .setting-row-actions > button,
   #server-acl .access-card-controls > button {
     min-height: 44px;
+  }
+  #server-users .setting-row-actions > button,
+  #server-groups .setting-row-actions > button {
+    width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
   #server-acl .setting-row {
     align-items: stretch;
