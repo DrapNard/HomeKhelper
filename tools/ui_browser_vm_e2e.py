@@ -2217,12 +2217,59 @@ def main() -> None:
                     form.elements.url.value = 'https://example.invalid';
                     form.elements.embed_url.value = 'https://example.invalid/embed';
                     form.requestSubmit();
-                    await delay(600);
-                    const appVisible = [...document.querySelectorAll('#apps .app-name')]
-                      .some(element => element.textContent === 'Browser E2E');
-                    const embed = [...document.querySelectorAll('#apps button')]
-                      .find(button => button.textContent.trim() === 'Embed');
-                    if (!embed) throw new Error('Embedded application action did not render');
+                    const appSaveDeadline = Date.now() + 10000;
+                    let appListStatus = null;
+                    let appListError = null;
+                    let appEntry = null;
+                    let appCard = null;
+                    let embed = null;
+                    while (Date.now() < appSaveDeadline) {
+                      try {
+                        const listedApps = await request('/api/v1/plugins/apps.core/operations/list', {
+                          method: 'POST',
+                          headers: {'content-type': 'application/json'},
+                          body: '{}',
+                        });
+                        appListStatus = listedApps.status;
+                        if (!listedApps.ok) {
+                          appListError = (await listedApps.text()).slice(0, 500);
+                        } else {
+                          const apps = await listedApps.json();
+                          appEntry = apps.find(app => app.id === 'browser-e2e') || null;
+                          appListError = null;
+                        }
+                      } catch (reason) {
+                        appListError = String(reason?.message || reason).slice(0, 500);
+                      }
+                      appCard = [...document.querySelectorAll('#apps .app-card')]
+                        .find(card => card.querySelector('.app-name')?.textContent === 'Browser E2E') || null;
+                      embed = [...(appCard?.querySelectorAll('button') || [])]
+                        .find(button => button.textContent.trim() === 'Embed') || null;
+                      if (appEntry?.name === 'Browser E2E'
+                        && appEntry.embed_url === 'https://example.invalid/embed'
+                        && appEntry.enabled === true && appCard && embed) break;
+                      await delay(100);
+                    }
+                    const appVisible = Boolean(appEntry?.enabled && appCard);
+                    if (!embed) {
+                      const visibleApps = [...document.querySelectorAll('#apps .app-card')].map(card => ({
+                        name: card.querySelector('.app-name')?.textContent.trim() || null,
+                        actions: [...card.querySelectorAll('button')].map(button => button.textContent.trim()),
+                      }));
+                      throw new Error(`Embedded application action did not render after waiting for the app API and launcher UI: ${JSON.stringify({
+                        apiStatus: appListStatus,
+                        apiError: appListError,
+                        savedApp: appEntry ? {
+                          id: appEntry.id,
+                          name: appEntry.name,
+                          enabled: appEntry.enabled,
+                          hasEmbedUrl: Boolean(appEntry.embed_url),
+                        } : null,
+                        inlineFormError: document.querySelector('#add-app-error')?.textContent.trim() || null,
+                        addDialogOpen: document.querySelector('#add-app-dialog')?.open ?? null,
+                        visibleApps,
+                      })}`);
+                    }
                     embed.click();
                     const embedDialog = document.querySelector('#embed-app-dialog');
                     const embeddedFrame = document.querySelector('#embed-app-frame');
