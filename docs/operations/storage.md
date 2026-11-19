@@ -281,6 +281,13 @@ fail closed, including when the helper socket is unavailable. Debian installatio
 service-only snapshot access policy. Existing `files/<path>` and unprefixed managed-data sources
 keep their current path and verification behavior.
 
+Compose named volumes explicitly shared by services in one stack use
+`shared-volumes/<root-id>/<stack-id>/<volume-id>`. The helper resolves these beneath its
+`.homekhelper-shared/<stack-id>/<volume-id>` namespace, so the backup source remains stable when
+individual service containers are recreated. Shared volumes support crash-consistent snapshots
+only: a single-container stop cannot quiesce every service that may write the same volume, so
+graceful shared-volume source forms are rejected.
+
 ### Optional Linux LUKS provider
 
 `storage.luks` is a separate, disabled-by-default Linux provider. Enable it with

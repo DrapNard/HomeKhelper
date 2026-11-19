@@ -3043,7 +3043,7 @@ impl Plugin for BackupSftpPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         let (source_description, source_example) = if self.snapshot_manager.is_some() {
             (
-                "Verify the pinned host key, journal an exact staging UUID and bounded cleanup entries, then publish a managed source as an immutable version by remote rename. Restart recovery verifies signed publication or cleans only journal-owned entries. Prefix the source with files/; use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent Btrfs snapshot, or volumes-graceful-docker/… and volumes-graceful-podman/… to stop the selected container gracefully during the snapshot. Earlier versions are never overwritten; credentials stay transient in SecretStore.",
+                "Verify the pinned host key, journal an exact staging UUID and bounded cleanup entries, then publish a managed source as an immutable version by remote rename. Restart recovery verifies signed publication or cleans only journal-owned entries. Prefix the source with files/; use volumes/<root-id>/<container-id>/<volume-id> for a private Btrfs volume snapshot, or shared-volumes/<root-id>/<stack-id>/<volume-id> for a stack-shared snapshot. Shared volumes are crash-consistent only. The volumes-graceful-docker/… and volumes-graceful-podman/… forms stop one selected private-volume container. Earlier versions are never overwritten; credentials stay transient in SecretStore.",
                 serde_json::json!({"id":"offsite","source":"volumes/default/media-server/config","max_bytes":8589934592_u64}),
             )
         } else {

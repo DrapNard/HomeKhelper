@@ -19,6 +19,12 @@ helper creates a read-only Btrfs snapshot for that volume; arbitrary host paths 
 volumes are not accepted. Without the helper, or on a platform without this capability, app-volume
 backup fails closed and the provider does not advertise this source choice.
 
+Compose named volumes explicitly shared within a stack use
+`shared-volumes/<root-id>/<stack-id>/<volume-id>`. This resolves the stable stack-scoped identity
+under the helper's `.homekhelper-shared/<stack-id>/<volume-id>` namespace instead of tying backup
+selection to a transient service container. Shared-volume backups are crash-consistent only; the
+single-container graceful-stop source is refused because sibling services may keep writing.
+
 The default snapshot is atomic at the filesystem level and crash-consistent. For one Docker or
 Podman container that flushes state on its configured stop signal, the source can use
 `volumes-graceful-docker/<root-id>/<container-id>/<volume-id>` or

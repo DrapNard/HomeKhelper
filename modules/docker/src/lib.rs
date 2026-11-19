@@ -240,7 +240,18 @@ fn managed_volume_resources(operation: &str, input: &serde_json::Value) -> Resul
             {
                 bail!("managed volume identifier is invalid")
             }
-            Ok(format!("storage:workload-volume/{id}/{}", volume.name))
+            let scope = volume.shared_scope.as_deref().unwrap_or(id);
+            if scope.is_empty()
+                || scope == "."
+                || scope == ".."
+                || scope.len() > 128
+                || !scope
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
+                bail!("managed shared-volume scope is invalid")
+            }
+            Ok(format!("storage:workload-volume/{scope}/{}", volume.name))
         })
         .collect()
 }

@@ -85,6 +85,7 @@ impl AppVolumeSnapshotManager for UnixSocketAppVolumeSnapshotManager {
             lease_id: lease_id.clone(),
             source: ManagedBackupVolumeSource {
                 storage_root_id: source.storage_root_id.clone(),
+                shared_scope: source.shared_scope.clone(),
                 app_id: source.app_id.clone(),
                 volume_id: source.volume_id.clone(),
                 quiesce_runtime: source.quiesce_runtime.clone(),
@@ -163,6 +164,7 @@ mod tests {
     fn source() -> AppVolumeSource {
         AppVolumeSource {
             storage_root_id: "default".into(),
+            shared_scope: None,
             app_id: "demo-app".into(),
             volume_id: "data".into(),
             quiesce_runtime: None,
@@ -216,10 +218,9 @@ mod tests {
             else {
                 panic!("expected create request")
             };
-            assert_eq!(
-                source.quiesce_runtime,
-                Some(homekhelper_privileged::ContainerRuntime::Docker)
-            );
+            assert_eq!(source.shared_scope.as_deref(), Some("demo-stack"));
+            assert_eq!(source.app_id, "demo-stack");
+            assert_eq!(source.quiesce_runtime, None);
             respond(
                 &mut create,
                 PrivilegedResponse::ManagedBackupSnapshotCreated {
@@ -245,8 +246,13 @@ mod tests {
             .await;
         });
         let manager = UnixSocketAppVolumeSnapshotManager::new(&path);
-        let mut source = source();
-        source.quiesce_runtime = Some(homekhelper_privileged::ContainerRuntime::Docker);
+        let source = AppVolumeSource {
+            storage_root_id: "fast".into(),
+            shared_scope: Some("demo-stack".into()),
+            app_id: "demo-stack".into(),
+            volume_id: "assets".into(),
+            quiesce_runtime: None,
+        };
         let lease = manager.create(&source).await.unwrap();
         assert!(lease.read_only_path.is_absolute());
         manager.release(&lease.lease_id).await.unwrap();

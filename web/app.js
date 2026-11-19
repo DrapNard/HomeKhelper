@@ -7730,11 +7730,15 @@ function buildInstalledStackComposeDocument(stack, catalog) {
     }
     service.volumes = [];
     for (const volume of deployment.volumes || []) {
-      if (!volumeOwners.has(volume.name)) volumeOwners.set(volume.name, id);
-      else if (volumeOwners.get(volume.name) !== id) {
-        throw new Error(
-          `Volume ${volume.name} is shared by multiple workloads and cannot be edited through the isolated-volume Compose contract.`,
-        );
+      const volumeOwner = volumeOwners.get(volume.name);
+      if (!volumeOwner) {
+        volumeOwners.set(volume.name, { id, sharedScope: volume.shared_scope || null });
+      } else if (
+        !volume.shared_scope ||
+        volume.shared_scope !== stack.id ||
+        (volumeOwner.sharedScope && volumeOwner.sharedScope !== volume.shared_scope)
+      ) {
+        throw new Error(`Volume ${volume.name} has inconsistent shared-volume identity.`);
       }
       service.volumes.push(`${volume.name}:${volume.mount_path}${volume.read_only ? ':ro' : ''}`);
       const options = {};
@@ -7743,6 +7747,12 @@ function buildInstalledStackComposeDocument(stack, catalog) {
       if (volume.owner_uid != null) options.owner_uid = volume.owner_uid;
       if (volume.owner_gid != null) options.owner_gid = volume.owner_gid;
       if (volume.apfs) options.apfs = volume.apfs;
+      if (volume.shared_scope) {
+        if (volume.shared_scope !== stack.id) {
+          throw new Error(`Volume ${volume.name} belongs to a different Compose stack.`);
+        }
+        options.shared_scope = volume.shared_scope;
+      }
       volumes[volume.name] = Object.keys(options).length ? { 'x-homekhelper': options } : {};
     }
     const secrets = {};
@@ -8129,7 +8139,7 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
   let purgePlan = [];
   let purgePlanError = null;
   try {
-    purgePlan = planStackManagedVolumePurge(stack.app_ids, stack.runtime, catalog);
+    purgePlan = planStackManagedVolumePurge(stack.app_ids, stack.runtime, catalog, stack.id);
   } catch (error) {
     purgePlanError = error;
   }
@@ -8334,6 +8344,10 @@ async function purgeDeclaredManagedVolumes(runtimePlugin, workloads, invoke = pl
         volumes: [volume],
         confirmation: `PURGE MANAGED VOLUMES ${workload.id}`,
       };
+      if (workload.stack_id) {
+        request.stack_id = workload.stack_id;
+        request.stack_confirmation = `PURGE STACK DATA ${workload.stack_id}`;
+      }
       try {
         await invoke(runtimePlugin, 'purge_managed_volumes', request);
       } catch (firstError) {
@@ -13931,10 +13945,11 @@ async function preflightStackDecommission(
   await invoke('apps.core', 'preflight_stack', { id: stack.id });
 }
 
-function planStackManagedVolumePurge(appIds, runtime, catalog) {
+function planStackManagedVolumePurge(appIds, runtime, catalog, stackId = null) {
   if (!['docker', 'podman'].includes(runtime)) return [];
   const seen = new Set();
   const workloads = [];
+  const shared = new Map();
   for (const id of appIds) {
     if (typeof id !== 'string' || !id || seen.has(id)) {
       throw new Error('Stack contains a missing or duplicate workload ID.');
@@ -13963,9 +13978,63 @@ function planStackManagedVolumePurge(appIds, runtime, catalog) {
         mount_path: volume.mount_path,
       };
       if (volume.storage_root) declared.storage_root = volume.storage_root;
+      if (volume.shared_scope != null) {
+        if (
+          typeof volume.shared_scope !== 'string' ||
+          !stackId ||
+          volume.shared_scope !== stackId
+        ) {
+          throw new Error(
+            `Shared volume ${volume.name} can only be purged through its complete owning stack.`,
+          );
+        }
+        declared.shared_scope = volume.shared_scope;
+        const key = `${volume.storage_root || 'default'}\0${volume.shared_scope}\0${volume.name}`;
+        const existing = shared.get(key);
+        if (existing) {
+          const stableOptions = (value) =>
+            JSON.stringify({
+              storage_root: value.storage_root ?? null,
+              btrfs_compression: value.btrfs_compression ?? null,
+              owner_uid: value.owner_uid ?? null,
+              owner_gid: value.owner_gid ?? null,
+            });
+          if (stableOptions(existing.source) !== stableOptions(volume)) {
+            throw new Error(`Shared volume ${volume.name} has conflicting storage policies.`);
+          }
+          existing.members.add(id);
+        } else {
+          shared.set(key, { source: volume, members: new Set([id]) });
+          workloads.push({ id, volumes: [declared], stack_id: stackId });
+        }
+        return null;
+      }
       return declared;
     });
-    if (declaredVolumes.length) workloads.push({ id, volumes: declaredVolumes });
+    const ownedVolumes = declaredVolumes.filter(Boolean);
+    if (ownedVolumes.length) workloads.push({ id, volumes: ownedVolumes });
+  }
+  if (shared.size) {
+    const stackMembers = new Set(appIds);
+    for (const [key, reference] of shared) {
+      const [root, scope, name] = key.split('\0');
+      const externalReferences = catalog.flatMap((entry) =>
+        (entry.package?.deployment?.volumes || [])
+          .filter(
+            (volume) =>
+              volume?.shared_scope === scope &&
+              volume?.name === name &&
+              (volume.storage_root || 'default') === root,
+          )
+          .map(() => entry.id),
+      );
+      if (
+        externalReferences.some((id) => !stackMembers.has(id)) ||
+        [...reference.members].some((id) => !stackMembers.has(id))
+      ) {
+        throw new Error(`Shared volume ${name} is referenced outside stack ${scope}.`);
+      }
+    }
   }
   return workloads;
 }

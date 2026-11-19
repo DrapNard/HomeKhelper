@@ -2224,7 +2224,7 @@ impl Plugin for BackupS3Plugin {
     fn operations(&self) -> Vec<PluginOperation> {
         let (source_description, source_example) = if self.snapshot_manager.is_some() {
             (
-                "Upload a managed source as an immutable version using bounded multipart requests and a SHA-256 manifest. Prefix the source with files/ to select the file-explorer root; use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent Btrfs snapshot, or volumes-graceful-docker/… and volumes-graceful-podman/… to stop the selected container gracefully during the snapshot.",
+                "Upload a managed source as an immutable version using bounded multipart requests and a SHA-256 manifest. Prefix the source with files/ to select the file-explorer root; use volumes/<root-id>/<container-id>/<volume-id> for a private Btrfs volume snapshot, or shared-volumes/<root-id>/<stack-id>/<volume-id> for a stack-shared snapshot. Shared volumes are crash-consistent only. The volumes-graceful-docker/… and volumes-graceful-podman/… forms stop one selected private-volume container.",
                 serde_json::json!({"id":"offsite","source":"volumes/default/media-server/config"}),
             )
         } else {

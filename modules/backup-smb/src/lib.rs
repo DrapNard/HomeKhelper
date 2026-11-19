@@ -1144,7 +1144,7 @@ impl Plugin for BackupSmbPlugin {
     fn operations(&self) -> Vec<PluginOperation> {
         let (source_description, source_example) = if self.snapshot_manager.is_some() {
             (
-                "Persist a plan. Prefix the source with files/ to select the file-explorer root; use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent Btrfs snapshot, or volumes-graceful-docker/… and volumes-graceful-podman/… to stop the selected container gracefully during the snapshot. The destination mount must be provisioned separately beneath the configured SMB mount root.",
+                "Persist a plan. Prefix the source with files/ to select the file-explorer root; use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent Btrfs snapshot, or shared-volumes/<root-id>/<stack-id>/<volume-id> for a stack-shared volume snapshot. Shared volumes are crash-consistent only. The volumes-graceful-docker/… and volumes-graceful-podman/… forms stop one selected private-volume container gracefully. The destination mount must be provisioned separately beneath the configured SMB mount root.",
                 serde_json::json!({"id":"nas-documents","name":"NAS Documents","mount_id":"nas","source":"volumes/default/media-server/config","destination":"homekhelper/documents","enabled":true,"keep_versions":7}),
             )
         } else {

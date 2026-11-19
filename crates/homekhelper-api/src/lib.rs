@@ -6151,13 +6151,15 @@ async fn validate_declared_managed_volume_purge(
         .get("apps.core")
         .ok_or_else(|| anyhow::anyhow!("apps.core is unavailable"))?;
     let catalog = apps.invoke("list_catalog", serde_json::json!({})).await?;
-    validate_declared_managed_volume_purge_catalog(runtime_plugin_id, input, &catalog)
+    let stacks = apps.invoke("list_stacks", serde_json::json!({})).await?;
+    validate_declared_managed_volume_purge_catalog(runtime_plugin_id, input, &catalog, &stacks)
 }
 
 fn validate_declared_managed_volume_purge_catalog(
     runtime_plugin_id: &str,
     input: &serde_json::Value,
     catalog: &serde_json::Value,
+    stacks: &serde_json::Value,
 ) -> anyhow::Result<()> {
     let expected_runtime = match runtime_plugin_id {
         "containers.docker" => "docker",
@@ -6209,6 +6211,14 @@ fn validate_declared_managed_volume_purge_catalog(
                     .ok_or_else(|| anyhow::anyhow!("purge volume storage root is invalid"))?,
             ),
         };
+        let shared_scope = match volume.get("shared_scope") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("purge shared volume scope is invalid"))?,
+            ),
+        };
         if volume.get("apfs").is_some_and(|value| !value.is_null()) || !seen.insert(name) {
             anyhow::bail!("purge volume is unsupported or duplicated")
         }
@@ -6222,10 +6232,70 @@ fn validate_declared_managed_volume_purge_catalog(
                     .get("storage_root")
                     .and_then(serde_json::Value::as_str)
                     == storage_root
+                && candidate
+                    .get("shared_scope")
+                    .and_then(serde_json::Value::as_str)
+                    == shared_scope
                 && candidate.get("apfs").is_none_or(serde_json::Value::is_null)
         });
         if !is_declared {
             anyhow::bail!("purge volume is not declared by the installed workload")
+        }
+        if let Some(shared_scope) = shared_scope {
+            let stack_id = input
+                .get("stack_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| *id == shared_scope)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("shared volumes can only be purged through their owning stack")
+                })?;
+            if input
+                .get("stack_confirmation")
+                .and_then(serde_json::Value::as_str)
+                != Some(format!("PURGE STACK DATA {stack_id}").as_str())
+            {
+                anyhow::bail!("shared stack data purge confirmation does not match")
+            }
+            let stack = stacks
+                .as_array()
+                .and_then(|stacks| {
+                    stacks.iter().find(|stack| {
+                        stack.get("id").and_then(serde_json::Value::as_str) == Some(stack_id)
+                    })
+                })
+                .ok_or_else(|| anyhow::anyhow!("owning stack metadata is unavailable"))?;
+            let members = stack
+                .get("app_ids")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| anyhow::anyhow!("owning stack membership is invalid"))?;
+            if !members.iter().any(|member| member.as_str() == Some(app_id)) {
+                anyhow::bail!("purge workload is not a member of the owning stack")
+            }
+            for other in entries {
+                let other_id = other.get("id").and_then(serde_json::Value::as_str);
+                let references_volume = other
+                    .get("package")
+                    .and_then(|package| package.get("deployment"))
+                    .and_then(|deployment| deployment.get("volumes"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|volumes| {
+                        volumes.iter().any(|candidate| {
+                            candidate
+                                .get("shared_scope")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(shared_scope)
+                                && candidate.get("name").and_then(serde_json::Value::as_str)
+                                    == Some(name)
+                                && candidate
+                                    .get("storage_root")
+                                    .and_then(serde_json::Value::as_str)
+                                    == storage_root
+                        })
+                    });
+                if references_volume && !members.iter().any(|member| member.as_str() == other_id) {
+                    anyhow::bail!("shared volume is referenced outside its owning stack")
+                }
+            }
         }
     }
     Ok(())
@@ -9556,6 +9626,7 @@ mod tests {
                 "containers.docker",
                 &input(serde_json::json!([{"name":"config", "mount_path":"/config"}])),
                 &catalog,
+                &serde_json::json!([]),
             )
             .is_ok()
         );
@@ -9563,6 +9634,7 @@ mod tests {
             "containers.docker",
             &input(serde_json::json!([{"name":"library", "mount_path":"/library", "storage_root":"archive"}])),
             &catalog,
+            &serde_json::json!([]),
         )
         .is_ok());
 
@@ -9593,8 +9665,13 @@ mod tests {
             ),
         ] {
             assert!(
-                validate_declared_managed_volume_purge_catalog(runtime, &input(volumes), &catalog)
-                    .is_err(),
+                validate_declared_managed_volume_purge_catalog(
+                    runtime,
+                    &input(volumes),
+                    &catalog,
+                    &serde_json::json!([]),
+                )
+                .is_err(),
                 "undeclared, empty, duplicate, or wrong-runtime volume purge must be rejected"
             );
         }
@@ -9617,6 +9694,64 @@ mod tests {
                 "containers.docker",
                 &input(serde_json::json!([{"name":"config", "mount_path":"/config"}])),
                 &apfs_catalog,
+                &serde_json::json!([]),
+            )
+            .is_err()
+        );
+
+        let shared_catalog = serde_json::json!([
+            {
+                "id":"media-web", "runtime":"podman",
+                "package":{"deployment":{"volumes":[{"name":"database","mount_path":"/data","storage_root":"fast","shared_scope":"media"}]}}
+            },
+            {
+                "id":"media-db", "runtime":"podman",
+                "package":{"deployment":{"volumes":[{"name":"database","mount_path":"/var/lib/db","storage_root":"fast","shared_scope":"media"}]}}
+            }
+        ]);
+        let shared_stacks = serde_json::json!([
+            {"id":"media", "app_ids":["media-web", "media-db"]}
+        ]);
+        let shared_input = serde_json::json!({
+            "id":"media-web",
+            "volumes":[{"name":"database", "mount_path":"/data", "storage_root":"fast", "shared_scope":"media"}],
+            "stack_id":"media",
+            "stack_confirmation":"PURGE STACK DATA media"
+        });
+        assert!(
+            validate_declared_managed_volume_purge_catalog(
+                "containers.podman",
+                &shared_input,
+                &shared_catalog,
+                &shared_stacks,
+            )
+            .is_ok()
+        );
+        let mut missing_confirmation = shared_input.clone();
+        missing_confirmation
+            .as_object_mut()
+            .unwrap()
+            .remove("stack_confirmation");
+        assert!(
+            validate_declared_managed_volume_purge_catalog(
+                "containers.podman",
+                &missing_confirmation,
+                &shared_catalog,
+                &shared_stacks,
+            )
+            .is_err()
+        );
+        let external_reference = serde_json::json!([
+            shared_catalog[0].clone(),
+            shared_catalog[1].clone(),
+            {"id":"other-app", "runtime":"podman", "package":{"deployment":{"volumes":[{"name":"database","mount_path":"/data","storage_root":"fast","shared_scope":"media"}]}}}
+        ]);
+        assert!(
+            validate_declared_managed_volume_purge_catalog(
+                "containers.podman",
+                &shared_input,
+                &external_reference,
+                &shared_stacks,
             )
             .is_err()
         );

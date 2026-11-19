@@ -2,6 +2,26 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Compose shared volumes — 2026-11-19
+
+- Docker and Podman Compose imports now recognize a named volume mounted by multiple services
+  and assign it a stable stack scope. All consuming services resolve the same helper-managed path
+  (`<storage-root>/.homekhelper-shared/<stack>/<volume>`), including Btrfs creation, compression,
+  recompression, live mount validation, and backup snapshots.
+- ACL resources use the stack/volume identity. Stack validation rejects conflicting storage
+  policies and declarations outside the owning stack. Compose export/edit retains the identity.
+- Stack decommission de-duplicates shared purge targets and requires separate typed confirmation.
+  The API checks catalog references; the privileged helper independently serializes volume
+  operations and refuses purge while either installed Docker or Podman reports the path mounted.
+- Backup sources use `shared-volumes/<root>/<stack>/<volume>`. They are crash-consistent; graceful
+  stop of a single service is rejected because sibling services may still write the same data.
+- Validation passed on one CPU: locked/offline workspace `cargo check`; Apps tests (41), privileged
+  shared-volume identity and backup-source contract tests, API purge authorization test, Node
+  Compose editor/decommission tests, formatting and `git diff --check`. No VM or disk was used.
+- Remaining for this feature: move a shared volume to another storage root, restore directly into
+  an app volume, and live Debian Podman VM acceptance of shared mounts/purge. Shared Compose volumes
+  remain unsupported by Apple Container.
+
 ## Single-node Podman/Btrfs backup acceptance — 2026-11-19
 
 - A fresh signed candidate from the current worktree was signature-verified and installed in the

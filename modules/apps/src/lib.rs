@@ -172,6 +172,10 @@ pub enum TransportProtocol {
 pub struct ManagedVolume {
     pub name: String,
     pub mount_path: String,
+    /// Stable stack identity for a named Compose volume intentionally shared by services.
+    /// This is assigned by the importer and is never a host path. Ordinary app volumes omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     #[serde(default)]
     pub read_only: bool,
     /// Identifier of an administrator-registered storage root. This is deliberately an ID, not
@@ -380,6 +384,8 @@ struct ComposeManagedVolumeDefinition {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComposeManagedVolumeOptions {
+    #[serde(default)]
+    shared_scope: Option<String>,
     #[serde(default)]
     storage_root: Option<String>,
     #[serde(default)]
@@ -590,6 +596,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
                     return Err(anyhow!("Compose managed volume storage root is invalid"));
                 }
                 volume.storage_root = definition.storage_root.clone();
+                volume.shared_scope = definition.shared_scope.clone();
                 volume.btrfs_compression = definition.btrfs_compression.clone();
                 volume.owner_uid = definition.owner_uid;
                 volume.owner_gid = definition.owner_gid;
@@ -746,6 +753,7 @@ fn parse_compose_managed_volume(value: &str) -> Result<ManagedVolume> {
     Ok(ManagedVolume {
         name: name.into(),
         mount_path: mount_path.into(),
+        shared_scope: None,
         read_only,
         storage_root: None,
         btrfs_compression: None,
@@ -770,10 +778,9 @@ fn supported_compose_runtime(runtime: &str) -> bool {
 /// `backend` or `default` network names through unchanged could join an unrelated application
 /// stack. Every materialized network is therefore namespaced by the reviewed import prefix.
 ///
-/// Managed container volumes are deliberately per-workload today (which is what lets the
-/// storage provider create an isolated Btrfs subvolume). A named Compose volume shared by two
-/// services cannot be represented honestly by that contract, so reject it rather than creating
-/// two silently divergent data directories.
+/// Managed volumes are per-workload unless Compose explicitly reuses one named volume across
+/// services. Shared declarations receive one stack-scoped identity, so every service mounts the
+/// same managed directory and Btrfs subvolume.
 fn compose_catalog_entries(
     runtime: &str,
     prefix: &str,
@@ -781,22 +788,42 @@ fn compose_catalog_entries(
 ) -> Result<Vec<AppCatalogEntry>> {
     let imported = parse_compose_subset(document)?;
     let mut volume_owners = BTreeMap::new();
+    let mut shared_volumes = BTreeSet::<String>::new();
     for service in &imported.services {
         for volume in &service.volumes {
-            if let Some(owner) = volume_owners.insert(volume.name.as_str(), service.id.as_str()) {
-                bail!(
-                    "Compose managed volume {} is shared by services {owner} and {}; shared volumes are not supported by the managed-volume provider",
-                    volume.name,
-                    service.id,
-                );
+            if let Some(owner) = volume_owners.insert(volume.name.as_str(), service.id.as_str())
+                && owner != service.id
+            {
+                shared_volumes.insert(volume.name.clone());
             }
         }
+    }
+    if runtime == "apple_container" && !shared_volumes.is_empty() {
+        bail!("shared Compose named volumes are currently available only for Docker and Podman")
     }
 
     imported
         .services
         .into_iter()
-        .map(|service| {
+        .map(|mut service| {
+            for volume in &mut service.volumes {
+                if shared_volumes.contains(&volume.name) {
+                    if volume
+                        .shared_scope
+                        .as_deref()
+                        .is_some_and(|scope| scope != prefix)
+                    {
+                        bail!("Compose shared volume scope must match its stack identifier")
+                    }
+                    volume.shared_scope = Some(prefix.to_owned());
+                } else if volume
+                    .shared_scope
+                    .as_deref()
+                    .is_some_and(|scope| scope != prefix)
+                {
+                    bail!("Compose shared volume scope must match its stack identifier")
+                }
+            }
             let networks = if service.networks.is_empty() {
                 vec![compose_project_network(prefix, "default")?]
             } else {
@@ -915,7 +942,7 @@ impl AppsPlugin {
     fn changed_managed_volume_storage_policies(
         &self,
         next: &AppCatalogEntry,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let previous = self
             .catalog()?
             .into_iter()
@@ -953,7 +980,15 @@ impl AppsPlugin {
                             || previous.apfs != volume.apfs
                     })
             })
-            .map(|volume| volume.name.clone())
+            .map(|volume| {
+                (
+                    volume
+                        .shared_scope
+                        .clone()
+                        .unwrap_or_else(|| next.id.clone()),
+                    volume.name.clone(),
+                )
+            })
             .collect())
     }
 
@@ -962,8 +997,8 @@ impl AppsPlugin {
         next: &AppCatalogEntry,
         context: &InvocationContext,
     ) -> Result<()> {
-        for volume in self.changed_managed_volume_storage_policies(next)? {
-            let resource = format!("storage:workload-volume/{}/{}", next.id, volume);
+        for (scope, volume) in self.changed_managed_volume_storage_policies(next)? {
+            let resource = format!("storage:workload-volume/{scope}/{volume}");
             if !context.can(&resource, "storage.manage").await? {
                 bail!(
                     "storage.manage denied for managed workload volume {}/{}",
@@ -1002,7 +1037,10 @@ impl AppsPlugin {
                         if !next_volumes.is_some_and(|volumes| {
                             volumes
                                 .iter()
-                                .any(|volume| volume.name == previous_volume.name)
+                                .any(|volume| {
+                                    volume.name == previous_volume.name
+                                        && volume.shared_scope == previous_volume.shared_scope
+                                })
                         }) {
                             bail!(
                                 "managed volume {} is still declared by installed workload {}; remove the workload before removing its data declaration",
@@ -1348,6 +1386,56 @@ impl AppsPlugin {
         }
 
         let members: BTreeSet<_> = stack.app_ids.iter().map(String::as_str).collect();
+        let mut shared_volumes = BTreeMap::<&str, &ManagedVolume>::new();
+        for id in &stack.app_ids {
+            let Some(entry) = catalog.iter().find(|entry| entry.id == *id) else {
+                continue;
+            };
+            let volumes = entry
+                .package
+                .as_ref()
+                .and_then(|package| package.deployment.as_ref())
+                .map(|deployment| deployment.volumes.as_slice())
+                .unwrap_or_default();
+            for volume in volumes {
+                let Some(scope) = volume.shared_scope.as_deref() else {
+                    continue;
+                };
+                if scope != stack.id {
+                    bail!("shared volume scope must match its owning stack identifier")
+                }
+                if let Some(previous) = shared_volumes.insert(volume.name.as_str(), volume)
+                    && (previous.storage_root != volume.storage_root
+                        || previous.btrfs_compression != volume.btrfs_compression
+                        || previous.owner_uid != volume.owner_uid
+                        || previous.owner_gid != volume.owner_gid)
+                {
+                    bail!(
+                        "shared volume {} has conflicting storage policies",
+                        volume.name
+                    )
+                }
+            }
+        }
+        for entry in catalog {
+            if members.contains(entry.id.as_str()) {
+                continue;
+            }
+            let volumes = entry
+                .package
+                .as_ref()
+                .and_then(|package| package.deployment.as_ref())
+                .map(|deployment| deployment.volumes.as_slice())
+                .unwrap_or_default();
+            if volumes.iter().any(|volume| {
+                volume
+                    .shared_scope
+                    .as_deref()
+                    .is_some_and(|scope| scope == stack.id)
+            }) {
+                bail!("shared stack volumes cannot be referenced outside their owning stack")
+            }
+        }
         let mut dependency_graph = BTreeMap::new();
         for id in &stack.app_ids {
             let entry = catalog
@@ -1482,6 +1570,14 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         }
         if volume.owner_uid.is_some() != volume.owner_gid.is_some() {
             bail!("managed volume owner_uid and owner_gid must be specified together")
+        }
+        if volume
+            .shared_scope
+            .as_deref()
+            .is_some_and(|scope| !portable_identifier(scope))
+            || (volume.shared_scope.is_some() && volume.apfs.is_some())
+        {
+            bail!("shared managed volume scope is invalid for this storage provider")
         }
         if !portable_identifier(&volume.name)
             || !volume_names.insert(&volume.name)
@@ -2254,6 +2350,7 @@ mod tests {
                 volumes: vec![ManagedVolume {
                     name: "app-data".into(),
                     mount_path: "/var/lib/app".into(),
+                    shared_scope: None,
                     read_only: false,
                     storage_root: Some("fast-btrfs".into()),
                     btrfs_compression: Some(BtrfsCompression::Zstd),
@@ -2305,6 +2402,7 @@ mod tests {
             .push(ManagedVolume {
                 name: "app-state".into(),
                 mount_path: "/var/lib/app".into(),
+                shared_scope: None,
                 read_only: false,
                 storage_root: None,
                 btrfs_compression: None,
@@ -2463,6 +2561,7 @@ mod tests {
         let data_volume = ManagedVolume {
             name: "config".into(),
             mount_path: "/config".into(),
+            shared_scope: None,
             read_only: false,
             storage_root: Some("archive-ssd".into()),
             btrfs_compression: None,
@@ -2500,6 +2599,7 @@ mod tests {
         let initial = catalog_entry_with_volumes(vec![ManagedVolume {
             name: "config".into(),
             mount_path: "/config".into(),
+            shared_scope: None,
             read_only: false,
             storage_root: None,
             btrfs_compression: None,
@@ -2545,7 +2645,7 @@ mod tests {
             plugin
                 .changed_managed_volume_storage_policies(&owner_update)
                 .unwrap(),
-            vec!["config"]
+            vec![("jellyfin".into(), "config".into())]
         );
         let updated = catalog_entry_with_volumes(vec![ManagedVolume {
             storage_root: Some("archive-ssd".into()),
@@ -2582,6 +2682,7 @@ mod tests {
             let mut entry = catalog_entry_with_volumes(vec![ManagedVolume {
                 name: "config".into(),
                 mount_path: "/config".into(),
+                shared_scope: None,
                 read_only: false,
                 storage_root: None,
                 btrfs_compression: None,
@@ -2611,7 +2712,7 @@ mod tests {
             plugin
                 .changed_managed_volume_storage_policies(&added)
                 .unwrap(),
-            vec!["config"]
+            vec![("jellyfin".into(), "config".into())]
         );
         let denied = ready(plugin.invoke_with_context(
             "upsert_catalog",
@@ -3480,7 +3581,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_catalog_entries_namespace_networks_and_reject_shared_volumes() {
+    fn compose_catalog_entries_namespace_networks_and_share_named_volumes_by_stack() {
         let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
         let dependencies = format!(
             "services:\n  web:\n    image: {image}\n    depends_on: [db]\n  db:\n    image: {image}\n"
@@ -3547,7 +3648,22 @@ mod tests {
         let shared_volume = format!(
             "services:\n  web:\n    image: {image}\n    volumes: [data:/data]\n  worker:\n    image: {image}\n    volumes: [data:/data]\nvolumes:\n  data: {{}}\n"
         );
-        assert!(compose_catalog_entries("docker", "media", &shared_volume).is_err());
+        let shared = compose_catalog_entries("docker", "media", &shared_volume).unwrap();
+        for entry in shared {
+            assert_eq!(
+                entry.package.unwrap().deployment.unwrap().volumes[0]
+                    .shared_scope
+                    .as_deref(),
+                Some("media")
+            );
+        }
+        assert!(compose_catalog_entries("apple_container", "media", &shared_volume).is_err());
+
+        let mismatched_scope = shared_volume.replace(
+            "volumes:\n  data: {}",
+            "volumes:\n  data:\n    x-homekhelper:\n      shared_scope: other-stack",
+        );
+        assert!(compose_catalog_entries("podman", "media", &mismatched_scope).is_err());
     }
 
     #[test]

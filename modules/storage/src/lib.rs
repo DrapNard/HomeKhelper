@@ -2165,6 +2165,7 @@ mod tests {
                             lease_id: lease_id.into(),
                             source: ManagedBackupVolumeSource {
                                 storage_root_id: "fast-btrfs".into(),
+                                shared_scope: None,
                                 app_id: "media-server".into(),
                                 volume_id: "config".into(),
                                 quiesce_runtime: None,

@@ -390,6 +390,10 @@ pub struct ManagedVolumeRetirement {
 #[serde(deny_unknown_fields)]
 pub struct ManagedBackupVolumeSource {
     pub storage_root_id: String,
+    /// Stable Compose stack identity for a shared named volume. When present, `app_id` must
+    /// equal this stack ID and the helper resolves the volume under its shared-volume namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     pub app_id: String,
     pub volume_id: String,
     /// When present, gracefully stop this exact runtime workload during snapshot creation and
@@ -646,6 +650,10 @@ pub enum ContainerPortBindAddress {
 pub struct ContainerVolume {
     pub name: String,
     pub mount_path: String,
+    /// Stable HomeKhelper stack identity for a Compose named volume shared by services. The
+    /// helper maps it beneath its private managed shared-volume root, never as a host path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     #[serde(default)]
     pub read_only: bool,
     /// A root-owned storage registry key, never a caller-provided host path. The privileged
@@ -4123,6 +4131,11 @@ pub fn validate_managed_backup_volume_source(source: &ManagedBackupVolumeSource)
         || source.app_id == "."
         || source.app_id == ".."
         || !valid_container_identifier(&source.app_id)
+        || source.shared_scope.as_deref().is_some_and(|scope| {
+            !valid_container_identifier(scope)
+                || scope != source.app_id.as_str()
+                || source.quiesce_runtime.is_some()
+        })
         || !valid_managed_volume_identifier(&source.volume_id)
     {
         bail!("managed app-volume backup source identity is invalid")
@@ -4620,6 +4633,10 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
     for volume in volumes {
         if !valid_managed_volume_identifier(&volume.name)
             || !names.insert(&volume.name)
+            || volume
+                .shared_scope
+                .as_deref()
+                .is_some_and(|scope| !valid_container_identifier(scope))
             || volume
                 .storage_root
                 .as_deref()
@@ -6803,6 +6820,7 @@ mod tests {
     fn managed_backup_snapshot_requires_an_exact_registered_volume_and_opaque_lease() {
         let source = ManagedBackupVolumeSource {
             storage_root_id: "fast-btrfs".into(),
+            shared_scope: None,
             app_id: "media-server".into(),
             volume_id: "config".into(),
             quiesce_runtime: None,
@@ -6815,6 +6833,29 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_source.quiesce_runtime, None);
+        assert_eq!(legacy_source.shared_scope, None);
+        let shared_source = ManagedBackupVolumeSource {
+            storage_root_id: "fast-btrfs".into(),
+            shared_scope: Some("media-stack".into()),
+            app_id: "media-stack".into(),
+            volume_id: "config".into(),
+            quiesce_runtime: None,
+        };
+        assert!(validate_managed_backup_volume_source(&shared_source).is_ok());
+        assert!(
+            validate_managed_backup_volume_source(&ManagedBackupVolumeSource {
+                app_id: "other-stack".into(),
+                ..shared_source.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_managed_backup_volume_source(&ManagedBackupVolumeSource {
+                quiesce_runtime: Some(ContainerRuntime::Podman),
+                ..shared_source
+            })
+            .is_err()
+        );
         for invalid in [
             ManagedBackupVolumeSource {
                 storage_root_id: "../outside".into(),
@@ -8482,6 +8523,7 @@ mod tests {
             mount_path: "/config".into(),
             read_only: false,
             storage_root: None,
+            shared_scope: None,
             btrfs_compression: None,
             owner_uid: None,
             owner_gid: None,
@@ -8550,6 +8592,7 @@ mod tests {
             mount_path: "/config".into(),
             read_only: false,
             storage_root: Some("fast-btrfs".into()),
+            shared_scope: None,
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
             owner_uid: None,
             owner_gid: None,
@@ -8719,6 +8762,7 @@ mod tests {
             mount_path: "/library".into(),
             read_only: false,
             storage_root: Some("archive-ssd".into()),
+            shared_scope: None,
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
             owner_uid: None,
             owner_gid: None,
@@ -8843,6 +8887,7 @@ mod tests {
             mount_path: "/var/lib/app".into(),
             read_only: false,
             storage_root: Some("fast-btrfs".into()),
+            shared_scope: None,
             btrfs_compression: Some(ContainerVolumeBtrfsCompression::Zstd),
             owner_uid: None,
             owner_gid: None,
@@ -8861,6 +8906,7 @@ mod tests {
                     mount_path: "/var/lib/app".into(),
                     read_only: false,
                     storage_root: None,
+                    shared_scope: None,
                     btrfs_compression: None,
                     owner_uid: None,
                     owner_gid: None,
@@ -8870,6 +8916,7 @@ mod tests {
                     mount_path: "/var/lib/app".into(),
                     read_only: false,
                     storage_root: None,
+                    shared_scope: None,
                     btrfs_compression: None,
                     owner_uid: None,
                     owner_gid: None,
@@ -8888,6 +8935,7 @@ mod tests {
                     mount_path: "/var/lib/app".into(),
                     read_only: false,
                     storage_root: None,
+                    shared_scope: None,
                     btrfs_compression: None,
                     owner_uid: None,
                     owner_gid: None,
@@ -8902,6 +8950,7 @@ mod tests {
                 mount_path: "/var/lib/app".into(),
                 read_only: false,
                 storage_root: Some("/etc".into()),
+                shared_scope: None,
                 btrfs_compression: None,
                 owner_uid: None,
                 owner_gid: None,
@@ -8914,6 +8963,7 @@ mod tests {
                 mount_path: "/var/../etc".into(),
                 read_only: false,
                 storage_root: None,
+                shared_scope: None,
                 btrfs_compression: None,
                 owner_uid: None,
                 owner_gid: None,
@@ -8927,6 +8977,7 @@ mod tests {
                     mount_path: mount_path.into(),
                     read_only: false,
                     storage_root: None,
+                    shared_scope: None,
                     btrfs_compression: None,
                     owner_uid: None,
                     owner_gid: None,

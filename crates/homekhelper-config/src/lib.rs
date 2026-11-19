@@ -22,8 +22,9 @@ pub struct Config {
     /// Optional restricted Unix socket served by `homekhelper-privileged` on Linux. Leaving it
     /// unset keeps share definitions configuration-only rather than pretending they are live.
     pub privileged_socket: Option<PathBuf>,
-    /// Enable `volumes/<root>/<app>/<volume>` backup sources backed by privileged Btrfs snapshot
-    /// leases. This is opt-in and requires the Linux privileged helper socket.
+    /// Enable private `volumes/<root>/<app>/<volume>` and stack-shared
+    /// `shared-volumes/<root>/<stack>/<volume>` backup sources backed by privileged Btrfs
+    /// snapshot leases. This is opt-in and requires the Linux privileged helper socket.
     #[serde(default)]
     pub backup_app_volume_snapshots: bool,
     pub docker_runtime: bool,

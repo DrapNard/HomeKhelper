@@ -354,6 +354,60 @@ assert.deepEqual(
   'stack volume purge plan must include only declared workload volumes and preserve root IDs',
 );
 
+const sharedPurgeCatalog = [
+  {
+    id: 'media-web',
+    runtime: 'docker',
+    package: {
+      deployment: {
+        volumes: [
+          {
+            name: 'database',
+            mount_path: '/var/lib/database',
+            shared_scope: 'media',
+            storage_root: 'fast',
+          },
+        ],
+      },
+    },
+  },
+  {
+    id: 'media-db',
+    runtime: 'docker',
+    package: {
+      deployment: {
+        volumes: [
+          {
+            name: 'database',
+            mount_path: '/var/lib/database',
+            shared_scope: 'media',
+            storage_root: 'fast',
+          },
+        ],
+      },
+    },
+  },
+];
+const sharedStackPurge = stackPurgeContext.planStackManagedVolumePurge(
+  ['media-web', 'media-db'],
+  'docker',
+  sharedPurgeCatalog,
+  'media',
+);
+assert.equal(sharedStackPurge.length, 1, 'one stack volume is purged only once');
+assert.equal(sharedStackPurge[0].stack_id, 'media');
+assert.equal(sharedStackPurge[0].volumes[0].shared_scope, 'media');
+assert.throws(
+  () =>
+    stackPurgeContext.planStackManagedVolumePurge(
+      ['media-web'],
+      'docker',
+      sharedPurgeCatalog,
+    ),
+  /complete owning stack/,
+  'a single-workload removal cannot purge shared stack data',
+);
+
 for (const invalid of [
   {
     appIds: ['media', 'media'],

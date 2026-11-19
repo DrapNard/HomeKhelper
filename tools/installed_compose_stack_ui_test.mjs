@@ -95,6 +95,55 @@ assert.throws(
   /digest-pinned/,
   'unsafe mutable image references are refused',
 );
+
+const sharedCatalog = [
+  {
+    ...catalog[0],
+    package: {
+      ...catalog[0].package,
+      deployment: {
+        ...catalog[0].package.deployment,
+        volumes: [
+          {
+            name: 'database',
+            mount_path: '/var/lib/database',
+            shared_scope: 'media',
+            storage_root: 'fast',
+            btrfs_compression: 'zstd',
+          },
+        ],
+      },
+    },
+  },
+  {
+    ...catalog[1],
+    package: {
+      ...catalog[1].package,
+      deployment: {
+        ...catalog[1].package.deployment,
+        volumes: [
+          {
+            name: 'database',
+            mount_path: '/var/lib/database',
+            shared_scope: 'media',
+            storage_root: 'fast',
+            btrfs_compression: 'zstd',
+          },
+        ],
+      },
+    },
+  },
+];
+const sharedDocument = JSON.parse(
+  context.buildInstalledStackComposeDocument(stack, sharedCatalog),
+);
+assert.deepEqual(Array.from(sharedDocument.services.web.volumes), ['database:/var/lib/database']);
+assert.deepEqual(Array.from(sharedDocument.services.db.volumes), ['database:/var/lib/database']);
+assert.equal(
+  sharedDocument.volumes.database['x-homekhelper'].shared_scope,
+  'media',
+  'Compose export retains the stack volume identity when the definition is edited or re-imported',
+);
 assert.throws(
   () => context.buildInstalledStackComposeDocument({ ...stack, runtime: 'native' }, catalog),
   /Docker and Podman/,

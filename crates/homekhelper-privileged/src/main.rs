@@ -3568,15 +3568,48 @@ impl SystemActions for LinuxActions {
             let id = request
                 .id
                 .context("container operation lock requires a container id")?;
-            let mut ids = vec![id];
+            let mut ids = vec![id.to_owned()];
+            if matches!(
+                &request.action,
+                ContainerAction::Create
+                    | ContainerAction::PurgeManagedVolumes
+                    | ContainerAction::SetManagedVolumeCompression
+                    | ContainerAction::RecompressManagedVolume
+            ) {
+                ids.extend(
+                    request
+                        .volumes
+                        .iter()
+                        .filter_map(|volume| volume.shared_scope.clone()),
+                );
+            }
+            if matches!(
+                &request.action,
+                ContainerAction::Start
+                    | ContainerAction::Stop
+                    | ContainerAction::Restart
+                    | ContainerAction::Remove
+                    | ContainerAction::Rename
+            ) {
+                let binary = match &request.runtime {
+                    ContainerRuntime::Docker => "/usr/bin/docker",
+                    ContainerRuntime::Podman => "/usr/bin/podman",
+                };
+                if container_runtime_has_id(binary, id)? {
+                    let mounts = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
+                    ids.extend(managed_shared_scope_locks_from_mounts(&mounts)?);
+                }
+            }
             if matches!(&request.action, ContainerAction::Rename) {
                 ids.push(
                     request
                         .new_id
-                        .context("container rename operation lock requires a destination id")?,
+                        .context("container rename operation lock requires a destination id")?
+                        .to_owned(),
                 );
             }
-            Some(managed_container_operation_locks(&ids)?)
+            let lock_ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+            Some(managed_container_operation_locks(&lock_ids)?)
         } else {
             None
         };
@@ -4427,6 +4460,42 @@ impl SystemActions for LinuxActions {
     fn create_host_archive(&self, request: &HostFilesystemArchiveRequest) -> Result<(usize, u64)> {
         homekhelper_privileged::hostfs::create_archive(request)
     }
+}
+
+fn managed_shared_scope_locks_from_mounts(output: &str) -> Result<Vec<String>> {
+    let mounts: Option<Vec<ContainerRuntimeMount>> = serde_json::from_str(output)
+        .context("parse runtime mount inventory for shared-volume lock")?;
+    let roots = configured_managed_volume_roots()?;
+    let mut scopes = BTreeSet::new();
+    for mount in mounts.unwrap_or_default() {
+        let source = Path::new(&mount.source);
+        if !source.is_absolute() {
+            continue;
+        }
+        let Some(root) = roots
+            .values()
+            .filter(|root| source.starts_with(root))
+            .max_by_key(|root| root.components().count())
+        else {
+            continue;
+        };
+        let relative = source.strip_prefix(root)?;
+        let components = relative.components().collect::<Vec<_>>();
+        if let [
+            Component::Normal(shared_root),
+            Component::Normal(scope),
+            Component::Normal(_),
+        ] = components.as_slice()
+            && *shared_root == std::ffi::OsStr::new(".homekhelper-shared")
+        {
+            let scope = scope.to_string_lossy().into_owned();
+            if !valid_container_component(&scope) {
+                bail!("runtime reports an invalid HomeKhelper shared-volume scope")
+            }
+            scopes.insert(scope);
+        }
+    }
+    Ok(scopes.into_iter().collect())
 }
 
 /// Narrow macOS privileged backend.  It deliberately implements only operations with a reviewed
@@ -9019,8 +9088,24 @@ fn validate_supervised_runtime_content(
 fn validate_live_managed_container_mount(root_id: &str, source: &Path) -> Result<()> {
     let root = managed_volume_root(Some(root_id))?;
     let (container_id, volume_id) = managed_volume_mount_identity(&root, source)?;
-
-    let container_root = root.join(container_id);
+    let relative = source.strip_prefix(&root)?;
+    let shared = relative.components().count() == 3;
+    let container_parent = if shared {
+        root.join(".homekhelper-shared")
+    } else {
+        root.clone()
+    };
+    if shared {
+        let metadata = fs::symlink_metadata(&container_parent)
+            .context("inspect managed shared-volume root before start")?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("managed shared-volume root is not a real directory")
+        }
+        if fs::canonicalize(&container_parent)?.parent() != Some(root.as_path()) {
+            bail!("managed shared-volume root escaped its registered storage root")
+        }
+    }
+    let container_root = container_parent.join(container_id);
     let volume_path = container_root.join(volume_id);
     let btrfs = filesystem_is_btrfs(&root)?;
     let container_metadata = fs::symlink_metadata(&container_root)
@@ -9029,7 +9114,7 @@ fn validate_live_managed_container_mount(root_id: &str, source: &Path) -> Result
         bail!("managed workload container storage is not a real directory")
     }
     let canonical_container = fs::canonicalize(&container_root)?;
-    if canonical_container.parent() != Some(root.as_path()) {
+    if canonical_container.parent() != Some(container_parent.as_path()) {
         bail!("managed workload container storage escaped its registered root")
     }
     if btrfs {
@@ -9057,12 +9142,17 @@ fn managed_volume_mount_identity(root: &Path, source: &Path) -> Result<(String, 
         .strip_prefix(root)
         .context("managed workload bind mount is outside its registered root")?;
     let components: Vec<_> = relative.components().collect();
-    let [
-        Component::Normal(container_id),
-        Component::Normal(volume_id),
-    ] = components.as_slice()
-    else {
-        bail!("managed workload bind mount is not one exact app volume")
+    let (container_id, volume_id) = match components.as_slice() {
+        [
+            Component::Normal(container_id),
+            Component::Normal(volume_id),
+        ] => (*container_id, *volume_id),
+        [
+            Component::Normal(shared_root),
+            Component::Normal(scope),
+            Component::Normal(volume_id),
+        ] if *shared_root == ".homekhelper-shared" => (*scope, *volume_id),
+        _ => bail!("managed workload bind mount is not one exact app volume"),
     };
     let container_id = container_id.to_string_lossy();
     let volume_id = volume_id.to_string_lossy();
@@ -9150,7 +9240,30 @@ fn managed_volume_path_under_registry_lock(
 ) -> Result<ManagedVolumePath> {
     let root = managed_volume_root(volume.storage_root.as_deref())?;
     let btrfs = filesystem_is_btrfs(&root)?;
-    let container_root = root.join(container);
+    let (container_root, container_parent) =
+        managed_volume_container_root(&root, container, volume.shared_scope.as_deref());
+    if volume.shared_scope.is_some() {
+        let shared_parent = root.join(".homekhelper-shared");
+        match fs::symlink_metadata(&shared_parent) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                bail!("managed shared-volume root is not a real directory")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&shared_parent)?;
+            }
+            Err(error) => return Err(error).context("inspect managed shared-volume root"),
+        }
+    }
+    let canonical_parent = fs::canonicalize(&container_parent)?;
+    if canonical_parent != container_parent
+        && (volume.shared_scope.is_some() || canonical_parent != root)
+    {
+        bail!("managed container volume parent escaped its storage boundary")
+    }
+    if volume.shared_scope.is_some() && canonical_parent.parent() != Some(root.as_path()) {
+        bail!("managed shared-volume root escaped its storage boundary")
+    }
     let mut created = Vec::new();
     // A failure after creating a directory or subvolume used to leak it when, for example, a
     // requested Btrfs compression property was invalid. The caller only receives `created` on
@@ -9177,11 +9290,15 @@ fn managed_volume_path_under_registry_lock(
         if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
             bail!("managed container root is not a real directory")
         }
+        let canonical_container_root = fs::canonicalize(&container_root)?;
+        if canonical_container_root.parent() != Some(canonical_parent.as_path()) {
+            bail!("managed container root escaped its storage boundary")
+        }
         if btrfs {
             // A managed container root is part of the per-workload isolation boundary. Never
             // silently reuse a plain directory on Btrfs; doing so would make its child volumes
             // share the parent's subvolume and weaken snapshot/purge guarantees.
-            ensure_btrfs_subvolume(&container_root)?;
+            ensure_btrfs_subvolume(&canonical_container_root)?;
         }
         let path = container_root.join(&volume.name);
         if !path.exists() {
@@ -9238,6 +9355,44 @@ fn managed_volume_path_under_registry_lock(
             ))),
         },
     }
+}
+
+fn managed_volume_container_root(
+    root: &Path,
+    container: &str,
+    shared_scope: Option<&str>,
+) -> (PathBuf, PathBuf) {
+    match shared_scope {
+        Some(scope) => (
+            root.join(".homekhelper-shared").join(scope),
+            root.join(".homekhelper-shared"),
+        ),
+        None => (root.join(container), root.to_path_buf()),
+    }
+}
+
+fn existing_managed_volume_container_root(
+    root: &Path,
+    container: &str,
+    shared_scope: Option<&str>,
+) -> Result<PathBuf> {
+    let (container_root, parent) = managed_volume_container_root(root, container, shared_scope);
+    let canonical_parent =
+        fs::canonicalize(&parent).context("inspect retained managed container volume parent")?;
+    if shared_scope.is_some() && canonical_parent.parent() != Some(root) {
+        bail!("managed shared-volume root escaped its registered storage root")
+    }
+    let metadata = fs::symlink_metadata(&container_root)
+        .context("inspect retained managed container volume root")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed container volume root is not a real directory")
+    }
+    let canonical_root = fs::canonicalize(&container_root)?;
+    if canonical_root.parent() != Some(canonical_parent.as_path()) {
+        bail!("managed container volume root escaped its boundary")
+    }
+    ensure_btrfs_subvolume(&canonical_root)?;
+    Ok(canonical_root)
 }
 
 /// Apply requested numeric ownership only to a freshly created managed volume. Existing
@@ -9307,17 +9462,8 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
     if !filesystem_is_btrfs(&root)? {
         bail!("Btrfs compression is unavailable because the managed volume root is not Btrfs")
     }
-    let container_root = root.join(container);
-    let container_metadata = fs::symlink_metadata(&container_root)
-        .context("inspect retained managed container volume root")?;
-    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
-        bail!("managed container volume root is not a real directory")
-    }
-    let container_root = fs::canonicalize(container_root)?;
-    if container_root.parent() != Some(root.as_path()) {
-        bail!("managed container volume root escaped its boundary")
-    }
-    ensure_btrfs_subvolume(&container_root)?;
+    let container_root =
+        existing_managed_volume_container_root(&root, container, volume.shared_scope.as_deref())?;
     let path = container_root.join(&volume.name);
     let metadata = fs::symlink_metadata(&path).context("inspect retained managed volume")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -9346,17 +9492,8 @@ fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Resul
     if !filesystem_is_btrfs(&root)? {
         bail!("managed volume recompression requires a Btrfs storage root")
     }
-    let container_root = root.join(container);
-    let container_metadata = fs::symlink_metadata(&container_root)
-        .context("inspect retained managed container volume root")?;
-    if container_metadata.file_type().is_symlink() || !container_metadata.is_dir() {
-        bail!("managed container volume root is not a real directory")
-    }
-    let container_root = fs::canonicalize(container_root)?;
-    if container_root.parent() != Some(root.as_path()) {
-        bail!("managed container volume root escaped its boundary")
-    }
-    ensure_btrfs_subvolume(&container_root)?;
+    let container_root =
+        existing_managed_volume_container_root(&root, container, volume.shared_scope.as_deref())?;
     let path = container_root.join(&volume.name);
     let metadata = fs::symlink_metadata(&path).context("inspect retained managed volume")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -10149,8 +10286,51 @@ fn purge_managed_container_volumes(container: &str, volumes: &[ContainerVolume])
     // layout, or non-subvolume on Btrfs must not turn a multi-volume purge into a partial purge.
     // This cannot make device I/O failures transactional, but it catches all request/layout
     // failures before the first irreversible operation.
-    let targets = plan_managed_volume_purge(container, volumes)?;
-    execute_managed_volume_purge_targets(targets)
+    with_container_volume_registry_lock(|| {
+        let targets = plan_managed_volume_purge(container, volumes)?;
+        for volume in volumes
+            .iter()
+            .filter(|volume| volume.shared_scope.is_some())
+        {
+            let Some(target) = targets
+                .iter()
+                .find(|target| target.path.ends_with(&volume.name))
+            else {
+                continue;
+            };
+            if managed_shared_volume_is_mounted(&target.path)? {
+                bail!("shared managed volume is still mounted by a container")
+            }
+        }
+        execute_managed_volume_purge_targets(targets)
+    })
+}
+
+fn managed_shared_volume_is_mounted(volume_path: &Path) -> Result<bool> {
+    for binary in ["/usr/bin/docker", "/usr/bin/podman"] {
+        if !Path::new(binary).exists() {
+            continue;
+        }
+        let output = system_command(binary)
+            .args(["ps", "--all", "--quiet", "--no-trunc"])
+            .output()
+            .with_context(|| format!("list {binary} containers before purging a shared volume"))?;
+        if !output.status.success() {
+            bail!("{binary} could not verify shared managed-volume use")
+        }
+        let ids = std::str::from_utf8(&output.stdout)
+            .with_context(|| format!("{binary} returned invalid container IDs"))?;
+        for id in ids.lines().filter(|id| !id.is_empty()) {
+            if !valid_container_component(id) {
+                bail!("{binary} returned an invalid container ID")
+            }
+            let mounts = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
+            if container_runtime_mounts_include_source(&mounts, volume_path)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn execute_managed_volume_purge_targets(targets: Vec<ManagedVolumePurgeTarget>) -> Result<()> {
@@ -10166,17 +10346,17 @@ fn execute_managed_volume_purge_targets(targets: Vec<ManagedVolumePurgeTarget>) 
             fs::remove_dir_all(&target.path).context("remove managed container volume directory")
         };
         result?;
-        container_roots.insert((target.container_root, target.root));
+        container_roots.insert((target.container_root, target.container_parent));
     }
-    for (container_root, root) in container_roots {
-        remove_empty_managed_container_root(&container_root, &root)?;
+    for (container_root, container_parent) in container_roots {
+        remove_empty_managed_container_root(&container_root, &container_parent)?;
     }
     Ok(())
 }
 
 struct ManagedVolumePurgeTarget {
-    root: PathBuf,
     container_root: PathBuf,
+    container_parent: PathBuf,
     path: PathBuf,
     is_btrfs_subvolume: bool,
 }
@@ -10185,17 +10365,24 @@ fn plan_managed_volume_purge(
     container: &str,
     volumes: &[ContainerVolume],
 ) -> Result<Vec<ManagedVolumePurgeTarget>> {
-    let mut roots = BTreeMap::<PathBuf, Vec<&ContainerVolume>>::new();
+    let mut roots = BTreeMap::<(PathBuf, Option<String>), Vec<&ContainerVolume>>::new();
     for volume in volumes {
         let root = managed_volume_root(volume.storage_root.as_deref())?;
-        roots.entry(root).or_default().push(volume);
+        roots
+            .entry((root, volume.shared_scope.clone()))
+            .or_default()
+            .push(volume);
     }
 
     let mut targets = Vec::new();
-    for (root, volumes) in roots {
+    for ((root, shared_scope), volumes) in roots {
         let is_btrfs = filesystem_is_btrfs(&root)?;
         targets.extend(plan_managed_volume_purge_at_root(
-            container, &root, &volumes, is_btrfs,
+            container,
+            &root,
+            shared_scope.as_deref(),
+            &volumes,
+            is_btrfs,
         )?);
     }
     Ok(targets)
@@ -10204,10 +10391,23 @@ fn plan_managed_volume_purge(
 fn plan_managed_volume_purge_at_root(
     container: &str,
     root: &Path,
+    shared_scope: Option<&str>,
     volumes: &[&ContainerVolume],
     is_btrfs: bool,
 ) -> Result<Vec<ManagedVolumePurgeTarget>> {
-    let container_root = root.join(container);
+    let (container_root, container_parent) =
+        managed_volume_container_root(root, container, shared_scope);
+    if shared_scope.is_some() {
+        let shared_parent = root.join(".homekhelper-shared");
+        let metadata = match fs::symlink_metadata(&shared_parent) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("inspect managed shared-volume root"),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!("managed shared-volume root is not a real directory")
+        }
+    }
     let container_metadata = match fs::symlink_metadata(&container_root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -10217,7 +10417,7 @@ fn plan_managed_volume_purge_at_root(
         bail!("managed container volume root is not a real directory")
     }
     let canonical_container_root = fs::canonicalize(&container_root)?;
-    if canonical_container_root.parent() != Some(root) {
+    if canonical_container_root.parent() != Some(container_parent.as_path()) {
         bail!("managed container volume root escaped its boundary")
     }
     if is_btrfs {
@@ -10244,8 +10444,8 @@ fn plan_managed_volume_purge_at_root(
             ensure_no_nested_btrfs_subvolumes(&canonical_path)?;
         }
         targets.push(ManagedVolumePurgeTarget {
-            root: root.to_path_buf(),
             container_root: canonical_container_root.clone(),
+            container_parent: container_parent.clone(),
             path: canonical_path,
             is_btrfs_subvolume: is_btrfs,
         });
@@ -11630,7 +11830,7 @@ fn validate_managed_backup_snapshot_source(source: &ManagedBackupVolumeSource) -
     if source.storage_root_id == "default" {
         grant_daemon_traversal_to_privileged_state()?;
     }
-    let app_root = managed_container_root(&root, &source.app_id, false)?;
+    let app_root = managed_backup_source_container_root(&root, source)?;
     let volume_path = app_root.join(&source.volume_id);
     validate_existing_managed_subvolume(&volume_path, &app_root)?;
     ensure_no_nested_btrfs_subvolumes(&volume_path)
@@ -11885,7 +12085,7 @@ fn create_managed_backup_snapshot_locked(
     if !filesystem_is_btrfs(&root)? {
         bail!("app-volume backup snapshots require a registered Btrfs root")
     }
-    let app_root = managed_container_root(&root, &source.app_id, false)?;
+    let app_root = managed_backup_source_container_root(&root, source)?;
     let volume_path = app_root.join(&source.volume_id);
     validate_existing_managed_subvolume(&volume_path, &app_root)?;
     ensure_no_nested_btrfs_subvolumes(&volume_path)?;
@@ -12520,6 +12720,40 @@ fn managed_container_root(root: &Path, container: &str, create: bool) -> Result<
     }
     ensure_btrfs_subvolume(&canonical)?;
     Ok(canonical)
+}
+
+fn managed_backup_source_container_root(
+    root: &Path,
+    source: &ManagedBackupVolumeSource,
+) -> Result<PathBuf> {
+    let Some(scope) = source.shared_scope.as_deref() else {
+        return managed_container_root(root, &source.app_id, false);
+    };
+    if scope != source.app_id {
+        bail!("shared backup scope does not match its stack identity")
+    }
+    let parent = root.join(".homekhelper-shared");
+    let metadata =
+        fs::symlink_metadata(&parent).context("inspect managed shared-volume root for backup")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed shared-volume root is not a real directory")
+    }
+    let canonical_parent = fs::canonicalize(&parent)?;
+    if canonical_parent.parent() != Some(root) {
+        bail!("managed shared-volume root escaped its registered storage root")
+    }
+    let stack_root = canonical_parent.join(scope);
+    let stack_metadata =
+        fs::symlink_metadata(&stack_root).context("inspect shared stack volume root for backup")?;
+    if stack_metadata.file_type().is_symlink() || !stack_metadata.is_dir() {
+        bail!("shared stack volume root is not a real directory")
+    }
+    let canonical_stack_root = fs::canonicalize(&stack_root)?;
+    if canonical_stack_root.parent() != Some(canonical_parent.as_path()) {
+        bail!("shared stack volume root escaped its registered storage root")
+    }
+    ensure_btrfs_subvolume(&canonical_stack_root)?;
+    Ok(canonical_stack_root)
 }
 
 fn validate_existing_managed_subvolume(path: &Path, parent: &Path) -> Result<()> {
@@ -13215,6 +13449,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_volume_identity_is_stack_scoped_and_not_a_workload_path() {
+        let root = Path::new("/srv/apps/containers");
+        let (stack_root, shared_parent) =
+            managed_volume_container_root(root, "media-web", Some("media"));
+        assert_eq!(shared_parent, root.join(".homekhelper-shared"));
+        assert_eq!(stack_root, root.join(".homekhelper-shared/media"));
+        assert_eq!(
+            stack_root.join("database"),
+            root.join(".homekhelper-shared/media/database")
+        );
+        let (app_root, app_parent) = managed_volume_container_root(root, "media-web", None);
+        assert_eq!(app_root, root.join("media-web"));
+        assert_eq!(app_parent, root);
+        assert_ne!(app_root.join("database"), stack_root.join("database"));
+    }
     use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16651,6 +16902,7 @@ mod tests {
                     storage_root_id: "archive".into(),
                     app_id: "media-app".into(),
                     volume_id: "config".into(),
+                    shared_scope: None,
                     quiesce_runtime: None,
                 },
                 created_at_unix_seconds: 1,
@@ -17186,6 +17438,7 @@ mod tests {
                 mount_path: "/config".into(),
                 read_only: false,
                 storage_root: None,
+                shared_scope: None,
                 btrfs_compression: None,
                 owner_uid: None,
                 owner_gid: None,
@@ -17195,6 +17448,7 @@ mod tests {
                 mount_path: "/cache".into(),
                 read_only: false,
                 storage_root: None,
+                shared_scope: None,
                 btrfs_compression: None,
                 owner_uid: None,
                 owner_gid: None,
@@ -17202,7 +17456,9 @@ mod tests {
         ];
         let volume_refs = volumes.iter().collect::<Vec<_>>();
 
-        assert!(plan_managed_volume_purge_at_root("media", &root, &volume_refs, false).is_err());
+        assert!(
+            plan_managed_volume_purge_at_root("media", &root, None, &volume_refs, false).is_err()
+        );
         assert_eq!(
             fs::read_to_string(valid_volume.join("keep")).unwrap(),
             "persistent application data"
@@ -17253,12 +17509,14 @@ mod tests {
             mount_path: "/missing".into(),
             read_only: false,
             storage_root: None,
+            shared_scope: None,
             btrfs_compression: None,
             owner_uid: None,
             owner_gid: None,
         };
 
-        let plan = plan_managed_volume_purge_at_root("media", &root, &[&missing], false).unwrap();
+        let plan =
+            plan_managed_volume_purge_at_root("media", &root, None, &[&missing], false).unwrap();
         assert!(plan.is_empty());
         assert_eq!(
             fs::read_to_string(sibling.join("keep")).unwrap(),
@@ -17301,14 +17559,20 @@ mod tests {
                 mount_path: format!("/{name}"),
                 read_only: false,
                 storage_root: None,
+                shared_scope: None,
                 btrfs_compression: None,
                 owner_uid: None,
                 owner_gid: None,
             });
             let volume_refs = volumes.iter().collect::<Vec<_>>();
-            let targets =
-                plan_managed_volume_purge_at_root(workload, &runtime_root, &volume_refs, false)
-                    .unwrap();
+            let targets = plan_managed_volume_purge_at_root(
+                workload,
+                &runtime_root,
+                None,
+                &volume_refs,
+                false,
+            )
+            .unwrap();
             execute_managed_volume_purge_targets(targets).unwrap();
 
             assert!(
@@ -17347,12 +17611,14 @@ mod tests {
             mount_path: "/config".into(),
             read_only: false,
             storage_root: None,
+            shared_scope: None,
             btrfs_compression: None,
             owner_uid: None,
             owner_gid: None,
         };
 
-        let targets = plan_managed_volume_purge_at_root("media", &root, &[&volume], false).unwrap();
+        let targets =
+            plan_managed_volume_purge_at_root("media", &root, None, &[&volume], false).unwrap();
         execute_managed_volume_purge_targets(targets).unwrap();
 
         assert!(

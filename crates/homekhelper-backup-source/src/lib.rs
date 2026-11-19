@@ -2,7 +2,10 @@
 //!
 //! Existing unprefixed sources remain resolved by each provider beneath its managed data root,
 //! and `files/<path>` remains resolved by the provider beneath its managed file-explorer root.
-//! `volumes/<root>/<app>/<volume>` selects one managed Btrfs volume and remains crash-consistent.
+//! `volumes/<root>/<app>/<volume>` selects one private managed Btrfs volume and remains
+//! crash-consistent. `shared-volumes/<root>/<stack>/<volume>` selects one stack-scoped shared
+//! volume; shared sources are crash-consistent only and cannot request graceful stop of one
+//! service while sibling services may still use the same volume.
 //! `volumes-graceful-docker/...` and `volumes-graceful-podman/...` ask the privileged helper to
 //! gracefully stop the exact workload, snapshot the volume, then restore its previous running
 //! state before the provider reads it.
@@ -52,10 +55,14 @@ impl Drop for BackupOperationLease {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppVolumeSource {
     pub storage_root_id: String,
+    /// Present for a Compose shared named volume; equal to `app_id`, which then names the stack.
+    pub shared_scope: Option<String>,
     pub app_id: String,
     pub volume_id: String,
-    /// Optional exact runtime whose stop signal is honored before snapshot creation. The helper
-    /// resumes the workload only if it was running beforehand; it cannot prove app-level flushes.
+    /// Optional exact private-volume runtime whose stop signal is honored before snapshot
+    /// creation. Shared volumes reject this mode because sibling services may still use them.
+    /// The helper resumes a private workload only if it was running beforehand; it cannot prove
+    /// app-level flushes.
     pub quiesce_runtime: Option<homekhelper_privileged::ContainerRuntime>,
 }
 
@@ -148,30 +155,38 @@ impl PreparedBackupSource {
 impl BackupSource {
     /// Parse the shared syntax used by local, removable, SMB, SFTP, and S3 providers.
     pub fn parse(value: &str) -> Result<Self> {
+        if value.starts_with("shared-volumes-graceful") {
+            bail!("graceful-stop backups are not supported for stack-shared volumes")
+        }
         if let Some(relative) = value.strip_prefix("files/") {
             validate_relative(relative)?;
             return Ok(Self::Files {
                 relative: PathBuf::from(relative),
             });
         }
-        let (volume, quiesce_runtime) = if let Some(volume) = value.strip_prefix("volumes/") {
-            (volume, None)
-        } else if let Some(volume) = value.strip_prefix("volumes-graceful-docker/") {
-            (
-                volume,
-                Some(homekhelper_privileged::ContainerRuntime::Docker),
-            )
-        } else if let Some(volume) = value.strip_prefix("volumes-graceful-podman/") {
-            (
-                volume,
-                Some(homekhelper_privileged::ContainerRuntime::Podman),
-            )
-        } else {
-            if value.starts_with("volumes-graceful-") {
-                bail!("graceful-stop source must select docker or podman explicitly")
-            }
-            ("", None)
-        };
+        let (volume, quiesce_runtime, is_shared) =
+            if let Some(volume) = value.strip_prefix("shared-volumes/") {
+                (volume, None, true)
+            } else if let Some(volume) = value.strip_prefix("volumes/") {
+                (volume, None, false)
+            } else if let Some(volume) = value.strip_prefix("volumes-graceful-docker/") {
+                (
+                    volume,
+                    Some(homekhelper_privileged::ContainerRuntime::Docker),
+                    false,
+                )
+            } else if let Some(volume) = value.strip_prefix("volumes-graceful-podman/") {
+                (
+                    volume,
+                    Some(homekhelper_privileged::ContainerRuntime::Podman),
+                    false,
+                )
+            } else {
+                if value.starts_with("volumes-graceful-") {
+                    bail!("graceful-stop source must select docker or podman explicitly")
+                }
+                ("", None, false)
+            };
         if !volume.is_empty() {
             let components = volume.split('/').collect::<Vec<_>>();
             if components.len() != 3
@@ -180,7 +195,7 @@ impl BackupSource {
                     .any(|component| !portable_id(component, 128))
                 || components[0].len() > 48
             {
-                bail!("app-volume backup source must be volumes/<root-id>/<app-id>/<volume-id>")
+                bail!("app-volume backup source must have exactly three identity components")
             }
             let storage_root_id = components[0];
             if storage_root_id != "default" && !portable_id(storage_root_id, 48) {
@@ -188,6 +203,7 @@ impl BackupSource {
             }
             return Ok(Self::AppVolume(AppVolumeSource {
                 storage_root_id: storage_root_id.to_owned(),
+                shared_scope: is_shared.then(|| components[1].to_owned()),
                 app_id: components[1].to_owned(),
                 volume_id: components[2].to_owned(),
                 quiesce_runtime,
@@ -436,6 +452,7 @@ mod tests {
             BackupSource::parse("volumes/default/media/config").unwrap(),
             BackupSource::AppVolume(AppVolumeSource {
                 storage_root_id: "default".into(),
+                shared_scope: None,
                 app_id: "media".into(),
                 volume_id: "config".into(),
                 quiesce_runtime: None,
@@ -445,9 +462,20 @@ mod tests {
             BackupSource::parse("volumes-graceful-podman/fast/media/data").unwrap(),
             BackupSource::AppVolume(AppVolumeSource {
                 storage_root_id: "fast".into(),
+                shared_scope: None,
                 app_id: "media".into(),
                 volume_id: "data".into(),
                 quiesce_runtime: Some(homekhelper_privileged::ContainerRuntime::Podman),
+            })
+        );
+        assert_eq!(
+            BackupSource::parse("shared-volumes/fast/media-stack/assets").unwrap(),
+            BackupSource::AppVolume(AppVolumeSource {
+                storage_root_id: "fast".into(),
+                shared_scope: Some("media-stack".into()),
+                app_id: "media-stack".into(),
+                volume_id: "assets".into(),
+                quiesce_runtime: None,
             })
         );
     }
@@ -460,6 +488,10 @@ mod tests {
             "volumes-graceful-docker/fast/app",
             "volumes-graceful-podman/fast/app/data/extra",
             "volumes-graceful-unknown/fast/app/data",
+            "shared-volumes/fast/stack",
+            "shared-volumes/fast/stack/data/extra",
+            "shared-volumes/fast/../data",
+            "shared-volumes-graceful-podman/fast/stack/data",
             "volumes/../app/data",
             "volumes/fast//data",
             "volumes/fast/app/..",
