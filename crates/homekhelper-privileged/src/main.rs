@@ -12448,6 +12448,18 @@ fn restore_runtime_binary(runtime: &ContainerRuntime) -> &'static str {
 }
 
 #[cfg(target_os = "linux")]
+fn restore_runtime_inspect_template(runtime: &ContainerRuntime) -> &'static str {
+    match runtime {
+        ContainerRuntime::Docker => {
+            r#"{"id":{{json .Id}},"name":{{json .Name}},"running":{{.State.Running}},"mounts":{{json .Mounts}}}"#
+        }
+        ContainerRuntime::Podman => {
+            r#"{"id":{{json .ID}},"name":{{json .Name}},"running":{{.State.Running}},"mounts":{{json .Mounts}}}"#
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn restore_runtime_inspect(
     runtime: &ContainerRuntime,
     container_id: &str,
@@ -12455,7 +12467,7 @@ fn restore_runtime_inspect(
     let binary = restore_runtime_binary(runtime);
     let raw = container_runtime_inspect(
         binary,
-        r#"{"id":{{json .Id}},"name":{{json .Name}},"running":{{.State.Running}},"mounts":{{json .Mounts}}}"#,
+        restore_runtime_inspect_template(runtime),
         container_id,
     )?;
     let mut inspect: RestoreRuntimeInspect =
@@ -15493,6 +15505,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restore_inspect_template_uses_the_runtime_specific_id_field() {
+        assert_eq!(
+            restore_runtime_inspect_template(&ContainerRuntime::Docker),
+            r#"{"id":{{json .Id}},"name":{{json .Name}},"running":{{.State.Running}},"mounts":{{json .Mounts}}}"#
+        );
+        assert_eq!(
+            restore_runtime_inspect_template(&ContainerRuntime::Podman),
+            r#"{"id":{{json .ID}},"name":{{json .Name}},"running":{{.State.Running}},"mounts":{{json .Mounts}}}"#
+        );
+    }
 
     #[test]
     fn shared_volume_identity_is_stack_scoped_and_not_a_workload_path() {
