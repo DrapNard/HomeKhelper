@@ -46,6 +46,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -74,6 +75,9 @@ const DEFAULT_CONTAINER_VOLUME_ROOT: &str = "/var/lib/homekhelper-privileged/con
 /// before publishing the destination so a retry after a lost response can identify it safely.
 const MANAGED_VOLUME_COPY_RECEIPTS_FILE: &str =
     "/var/lib/homekhelper-privileged/managed-volume-copy-receipts.json";
+#[cfg(target_os = "linux")]
+const PODMAN_RUNTIME_OVERRIDE_FILE: &str =
+    "/etc/systemd/system/homekhelperd.service.d/99-homekhelper-podman.conf";
 const MAX_MANAGED_VOLUME_COPY_RECEIPTS: usize = 4096;
 /// Root-owned records for transient mounts created by the optional storage.mount provider.
 const STORAGE_MOUNTS_FILE: &str = "/etc/homekhelper/storage-mounts.json";
@@ -306,7 +310,105 @@ enum CommandName {
     RestoreStartupState,
 }
 
-struct LinuxActions;
+#[derive(Default)]
+struct LinuxActions {
+    pending_podman_runtime_change:
+        Mutex<Option<homekhelper_privileged::podman_runtime::PendingPodmanRuntimeChange>>,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxPodmanRuntimeConfig;
+
+#[cfg(target_os = "linux")]
+impl homekhelper_privileged::podman_runtime::PodmanRuntimeConfigBackend
+    for LinuxPodmanRuntimeConfig
+{
+    fn read_override(&mut self) -> Result<Option<Vec<u8>>> {
+        let path = Path::new(PODMAN_RUNTIME_OVERRIDE_FILE);
+        ensure_root_owned_directory(
+            path.parent()
+                .context("Podman runtime override has no parent")?,
+            0o755,
+        )?;
+        read_podman_runtime_override(path)
+    }
+
+    fn write_override(&mut self, contents: &[u8]) -> Result<()> {
+        if contents != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\n"
+            && contents
+                != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=false\n"
+        {
+            bail!("Podman runtime override content is not one of the fixed settings")
+        }
+        write_podman_runtime_override(Path::new(PODMAN_RUNTIME_OVERRIDE_FILE), contents)
+    }
+
+    fn remove_override(&mut self) -> Result<()> {
+        let path = Path::new(PODMAN_RUNTIME_OVERRIDE_FILE);
+        let Some(contents) = read_podman_runtime_override(path)? else {
+            return Ok(());
+        };
+        if contents != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\n"
+            && contents
+                != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=false\n"
+        {
+            bail!("refusing to remove an unrecognized Podman runtime override")
+        }
+        fs::remove_file(path).context("remove HomeKhelper Podman runtime override")?;
+        sync_directory(
+            path.parent()
+                .context("Podman runtime override has no parent")?,
+        )
+    }
+
+    fn reload_and_restart_homekhelper(&mut self) -> Result<()> {
+        run_podman_systemctl(&["daemon-reload"], Duration::from_secs(20))
+            .context("reload systemd for Podman runtime configuration")?;
+        run_podman_systemctl(
+            &["restart", "homekhelperd.service"],
+            Duration::from_secs(90),
+        )
+        .context("restart HomeKhelper after Podman runtime configuration")?;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match run_podman_systemctl(
+                &["is-active", "--quiet", "homekhelperd.service"],
+                Duration::from_secs(5),
+            ) {
+                Ok(()) => return Ok(()),
+                Err(error) if Instant::now() < deadline => {
+                    let _ = error;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(error) => {
+                    return Err(error).context(
+                        "HomeKhelper did not become active after the Podman runtime restart",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_podman_systemctl(args: &[&str], timeout: Duration) -> Result<()> {
+    let mut child = system_command("/usr/bin/systemctl")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start fixed systemd action for Podman runtime change")?;
+    let status = wait_for_child_with_timeout(
+        &mut child,
+        timeout,
+        "systemd action for Podman runtime change",
+    )?;
+    if !status.success() {
+        bail!("fixed systemd action for Podman runtime change failed")
+    }
+    Ok(())
+}
 
 #[cfg(target_os = "linux")]
 #[derive(Deserialize)]
@@ -2930,6 +3032,43 @@ fn set_samba_account_enabled_with_compensation(
 }
 
 impl SystemActions for LinuxActions {
+    fn set_podman_runtime_enabled(&self, enabled: bool) -> Result<()> {
+        if enabled && !Path::new("/usr/bin/podman").is_file() {
+            bail!("Podman is not installed at the reviewed system path")
+        }
+        let mut pending = self
+            .pending_podman_runtime_change
+            .lock()
+            .map_err(|_| anyhow!("Podman runtime transaction lock is unavailable"))?;
+        if pending.is_some() {
+            bail!("another Podman runtime transaction is still pending")
+        }
+        let change = with_podman_runtime_config_lock(|| {
+            let change = homekhelper_privileged::podman_runtime::prepare_change(
+                &mut LinuxPodmanRuntimeConfig,
+                enabled,
+            )?;
+            Ok(change)
+        })?;
+        *pending = Some(change);
+        Ok(())
+    }
+
+    fn restart_homekhelper_after_podman_runtime_change(&self) -> Result<()> {
+        let change = self
+            .pending_podman_runtime_change
+            .lock()
+            .map_err(|_| anyhow!("Podman runtime transaction lock is unavailable"))?
+            .take()
+            .context("no prepared Podman runtime transaction exists")?;
+        with_podman_runtime_config_lock(|| {
+            homekhelper_privileged::podman_runtime::finish_change(
+                &mut LinuxPodmanRuntimeConfig,
+                change,
+            )
+        })
+    }
+
     fn encrypt_tpm_credential(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.len() > homekhelper_privileged::MAX_TPM_CREDENTIAL_BYTES {
             bail!("TPM plaintext exceeds its size limit")
@@ -5699,6 +5838,109 @@ fn write_root_owned_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn read_podman_runtime_override(path: &Path) -> Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect Podman runtime override"),
+    };
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o777 != 0o644
+        || metadata.len() > 4096
+    {
+        bail!("Podman runtime override is not a bounded root-owned regular file")
+    }
+    fs::read(path)
+        .map(Some)
+        .context("read HomeKhelper Podman runtime override")
+}
+
+#[cfg(target_os = "linux")]
+fn write_podman_runtime_override(path: &Path, contents: &[u8]) -> Result<()> {
+    if contents != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\n"
+        && contents
+            != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=false\n"
+    {
+        bail!("Podman runtime override content is not one of the fixed settings")
+    }
+    let parent = path
+        .parent()
+        .context("Podman runtime override has no parent")?;
+    ensure_root_owned_directory(parent, 0o755)?;
+    if let Some(current) = read_podman_runtime_override(path)?
+        && current != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\n"
+        && current
+            != b"# Managed by HomeKhelper. Do not edit.\n[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=false\n"
+    {
+        bail!("refusing to replace an unrecognized Podman runtime override")
+    }
+    let temporary = parent.join(format!(".homekhelper-podman-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .context("create temporary Podman runtime override")?;
+    let result = (|| -> Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
+        fs::rename(&temporary, path).context("publish Podman runtime override")?;
+        sync_directory(parent)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn with_podman_runtime_config_lock<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    const LOCK_PATH: &str = "/run/homekhelper-podman-runtime.lock";
+    let parent = Path::new("/run");
+    let metadata = fs::symlink_metadata(parent).context("inspect Podman runtime lock parent")?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+    {
+        bail!("Podman runtime lock parent is not securely root-owned")
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(LOCK_PATH)
+        .context("open Podman runtime configuration lock")?;
+    let metadata = lock.metadata()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+        bail!("Podman runtime configuration lock is not a private root-owned file")
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock Podman runtime configuration");
+    }
+    let result = operation();
+    let unlock = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    if unlock != 0 {
+        let error = std::io::Error::last_os_error();
+        return match result {
+            Ok(_) => Err(error).context("unlock Podman runtime configuration"),
+            Err(operation_error) => Err(operation_error).context(format!(
+                "Podman runtime configuration lock could not be released: {error}"
+            )),
+        };
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
 fn luks_boot_credential_path(id: &str) -> Result<PathBuf> {
     homekhelper_privileged::validate_luks_boot_unlock_id(id)?;
     Ok(Path::new(LUKS_BOOT_CREDENTIAL_DIRECTORY).join(format!("{id}.cred")))
@@ -6130,7 +6372,7 @@ fn run_luks_boot_unlock_locked(id: &str) -> Result<()> {
         key,
         mount: record.mount.clone(),
     };
-    let actions = LinuxActions;
+    let actions = LinuxActions::default();
     actions
         .open_luks_and_mount(&command)
         .map(|_| ())
@@ -12347,7 +12589,7 @@ fn peer_identity(_: &UnixStream) -> Result<(u32, u32)> {
 
 #[cfg(target_os = "linux")]
 fn platform_actions() -> Box<dyn SystemActions> {
-    Box::new(LinuxActions)
+    Box::new(LinuxActions::default())
 }
 
 #[cfg(target_os = "macos")]
@@ -12369,12 +12611,15 @@ fn serve_connection(
 ) {
     let request_started_at = Instant::now();
     let mut is_openvscode = false;
+    let mut podman_runtime_change_prepared = false;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let response = match peer_identity(stream) {
         Ok((uid, gid)) => match authorize_peer_identity(uid, gid, allowed_uid, allowed_gid) {
             Ok(()) => match request_from_reader(stream) {
                 Ok(request) => {
                     is_openvscode = matches!(request, PrivilegedRequest::OpenVsCode { .. });
+                    podman_runtime_change_prepared =
+                        matches!(&request, PrivilegedRequest::SetPodmanRuntimeEnabled { .. });
                     let response = handle_request(&request, paths, actions);
                     if is_openvscode {
                         eprintln!(
@@ -12405,6 +12650,24 @@ fn serve_connection(
             message: "could not verify privileged helper caller".into(),
         },
     };
+    let should_restart_after_reply =
+        podman_runtime_change_prepared && matches!(&response, PrivilegedResponse::Applied);
+    if should_restart_after_reply {
+        let restart_result = write_reply_then(stream, &response, || {
+            // Let the daemon return from the helper RPC and flush its browser response before
+            // systemd stops it. The browser still confirms the new state with a fresh query.
+            std::thread::sleep(Duration::from_secs(2));
+            if let Err(error) = actions.restart_homekhelper_after_podman_runtime_change() {
+                eprintln!(
+                    "HomeKhelper Podman runtime restart failed and was rolled back: {error:#}"
+                );
+            }
+        });
+        if let Err(error) = restart_result {
+            eprintln!("Could not send Podman runtime helper response: {error:#}");
+        }
+        return;
+    }
     if let Ok(response) = serde_json::to_vec(&response) {
         let write_started_at = Instant::now();
         let write_result = stream.write_all(&response);
@@ -12432,6 +12695,23 @@ fn serve_connection(
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_reply_then(
+    stream: &mut UnixStream,
+    response: &PrivilegedResponse,
+    after_reply: impl FnOnce(),
+) -> Result<()> {
+    let response = serde_json::to_vec(response).context("serialize privileged helper response")?;
+    stream
+        .write_all(&response)
+        .context("write privileged helper response")?;
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .context("close privileged helper response")?;
+    after_reply();
+    Ok(())
 }
 
 fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
@@ -12540,7 +12820,13 @@ fn main() -> Result<()> {
         }
         CommandName::Apply => {
             let request = request_from_reader(&mut std::io::stdin())?;
-            match handle_request(&request, &HelperPaths::default(), actions.as_ref()) {
+            let is_podman_runtime_change =
+                matches!(&request, PrivilegedRequest::SetPodmanRuntimeEnabled { .. });
+            let response = handle_request(&request, &HelperPaths::default(), actions.as_ref());
+            if is_podman_runtime_change && matches!(&response, PrivilegedResponse::Applied) {
+                actions.restart_homekhelper_after_podman_runtime_change()?;
+            }
+            match response {
                 PrivilegedResponse::Applied => {}
                 PrivilegedResponse::Containers { output } => println!("{output}"),
                 PrivilegedResponse::HostFilesystemEntries { entries } => {
@@ -12654,6 +12940,36 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn podman_reply_eof_is_observed_before_restart_callback() {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let (mut helper, mut daemon) = UnixStream::pair().unwrap();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reply = Vec::new();
+            daemon.read_to_end(&mut reply).unwrap();
+            reply_tx.send(reply).unwrap();
+        });
+
+        let restarted = Cell::new(false);
+        write_reply_then(&mut helper, &PrivilegedResponse::Applied, || {
+            // A peer can observe the complete response and EOF only after the write half has
+            // been shut down. The restart callback must run after that boundary.
+            let reply = reply_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("helper reply EOF must precede restart");
+            assert_eq!(reply, br#""applied""#);
+            restarted.set(true);
+        })
+        .unwrap();
+
+        reader.join().unwrap();
+        assert!(restarted.get());
+    }
 
     #[cfg(target_os = "linux")]
     fn test_hex(bytes: &[u8]) -> String {

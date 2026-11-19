@@ -14,6 +14,7 @@ use uuid::Uuid;
 pub mod apfs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod hostfs;
+pub mod podman_runtime;
 
 /// One helper request is intentionally small: it contains typed share definitions, never file
 /// contents or arbitrary commands.
@@ -1664,8 +1665,14 @@ impl std::fmt::Debug for OpenVpnClientApply {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedRequest {
+    /// Enable or disable only the optional Podman adapter in the HomeKhelper systemd service.
+    /// The helper owns the fixed drop-in and restarts only `homekhelperd.service`.
+    SetPodmanRuntimeEnabled {
+        enabled: bool,
+    },
     /// Encrypt transient secret bytes with the machine TPM using a fixed systemd-creds profile.
     EncryptTpmCredential {
         plaintext: TpmCredentialPayload,
@@ -2390,6 +2397,14 @@ pub fn validate_openvscode_action(action: &OpenVsCodeAction) -> Result<()> {
 /// The helper's narrow system boundary. Production implementations may only perform
 /// these named actions after a typed share configuration has been rendered and written.
 pub trait SystemActions {
+    /// Persist the fixed Podman runtime switch and restart HomeKhelper transactionally.
+    fn set_podman_runtime_enabled(&self, _: bool) -> Result<()> {
+        bail!("Podman runtime configuration is unavailable")
+    }
+    /// Complete a prepared Podman runtime change after the helper has sent its IPC reply.
+    fn restart_homekhelper_after_podman_runtime_change(&self) -> Result<()> {
+        bail!("Podman runtime restart is unavailable")
+    }
     fn encrypt_tpm_credential(&self, _: &[u8]) -> Result<Vec<u8>> {
         bail!("TPM credential encryption is unavailable")
     }
@@ -2619,6 +2634,14 @@ pub fn handle_request(
     actions: &dyn SystemActions,
 ) -> PrivilegedResponse {
     match request {
+        PrivilegedRequest::SetPodmanRuntimeEnabled { enabled } => {
+            match actions.set_podman_runtime_enabled(*enabled) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::EncryptTpmCredential { plaintext } => {
             let mut plaintext = match plaintext.decode(MAX_TPM_CREDENTIAL_BYTES) {
                 Ok(value) => value,
@@ -6191,6 +6214,29 @@ mod tests {
         cell::Cell,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn podman_runtime_request_is_typed_and_rejects_extra_command_fields() {
+        let request = PrivilegedRequest::SetPodmanRuntimeEnabled { enabled: true };
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"set_podman_runtime_enabled":{"enabled":true}})
+        );
+        assert_eq!(
+            serde_json::from_value::<PrivilegedRequest>(encoded).unwrap(),
+            request
+        );
+        assert!(
+            serde_json::from_value::<PrivilegedRequest>(serde_json::json!({
+                "set_podman_runtime_enabled": {
+                    "enabled": true,
+                    "command": "systemctl restart anything"
+                }
+            }))
+            .is_err()
+        );
+    }
 
     #[test]
     fn storage_mount_protocol_accepts_only_typed_identifiers() {

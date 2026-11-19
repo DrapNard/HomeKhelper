@@ -97,7 +97,9 @@ use homekhelper_module_storage_luks::{StorageLuksPlugin, UnixSocketLuksManager};
 #[cfg(target_os = "linux")]
 use homekhelper_module_storage_mount::{StorageMountPlugin, UnixSocketStorageMountManager};
 use homekhelper_module_sync::SyncPlugin;
-use homekhelper_module_system::{SystemPlugin, UnixSocketPowerController};
+use homekhelper_module_system::{
+    SystemPlugin, UnixSocketPodmanRuntimeController, UnixSocketPowerController,
+};
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
 use homekhelper_module_ups::UpsPlugin;
@@ -2103,8 +2105,8 @@ async fn main() -> Result<()> {
         )?)),
         None => None,
     };
-    let system_plugin: Arc<dyn Plugin> = if config.power_runtime {
-        Arc::new(SystemPlugin::with_power_controller(
+    let mut system_plugin = if config.power_runtime {
+        SystemPlugin::with_power_controller(
             core.platform.clone(),
             Arc::new(UnixSocketPowerController::new(
                 config
@@ -2112,10 +2114,20 @@ async fn main() -> Result<()> {
                     .as_ref()
                     .expect("validated power socket"),
             )),
-        ))
+        )
     } else {
-        Arc::new(SystemPlugin::new(core.platform.clone()))
+        SystemPlugin::new(core.platform.clone())
     };
+    #[cfg(target_os = "linux")]
+    if let Some(helper_socket) = config.privileged_socket.as_ref() {
+        system_plugin =
+            system_plugin.with_podman_controller(Arc::new(UnixSocketPodmanRuntimeController::new(
+                helper_socket,
+                config.podman_runtime,
+                PodmanPlugin::is_available(),
+            )));
+    }
+    let system_plugin: Arc<dyn Plugin> = Arc::new(system_plugin);
     core.plugins.register(system_plugin).await?;
     core.plugins
         .register(Arc::new(AppsPlugin::default()))

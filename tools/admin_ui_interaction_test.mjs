@@ -1822,6 +1822,71 @@ async function sftpWorkspaceShowsLoadingState() {
   assert.equal(grid.children[0].title, 'No SFTP destinations configured');
 }
 
+async function podmanRuntimeToggleConfirmsThePostRestartState() {
+  const runScenario = async ({ initial, apply, expectedEnabled, expectedMessage }) => {
+    const requests = [];
+    let enabled = initial;
+    const target = new ElementStub();
+    const context = vm.createContext({
+      document: { createElement: (tag) => new ElementStub(tag) },
+      window: { setTimeout: (resolve) => resolve() },
+      ui: {
+        card: (_children, options = {}) => Object.assign(new ElementStub(), options),
+        button: (label, options = {}) =>
+          Object.assign(new ElementStub('button'), {
+            textContent: label,
+            disabled: false,
+            onclick: options.onClick,
+          }),
+        alert: (message, options = {}) =>
+          Object.assign(new ElementStub(), { textContent: message, ...options }),
+      },
+      toast: (message) => requests.push({ toast: message }),
+      errorMessage: (error, fallback) => error?.message || fallback,
+      pluginOperation: async (_plugin, operation, input) => {
+        requests.push({ operation, input });
+        if (operation === 'podman.status') return { enabled, installed: true };
+        if (operation === 'podman.configure') {
+          enabled = apply(input.enabled, enabled);
+          if (enabled === input.enabled && expectedMessage === 'enabled') {
+            throw new TypeError('daemon restarted before the HTTP response arrived');
+          }
+          throw new Error('service restart failed; previous state restored');
+        }
+        throw new Error(`unexpected operation: ${operation}`);
+      },
+    });
+    vm.runInContext(
+      `${asyncFunctionSource('renderPodmanRuntimeManager')}\nthis.render = renderPodmanRuntimeManager;`,
+      context,
+    );
+    await context.render([{ id: 'podman.status' }, { id: 'podman.configure' }], target);
+    const card = target.children[0];
+    const toggle = card.children[3];
+    await toggle.onclick();
+    assert.equal(enabled, expectedEnabled);
+    assert.equal(toggle.textContent, expectedEnabled ? 'Disable Podman' : 'Enable Podman');
+    assert.equal(card.children[4].children[0].textContent.includes(expectedMessage), true);
+    return requests;
+  };
+
+  const applied = await runScenario({
+    initial: false,
+    apply: (desired) => desired,
+    expectedEnabled: true,
+    expectedMessage: 'enabled',
+  });
+  assert.ok(applied.some((request) => request.operation === 'podman.configure'));
+  assert.ok(applied.filter((request) => request.operation === 'podman.status').length >= 2);
+
+  await runScenario({
+    initial: true,
+    apply: (_desired, previous) => previous,
+    expectedEnabled: true,
+    expectedMessage: 'service restart failed',
+  });
+}
+
 await createUserFlow();
 await userEditDeleteFlow();
 await groupCreateDeleteFlow();
@@ -1840,6 +1905,7 @@ await openVsCodeLaunchUsesAuthenticatedApiAndIsolatedOriginLink();
 await filePermissionDeleteFailureStaysInProperties();
 await aclRuleRemovalFlow();
 await sftpWorkspaceShowsLoadingState();
+await podmanRuntimeToggleConfirmsThePostRestartState();
 
 const mobileStart = css.lastIndexOf('@media (max-width: 600px)');
 assert.ok(mobileStart >= 0);
@@ -1992,4 +2058,4 @@ assert.ok(catalogAppEditor.includes('the source data is retained'));
 assert.ok(app.includes("pluginId === 'storage.core'"));
 assert.ok(app.includes("'retire_managed_volume'"));
 assert.ok(app.includes("headers['x-homekhelper-host-access-token']"));
-console.log('Admin user/group/ACL interaction and mobile checks passed');
+console.log('Admin user/group/ACL, Podman runtime, and mobile UI checks passed');
