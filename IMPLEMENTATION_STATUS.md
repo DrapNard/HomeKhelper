@@ -4,38 +4,33 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Single-node Podman follow-up — 2026-11-19
 
-- The signed candidate for daemon commit `f00e80c9a95ced425ca2f6c928c0e9cc5797971c`
-  (candidate archive SHA-256 `f8db3a72e74c90f9502e4a16449734610a874212ed405470877edd4f13a07400`)
-  was installed into the existing disposable Debian 13 VM. The installed and running daemon
-  matched the candidate's recorded SHA-256. The VM root is ext4, so this development-only install
-  explicitly used `--allow-unsupported-filesystem`; it does not demonstrate Btrfs safety.
-- With HomeKhelper's Podman plugin enabled in that VM, the real runtime/API test passed container
-  create/start/restart/stop, network create/list/connect/disconnect, Compose import, catalog and
-  stack lifecycle, and malformed container-ID rejection. The VM used one vCPU and
-  `restrict=on` networking. A cached nginx image was used; image-pull and Btrfs managed-volume
-  phases were explicitly skipped because external network access was disabled and that guest did
-  not have `btrfs-progs`. Test objects and service overrides were removed, the services were
-  healthy, and the VM was shut down cleanly.
-- The signed-candidate installer harness now extracts only the verified installer inputs instead
-  of expanding the unused full debug/release build archive. The Podman VM harness supports explicit
-  offline runtime-only runs and reports failed operation names/status without echoing request data.
-  Shell syntax, packaging checks, and the runtime VM test pass. These harness changes are in
-  `09cc431`; the signed daemon payload itself is from `f00e80c`.
-- The privileged helper, Docker and Podman now share per-operation IPC budgets, including a
-  30-minute image-pull window plus bounded response grace. Helper/client tests pass. The VM harness
-  can optionally require an uncached repository pinned by SHA-256 and pull it through the
-  HomeKhelper API. A real uncached pull is still unverified.
-- Persisted Compose stacks now reject dependencies outside the stack and dependency cycles; the
-  Apps suite passes 40/40. App-consistent snapshots detect a container restarted by an external
-  supervisor during snapshot creation and avoid issuing a duplicate start; the focused tests pass.
-- Removable-media hotplug listening retries failed netlink setup/receive with capped backoff and
-  reports availability accurately; the module passes 21/21 tests and strict Clippy. The installer
-  fallback without `curl` now requires bounded HTTP 200 plus JSON `status: ok`; loopback probe and
-  release-package tests pass.
-- **Still outstanding:** rerun the complete signed-candidate Btrfs volume phase (subvolumes,
-  compression, data retention and mount-loss refusal), and exercise an uncached `pull_image` in a
-  disposable guest. The host has insufficient free space to safely start the existing QCOW test
-  environment; earlier Btrfs VM success is not tied to the latest candidate digest.
+- Commit `07fbb3d` rejects a known Docker/Podman container-name collision before allocating any
+  managed bind volume. The prior order could strand a new Btrfs subvolume next to an unrelated
+  container with the same name; the privileged helper now checks the runtime first. Its focused
+  test suite passes 120/120.
+- A signed candidate built from `07fbb3d` (archive SHA-256
+  `5111dc356dbc0917382eb28797625651d5177b519317d6599fe0b3c8f4394bca`) was verified and installed
+  in the disposable Debian 13 VM. The installed and running daemon matched SHA-256
+  `ac493840586f5e688f42bb21cd7cd6c8b46be541d45d8007ccd5c25c00a422f2`; installer artifact
+  verification, service boundaries, root rejection by the privileged helper, and health checks
+  passed. The VM root is ext4, so SnapshotFS remains unavailable in this development VM.
+- On that exact candidate, the real Podman API/helper VM test passed create/start/restart/stop,
+  network lifecycle, stack/catalog operations, malformed-ID rejection, and an uncached immutable
+  image pull through `pull_image`:
+  `docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec`.
+- The same run used a separate 4 GiB guest-only Btrfs disk. Managed subvolume creation, zstd/lzo
+  policy changes, recursive recompression, data checksum preservation, fail-closed start while the
+  mount was absent, remount recovery, confirmed exact-volume purge with sibling preservation,
+  idempotent purge, and collision cleanup all passed. The container list and managed subvolume
+  tree were empty afterward; the pulled image remains cached by Podman. Both services remained
+  healthy. Only QCOW copy-on-write overlays in
+  `/dev/shm` received guest writes; the host backing images were left untouched.
+- The VM harness now prints named stages and useful failed-volume diagnostics without exposing
+  credentials or request payloads. `bash -n`, `cargo fmt --all -- --check`, `git diff --check`, and
+  the privileged-helper tests passed.
+- **Next single-node priority:** complete the Podman app/Compose GUI lifecycle and reconcile it
+  with managed volumes, storage roots and backup/restore. OpenVSCode remains lower priority; it
+  should not delay a dependable app install, edit, update, rollback and data-retention flow.
 
 ## Focused Linux hardening — 2026-11-18
 
