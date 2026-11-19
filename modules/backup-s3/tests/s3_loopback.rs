@@ -924,6 +924,83 @@ async fn s3_loopback_backup_list_verify_restore_and_no_replace() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn s3_plans_cannot_share_or_nest_version_object_scopes() -> Result<()> {
+    let root = TempRoot::new();
+    let managed_root = root.0.join("managed");
+    fs::create_dir_all(&managed_root)?;
+    let vault = Arc::new(EncryptedVaultStore::new(root.0.join("vault"))?);
+    let state = StateStore::open(":memory:")?;
+    let plugin = BackupS3Plugin::with_secret_store(&managed_root, vault)?;
+    plugin
+        .init(PluginContext {
+            events: EventBus::default(),
+            state: state.clone(),
+        })
+        .await?;
+
+    let mut first = S3BackupPlan {
+        id: "first".into(),
+        name: "First destination".into(),
+        endpoint: "http://127.0.0.1:9000".into(),
+        region: "us-east-1".into(),
+        bucket: "home-backups".into(),
+        prefix: "tenant/backups".into(),
+        access_key_secret_key: "first-access".into(),
+        secret_key_secret_key: "first-secret".into(),
+        allow_insecure_loopback: true,
+        enabled: true,
+        max_transfer_bytes: 1024,
+        keep_versions: Some(1),
+    };
+    plugin
+        .invoke("upsert", serde_json::to_value(&first)?)
+        .await?;
+
+    let mut nested = first.clone();
+    nested.id = "nested".into();
+    nested.name = "Nested destination".into();
+    nested.prefix = format!("{}/0123456789abcdef0123456789abcdef/private", first.prefix);
+    let conflict = plugin
+        .invoke("upsert", serde_json::to_value(&nested)?)
+        .await
+        .expect_err("a nested plan could be deleted by parent retention");
+    assert!(
+        conflict
+            .to_string()
+            .contains("conflicts with existing plan first")
+    );
+
+    let mut separate = first.clone();
+    separate.id = "separate".into();
+    separate.name = "Separate destination".into();
+    separate.prefix = "tenant/other".into();
+    plugin
+        .invoke("upsert", serde_json::to_value(&separate)?)
+        .await?;
+
+    // Reject legacy conflicting state too, so an old configuration cannot make reads silently
+    // mix versions or let a later retention run delete another plan's data.
+    first.id = "legacy".into();
+    first.name = "Legacy nested destination".into();
+    first.prefix = "tenant/backups/0123456789abcdef0123456789abcdef/private".into();
+    state.put(
+        "backup.s3.plans",
+        &first.id,
+        &serde_json::to_string(&first)?,
+    )?;
+    let legacy_conflict = plugin
+        .invoke("versions", serde_json::json!({"id":"first"}))
+        .await
+        .expect_err("a legacy overlapping plan must be refused before remote access");
+    assert!(
+        legacy_conflict
+            .to_string()
+            .contains("conflicts with existing plan legacy")
+    );
+    Ok(())
+}
+
 fn assert_no_s3_restore_staging(root: &std::path::Path) -> Result<()> {
     for entry in fs::read_dir(root)? {
         assert!(

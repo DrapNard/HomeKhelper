@@ -277,10 +277,35 @@ impl BackupS3Plugin {
         if !portable_identifier(id) {
             bail!("S3 backup plan id is invalid")
         }
-        self.store()?
+        let store = self.store()?;
+        let plan = store
             .get(PLANS_NAMESPACE, id)?
             .context("S3 backup plan does not exist")
-            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))
+            .and_then(|value| serde_json::from_str(&value).map_err(Into::into))?;
+        self.ensure_plan_scope_is_unique(&plan)?;
+        Ok(plan)
+    }
+
+    fn ensure_plan_scope_is_unique(&self, candidate: &S3BackupPlan) -> Result<()> {
+        let candidate_endpoint = endpoint_from_plan(candidate)?;
+        for (id, value) in self.store()?.list(PLANS_NAMESPACE)? {
+            if id == candidate.id {
+                continue;
+            }
+            let existing: S3BackupPlan = serde_json::from_str(&value)
+                .with_context(|| format!("decode existing S3 backup plan {id}"))?;
+            let existing_endpoint = endpoint_from_plan(&existing)
+                .with_context(|| format!("validate existing S3 backup plan {id}"))?;
+            if !same_s3_bucket(&candidate_endpoint, &existing_endpoint) {
+                continue;
+            }
+            if s3_version_scopes_overlap(&candidate_endpoint.prefix, &existing_endpoint.prefix) {
+                bail!(
+                    "S3 destination prefix conflicts with existing plan {id}; each version namespace must be exclusive"
+                )
+            }
+        }
+        Ok(())
     }
 
     async fn credentials(&self, plan: &S3BackupPlan) -> Result<Credentials> {
@@ -1369,6 +1394,31 @@ fn version_prefix(endpoint: &S3Endpoint, version: &str) -> String {
     }
 }
 
+fn same_s3_bucket(left: &S3Endpoint, right: &S3Endpoint) -> bool {
+    left.origin == right.origin && left.bucket == right.bucket
+}
+
+/// A plan owns objects at `<prefix>/<version>/...`. A second plan whose configured prefix falls
+/// beneath one of those version roots would be included in the first plan's retention scan and
+/// deleted together with it. Exact-prefix reuse also mixes version listings and credentials.
+fn s3_version_scopes_overlap(left: &str, right: &str) -> bool {
+    left == right || prefix_is_inside_version(left, right) || prefix_is_inside_version(right, left)
+}
+
+fn prefix_is_inside_version(parent: &str, child: &str) -> bool {
+    let relative = if parent.is_empty() {
+        child
+    } else if let Some(relative) = child
+        .strip_prefix(parent)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+    {
+        relative
+    } else {
+        return false;
+    };
+    relative.split('/').next().is_some_and(valid_version)
+}
+
 fn valid_version(version: &str) -> bool {
     version.len() == 32 && version.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -2261,13 +2311,16 @@ impl Plugin for BackupS3Plugin {
         match operation {
             "list" => Ok(serde_json::to_value(self.list()?)?),
             "upsert" => {
+                let _operation = self.operation_gate.enter()?;
                 let plan: S3BackupPlan = serde_json::from_value(input)?;
                 validate_plan(&plan)?;
+                self.ensure_plan_scope_is_unique(&plan)?;
                 self.store()?
                     .put(PLANS_NAMESPACE, &plan.id, &serde_json::to_string(&plan)?)?;
                 Ok(serde_json::to_value(plan)?)
             }
             "remove" => {
+                let _operation = self.operation_gate.enter()?;
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -2492,6 +2545,31 @@ mod tests {
         assert!(
             retention_object_path(&endpoint, &format!("nas/backups/{version}/../outside")).is_err()
         );
+    }
+
+    #[test]
+    fn s3_version_scopes_reject_exact_and_nested_version_prefixes() {
+        let version = "0123456789abcdef0123456789abcdef";
+        assert!(s3_version_scopes_overlap("nas/backups", "nas/backups"));
+        assert!(s3_version_scopes_overlap(
+            "nas/backups",
+            &format!("nas/backups/{version}")
+        ));
+        assert!(s3_version_scopes_overlap(
+            "nas/backups",
+            &format!("nas/backups/{version}/nested")
+        ));
+        assert!(s3_version_scopes_overlap("", version));
+        assert!(s3_version_scopes_overlap("", &format!("{version}/nested")));
+        assert!(!s3_version_scopes_overlap(
+            "nas/backups",
+            "nas/backups-other"
+        ));
+        assert!(!s3_version_scopes_overlap(
+            "nas/backups",
+            "nas/backups/not-a-version"
+        ));
+        assert!(!s3_version_scopes_overlap("tenant-a", "tenant-b"));
     }
 
     #[test]
