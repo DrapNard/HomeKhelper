@@ -56,6 +56,7 @@ docs-check:
 reproducibility-check:
 	python3 tools/reproducible_workflow_test.py
 	bash tools/reproducible_build_check_test.sh
+	bash tools/reproducible_remote_build_test.sh
 	bash tools/reproducible_build_check.sh
 
 # This is the safe, host-independent release gate.  Destructive/integration gates remain

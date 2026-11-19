@@ -69,6 +69,8 @@ if [[ -n $remote_target ]]; then
     readonly local_machine_id=$(cat /etc/machine-id 2>/dev/null || true)
     readonly local_rustc_b64=$(printf '%s' "$local_rustc" | base64 | tr -d '\n')
     readonly local_cargo_b64=$(printf '%s' "$local_cargo" | base64 | tr -d '\n')
+    readonly local_rustc_identity_b64=$(printf '%s' "$local_rustc_identity" | base64 | tr -d '\n')
+    readonly local_cargo_identity_b64=$(printf '%s' "$local_cargo_identity" | base64 | tr -d '\n')
 
     [[ $source_archive_sha256 =~ ^[a-f0-9]{64}$ && -n $local_host ]]
     if [[ ! $pinned_channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || \
@@ -193,66 +195,9 @@ scp -o BatchMode=yes -o StrictHostKeyChecking=yes -- \
 
 remote_hashes=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$remote_target" bash -s -- \
     "$remote_temporary_root" "$source_archive_sha256" \
-    "$local_rustc_b64" "$local_cargo_b64" "$local_host" <<'REMOTE_BUILD'
-set -euo pipefail
-temporary_root=$1
-expected_archive_sha256=$2
-expected_rustc=$(printf '%s' "$3" | base64 --decode)
-expected_cargo=$(printf '%s' "$4" | base64 --decode)
-expected_host=$5
-archive="$temporary_root/source.tar"
-workspace="$temporary_root/source"
-target="$temporary_root/target"
-remote_cpu=$(awk '/^Cpus_allowed_list:/ { split($2, cpus, /[-,]/); print cpus[1] }' /proc/self/status)
-command -v taskset >/dev/null
-[[ $remote_cpu =~ ^[0-9]+$ ]]
-
-actual_archive_sha256=$(sha256sum -- "$archive" | cut -d ' ' -f1)
-[[ $actual_archive_sha256 == "$expected_archive_sha256" ]]
-[[ $(rustc --version) == "$expected_rustc" ]]
-[[ $(cargo --version) == "$expected_cargo" ]]
-[[ $(rustc -vV | sed -n 's/^host: //p') == "$expected_host" ]]
-mkdir -m 0700 -- "$workspace" "$target"
-tar --extract --file "$archive" --directory "$workspace"
-archive_entries=(.cargo .github crates modules packaging tools web)
-if [[ -d $workspace/data && ! -L $workspace/data ]]; then
-    archive_entries+=(data)
-fi
-archive_entries+=(
-    .editorconfig Cargo.lock Cargo.toml Makefile package-lock.json package.json
-    rust-toolchain.toml rustfmt.toml
-)
-"$workspace/tools/reproducible_archive.sh" \
-    "$workspace" "$temporary_root/extracted-source.tar" "${archive_entries[@]}"
-actual_extracted_archive_sha256=$(sha256sum -- "$temporary_root/extracted-source.tar" | cut -d ' ' -f1)
-if [[ $actual_extracted_archive_sha256 != "$expected_archive_sha256" ]]; then
-    printf '%s\n' \
-        'remote source extraction differs from the verified deterministic archive' >&2
-    exit 1
-fi
-(
-    cd -- "$workspace"
-    # A newly provisioned remote builder normally has no Cargo registry cache. Resolve only the
-    # exact checksummed graph in Cargo.lock while network access is available, then perform the
-    # actual build offline so neither workspace can resolve a different dependency set mid-build.
-    if ! cargo fetch --locked; then
-        printf '%s\n' \
-            'remote builder could not fetch the locked Rust dependency graph; check its crates.io access or registry proxy; no release build was produced' >&2
-        exit 1
-    fi
-    taskset -c "$remote_cpu" env \
-        CARGO_BUILD_JOBS=1 \
-        CARGO_TARGET_DIR="$target" \
-        RUSTFLAGS="--remap-path-prefix=$workspace=/homekhelper/source" \
-        SOURCE_DATE_EPOCH=1 \
-        cargo build --offline --locked --release -p homekhelperd -p corec
-)
-for binary in homekhelperd corec; do
-    printf 'REMOTE_ARTIFACT %s ' "$binary"
-    sha256sum -- "$target/release/$binary" | cut -d ' ' -f1
-done
-REMOTE_BUILD
-)
+    "$local_rustc_b64" "$local_cargo_b64" \
+    "$local_rustc_identity_b64" "$local_cargo_identity_b64" "$local_host" \
+    < "$source_root/tools/reproducible_remote_build.sh")
 
 for binary in homekhelperd corec; do
     local_hash=$(sha256sum -- "$target_a/release/$binary" | cut -d ' ' -f1)
