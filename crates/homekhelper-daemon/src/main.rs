@@ -19,7 +19,7 @@ use homekhelper_auth::HostAccessPolicy;
 use homekhelper_backup_source::AppVolumeSnapshotManager;
 #[cfg(target_os = "linux")]
 use homekhelper_backup_source::unix_helper::UnixSocketAppVolumeSnapshotManager;
-use homekhelper_config::{Config, NodesConsulQuorumSettings};
+use homekhelper_config::Config;
 use homekhelper_core::Core;
 #[cfg(target_os = "macos")]
 use homekhelper_module_apple_container::AppleContainerPlugin;
@@ -3041,7 +3041,7 @@ mod tests {
         fs::write(&anchor_path, serde_json::to_vec(&anchor).unwrap()).unwrap();
         let config = Config {
             nodes_enabled: true,
-            nodes_consul_quorum: Some(NodesConsulQuorumSettings {
+            nodes_consul_quorum: Some(homekhelper_config::NodesConsulQuorumSettings {
                 api_origin: "https://consul.example.test:8501".into(),
                 key_prefix: "homekhelper/authority/v1".into(),
                 bearer_secret_key: "consul-token".into(),
