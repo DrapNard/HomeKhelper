@@ -601,7 +601,7 @@ def check_debian_installer() -> None:
         "homectl corec",
         "readonly generation_directory='/var/lib/homekhelper-generations'",
         "readonly privileged_state_directory='/var/lib/homekhelper-privileged'",
-        "validate_root_0700_directory \"$privileged_state_directory\"",
+        "validate_root_0700_directory \"$privileged_state_directory\" true",
         "mv -- \"$legacy_container_directory\" \"$destination\"",
         "homekhelper-container-root-migration-v1",
         "both legacy and new container roots exist; preserve both",

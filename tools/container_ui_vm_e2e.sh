@@ -116,6 +116,19 @@ else
   fi
   apt-get install --yes --quiet "$runtime_package" chromium
 fi
+if test "$runtime" = podman; then
+  missing_runtime_packages=()
+  command -v nft >/dev/null 2>&1 || missing_runtime_packages+=(nftables)
+  test -x /usr/lib/podman/aardvark-dns || missing_runtime_packages+=(aardvark-dns)
+  if ((${#missing_runtime_packages[@]} > 0)); then
+    if test "$offline_mode" = 1; then
+      printf 'offline Podman UI E2E requires runtime packages: %s\n' \
+        "${missing_runtime_packages[*]}" >&2
+      exit 2
+    fi
+    apt-get install --yes --quiet "${missing_runtime_packages[@]}"
+  fi
+fi
 if systemctl is-active --quiet docker-registry.service; then
   printf '%s\n' 'Refusing to use the test registry port while the packaged registry service is active.' >&2
   exit 1

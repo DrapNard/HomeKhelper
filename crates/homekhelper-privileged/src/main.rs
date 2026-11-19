@@ -699,11 +699,47 @@ fn validate_privileged_state_parent(path: &Path, require_root_owner: bool) -> Re
         .parent()
         .context("privileged state file has no parent")?;
     let metadata = fs::symlink_metadata(parent).context("inspect privileged state directory")?;
+    let permissions = metadata.mode() & 0o777;
+    let private_mode_is_safe = !require_root_owner
+        || permissions == 0o700
+        || (permissions == 0o710 && has_only_homekhelper_traverse_acl(parent)?);
     if metadata.file_type().is_symlink()
         || !metadata.is_dir()
-        || (require_root_owner && (metadata.uid() != 0 || metadata.mode() & 0o777 != 0o700))
+        || (require_root_owner && (metadata.uid() != 0 || !private_mode_is_safe))
     {
-        bail!("privileged state directory is not root-owned mode 0700")
+        bail!("privileged state directory has unsafe ownership, permissions, or ACLs")
+    }
+    Ok(())
+}
+
+/// Permit the unprivileged daemon to traverse the default app-volume snapshot path without
+/// allowing it to list this directory or read any of the helper's private state files.
+#[cfg(target_os = "linux")]
+fn grant_daemon_traversal_to_privileged_state() -> Result<()> {
+    let path = Path::new(PRIVILEGED_STATE_DIRECTORY);
+    let metadata = fs::symlink_metadata(path).context("inspect privileged state directory")?;
+    let permissions = metadata.mode() & 0o777;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != 0
+        || (permissions != 0o700
+            && !(permissions == 0o710 && has_only_homekhelper_traverse_acl(path)?))
+    {
+        bail!("privileged state directory has unexpected ownership, permissions, or ACLs")
+    }
+    if permissions == 0o700 {
+        let status = system_command("/usr/bin/setfacl")
+            .args(["-m", "u:homekhelper:--x", "--"])
+            .arg(path)
+            .status()
+            .context("grant daemon traversal to privileged state directory")?;
+        if !status.success() {
+            bail!("could not grant daemon traversal to privileged state directory")
+        }
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.mode() & 0o777 != 0o710 || !has_only_homekhelper_traverse_acl(path)? {
+        bail!("privileged state directory traversal ACL does not match policy")
     }
     Ok(())
 }
@@ -9351,13 +9387,11 @@ fn managed_volume_root(requested_root: Option<&str>) -> Result<PathBuf> {
     }
     let metadata = fs::symlink_metadata(&root)
         .context("inspect managed container volume root; rerun the HomeKhelper installer")?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_dir()
-        || metadata.uid() != 0
-        || metadata.mode() & 0o077 != 0
-    {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != 0 {
         bail!("managed container volume root is not securely owned")
     }
+    validate_secure_managed_directory(&root)
+        .context("validate managed container volume root permissions")?;
     let canonical_root =
         fs::canonicalize(&root).context("canonicalize managed container volume root")?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")
@@ -11491,6 +11525,9 @@ fn validate_managed_backup_snapshot_source(source: &ManagedBackupVolumeSource) -
     if !filesystem_is_btrfs(&root)? {
         bail!("app-volume backup snapshots require a registered Btrfs root")
     }
+    if source.storage_root_id == "default" {
+        grant_daemon_traversal_to_privileged_state()?;
+    }
     let app_root = managed_container_root(&root, &source.app_id, false)?;
     let volume_path = app_root.join(&source.volume_id);
     validate_existing_managed_subvolume(&volume_path, &app_root)?;
@@ -11519,10 +11556,19 @@ impl SnapshotContainerControl for LinuxSnapshotContainerControl<'_> {
     }
 
     fn stop_gracefully(&self) -> Result<()> {
-        let _ = self.run(
-            &["stop", "--time", "120", self.container],
-            Duration::from_secs(130),
-        )?;
+        if let Some(unit) = self.supervisor_unit()? {
+            if !systemd_container_unit_is_active(&unit)? {
+                bail!(
+                    "managed container is running while its HomeKhelper supervisor unit is inactive"
+                )
+            }
+            systemd_container_action("stop", &unit)?;
+        } else {
+            let _ = self.run(
+                &["stop", "--time", "120", self.container],
+                Duration::from_secs(130),
+            )?;
+        }
         Ok(())
     }
 
@@ -11533,12 +11579,35 @@ impl SnapshotContainerControl for LinuxSnapshotContainerControl<'_> {
     }
 
     fn start(&self) -> Result<()> {
-        let _ = self.run(&["start", self.container], Duration::from_secs(45))?;
+        if let Some(unit) = self.supervisor_unit()? {
+            systemd_container_action("start", &unit)?;
+        } else {
+            let _ = self.run(&["start", self.container], Duration::from_secs(45))?;
+        }
         Ok(())
     }
 }
 
 impl LinuxSnapshotContainerControl<'_> {
+    fn supervisor_unit(&self) -> Result<Option<String>> {
+        let unit = container_supervision::unit_name(self.container)?;
+        let output = system_command("/usr/bin/systemctl")
+            .args(["show", "--property=LoadState", "--value", &unit])
+            .output()
+            .context("inspect HomeKhelper container supervisor unit")?;
+        if !output.status.success() {
+            bail!("could not inspect HomeKhelper container supervisor unit")
+        }
+        match std::str::from_utf8(&output.stdout)
+            .context("systemd returned a non-UTF-8 container unit load state")?
+            .trim()
+        {
+            "loaded" => Ok(Some(unit)),
+            "not-found" => Ok(None),
+            state => bail!("HomeKhelper container supervisor has unexpected load state {state:?}"),
+        }
+    }
+
     fn inspect(&self, format: &str) -> Result<String> {
         self.run(
             &["inspect", "--format", format, self.container],
@@ -11719,10 +11788,7 @@ fn create_managed_backup_snapshot_locked(
     validate_existing_managed_subvolume(&volume_path, &app_root)?;
     ensure_no_nested_btrfs_subvolumes(&volume_path)?;
 
-    let snapshot_root = root
-        .parent()
-        .context("managed app-volume root has no snapshot parent")?
-        .join("backup-snapshots");
+    let snapshot_root = managed_backup_snapshot_root(&source.storage_root_id, &root)?;
     ensure_backup_snapshot_root(&snapshot_root)?;
     let snapshot_path = snapshot_root.join(lease_id);
     let mut leases = read_backup_snapshot_lease_registry()?;
@@ -11793,10 +11859,7 @@ fn release_managed_backup_snapshot_locked(lease_id: &str) -> Result<bool> {
     if !filesystem_is_btrfs(&root)? {
         bail!("backup snapshot root is no longer a registered Btrfs filesystem")
     }
-    let snapshot_root = root
-        .parent()
-        .context("managed app-volume root has no snapshot parent")?
-        .join("backup-snapshots");
+    let snapshot_root = managed_backup_snapshot_root(&record.source.storage_root_id, &root)?;
     validate_backup_snapshot_root(&snapshot_root)?;
     let snapshot_path = snapshot_root.join(lease_id);
     match fs::symlink_metadata(&snapshot_path) {
@@ -11856,10 +11919,7 @@ fn list_untracked_managed_backup_snapshots() -> Result<Vec<ManagedBackupSnapshot
             })? {
                 continue;
             }
-            let snapshot_root = root
-                .parent()
-                .context("managed app-volume root has no snapshot parent")?
-                .join("backup-snapshots");
+            let snapshot_root = managed_backup_snapshot_root(&root_id, &root)?;
             match fs::symlink_metadata(&snapshot_root) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error).context("inspect managed backup snapshot root"),
@@ -11960,10 +12020,7 @@ fn cleanup_untracked_backup_snapshot(root_id: &str, lease_id: &str) -> Result<bo
     if !filesystem_is_btrfs(&root)? {
         bail!("untracked backup snapshot recovery requires a registered Btrfs root")
     }
-    let snapshot_root = root
-        .parent()
-        .context("managed app-volume root has no snapshot parent")?
-        .join("backup-snapshots");
+    let snapshot_root = managed_backup_snapshot_root(root_id, &root)?;
     let snapshot_path = snapshot_root.join(lease_id);
     match fs::symlink_metadata(&snapshot_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -11988,6 +12045,36 @@ fn cleanup_untracked_backup_snapshot(root_id: &str, lease_id: &str) -> Result<bo
     delete_managed_subvolume(&canonical)?;
     sync_directory(&snapshot_root)?;
     Ok(false)
+}
+
+/// Keep snapshot subvolumes on the same Btrfs filesystem as their source. The default managed
+/// root is itself a mountpoint, so its parent lives on the host filesystem; registered roots keep
+/// the internal snapshot directory beside their `.homekhelper/containers` tree.
+fn managed_backup_snapshot_root(root_id: &str, root: &Path) -> Result<PathBuf> {
+    if root_id == "default" {
+        Ok(root.join(".homekhelper-backup-snapshots"))
+    } else {
+        Ok(root
+            .parent()
+            .context("managed app-volume root has no snapshot parent")?
+            .join("backup-snapshots"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn backup_snapshot_root_stays_on_the_btrfs_volume() {
+    let default_root = Path::new("/mnt/homekhelper/containers");
+    assert_eq!(
+        managed_backup_snapshot_root("default", default_root).unwrap(),
+        default_root.join(".homekhelper-backup-snapshots")
+    );
+
+    let registered_root = Path::new("/mnt/archive/.homekhelper/containers");
+    assert_eq!(
+        managed_backup_snapshot_root("archive", registered_root).unwrap(),
+        Path::new("/mnt/archive/.homekhelper/backup-snapshots")
+    );
 }
 
 fn backup_snapshot_cleanup_age_allowed(created_at: u64, now: u64) -> bool {

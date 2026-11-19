@@ -2,6 +2,35 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Podman/Btrfs backup acceptance — 2026-11-19
+
+- A fresh signed candidate from the current worktree was signature-verified and installed in the
+  disposable Debian 13 VM. Archive SHA-256:
+  `fc701cebe350c36287b9c2a036028193b907a841486b2a3bd36550c742290bbe`. The installed and running
+  daemon hash matched the candidate (`81205840739f43fd76d60b5e3a029361fa609677ac672f53e0eeebbbc2914084`).
+  Installation, service-boundary checks, helper root rejection, and health checks passed.
+- The real Podman API/helper test passed on a separate guest-only Btrfs disk. It covered managed
+  subvolume creation, compression/recompression with unchanged file hashes, refusal while the
+  Btrfs mount was absent, recovery after remount, graceful snapshot of a live supervised workload,
+  backup and restore of its data, exact-volume purge, and sibling-volume preservation. Docker's
+  runtime integration suite passed in the same run.
+- The Chromium UI test passed Podman Compose import, deploy, invalid image-update rejection, valid
+  image update, guided definition and port update, live Caddy route verification, stack lifecycle,
+  and removal. ACL editing in the file browser passed as part of the browser scenario.
+- These tests exposed and fixed four related defects: supervised containers were not stopped
+  through systemd before a consistent snapshot; the default snapshot directory was outside its
+  Btrfs filesystem; the daemon lacked traverse-only access to the private state path; and backup
+  source validation assumed every storage root used the same snapshot directory name. The
+  installer and helper now accept only the exact `homekhelper:--x` ACL on the private state
+  directory; the daemon gains no list or file-read access there.
+- Cleanup left no E2E containers or managed subvolumes, unmounted the guest-only Btrfs disk, and
+  kept both services healthy. The VM root itself remains ext4, so root SnapshotFS activation was
+  not tested. No host physical disk was used.
+- Focused Rust tests passed (9 backup-source, 123 privileged-helper); Compose UI harnesses, all 56
+  acceptance-harness cases, packaging checks, JavaScript/Python/shell syntax, formatting, and
+  `git diff --check` passed. This is strong single-node Podman evidence, not a full Linux V1
+  qualification.
+
 ## Single-node Podman follow-up — 2026-11-19
 
 - Commit `07fbb3d` rejects a known Docker/Podman container-name collision before allocating any
@@ -31,6 +60,34 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - **Next single-node priority:** complete the Podman app/Compose GUI lifecycle and reconcile it
   with managed volumes, storage roots and backup/restore. OpenVSCode remains lower priority; it
   should not delay a dependable app install, edit, update, rollback and data-retention flow.
+
+## Fresh signed-candidate Podman/Btrfs acceptance — 2026-11-19
+
+- A fresh signed candidate from commit `687e9ba` was built, signature-verified, installed, and
+  health-checked in a disposable Debian 13 VM. Archive SHA-256:
+  `20350693ccfac6c0cd48f9e5ef235063965c39c3dc00d39cce0499d43e5b4dc6`. The installed and running
+  daemon hash matched the candidate (`65770888db7c17905cdfe190fa20d41f87c5a2eaf2ae9fa52ffeb5b9a8054b1b`).
+- The real API/helper Docker and Podman suites passed on that candidate. Podman covered immutable
+  image pull, container lifecycle, networks, Compose catalog import and stack metadata, Btrfs
+  subvolume creation, `zstd`/`lzo` compression changes, recompression with unchanged fixture
+  SHA-256, refusal to start while the managed mount was absent, successful recovery after remount,
+  exact-volume purge with sibling preservation, idempotent purge, and cleanup after a colliding
+  container name. Docker and Podman consumed the same BusyBox image digest.
+- The VM ran from copy-on-write QCOW overlays under `/dev/shm`, with a guest-only 4 GiB Btrfs disk.
+  The source QCOWs and host physical disks were not written. The VM root is ext4, so root
+  SnapshotFS activation was not tested.
+- A real Chromium UI run against the same candidate passed Podman Compose import, deploy, invalid
+  image-update rejection, valid image and port update, guided definition edit, live Caddy route
+  verification, stack lifecycle controls, and removal. The test also verified ACL editing in the
+  file browser. No test containers or managed volumes were left behind.
+- The minimal VM image omitted both `nftables` and Aardvark DNS, which Netavark needs for rootful
+  bridge networking and container name resolution. With both Debian runtime packages installed,
+  the same candidate passed the complete API, Btrfs, and browser suites. The Podman and browser VM
+  harnesses now check these dependencies explicitly; offline UI runs explain which package is
+  missing instead of reaching a confusing runtime failure.
+- This verifies the single-node Podman app/Compose path and its managed Btrfs volume behavior. It
+  is not a full Linux release qualification; backup/restore and the remaining system management
+  surfaces still need their own end-to-end acceptance.
 
 ## Additional single-node Linux fixes — 2026-11-19
 
@@ -567,7 +624,7 @@ Status vocabulary: **DONE** means the scoped path and its tests are verified; **
 | SFTP backup provider | IMPLEMENTED_UNVERIFIED | Uses pinned OpenSSH host keys and SecretStore-backed SSH credentials, short-lived workers, bounded output/transfers, private source snapshots, symlink/root-escape refusal and immutable staging-plus-rename publication. Each version carries an Ed25519-signed manifest; signature verification is separate from payload verification. Restore checks the local trust pin, manifest identity/signature, every downloaded file hash, destination and per-file `file.write` ACLs, then atomically publishes without overwriting. Durable local ownership journals now bind each interrupted remote stage to its exact version UUID, endpoint, credential reference and bounded entry inventory; restart reconciliation verifies host identity and signed publication before removing only that recorded stage. Corrupt journals fail closed. Focused unit tests and the real Debian OpenSSH VM E2E for upload/restore/ACL/tamper/failure pass. Still unverified: native macOS execution and real process-kill/rename-response-loss recovery against the live SFTP server. No physical disk was touched; host CPU-bound work used one logical core. |
 | UI acceptance | DONE for the existing browser scenarios | Acceptance step 11 passed. This does not establish full accessibility, mobile, or every admin workflow. |
 | Linux three-node topology | DONE for isolated topology scenario | Acceptance step 34 passed on the same signed candidate as the rest of the matrix. It exercised three Debian VMs, transitive signed endpoint discovery (C → A → B), measured-latency failover, mesh/primary-secondary ACL behavior, private DNS/proxy intent and Btrfs-volume isolation. The test assertion was corrected to count only newly imported advertisements while checking both resulting routes separately. Fresh Debian boot's unattended-upgrades race is handled with a bounded dpkg-lock wait. |
-| Compose stack editing and lifecycle | IMPLEMENTED_UNVERIFIED | The Apps catalog editor has guided port, managed-volume and network fields; installed Docker, Podman and Apple Container edits preserve data and running state, rolling back failed replacements. Earlier signed-candidate browser E2Es exercised guided edits and failed-image rollback against Docker and Podman, and Docker covers Compose import/deploy/stack flows. On 2026-11-19, the fresh signed candidate passed the Podman API/helper lifecycle, Compose catalog import, managed Btrfs volume, compression/recompression, mount-loss refusal, purge and failed-create cleanup E2E. The current candidate still needs the corresponding browser UI run; broader Compose reconciliation and consistent app-data/proxy integration remain.
+| Compose stack editing and lifecycle | PARTIAL — tested Podman path passes | The fresh signed candidate from `687e9ba` passed real Chromium UI tests for Podman Compose import, deploy, invalid image rejection, valid image/port update, guided edit, live Caddy routing, stack controls, and removal. Its API/helper tests also passed Podman lifecycle, managed Btrfs subvolumes, compression/recompression, mount-loss refusal, purge, and failed-create cleanup. Remaining work is broader reconciliation/recovery coverage and an end-to-end backup/restore round trip for app data; see the fresh acceptance section above for exact candidate and artifact hashes.
 | Docker Hub app discovery | IMPLEMENTED_UNVERIFIED | Optional `docker-hub.store` module appears only when Docker is available. The Apps workspace supports bounded free-text search against Docker Hub's fixed public search endpoint, validates canonical repository names, resolves tags to SHA-256 digests and uses the regular catalog/deploy ACL flow. Six module tests and `tools/docker_hub_store_ui_test.mjs` pass. No live Docker Hub request or container deployment was tested in this tranche. |
 | Native plugin ABI boundary | DONE for the published C ABI v1 contract | Added the public C/C++ header with exact `repr(C)` v1 structures, callback types, export declarations, pointer-lifetime rules and size bounds, plus a reusable echo plugin example. The real loader integration test compiles that example against the header, verifies the trusted digest, runs lifecycle callbacks and invokes a bounded request/response operation. Linux loader tests pass (4/4), the header passes a C++17 syntax check, and the fixture selects macOS `-dynamiclib` output for native CI. Native macOS execution remains unverified. |
 | Signed external plugin dependency lifecycle | PARTIAL | Dependency resolution and daemon lifecycle are verified, including recovery of a dependency-disabled persisted state. `corec registry-publish` creates signed expiring snapshots and `registry-fetch` verifies/fetches SemVer packages; `registry-fetch-closure` resolves and verifies a complete dependency tree from one signed snapshot, with conflict, cycle, ambiguity, package-count, aggregate-size and atomic-publication checks. Its loopback integration test passes in the current full workspace suite. The web UI submits an admin-authorized plugin/version request to an operator-configured HTTPS builder with a locally pinned Ed25519 key/optional private CA. The daemon verifies request binding, target, manifest ID, digest and signature before staging. UUID-scoped worker receipts live in a separate root-owned results directory and survive daemon restart; browser status recovery uses the persisted job ID. Pending installs refresh automatically with bounded retry delay only while server settings are open, and stop polling on completion, failure or dialog close. A disposable Debian VM E2E passed signed install-only generation, altered-payload rejection, symlink-safe receipts and browser install/update/remove against a loopback fixture builder. Install, removal and generation activation are serialized. The public C ABI v1 header and loader fixture are tested. Native SDK now includes typed JSON helpers bounded to 1 MiB; plugin API/runtime tests and strict Clippy pass. The WIT component worker has 12 focused feature tests plus a real worker-process Unix-socket test that simulates systemd `LISTEN_PID`/`LISTEN_FDS`; installed-systemd activation remains unverified. WIT aliases for primitive, enum and list types feed generated Rust bindings and JSON Schema; bounded nested closed records (four object levels, 64 properties per object and 256 total fields) now also feed the generated form renderer. `corec wit-rust --ui-input` checks the schema/UI contract, backed by WIT, Rust, JSON Schema and Node UI fixtures. Production remote-builder deployment remains. Server Settings manages an owner-only persisted builder public-key ring with fingerprint-confirmed overlap rotation and audited CSRF-protected mutations. Allowlisted JSON component-tree results use the shell-owned renderer. |
@@ -856,4 +913,4 @@ Update this file as implementation and evidence change. Never mark a row DONE ba
 
 - On 2026-11-19, the pushed single-node Linux source at `9ebe32660f672cd1697faa6d8b90f2560a9cd87f` was built into a fresh signed candidate (archive SHA-256 `9c117902ae536e1d17ff0d761b0a606e70ed082017795975eb9737ad388318f5`) and installed in a disposable Debian 13/KVM guest. The installed daemon hash exactly matched the candidate, both systemd services were active, health was `ok`, and the privileged helper rejected root invocation. The candidate then passed the Podman API/helper E2E: an uncached immutable BusyBox image was pulled, Podman lifecycle/networks and Compose catalog import were exercised, Btrfs app subvolumes and compression changes/recompression were verified with unchanged file SHA-256, starts failed closed while the managed Btrfs mount was absent, and selected-volume purge preserved its sibling and was idempotent. Collision failure left no allocated volume; cleanup left zero containers and managed subvolumes. The disposable guest used ext4 for `/` and a separate attached Btrfs QCOW2 device for container data, so this validates the managed-volume path but not Btrfs-root SnapshotFS activation. VM and scratch disks were copy-on-write overlays; original host QCOW2 files were untouched. The guest was shut down cleanly.
 
-- On 2026-11-19, additional single-node Linux hardening landed in the worktree: installed Compose catalog updates now revalidate dependent stacks transactionally and retain declared volumes; stack actions verify runtime convergence and report observed state after lost responses; Btrfs volume rollback/retirement requires a root-owned published migration receipt; SFTP restore rechecks destination and per-file ACLs immediately before publication; local group edits preserve verified OIDC groups; elevation issuance cleans corrupt rows; Docker Hub resolution requires the requested canonical repository and an immutable SHA-256 digest; builder cache saturation is rejected before an expensive build while cached responses remain replayable; installer recovery always performs bounded health verification even without curl; external Compose route replacement now uses preflight, a VPN-only staging state, CAS journaling and compensation. Focused validations passed: privileged receipt tests (6), Apps stack/catalog tests (2), SFTP suite (28), Docker Hub suite (9), external exposure suite (23) plus daemon rollback test (1), corec idempotency test (1), auth identity/step-up tests (2), installer recovery/health/packaging shell tests, Compose/admin UI tests, full Rust formatting and Prettier. This tranche has not yet been built into a fresh signed candidate or exercised against live Podman/Caddy for the changed UI/proxy flows; no macOS, host-disk, public DNS, NAT or firewall test ran.
+- On 2026-11-19, additional single-node Linux hardening landed in the worktree: installed Compose catalog updates now revalidate dependent stacks transactionally and retain declared volumes; stack actions verify runtime convergence and report observed state after lost responses; Btrfs volume rollback/retirement requires a root-owned published migration receipt; SFTP restore rechecks destination and per-file ACLs immediately before publication; local group edits preserve verified OIDC groups; elevation issuance cleans corrupt rows; Docker Hub resolution requires the requested canonical repository and an immutable SHA-256 digest; builder cache saturation is rejected before an expensive build while cached responses remain replayable; installer recovery always performs bounded health verification even without curl; external Compose route replacement now uses preflight, a VPN-only staging state, CAS journaling and compensation. Focused validations passed: privileged receipt tests (6), Apps stack/catalog tests (2), SFTP suite (28), Docker Hub suite (9), external exposure suite (23) plus daemon rollback test (1), corec idempotency test (1), auth identity/step-up tests (2), installer recovery/health/packaging shell tests, Compose/admin UI tests, full Rust formatting and Prettier. This tranche is now included in the fresh signed `687e9ba` candidate and passed Podman/Caddy browser acceptance; no macOS, host-disk, public DNS, NAT or firewall test ran.

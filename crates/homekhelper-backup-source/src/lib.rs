@@ -280,6 +280,11 @@ impl BackupSource {
                         };
                     }
                 };
+                let expected_snapshot_root = if source.storage_root_id == "default" {
+                    ".homekhelper-backup-snapshots"
+                } else {
+                    "backup-snapshots"
+                };
                 if metadata.file_type().is_symlink()
                     || !metadata.is_dir()
                     || canonical != lease.read_only_path
@@ -289,7 +294,7 @@ impl BackupSource {
                         .and_then(|name| name.to_str())
                         != Some(lease.lease_id.as_str())
                     || lease.read_only_path.parent().and_then(Path::file_name)
-                        != Some(std::ffi::OsStr::new("backup-snapshots"))
+                        != Some(std::ffi::OsStr::new(expected_snapshot_root))
                 {
                     let cleanup = manager.release(&lease.lease_id).await;
                     return match cleanup {
@@ -407,7 +412,7 @@ mod tests {
             std::process::id()
         ));
         let snapshot = root
-            .join("backup-snapshots")
+            .join(".homekhelper-backup-snapshots")
             .join("123e4567-e89b-42d3-a456-426614174000");
         std::fs::create_dir_all(&snapshot).unwrap();
         (root, snapshot)
@@ -629,5 +634,38 @@ mod tests {
         assert!(error.contains("injected transfer failure"));
         assert_eq!(operation_failed.calls.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(snapshot_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn registered_volume_snapshot_uses_its_dedicated_snapshot_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-snapshot-registered-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let snapshot = root
+            .join("backup-snapshots")
+            .join("123e4567-e89b-42d3-a456-426614174000");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let manager = Arc::new(MockSnapshotManager {
+            calls: Mutex::new(Vec::new()),
+            release_result: true,
+            snapshot_path: snapshot,
+        });
+
+        let prepared = BackupSource::prepare(
+            "volumes/fast/media/config",
+            Path::new("/data"),
+            None,
+            Some(manager.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.path(), manager.snapshot_path.as_path());
+        prepared.finish(Ok(())).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

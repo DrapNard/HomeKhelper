@@ -40,12 +40,23 @@ fail() {
 }
 
 validate_root_0700_directory() {
-    local directory=$1 owner mode
+    local directory=$1 allow_daemon_traverse=${2:-false} owner mode expected_acl actual_acl daemon_uid
     [[ -d $directory && ! -L $directory ]] || fail "privileged state path is not a real directory: $directory"
     owner=$(stat --format '%u' "$directory")
     mode=$(stat --format '%a' "$directory")
-    [[ $owner == 0 && $mode == 700 ]] \
-        || fail "privileged state directory must be root:root mode 0700: $directory"
+    if [[ $owner == 0 && $mode == 700 ]]; then
+        return
+    fi
+    if [[ $allow_daemon_traverse == true && $owner == 0 && $mode == 710 ]]; then
+        daemon_uid=$(id --user "$service_user")
+        expected_acl=$(printf 'user::rwx\nuser:%s:--x\ngroup::---\nmask::--x\nother::---' "$daemon_uid")
+        actual_acl=$(getfacl --omit-header --numeric --absolute-names -- "$directory") \
+            || fail "could not validate privileged state ACL: $directory"
+        [[ $actual_acl == "$expected_acl" ]] \
+            || fail "privileged state directory has an unsafe daemon ACL: $directory"
+        return
+    fi
+    fail "privileged state directory must be root:root mode 0700 (or exact daemon-traverse ACL): $directory"
 }
 
 migrate_legacy_container_directory() {
@@ -281,10 +292,10 @@ install --directory --owner "$service_user" --group "$service_group" --mode 0700
 # Privileged helper state lives outside the daemon's StateDirectory. Validate existing state
 # instead of silently chmod/chowning it during an upgrade.
 if [[ -e $privileged_state_directory || -L $privileged_state_directory ]]; then
-    validate_root_0700_directory "$privileged_state_directory"
+    validate_root_0700_directory "$privileged_state_directory" true
 else
     install --directory --owner root --group root --mode 0700 "$privileged_state_directory"
-    validate_root_0700_directory "$privileged_state_directory"
+    validate_root_0700_directory "$privileged_state_directory" true
 fi
 # Root worker receipts live outside daemon-writable state and immutable generations. The
 # daemon can read this root-owned directory but cannot modify it.

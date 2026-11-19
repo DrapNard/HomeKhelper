@@ -70,6 +70,10 @@ readonly network_name='homekhelper-podman-network-e2e'
 readonly secondary_network_name='homekhelper-podman-network-e2e-secondary'
 readonly removable_network_name='homekhelper-podman-network-e2e-removable'
 readonly stack_network_name='homekhelper-podman-stack-network-e2e'
+readonly backup_job_id="podman-volume-backup-e2e-$$"
+readonly backup_destination="$backup_job_id"
+readonly backup_restore_directory="$backup_job_id-restored"
+readonly backup_data_root='/var/lib/homekhelper/data'
 readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
 readonly pull_test_image=$(printf '%s' "${HOMEKHELPER_E2E_PULL_TEST_IMAGE_BASE64:-}" | base64 --decode)
 readonly btrfs_vm_device=$(printf '%s' "${HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64:-}" | base64 --decode)
@@ -80,6 +84,7 @@ readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
 readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
 managed_volume_mount_owned=false
 managed_volume_mount_temporarily_removed=false
+backup_job_created=false
 readonly cookie_jar=$(mktemp)
 readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
 
@@ -90,6 +95,17 @@ cleanup() {
       managed_volume_mount_temporarily_removed=false
     fi
   fi
+  if [ -n "${csrf:-}" ]; then
+    for id in "$container_name" "$port_container_name" "$volume_container_name" \
+      "$rollback_volume_container_name"; do
+      curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+        --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+        --data "{\"id\":\"$id\"}" \
+        http://127.0.0.1:9080/api/v1/plugins/containers.podman/operations/remove || true
+      systemctl stop "homekhelper-container-$id.service" >/dev/null 2>&1 || true
+      systemctl reset-failed "homekhelper-container-$id.service" >/dev/null 2>&1 || true
+    done
+  fi
   podman rm --force "$container_name" >/dev/null 2>&1 || true
   podman rm --force "$port_container_name" >/dev/null 2>&1 || true
   podman rm --force "$volume_container_name" >/dev/null 2>&1 || true
@@ -98,12 +114,21 @@ cleanup() {
   podman network rm "$secondary_network_name" >/dev/null 2>&1 || true
   podman network rm "$removable_network_name" >/dev/null 2>&1 || true
   podman network rm "$stack_network_name" >/dev/null 2>&1 || true
+  if [ "$backup_job_created" = true ] && [ -n "${csrf:-}" ]; then
+    curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+      --data "{\"id\":\"$backup_job_id\"}" \
+      http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/remove || true
+    rm -rf -- "$backup_data_root/$backup_restore_directory" \
+      "$backup_data_root/backups/$backup_destination"
+  fi
   if [ "$skip_btrfs_phase" != 1 ]; then
     btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$volume_container_name/retained-data" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
     btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
+    rmdir "$managed_volume_root/.homekhelper-backup-snapshots" >/dev/null 2>&1 || true
   fi
   rm -f -- "$override_file" "$cookie_jar"
   if [ "$managed_volume_mount_owned" = true ] \
@@ -122,6 +147,12 @@ trap cleanup EXIT
 export DEBIAN_FRONTEND=noninteractive
 missing_packages=()
 command -v podman >/dev/null 2>&1 || missing_packages+=(podman)
+# Netavark invokes nft for the default rootful bridge. Minimal Debian installs using
+# --no-install-recommends may have Podman without this runtime dependency, so provision it before
+# treating the runtime as ready.
+command -v nft >/dev/null 2>&1 || missing_packages+=(nftables)
+# Netavark also requires Aardvark DNS to maintain names as containers join and leave networks.
+test -x /usr/lib/podman/aardvark-dns || missing_packages+=(aardvark-dns)
 if [ "$skip_btrfs_phase" != 1 ]; then
   command -v btrfs >/dev/null 2>&1 || missing_packages+=(btrfs-progs)
 fi
@@ -171,7 +202,7 @@ plugins=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/
 ! printf '%s' "$plugins" | grep --fixed-strings --quiet 'containers.podman'
 
 install --directory --mode 0755 "$override_directory"
-printf '[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\n' > "$override_file"
+printf '[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\nEnvironment=HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS=true\n' > "$override_file"
 systemctl daemon-reload
 systemctl restart homekhelperd.service
 systemctl is-active --quiet homekhelperd.service
@@ -195,6 +226,21 @@ invoke() {
   body=${response%$'\n'*}
   if [[ $status != 2* ]]; then
     printf 'Podman operation %s failed with HTTP %s: %s\n' "$1" "$status" "$body" >&2
+    return 1
+  fi
+  printf '%s' "$body"
+}
+backup_invoke() {
+  local response status body
+  response=$(curl --silent --show-error --cookie "$cookie_jar" \
+    --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+    --data "$2" --write-out $'\n%{http_code}' \
+    "http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/$1")
+  status=${response##*$'\n'}
+  body=${response%$'\n'*}
+  if [[ $status != 2* ]]; then
+    printf 'Podman backup operation %s failed with HTTP %s: %s\n' \
+      "$1" "$status" "$body" >&2
     return 1
   fi
   printf '%s' "$body"
@@ -345,7 +391,7 @@ PY
 )
 invoke_apps upsert_catalog "$volume_catalog_payload" >/dev/null
 step 'create container with managed Btrfs subvolumes'
-invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"command\":[\"sleep\",\"600\"],\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
+invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"command\":[\"sh\",\"-c\",\"trap 'exit 0' TERM; while true; do sleep 1; done\"],\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 retained_volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/retained-data"
 step 'verify managed subvolumes and requested compression'
@@ -364,6 +410,30 @@ if [ -n "$btrfs_vm_device" ]; then
   invoke restart "{\"id\":\"$volume_container_name\"}" >/dev/null
   test "$(podman inspect --format '{{.State.Running}}' "$volume_container_name")" = true
   test "$(sha256sum "$volume_path/live-mount-marker" | awk '{print $1}')" = "$live_marker_sha256"
+
+  step 'back up and restore a live Podman managed volume'
+  podman exec "$volume_container_name" sh -c \
+    'printf %s podman-volume-backup-fixture > /var/lib/app/backup-marker'
+  ! test -e "$backup_data_root/$backup_restore_directory"
+  ! test -L "$backup_data_root/$backup_restore_directory"
+  ! test -e "$backup_data_root/backups/$backup_destination"
+  ! test -L "$backup_data_root/backups/$backup_destination"
+  backup_job_created=true
+  backup_invoke upsert "{\"id\":\"$backup_job_id\",\"name\":\"Podman volume backup E2E\",\"source\":\"volumes-graceful-podman/default/$volume_container_name/app-data\",\"destination\":\"$backup_destination\",\"enabled\":true,\"keep_versions\":2}" >/dev/null
+  backup_result=$(backup_invoke run "{\"id\":\"$backup_job_id\"}")
+  backup_version=$(printf '%s' "$backup_result" | python3 -c \
+    'import json,sys; print(json.load(sys.stdin)["version"])')
+  [[ $backup_version =~ ^[0-9]{20}$ ]]
+  test "$(cat "$backup_data_root/backups/$backup_destination/$backup_version/backup-marker")" = \
+    podman-volume-backup-fixture
+  test "$(podman inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+  restore_result=$(backup_invoke restore \
+    "{\"id\":\"$backup_job_id\",\"version\":\"$backup_version\",\"destination\":\"$backup_restore_directory\"}" \
+  )
+  printf '%s' "$restore_result" | python3 -c \
+    'import json,sys; result=json.load(sys.stdin); assert isinstance(result.get("files"), int) and result["files"] >= 1'
+  test "$(cat "$backup_data_root/$backup_restore_directory/backup-marker")" = \
+    podman-volume-backup-fixture
 
   invoke stop "{\"id\":\"$volume_container_name\"}" >/dev/null
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs

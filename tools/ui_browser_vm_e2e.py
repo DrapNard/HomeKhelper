@@ -3158,11 +3158,11 @@ def main() -> None:
                     await waitFor(() => dialog.open, 'File properties dialog');
                     await waitFor(
                       () => [...document.querySelectorAll('#file-properties-rules button')]
-                        .some(button => button.textContent.trim() === 'Add permission rule'),
+                        .some(button => button.textContent.trim() === 'Add read access'),
                       'File permission editor',
                     );
                     const add = [...document.querySelectorAll('#file-properties-rules button')]
-                      .find(button => button.textContent.trim() === 'Add permission rule');
+                      .find(button => button.textContent.trim() === 'Add read access');
                     if (!add) throw new Error('File properties did not offer permission management');
                     add.click();
                     const form = document.querySelector('#create-acl-rule-form');
@@ -3197,11 +3197,11 @@ def main() -> None:
                     await waitFor(() => dialog.open, 'Folder properties dialog');
                     await waitFor(
                       () => [...document.querySelectorAll('#file-properties-rules button')]
-                        .some(button => button.textContent.trim() === 'Add permission rule'),
+                        .some(button => button.textContent.trim() === 'Add read access'),
                       'Folder permission editor',
                     );
                     [...document.querySelectorAll('#file-properties-rules button')]
-                      .find(button => button.textContent.trim() === 'Add permission rule').click();
+                      .find(button => button.textContent.trim() === 'Add read access').click();
                     form.elements.id.value = 'browser-e2e-folder-group-read';
                     form.elements.priority.value = '100';
                     form.elements.subject_kind.value = 'group';
@@ -4065,6 +4065,13 @@ def main() -> None:
                           : null;
                         stackEdited = stackEdited && editedStackRecord?.network === editedNetwork
                           && editedStackRecord.app_ids.includes(appId);
+                        if (!stackEdited) throw new Error(`Stack editor did not persist the network/name change: ${{JSON.stringify({{
+                          editedStackRecord,
+                          pageText: document.querySelector('#plugin-page')?.innerText.slice(0, 1200) ?? null,
+                          visibleStackCards: [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .filter(card => card.textContent.toLowerCase().includes('stack'))
+                            .map(card => ({{text: card.textContent.slice(0, 320), buttons: [...card.querySelectorAll('button')].map(button => button.textContent.trim())}})),
+                        }})}}`);
                         // Exercise the graphical lifecycle controls, rather than only creating a
                         // stack through the API.  The state check is performed through the same
                         // capability-gated runtime query a normal administrator would use.
@@ -4104,7 +4111,14 @@ def main() -> None:
                         const restartedViaUi = startedViaUi && await runStackControl('Restart', true);
                         const manageWorkloads = stackCard && [...stackCard.querySelectorAll('button')]
                           .find(button => button.textContent.trim() === 'Manage workloads');
-                        if (!manageWorkloads) throw new Error('Stack workload management action did not render');
+                        if (!manageWorkloads) throw new Error(`Stack workload management action did not render: ${{JSON.stringify({{
+                          stackCreated, stackEdited,
+                          stackText: stackCard?.textContent ?? null,
+                          stackButtons: [...(stackCard?.querySelectorAll('button') || [])].map(button => button.textContent.trim()),
+                          visibleStackCards: [...document.querySelectorAll('#plugin-page .app-manager-card')]
+                            .filter(card => card.textContent.toLowerCase().includes('stack'))
+                            .map(card => ({{text: card.textContent.slice(0, 320), buttons: [...card.querySelectorAll('button')].map(button => button.textContent.trim())}})),
+                        }})}}`);
                         manageWorkloads.click();
                         await delay(100);
                         const decommission = document.querySelector('#plugin-page details.manager-danger-zone');
