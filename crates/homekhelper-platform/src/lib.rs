@@ -3,6 +3,9 @@ use async_trait::async_trait;
 use serde::Serialize;
 use std::{process::Command, sync::Arc};
 
+#[cfg(target_os = "linux")]
+use std::path::Path;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PlatformInfo {
     pub os: String,
@@ -88,7 +91,19 @@ const fn support_level() -> PlatformSupportLevel {
 
 #[cfg(target_os = "linux")]
 fn detect_snapshot_fs() -> &'static str {
-    let Ok(output) = Command::new("stat").args(["-f", "-c", "%T", "/"]).output() else {
+    snapshot_fs_at(Path::new(MANAGED_STATE_DIRECTORY))
+}
+
+#[cfg(target_os = "linux")]
+const MANAGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper";
+
+#[cfg(target_os = "linux")]
+fn snapshot_fs_at(path: &Path) -> &'static str {
+    let Ok(output) = Command::new("stat")
+        .args(["-f", "-c", "%T", "--"])
+        .arg(path)
+        .output()
+    else {
         return "unsupported";
     };
     if !output.status.success() {
@@ -211,6 +226,20 @@ mod tests {
         assert_eq!(
             super::snapshot_fs_from_stat_type("ext2/ext3"),
             "unsupported"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_snapshot_detection_uses_the_managed_state_directory() {
+        assert_eq!(
+            super::MANAGED_STATE_DIRECTORY,
+            "/var/lib/homekhelper",
+            "snapshot capability must describe the managed state filesystem, not the root filesystem"
+        );
+        assert_eq!(
+            super::detect_snapshot_fs(),
+            super::snapshot_fs_at(std::path::Path::new(super::MANAGED_STATE_DIRECTORY))
         );
     }
 

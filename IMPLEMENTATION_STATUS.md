@@ -4,6 +4,14 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Single-node Podman/Btrfs final acceptance — 2026-11-19
 
+- A disposable Debian guest verified `/var/lib` on a guest-only Btrfs QCOW while `/` remained
+  ext4. Migration preserved all 2,378 entries, metadata, ACLs and xattrs; the mount survived reboot,
+  service health remained good, and an actual managed-subvolume snapshot/restore/delete smoke passed.
+  This exposed that Linux capability detection inspected `/` instead of HomeKhelper's managed
+  state directory. The detector now inspects `/var/lib/homekhelper`; its focused unit tests,
+  Clippy, formatting and diff checks pass. The VM still ran the pre-fix daemon, so API reporting
+  with a rebuilt candidate remains to be verified.
+
 - Follow-up source hardening now protects Compose update/recreate and removal with the captured
   runtime ID plus the expected running/stopped state at the privileged boundary. A same-name
   replacement is refused before mutation. Shared Compose-volume restore now coordinates Docker and
