@@ -435,6 +435,96 @@ if [ -n "$btrfs_vm_device" ]; then
   test "$(cat "$backup_data_root/$backup_restore_directory/backup-marker")" = \
     podman-volume-backup-fixture
 
+  step 'reject an unconfirmed direct restore without changing the managed volume'
+  podman exec "$volume_container_name" sh -c \
+    'printf %s modified-after-backup > /var/lib/app/backup-marker'
+  modified_marker_sha256=$(sha256sum "$volume_path/backup-marker" | awk '{print $1}')
+  restore_ledger='/var/lib/homekhelper-privileged/managed-backup-volume-restores.json'
+  if [ -f "$restore_ledger" ]; then
+    restore_ledger_before=$(sha256sum "$restore_ledger" | awk '{print $1}')
+  else
+    restore_ledger_before=missing
+  fi
+  restore_snapshot_root="$managed_volume_root/.homekhelper-backup-snapshots"
+  bad_restore_payload=$(HOMEKHELPER_E2E_JOB="$backup_job_id" \
+    HOMEKHELPER_E2E_VERSION="$backup_version" \
+    HOMEKHELPER_E2E_CONTAINER="$volume_container_name" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'id': os.environ['HOMEKHELPER_E2E_JOB'],
+    'version': os.environ['HOMEKHELPER_E2E_VERSION'],
+    'destination': 'volume:default/' + os.environ['HOMEKHELPER_E2E_CONTAINER'] + '/app-data',
+    'runtime': 'podman',
+    'confirmation': 'wrong confirmation phrase',
+}))
+PY
+  )
+  bad_restore_response=$(curl --silent --show-error --cookie "$cookie_jar" \
+    --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+    --data "$bad_restore_payload" --write-out $'\n%{http_code}' \
+    http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/restore)
+  bad_restore_status=${bad_restore_response##*$'\n'}
+  if [[ $bad_restore_status == 2* ]]; then
+    printf '%s\n' 'Podman direct volume restore accepted an incorrect confirmation phrase' >&2
+    exit 1
+  fi
+  test "$(sha256sum "$volume_path/backup-marker" | awk '{print $1}')" = \
+    "$modified_marker_sha256"
+  if [ -f "$restore_ledger" ]; then
+    test "$restore_ledger_before" != missing
+    test "$(sha256sum "$restore_ledger" | awk '{print $1}')" = "$restore_ledger_before"
+  else
+    test "$restore_ledger_before" = missing
+  fi
+  if [ -d "$restore_snapshot_root" ]; then
+    test -z "$(find "$restore_snapshot_root" -mindepth 1 -maxdepth 1 \
+      \( -name 'restore-*' -o -name 'restore-*.previous' \) -print -quit)"
+  fi
+  test "$(podman inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+
+  step 'restore the backup directly to the existing Podman Btrfs volume'
+  direct_restore_confirmation="RESTORE BACKUP $backup_job_id VERSION $backup_version TO VOLUME:default/$volume_container_name/app-data"
+  direct_restore_payload=$(HOMEKHELPER_E2E_JOB="$backup_job_id" \
+    HOMEKHELPER_E2E_VERSION="$backup_version" \
+    HOMEKHELPER_E2E_CONTAINER="$volume_container_name" \
+    HOMEKHELPER_E2E_CONFIRMATION="$direct_restore_confirmation" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'id': os.environ['HOMEKHELPER_E2E_JOB'],
+    'version': os.environ['HOMEKHELPER_E2E_VERSION'],
+    'destination': 'volume:default/' + os.environ['HOMEKHELPER_E2E_CONTAINER'] + '/app-data',
+    'runtime': 'podman',
+    'confirmation': os.environ['HOMEKHELPER_E2E_CONFIRMATION'],
+}))
+PY
+  )
+  direct_restore_result=$(backup_invoke restore "$direct_restore_payload")
+  direct_restore_id=$(printf '%s' "$direct_restore_result" | python3 -c \
+    'import json,sys; result=json.load(sys.stdin); assert result["published"] is True; print(result["restore_id"])')
+  test -n "$direct_restore_id"
+  test "$(cat "$volume_path/backup-marker")" = podman-volume-backup-fixture
+  test "$(podman inspect --format '{{.State.Running}}' "$volume_container_name")" = true
+  if [ -d "$restore_snapshot_root" ]; then
+    test ! -e "$restore_snapshot_root/restore-$direct_restore_id"
+    test ! -e "$restore_snapshot_root/restore-$direct_restore_id.previous"
+  fi
+  python3 - "$restore_ledger" "$direct_restore_id" <<'PY'
+import json
+import pathlib
+import sys
+
+ledger_path = pathlib.Path(sys.argv[1])
+restore_id = sys.argv[2]
+ledger = json.loads(ledger_path.read_text())
+record = ledger['restores'].get(restore_id)
+assert record is not None, 'finalized restore journal entry is missing'
+assert record['state'] == 'committed', 'restore journal was not finalized'
+PY
+
   invoke stop "{\"id\":\"$volume_container_name\"}" >/dev/null
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
   mount_source=$(findmnt --mountpoint "$managed_volume_root" --noheadings --output SOURCE)
