@@ -447,18 +447,17 @@ impl SharesPlugin {
             .get("shares.samba", &plan.password_secret_key)
             .await?
             .ok_or_else(|| anyhow!("Samba password is not present in SecretStore"))?;
-        let password = String::from_utf8(password)
-            .map_err(|_| anyhow!("Samba password is not valid UTF-8"))?;
+        let password = samba_secret_string(password, "Samba password")?;
         self.samba_account_applier
             .as_ref()
             .ok_or_else(|| anyhow!("Samba account privileged provider is unavailable"))?
             .apply_account(SambaAccountApply {
                 username: plan.username,
-                password: password.clone(),
+                password: password.as_str().to_owned(),
                 // This operation converges the passdb to the currently configured secret. If a
                 // prior call completed but its response was lost, retrying remains safe and the
                 // helper can restore the declared credential after a reload failure.
-                previous_password: Some(password),
+                previous_password: Some(password.as_str().to_owned()),
                 enabled: plan.enabled,
                 previous_enabled: Some(plan.enabled),
             })
@@ -485,22 +484,24 @@ impl SharesPlugin {
             .secrets
             .as_ref()
             .ok_or_else(|| anyhow!("Samba SecretStore access is unavailable"))?;
-        let previous_bytes = Zeroizing::new(
+        let mut previous_bytes = Zeroizing::new(
             secrets
                 .get("shares.samba", &previous.password_secret_key)
                 .await?
                 .ok_or_else(|| anyhow!("current Samba password is not present in SecretStore"))?,
         );
-        let next_bytes = Zeroizing::new(
+        let mut next_bytes = Zeroizing::new(
             secrets
                 .get("shares.samba", new_secret_key)
                 .await?
                 .ok_or_else(|| anyhow!("new Samba password is not present in SecretStore"))?,
         );
-        let previous_password = String::from_utf8(previous_bytes.to_vec())
-            .map_err(|_| anyhow!("current Samba password is not valid UTF-8"))?;
-        let next_password = String::from_utf8(next_bytes.to_vec())
-            .map_err(|_| anyhow!("new Samba password is not valid UTF-8"))?;
+        let previous_password = samba_secret_string(
+            std::mem::take(&mut *previous_bytes),
+            "current Samba password",
+        )?;
+        let next_password =
+            samba_secret_string(std::mem::take(&mut *next_bytes), "new Samba password")?;
         let applier = self
             .samba_account_applier
             .as_ref()
@@ -508,8 +509,8 @@ impl SharesPlugin {
         applier
             .apply_account(SambaAccountApply {
                 username: username.to_owned(),
-                password: next_password.clone(),
-                previous_password: Some(previous_password.clone()),
+                password: next_password.as_str().to_owned(),
+                previous_password: Some(previous_password.as_str().to_owned()),
                 enabled: previous.enabled,
                 previous_enabled: Some(previous.enabled),
             })
@@ -527,8 +528,8 @@ impl SharesPlugin {
             let rollback = applier
                 .apply_account(SambaAccountApply {
                     username: username.to_owned(),
-                    password: previous_password,
-                    previous_password: Some(next_password),
+                    password: previous_password.as_str().to_owned(),
+                    previous_password: Some(next_password.as_str().to_owned()),
                     enabled: previous.enabled,
                     previous_enabled: Some(previous.enabled),
                 })
@@ -768,6 +769,17 @@ fn samba_username(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn samba_secret_string(bytes: Vec<u8>, description: &str) -> Result<Zeroizing<String>> {
+    match String::from_utf8(bytes) {
+        Ok(value) => Ok(Zeroizing::new(value)),
+        Err(error) => {
+            let mut invalid_bytes = error.into_bytes();
+            invalid_bytes.fill(0);
+            bail!("{description} is not valid UTF-8")
+        }
+    }
 }
 
 fn secret_key_reference(value: &str) -> bool {
@@ -1361,6 +1373,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn samba_secret_conversion_rejects_invalid_utf8_without_leaking_text() {
+        let secret = samba_secret_string(b"correct horse".to_vec(), "Samba password").unwrap();
+        assert_eq!(secret.as_str(), "correct horse");
+        assert!(samba_secret_string(vec![0xff, 0xfe], "Samba password").is_err());
+    }
+
     #[tokio::test]
     async fn samba_account_plan_keeps_password_out_of_state_and_resolves_it_only_on_provision() {
         let state = StateStore::open(":memory:").unwrap();
@@ -1424,6 +1443,7 @@ mod tests {
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].username, "family");
         assert_eq!(applied[0].password, "correct horse battery staple");
+        assert!(!format!("{:?}", applied[0]).contains("correct horse battery staple"));
     }
 
     #[tokio::test]
