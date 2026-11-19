@@ -746,6 +746,32 @@ def check_daemon_storage_mountpoint() -> None:
         raise RuntimeError("daemon storage mountpoint must exist before units are installed or started")
 
 
+def check_removable_backup_hotplug_listener() -> None:
+    """Allow the unprivileged daemon to receive bounded kernel hotplug refresh hints."""
+    unit = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
+    address_family_directives = [
+        line.strip()
+        for line in unit.splitlines()
+        if line.strip().startswith("RestrictAddressFamilies=")
+    ]
+    if address_family_directives != [
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK"
+    ]:
+        raise RuntimeError("daemon unit must allow the removable-media uevent listener")
+    if "CapabilityBoundingSet=" not in unit or "NoNewPrivileges=yes" not in unit:
+        raise RuntimeError("hotplug notifications must retain the daemon's unprivileged boundary")
+    module = (ROOT / "modules/backup-removable/src/lib.rs").read_text()
+    for expected in (
+        "libc::NETLINK_KOBJECT_UEVENT",
+        "MAX_UEVENT_BYTES",
+        "MAX_UEVENTS_PER_BATCH",
+        '"backup.removable.media.changed"',
+        '"state":"changed"',
+    ):
+        if expected not in module:
+            raise RuntimeError(f"removable backup hotplug listener is missing {expected}")
+
+
 def check_storage_mount_propagation() -> None:
     """Require host storage mounts to propagate into the daemon's one-way slave namespace."""
     daemon = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
@@ -1178,6 +1204,7 @@ def main() -> None:
     check_debian_installer()
     check_privileged_state_boundary()
     check_daemon_storage_mountpoint()
+    check_removable_backup_hotplug_listener()
     check_storage_mount_propagation()
     check_luks_boot_unlock_packaging()
     check_daemon_unit_in_isolated_root()

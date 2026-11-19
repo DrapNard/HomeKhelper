@@ -8,6 +8,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupOperationGate, BackupSource};
+#[cfg(target_os = "linux")]
+use homekhelper_events::Event;
+use homekhelper_events::EventBus;
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier,
@@ -25,6 +28,15 @@ use std::{
     sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(target_os = "linux")]
+use std::{
+    io::{self, ErrorKind},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    sync::Mutex,
+    time::Duration,
+};
+#[cfg(target_os = "linux")]
+use tokio::{io::unix::AsyncFd, task::JoinHandle};
 use uuid::Uuid;
 
 const PLANS_NAMESPACE: &str = "backup.removable.plans";
@@ -32,6 +44,12 @@ const MANIFEST_NAME: &str = ".homekhelper-manifest.json";
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST_FILES: usize = 100_000;
+#[cfg(target_os = "linux")]
+const MAX_UEVENT_BYTES: usize = 4096;
+#[cfg(target_os = "linux")]
+const MAX_UEVENTS_PER_BATCH: usize = 64;
+#[cfg(target_os = "linux")]
+const UEVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct BackupManifest {
@@ -334,6 +352,145 @@ pub struct BackupRemovablePlugin {
     state: RwLock<Option<StateStore>>,
     snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
     operation_gate: BackupOperationGate,
+    events: RwLock<Option<EventBus>>,
+    #[cfg(target_os = "linux")]
+    hotplug_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "linux")]
+    hotplug_listener_available: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+async fn removable_media_hotplug_events(
+    events: EventBus,
+    available: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let socket = match open_uevent_socket() {
+        Ok(socket) => socket,
+        Err(_) => return,
+    };
+    available.store(true, std::sync::atomic::Ordering::Release);
+
+    loop {
+        let message = match receive_uevent(&socket).await {
+            Ok(message) => message,
+            Err(_) => break,
+        };
+        if !is_block_uevent(&message) {
+            continue;
+        }
+
+        // Coalesce a burst of partition/disk notifications into one path-free refresh event.
+        tokio::time::sleep(UEVENT_DEBOUNCE).await;
+        for _ in 0..MAX_UEVENTS_PER_BATCH {
+            match try_receive_uevent(&socket) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        publish_media_refresh(&events);
+    }
+
+    available.store(false, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+fn publish_media_refresh(events: &EventBus) {
+    events.publish(Event::new(
+        "backup.removable.media.changed",
+        "backup.removable",
+        serde_json::json!({"state":"changed"}),
+    ));
+}
+
+#[cfg(target_os = "linux")]
+fn open_uevent_socket() -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: socket returns an owned descriptor on success and takes only scalar arguments.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::NETLINK_KOBJECT_UEVENT,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful socket call returned a fresh descriptor owned by this function.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: sockaddr_nl is a C address struct whose integer fields and padding accept zero.
+    let mut address = unsafe { std::mem::zeroed::<libc::sockaddr_nl>() };
+    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    address.nl_pid = 0;
+    address.nl_groups = 1;
+    // SAFETY: address points to a fully initialized sockaddr_nl of the matching length.
+    let result = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&address as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of_val(&address) as libc::socklen_t,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` owns the successful socket descriptor and is kept unchanged by `AsyncFd`.
+    unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
+}
+
+#[cfg(target_os = "linux")]
+async fn receive_uevent(socket: &AsyncFd<OwnedFd>) -> io::Result<Vec<u8>> {
+    loop {
+        let mut readiness = socket.readable().await?;
+        match readiness.try_io(|inner| receive_uevent_once(inner.get_ref())) {
+            Ok(result) => return result,
+            Err(_) => continue,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_receive_uevent(socket: &AsyncFd<OwnedFd>) -> io::Result<Option<Vec<u8>>> {
+    match receive_uevent_once(socket.get_ref()) {
+        Ok(message) => Ok(Some(message)),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn receive_uevent_once(fd: &OwnedFd) -> io::Result<Vec<u8>> {
+    let mut message = vec![0_u8; MAX_UEVENT_BYTES];
+    // SAFETY: the output buffer is writable for its full length and the socket is owned by us.
+    let received = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            message.as_mut_ptr().cast(),
+            message.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if received as usize == MAX_UEVENT_BYTES {
+        return Ok(Vec::new());
+    }
+    message.truncate(received as usize);
+    Ok(message)
+}
+
+#[cfg(target_os = "linux")]
+fn is_block_uevent(message: &[u8]) -> bool {
+    let mut subsystem_is_block = false;
+    let mut action_is_relevant = false;
+    for field in message.split(|byte| *byte == 0) {
+        if field == b"SUBSYSTEM=block" {
+            subsystem_is_block = true;
+        } else if matches!(field, b"ACTION=add" | b"ACTION=remove" | b"ACTION=change") {
+            action_is_relevant = true;
+        }
+    }
+    subsystem_is_block && action_is_relevant
 }
 
 impl BackupRemovablePlugin {
@@ -358,6 +515,11 @@ impl BackupRemovablePlugin {
             state: RwLock::new(None),
             snapshot_manager: None,
             operation_gate: BackupOperationGate::default(),
+            events: RwLock::new(None),
+            #[cfg(target_os = "linux")]
+            hotplug_task: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            hotplug_listener_available: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1494,11 +1656,66 @@ impl Plugin for BackupRemovablePlugin {
             .write()
             .map_err(|_| anyhow!("removable-media backup state lock is poisoned"))? =
             Some(context.state);
+        *self
+            .events
+            .write()
+            .map_err(|_| anyhow!("removable-media event lock is poisoned"))? = Some(context.events);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start(&self) -> Result<()> {
+        let events = self
+            .events
+            .read()
+            .map_err(|_| anyhow!("removable-media event lock is poisoned"))?
+            .clone()
+            .context("removable-media backup plugin has no event bus")?;
+        let mut task = self
+            .hotplug_task
+            .lock()
+            .map_err(|_| anyhow!("removable-media hotplug task lock is poisoned"))?;
+        if task.is_none() {
+            *task = Some(tokio::spawn(removable_media_hotplug_events(
+                events,
+                self.hotplug_listener_available.clone(),
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn stop(&self) -> Result<()> {
+        let task = self
+            .hotplug_task
+            .lock()
+            .map_err(|_| anyhow!("removable-media hotplug task lock is poisoned"))?
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        self.hotplug_listener_available
+            .store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     fn status(&self) -> serde_json::Value {
-        serde_json::json!({"state":"healthy","plans":self.list().map(|plans| plans.len()).unwrap_or(0)})
+        let mut status = serde_json::json!({
+            "state":"healthy",
+            "plans":self.list().map(|plans| plans.len()).unwrap_or(0)
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(object) = status.as_object_mut() {
+            object.insert(
+                "hotplug_notifications".into(),
+                serde_json::Value::from(
+                    self.hotplug_listener_available
+                        .load(std::sync::atomic::Ordering::Acquire),
+                ),
+            );
+        }
+        status
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
@@ -1797,6 +2014,32 @@ mod tests {
     use homekhelper_events::EventBus;
     use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_hotplug_events_are_filtered_and_refresh_is_path_free() {
+        assert!(is_block_uevent(
+            b"add@/devices/pci0000:00/usb1/block/sdb\0ACTION=add\0SUBSYSTEM=block\0"
+        ));
+        assert!(is_block_uevent(
+            b"remove@/devices/pci0000:00/usb1/block/sdb\0ACTION=remove\0SUBSYSTEM=block\0"
+        ));
+        assert!(!is_block_uevent(
+            b"add@/devices/virtual/net/lo\0ACTION=add\0SUBSYSTEM=net\0"
+        ));
+        assert!(!is_block_uevent(
+            b"move@/devices/block/sdb\0ACTION=move\0SUBSYSTEM=block\0"
+        ));
+
+        let events = EventBus::default();
+        let mut receiver = events.subscribe();
+        publish_media_refresh(&events);
+        let event = receiver.try_recv().unwrap();
+        assert_eq!(event.topic, "backup.removable.media.changed");
+        assert_eq!(event.source, "backup.removable");
+        assert_eq!(event.payload, serde_json::json!({"state":"changed"}));
+        assert!(!event.payload.to_string().contains("/devices"));
+    }
 
     struct FileWritePolicy {
         denied_resource: Option<String>,
