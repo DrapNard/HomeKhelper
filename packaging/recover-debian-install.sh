@@ -42,6 +42,22 @@ rooted_path() {
     fi
 }
 
+capture_find_results() {
+    local array_name=$1
+    shift
+    local result_file
+    local -n results_ref=$array_name
+
+    result_file=$(mktemp "$lock_directory/find-results.XXXXXXXX") \
+        || fail 'could not create a private recovery discovery file'
+    if ! find "$@" > "$result_file"; then
+        rm -f -- "$result_file"
+        fail 'could not completely inspect recovery state; preserving all pending data'
+    fi
+    mapfile -d '' -t results_ref < "$result_file"
+    rm -f -- "$result_file"
+}
+
 # The journal contains only allowlisted relative targets, but every parent component still needs
 # to remain inside the selected installation root. Checking only the final directory misses an
 # earlier symlink (for example ROOT/var -> another volume), which can redirect both discovery and
@@ -70,9 +86,9 @@ ensure_real_directory_chain() {
     done
 }
 
+lock_directory=$(rooted_path run/homekhelper-installer)
 if [[ $lock_already_held != true ]]; then
     command -v flock >/dev/null 2>&1 || fail 'flock is required to serialize installer recovery'
-    lock_directory=$(rooted_path run/homekhelper-installer)
     ensure_real_directory_chain "$lock_directory"
     lock_parent=$(rooted_path run)
     [[ ! -L $lock_parent ]] || fail 'recovery lock parent must not be a symbolic link'
@@ -103,10 +119,8 @@ fi
 rollback_parent=$(rooted_path var/tmp)
 ensure_real_directory_chain "$rollback_parent"
 [[ -d $rollback_parent && ! -L $rollback_parent ]] || exit 0
-mapfile -t pending_directories < <(
-    find "$rollback_parent" -mindepth 1 -maxdepth 1 -type d \
-        -name 'homekhelper-installer-rollback.*' -print | sort
-)
+capture_find_results pending_directories "$rollback_parent" -mindepth 1 -maxdepth 1 \
+    -type d -name 'homekhelper-installer-rollback.*' -print0
 if ((${#pending_directories[@]} == 0)); then
     migration_marker=$(rooted_path var/lib/homekhelper-privileged/container-root-migration-v1.pending)
     ensure_real_directory_chain "$(dirname -- "$migration_marker")"
@@ -155,10 +169,8 @@ for directory in "${pending_directories[@]}"; do
         rmdir -- "$directory" || fail 'cannot remove an incomplete recovery staging directory'
     fi
 done
-mapfile -t pending_directories < <(
-    find "$rollback_parent" -mindepth 1 -maxdepth 1 -type d \
-        -name 'homekhelper-installer-rollback.*' -print | sort
-)
+capture_find_results pending_directories "$rollback_parent" -mindepth 1 -maxdepth 1 \
+    -type d -name 'homekhelper-installer-rollback.*' -print0
 ((${#pending_directories[@]} == 0)) && exit 0
 ((${#pending_directories[@]} == 1)) \
     || fail 'multiple unfinished transactions exist; preserve them and recover manually'
@@ -302,9 +314,7 @@ for index in "${!target_paths[@]}"; do
         expected_recovery_entries[$key]=1
     fi
 done
-mapfile -d '' -t pending_entries < <(
-    find "$pending" -mindepth 1 -maxdepth 1 -printf '%f\0'
-)
+capture_find_results pending_entries "$pending" -mindepth 1 -maxdepth 1 -printf '%f\0'
 for entry in "${pending_entries[@]}"; do
     [[ -n ${expected_recovery_entries[$entry]+x} ]] \
         || fail "recovery journal contains an unexpected entry; preserving it: $entry"

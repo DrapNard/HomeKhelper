@@ -69,7 +69,26 @@ cat > "$stubs/sync" <<'STUB'
 printf '%s\n' "$*" >> "$TEST_SYNC_LOG"
 exec "$TEST_REAL_SYNC" "$@"
 STUB
-chmod 0755 "$stubs/systemctl" "$stubs/curl" "$stubs/sync"
+export TEST_REAL_FIND=$(command -v find)
+cat > "$stubs/find" <<'STUB'
+#!/usr/bin/env bash
+case "${TEST_FIND_FAILURE_STAGE:-}" in
+    discovery)
+        if [[ ${1:-} == */var/tmp ]]; then
+            printf '%s\0' "$1/homekhelper-installer-rollback.partial-result"
+            exit 23
+        fi
+        ;;
+    journal)
+        if [[ ${1:-} == */homekhelper-installer-rollback.find-journal ]]; then
+            printf '%s\0' manifest
+            exit 23
+        fi
+        ;;
+esac
+exec "$TEST_REAL_FIND" "$@"
+STUB
+chmod 0755 "$stubs/systemctl" "$stubs/curl" "$stubs/sync" "$stubs/find"
 
 sha() { sha256sum -- "$1" | cut -d' ' -f1; }
 make_fixture() {
@@ -370,6 +389,41 @@ grep -Fxq 'new daemon' "$unexpected_entry_root/usr/bin/homekhelperd"
 grep -Fxq 'keep this evidence' \
     "$unexpected_entry_root/var/tmp/$unexpected_entry_transaction/operator-note"
 [[ -d $unexpected_entry_root/var/tmp/$unexpected_entry_transaction ]]
+
+# A process-substitution mapfile can hide find's nonzero status. If directory discovery fails
+# after returning partial output, recovery must stop before services or installation targets are
+# touched instead of concluding that no transaction exists.
+readonly find_discovery_root="$temporary_root/find-discovery-failure-root"
+readonly find_discovery_transaction='homekhelper-installer-rollback.find-discovery'
+mkdir -p -- "$find_discovery_root"
+make_fixture "$find_discovery_root" "$find_discovery_transaction"
+commands_before_find_discovery=$(wc -l < "$TEST_SYSTEMCTL_LOG")
+if TEST_FIND_FAILURE_STAGE=discovery "$recovery_helper" --recover --root "$find_discovery_root" \
+    > "$temporary_root/find-discovery-failure.out" 2>&1; then
+    printf '%s\n' 'recovery ignored an incomplete rollback-directory scan' >&2
+    exit 1
+fi
+grep -Fq 'could not completely inspect recovery state' "$temporary_root/find-discovery-failure.out"
+[[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$commands_before_find_discovery" ]]
+grep -Fxq 'new daemon' "$find_discovery_root/usr/bin/homekhelperd"
+[[ -d $find_discovery_root/var/tmp/$find_discovery_transaction ]]
+
+# The same fail-closed rule applies when enumerating the journal before its eventual recursive
+# removal; otherwise an I/O error could hide an unrelated file from the preservation check.
+readonly find_journal_root="$temporary_root/find-journal-failure-root"
+readonly find_journal_transaction='homekhelper-installer-rollback.find-journal'
+mkdir -p -- "$find_journal_root"
+make_fixture "$find_journal_root" "$find_journal_transaction"
+commands_before_find_journal=$(wc -l < "$TEST_SYSTEMCTL_LOG")
+if TEST_FIND_FAILURE_STAGE=journal "$recovery_helper" --recover --root "$find_journal_root" \
+    > "$temporary_root/find-journal-failure.out" 2>&1; then
+    printf '%s\n' 'recovery ignored an incomplete journal-entry scan' >&2
+    exit 1
+fi
+grep -Fq 'could not completely inspect recovery state' "$temporary_root/find-journal-failure.out"
+[[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$commands_before_find_journal" ]]
+grep -Fxq 'new daemon' "$find_journal_root/usr/bin/homekhelperd"
+[[ -d $find_journal_root/var/tmp/$find_journal_transaction ]]
 
 # Do not overwrite a binary that an operator changed after an interrupted update. Validate every
 # live destination before stopping services or restoring any member of the transaction.
