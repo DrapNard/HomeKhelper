@@ -399,7 +399,7 @@ struct ComposeServiceInput {
     #[serde(default)]
     container_name: Option<String>,
     #[serde(default)]
-    networks: Vec<String>,
+    networks: ComposeServiceNetworksInput,
     #[serde(default)]
     depends_on: ComposeDependsOnInput,
     #[serde(default)]
@@ -410,6 +410,35 @@ struct ComposeServiceInput {
     volumes: Vec<String>,
     #[serde(default, rename = "x-homekhelper")]
     homekhelper: Option<ComposeServiceOptions>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(untagged)]
+enum ComposeServiceNetworksInput {
+    #[default]
+    Empty,
+    Names(Vec<String>),
+    /// Compose also permits a mapping from network name to per-service options. The importer
+    /// accepts only empty/null options: aliases and static addresses are not represented by the
+    /// provider-neutral workload contract and must not be silently dropped.
+    Options(BTreeMap<String, serde_json::Value>),
+}
+
+impl ComposeServiceNetworksInput {
+    fn names(self) -> Result<Vec<String>> {
+        match self {
+            Self::Empty => Ok(Vec::new()),
+            Self::Names(names) => Ok(names),
+            Self::Options(options) => {
+                if options.values().any(|value| {
+                    !value.is_null() && !value.as_object().is_some_and(serde_json::Map::is_empty)
+                }) {
+                    bail!("Compose per-service network options are unsupported")
+                }
+                Ok(options.into_keys().collect())
+            }
+        }
+    }
 }
 
 /// HomeKhelper-specific Compose fields contain references only. Secret bytes are created and
@@ -504,12 +533,12 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             image: service.image.clone(),
             deployment: None,
         })?;
-        if service.networks.len() > MAX_DEPLOYMENT_NETWORKS
-            || service
-                .networks
+        let service_networks = service.networks.names()?;
+        if service_networks.len() > MAX_DEPLOYMENT_NETWORKS
+            || service_networks
                 .iter()
                 .any(|network| !declared_networks.contains(network))
-            || service.networks.iter().collect::<BTreeSet<_>>().len() != service.networks.len()
+            || service_networks.iter().collect::<BTreeSet<_>>().len() != service_networks.len()
         {
             return Err(anyhow!("Compose service network assignment is invalid"));
         }
@@ -600,7 +629,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             id,
             image: service.image,
             container_name: service.container_name,
-            networks: service.networks,
+            networks: service_networks,
             depends_on: service.depends_on.service_names()?,
             dependency_conditions: service.depends_on.conditions(),
             ports,
@@ -2953,6 +2982,24 @@ mod tests {
         let import = parse_compose_subset(&valid).unwrap();
         assert_eq!(import.services[0].ports[0].container_port, 80);
         assert_eq!(import.networks, vec!["private"]);
+
+        let mapped_network = format!(
+            "services:\n  web:\n    image: {image}\n    networks:\n      private: {{}}\n  worker:\n    image: {image}\n    networks:\n      private: null\nnetworks:\n  private: {{}}\n"
+        );
+        let import = parse_compose_subset(&mapped_network).unwrap();
+        assert_eq!(import.services[0].networks, vec!["private"]);
+        assert_eq!(import.services[1].networks, vec!["private"]);
+
+        let unsupported_network_option = mapped_network.replace(
+            "      private: {}\n  worker:",
+            "      private: { aliases: [web] }\n  worker:",
+        );
+        assert!(
+            parse_compose_subset(&unsupported_network_option)
+                .unwrap_err()
+                .to_string()
+                .contains("per-service network options are unsupported")
+        );
 
         let dependent = format!(
             "services:\n  web:\n    image: {image}\n    depends_on: [db]\n  db:\n    image: {image}\n"
