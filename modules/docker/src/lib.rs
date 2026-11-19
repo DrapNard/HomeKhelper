@@ -773,9 +773,12 @@ impl DockerPlugin {
             }
         }
         if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
-            if !matches!(operation, "start" | "stop" | "remove" | "rename") {
+            if !matches!(
+                operation,
+                "start" | "stop" | "remove" | "rename" | "connect_network" | "disconnect_network"
+            ) {
                 bail!(
-                    "expected runtime identity is only valid for Compose start, stop, remove, or rename"
+                    "expected runtime identity is only valid for Compose lifecycle or network attachment operations"
                 )
             }
             homekhelper_privileged::validate_expected_container_runtime_id(expected_runtime_id)?;
@@ -884,26 +887,38 @@ impl DockerPlugin {
                 .await
             }
             "connect_network" => {
-                self.call(
+                self.call_with_environment(
                     ContainerAction::NetworkConnect,
                     id,
+                    None,
                     None,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                     network,
+                    None,
+                    expected_runtime_id,
+                    None,
                 )
                 .await
             }
             "disconnect_network" => {
-                self.call(
+                self.call_with_environment(
                     ContainerAction::NetworkDisconnect,
                     id,
+                    None,
                     None,
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
                     network,
+                    None,
+                    expected_runtime_id,
+                    None,
                 )
                 .await
             }
@@ -1097,11 +1112,18 @@ mod tests {
         use tokio::net::UnixListener;
 
         let runtime_id = "a".repeat(64);
-        for operation in ["start", "stop", "remove", "rename"] {
-            let expected_state = if operation == "start" {
-                ContainerRuntimeState::Stopped
-            } else {
-                ContainerRuntimeState::Running
+        for operation in [
+            "start",
+            "stop",
+            "remove",
+            "rename",
+            "connect_network",
+            "disconnect_network",
+        ] {
+            let expected_state = match operation {
+                "start" => Some(ContainerRuntimeState::Stopped),
+                "stop" | "remove" | "rename" => Some(ContainerRuntimeState::Running),
+                _ => None,
             };
             let socket = std::env::temp_dir().join(format!(
                 "hk-docker-identity-{}-{}-{operation}.sock",
@@ -1123,9 +1145,9 @@ mod tests {
                     PrivilegedRequest::Container {
                         runtime: ContainerRuntime::Docker,
                         expected_runtime_id: Some(id),
-                        expected_runtime_state: Some(state),
+                        expected_runtime_state,
                         ..
-                } if id == expected_id && state == expected_state
+                } if id == expected_id && expected_runtime_state == expected_state
                 ));
                 stream
                     .write_all(
@@ -1141,12 +1163,24 @@ mod tests {
             plugin
                 .invoke(
                     operation,
-                    serde_json::json!({
-                        "id":"media-app",
-                        "new_id":"media-app-old",
-                        "expected_runtime_id":runtime_id,
-                        "expected_runtime_state":if operation == "start" { "stopped" } else { "running" }
-                    }),
+                    match operation {
+                        "rename" => serde_json::json!({
+                            "id":"media-app",
+                            "new_id":"media-app-old",
+                            "expected_runtime_id":runtime_id,
+                            "expected_runtime_state":"running"
+                        }),
+                        "connect_network" | "disconnect_network" => serde_json::json!({
+                            "id":"media-app",
+                            "network":"media-secondary",
+                            "expected_runtime_id":runtime_id
+                        }),
+                        _ => serde_json::json!({
+                            "id":"media-app",
+                            "expected_runtime_id":runtime_id,
+                            "expected_runtime_state":if operation == "start" { "stopped" } else { "running" }
+                        }),
+                    },
                 )
                 .await
                 .unwrap();
@@ -1175,9 +1209,31 @@ mod tests {
                 "list",
                 serde_json::json!({"expected_runtime_id":"a".repeat(64),"expected_runtime_state":"running"}),
             ),
+            (
+                "connect_network",
+                serde_json::json!({"id":"media-app","network":"media-private","expected_runtime_id":"short"}),
+            ),
         ] {
             assert!(plugin.invoke(operation, input).await.is_err());
         }
+    }
+
+    #[test]
+    fn guarded_network_attachment_keeps_the_logical_acl_resource() {
+        let plugin = DockerPlugin::new("/no-such-socket");
+        assert_eq!(
+            plugin
+                .operation_resource(
+                    "connect_network",
+                    &serde_json::json!({
+                        "id":"media-app",
+                        "network":"media-secondary",
+                        "expected_runtime_id":"a".repeat(64)
+                    }),
+                )
+                .unwrap(),
+            "container:media-app"
+        );
     }
 
     #[tokio::test]

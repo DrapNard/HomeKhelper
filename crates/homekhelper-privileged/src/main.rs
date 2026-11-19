@@ -3828,6 +3828,8 @@ impl SystemActions for LinuxActions {
                 | ContainerAction::Stop
                 | ContainerAction::Remove
                 | ContainerAction::Rename
+                | ContainerAction::NetworkConnect
+                | ContainerAction::NetworkDisconnect
         ) {
             match id {
                 Some(id) if container_runtime_has_id(binary, id)? => {
@@ -3991,18 +3993,22 @@ impl SystemActions for LinuxActions {
                 ContainerAction::NetworkConnect => {
                     let container = id.expect("validated container id");
                     let network = network.expect("validated network id");
-                    if container_network_is_attached(binary, container, network)? {
+                    let target =
+                        container_runtime_action_target(container, resolved_runtime_id.as_deref());
+                    if container_network_is_attached(binary, target, network)? {
                         return Ok(String::new());
                     }
-                    command.args(["network", "connect", network, container]);
+                    command.args(["network", "connect", network, target]);
                 }
                 ContainerAction::NetworkDisconnect => {
                     let container = id.expect("validated container id");
                     let network = network.expect("validated network id");
-                    if !container_network_is_attached(binary, container, network)? {
+                    let target =
+                        container_runtime_action_target(container, resolved_runtime_id.as_deref());
+                    if !container_network_is_attached(binary, target, network)? {
                         return Ok(String::new());
                     }
-                    command.args(["network", "disconnect", network, container]);
+                    command.args(["network", "disconnect", network, target]);
                 }
                 ContainerAction::Start => {
                     let id = id.expect("validated container id");
@@ -8833,6 +8839,13 @@ fn container_runtime_target_exists(
     )
 }
 
+fn container_runtime_action_target<'a>(
+    logical_id: &'a str,
+    resolved_runtime_id: Option<&'a str>,
+) -> &'a str {
+    resolved_runtime_id.unwrap_or(logical_id)
+}
+
 fn target_presence_from_lookups(
     logical_id: &str,
     captured_runtime_id: Option<&str>,
@@ -9873,15 +9886,38 @@ fn managed_volume_path_under_registry_lock(
         }
         let created_volume = created.iter().any(|created| created.path == path);
         apply_managed_volume_owner(&path, volume, created_volume)?;
-        if let Some(compression) = &volume.btrfs_compression {
-            if !btrfs {
-                bail!("Btrfs compression was requested for a non-Btrfs managed volume root")
+        if volume.btrfs_compression.is_some() && !btrfs {
+            bail!("Btrfs compression was requested for a non-Btrfs managed volume root")
+        }
+        let requested_compression = volume
+            .btrfs_compression
+            .as_ref()
+            .map(container_volume_compression_name);
+        let current_compression_output = if created_volume || requested_compression.is_none() {
+            None
+        } else {
+            let output = system_command("/usr/bin/btrfs")
+                .args([
+                    "property",
+                    "get",
+                    path.to_str().context("managed volume path")?,
+                    "compression",
+                ])
+                .output()
+                .context("inspect retained managed-volume compression policy")?;
+            if !output.status.success() {
+                bail!("retained managed-volume compression policy could not be verified")
             }
-            let algorithm = match compression {
-                ContainerVolumeBtrfsCompression::Zstd => "zstd",
-                ContainerVolumeBtrfsCompression::Lzo => "lzo",
-                ContainerVolumeBtrfsCompression::Zlib => "zlib",
-            };
+            Some(
+                String::from_utf8(output.stdout)
+                    .context("retained Btrfs compression property is not UTF-8")?,
+            )
+        };
+        if let Some(algorithm) = managed_volume_compression_create_action(
+            created_volume,
+            requested_compression,
+            current_compression_output.as_deref(),
+        )? {
             set_btrfs_compression(path.to_str().context("managed volume path")?, algorithm)?;
         }
         Ok(path)
@@ -9998,6 +10034,46 @@ fn requested_managed_volume_owner(
     bail!("retained managed volume ownership differs from its declared owner")
 }
 
+fn container_volume_compression_name(
+    compression: &ContainerVolumeBtrfsCompression,
+) -> &'static str {
+    match compression {
+        ContainerVolumeBtrfsCompression::Zstd => "zstd",
+        ContainerVolumeBtrfsCompression::Lzo => "lzo",
+        ContainerVolumeBtrfsCompression::Zlib => "zlib",
+    }
+}
+
+fn managed_volume_compression_create_action<'a>(
+    created: bool,
+    requested: Option<&'a str>,
+    current_property: Option<&str>,
+) -> Result<Option<&'a str>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    if created {
+        return Ok(Some(requested));
+    }
+    let current_property = current_property
+        .context("retained managed-volume compression policy could not be verified")?;
+    verify_btrfs_compression(current_property, requested).context(
+        "retained volume has a different compression policy; use set_managed_volume_compression",
+    )?;
+    Ok(None)
+}
+
+fn ensure_managed_shared_volume_unmounted(
+    shared_scope: Option<&str>,
+    path: &Path,
+    check_mounts: impl FnOnce(&Path) -> Result<bool>,
+) -> Result<()> {
+    if shared_scope.is_some() && check_mounts(path)? {
+        bail!("remove every Docker and Podman consumer before changing this shared volume")
+    }
+    Ok(())
+}
+
 /// Apply a Btrfs compression policy only to a retained immediate child volume. Unlike creation,
 /// this never creates a path: a typo must not manufacture storage outside the workload lifecycle.
 fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> Result<()> {
@@ -10018,6 +10094,11 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
     }
     validate_existing_managed_subvolume(&path, &container_root)?;
     ensure_no_nested_btrfs_subvolumes(&path)?;
+    ensure_managed_shared_volume_unmounted(
+        volume.shared_scope.as_deref(),
+        &path,
+        managed_shared_volume_is_mounted,
+    )?;
     let algorithm = match volume.btrfs_compression.as_ref() {
         Some(ContainerVolumeBtrfsCompression::Zstd) => "zstd",
         Some(ContainerVolumeBtrfsCompression::Lzo) => "lzo",
@@ -10048,6 +10129,11 @@ fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Resul
     }
     validate_existing_managed_subvolume(&path, &container_root)?;
     ensure_no_nested_btrfs_subvolumes(&path)?;
+    ensure_managed_shared_volume_unmounted(
+        volume.shared_scope.as_deref(),
+        &path,
+        managed_shared_volume_is_mounted,
+    )?;
 
     let compression = volume
         .btrfs_compression
@@ -15974,6 +16060,19 @@ mod tests {
         assert!(runtime_id_list_contains("short-id", &expected).is_err());
     }
 
+    #[test]
+    fn network_lifecycle_targets_the_resolved_runtime_id_not_the_reusable_name() {
+        let runtime_id = "a".repeat(64);
+        assert_eq!(
+            container_runtime_action_target("media-app", Some(&runtime_id)),
+            runtime_id
+        );
+        assert_eq!(
+            container_runtime_action_target("media-app", None),
+            "media-app"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn podman_reply_eof_is_observed_before_restart_callback() {
@@ -18406,6 +18505,75 @@ mod tests {
         assert!(verify_btrfs_compression("compression=zstd\ncompression=lzo\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression=\n", "zstd").is_err());
         assert!(verify_btrfs_compression("compression property unavailable\n", "zstd").is_err());
+    }
+
+    #[test]
+    fn managed_volume_creation_preserves_retained_compression_policy() {
+        assert_eq!(
+            managed_volume_compression_create_action(true, Some("zstd"), None).unwrap(),
+            Some("zstd")
+        );
+        assert_eq!(
+            managed_volume_compression_create_action(
+                false,
+                Some("zstd"),
+                Some("compression=zstd\n")
+            )
+            .unwrap(),
+            None,
+            "a matching declared policy must not be rewritten on an existing subvolume"
+        );
+        assert_eq!(
+            managed_volume_compression_create_action(false, None, Some("compression=lzo\n"))
+                .unwrap(),
+            None,
+            "an omitted policy must preserve the existing Btrfs property"
+        );
+        let mismatch = managed_volume_compression_create_action(
+            false,
+            Some("lzo"),
+            Some("compression=zstd\n"),
+        )
+        .unwrap_err();
+        assert!(format!("{mismatch:#}").contains("set_managed_volume_compression"));
+        assert!(managed_volume_compression_create_action(false, Some("zstd"), None).is_err());
+    }
+
+    #[test]
+    fn shared_compression_mutation_requires_all_runtime_consumers_absent() {
+        let path = Path::new("/managed/.homekhelper-shared/media-stack/database");
+        let mut inspected = false;
+        assert!(
+            ensure_managed_shared_volume_unmounted(Some("media-stack"), path, |actual| {
+                inspected = true;
+                assert_eq!(actual, path);
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(
+            inspected,
+            "shared volumes must query the Docker and Podman inventories"
+        );
+
+        assert!(
+            ensure_managed_shared_volume_unmounted(Some("media-stack"), path, |_| Ok(false))
+                .is_ok()
+        );
+        assert!(
+            ensure_managed_shared_volume_unmounted(Some("media-stack"), path, |_| {
+                bail!("Podman inventory failed")
+            })
+            .is_err(),
+            "an unavailable runtime inventory must fail closed"
+        );
+
+        assert!(
+            ensure_managed_shared_volume_unmounted(None, path, |_| {
+                panic!("private volumes use their exact container-ID guard")
+            })
+            .is_ok()
+        );
     }
 
     #[test]

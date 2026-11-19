@@ -10505,14 +10505,18 @@ async function updateCatalogWorkloadWithRollback(
       nextEntry,
       nextEntry.package.image,
       wasRunning,
-      { captureRuntimeIdentity: Boolean(options.expectedRuntimeId) },
+      {
+        captureRuntimeIdentity: Boolean(options.expectedRuntimeId),
+        onRuntimeIdentity: (identity) => {
+          replacementRuntimeId = identity.expected_runtime_id;
+          options.onReplacementRuntimeId?.(replacementRuntimeId);
+        },
+      },
     );
     replacementRuntimeId = replacementIdentity?.expected_runtime_id || null;
     if (options.expectedRuntimeId && !replacementRuntimeId) {
       throw new Error(`Replacement runtime identity for ${entry.id} could not be verified.`);
     }
-    if (replacementRuntimeId) options.onReplacementRuntimeId?.(replacementRuntimeId);
-
     catalogWriteAttempted = true;
     await pluginOperation('apps.core', 'upsert_catalog', nextEntry);
     await applyCatalogProxyRoutePlan(proxyRoutePlan);
@@ -10592,19 +10596,29 @@ async function updateCatalogWorkloadWithRollback(
       }
       if (backupExists) {
         if (candidateExists) {
-          const candidateRuntimeId = replacementRuntimeId || candidateIdentity?.expected_runtime_id;
+          const candidateRuntimeId = options.expectedRuntimeId
+            ? replacementRuntimeId
+            : replacementRuntimeId || candidateIdentity?.expected_runtime_id;
           if (!candidateRuntimeId && options.expectedRuntimeId) {
             throw new Error(
               `Replacement identity for ${entry.id} was not captured; refusing to remove it.`,
             );
           }
-          await pluginOperation(runtimePlugin, 'stop', {
-            id: entry.id,
-            ...(candidateRuntimeId ? { expected_runtime_id: candidateRuntimeId } : {}),
-          }).catch(() => {});
+          if (!candidateRuntimeId) {
+            throw new Error(`Runtime identity for rollback candidate ${entry.id} is unavailable.`);
+          }
+          const candidateState = parseRuntimeContainerState(inventory, entry.id);
+          if (candidateState === 'running') {
+            await pluginOperation(runtimePlugin, 'stop', {
+              id: entry.id,
+              expected_runtime_id: candidateRuntimeId,
+              expected_runtime_state: 'running',
+            });
+          }
           await pluginOperation(runtimePlugin, 'remove', {
             id: entry.id,
-            ...(candidateRuntimeId ? { expected_runtime_id: candidateRuntimeId } : {}),
+            expected_runtime_id: candidateRuntimeId,
+            expected_runtime_state: 'stopped',
           });
         }
       } else if (originalContainerExisted && candidateExists && previousRenamed) {
@@ -10612,19 +10626,29 @@ async function updateCatalogWorkloadWithRollback(
           `The rollback container ${backupContainerId} is missing; refusing to replace the candidate.`,
         );
       } else if (!originalContainerExisted && candidateExists) {
-        const candidateRuntimeId = replacementRuntimeId || candidateIdentity?.expected_runtime_id;
+        const candidateRuntimeId = options.expectedRuntimeId
+          ? replacementRuntimeId
+          : replacementRuntimeId || candidateIdentity?.expected_runtime_id;
         if (!candidateRuntimeId && options.expectedRuntimeId) {
           throw new Error(
             `Replacement identity for ${entry.id} was not captured; refusing to remove it.`,
           );
         }
-        await pluginOperation(runtimePlugin, 'stop', {
-          id: entry.id,
-          ...(candidateRuntimeId ? { expected_runtime_id: candidateRuntimeId } : {}),
-        }).catch(() => {});
+        if (!candidateRuntimeId) {
+          throw new Error(`Runtime identity for rollback candidate ${entry.id} is unavailable.`);
+        }
+        const candidateState = parseRuntimeContainerState(inventory, entry.id);
+        if (candidateState === 'running') {
+          await pluginOperation(runtimePlugin, 'stop', {
+            id: entry.id,
+            expected_runtime_id: candidateRuntimeId,
+            expected_runtime_state: 'running',
+          });
+        }
         await pluginOperation(runtimePlugin, 'remove', {
           id: entry.id,
-          ...(candidateRuntimeId ? { expected_runtime_id: candidateRuntimeId } : {}),
+          expected_runtime_id: candidateRuntimeId,
+          expected_runtime_state: 'stopped',
         });
       }
       // Both receipt rollback and interrupted-copy recovery require the workload to be absent
@@ -10684,11 +10708,39 @@ async function updateCatalogWorkloadWithRollback(
           id: backupContainerId,
           new_id: entry.id,
           expected_runtime_id: originalRuntimeId,
+          expected_runtime_state: 'stopped',
         });
         previousRenamed = false;
-        if (wasRunning) await pluginOperation(runtimePlugin, 'start', { id: entry.id });
+        if (wasRunning) {
+          await pluginOperation(runtimePlugin, 'start', {
+            id: entry.id,
+            ...(originalRuntimeId
+              ? {
+                  expected_runtime_id: originalRuntimeId,
+                  expected_runtime_state: 'stopped',
+                }
+              : {}),
+          });
+        }
       } else if (originalContainerExisted && candidateExists && !previousRenamed) {
-        if (wasRunning) await pluginOperation(runtimePlugin, 'restart', { id: entry.id });
+        const currentIdentity = runtimeContainerIdentityForWorkload(inventory, entry.id);
+        if (originalRuntimeId && currentIdentity?.expected_runtime_id !== originalRuntimeId) {
+          throw new Error(
+            `Runtime identity for ${entry.id} changed during rollback; leaving it untouched.`,
+          );
+        }
+        const currentState = parseRuntimeContainerState(inventory, entry.id);
+        if (wasRunning && currentState === 'stopped') {
+          await pluginOperation(runtimePlugin, 'start', {
+            id: entry.id,
+            ...(originalRuntimeId
+              ? {
+                  expected_runtime_id: originalRuntimeId,
+                  expected_runtime_state: 'stopped',
+                }
+              : {}),
+          });
+        }
       }
       if (catalogWriteAttempted) {
         const catalog = await pluginOperation('apps.core', 'list_catalog', {});
@@ -10982,13 +11034,27 @@ async function createCatalogWorkload(
   options = {},
 ) {
   const createInput = catalogWorkloadCreateInput(entry, image);
-  await pluginOperation(runtimePlugin, 'create', createInput);
+  const createResult = await pluginOperation(runtimePlugin, 'create', createInput);
   let runtimeIdentity = null;
   if (options.captureRuntimeIdentity) {
+    const createdRuntimeId =
+      typeof createResult?.output === 'string' ? createResult.output.trim() : '';
+    if (!/^[a-f\d]{64}$/i.test(createdRuntimeId)) {
+      throw new Error(
+        `Runtime did not return a full identity for created workload ${entry.id}; leaving any runtime instance untouched.`,
+      );
+    }
+    runtimeIdentity = { expected_runtime_id: createdRuntimeId.toLowerCase() };
+    options.onRuntimeIdentity?.(runtimeIdentity);
     const inventory = await pluginOperation(runtimePlugin, 'list', {});
-    runtimeIdentity = runtimeContainerIdentityForWorkload(inventory, entry.id);
-    if (!runtimeIdentity) {
+    const inventoryIdentity = runtimeContainerIdentityForWorkload(inventory, entry.id);
+    if (!inventoryIdentity) {
       throw new Error(`Created workload ${entry.id} is missing from the runtime inventory.`);
+    }
+    if (inventoryIdentity.expected_runtime_id !== runtimeIdentity.expected_runtime_id) {
+      throw new Error(
+        `Runtime identity for newly created workload ${entry.id} changed before it could be attached; leaving the replacement untouched.`,
+      );
     }
   }
   const networks = entry.package?.deployment?.networks || [];
@@ -10997,10 +11063,21 @@ async function createCatalogWorkload(
       await pluginOperation(runtimePlugin, 'connect_network', {
         id: entry.id,
         network: network.name,
+        ...(runtimeIdentity ? { expected_runtime_id: runtimeIdentity.expected_runtime_id } : {}),
       });
     }
   }
-  if (shouldStart) await pluginOperation(runtimePlugin, 'start', { id: entry.id });
+  if (shouldStart) {
+    await pluginOperation(runtimePlugin, 'start', {
+      id: entry.id,
+      ...(runtimeIdentity
+        ? {
+            expected_runtime_id: runtimeIdentity.expected_runtime_id,
+            expected_runtime_state: 'stopped',
+          }
+        : {}),
+    });
+  }
   return runtimeIdentity;
 }
 
@@ -12121,10 +12198,11 @@ async function verifyComposeReconciliationApplied(
     if (!containerNames.has(item.id)) {
       throw new Error(`Compose post-check could not find runtime workload ${item.id}.`);
     }
+    const expectedRuntimeId = item.appliedRuntimeId || item.createdRuntimeId;
     if (
-      item.appliedRuntimeId &&
+      expectedRuntimeId &&
       runtimeContainerIdentityForWorkload(inventory, item.id)?.expected_runtime_id !==
-        item.appliedRuntimeId
+        expectedRuntimeId
     ) {
       throw new Error(`Compose post-check found a replaced runtime workload for ${item.id}.`);
     }
@@ -12879,6 +12957,7 @@ async function createComposeWorkload(
   proxyPublications = [],
   proxyExposureIntents = [],
 ) {
+  delete item.createdRuntimeId;
   launcherUrl = item.app?.url || validateComposeLauncherUrl(launcherUrl, item.id);
   const appEntry = item.app || {
     id: item.id,
@@ -12890,10 +12969,28 @@ async function createComposeWorkload(
   };
   await pluginOperation(runtimePlugin, 'pull_image', { image: item.next.package.image });
   try {
-    await createCatalogWorkload(runtimePlugin, item.next, item.next.package.image, false);
+    const runtimeIdentity = await createCatalogWorkload(
+      runtimePlugin,
+      item.next,
+      item.next.package.image,
+      false,
+      {
+        captureRuntimeIdentity: true,
+        onRuntimeIdentity: (identity) => {
+          item.createdRuntimeId = identity.expected_runtime_id;
+        },
+      },
+    );
+    if (!runtimeIdentity?.expected_runtime_id) {
+      throw new Error(`Runtime identity for created workload ${item.id} is unavailable.`);
+    }
     await pluginOperation('apps.core', 'upsert', appEntry);
     await pluginOperation('apps.core', 'upsert_catalog', item.next);
-    await pluginOperation(runtimePlugin, 'start', { id: item.id });
+    await pluginOperation(runtimePlugin, 'start', {
+      id: item.id,
+      expected_runtime_id: runtimeIdentity.expected_runtime_id,
+      expected_runtime_state: 'stopped',
+    });
     await applyComposeProxyPlan(proxyPublications, proxyExposureIntents);
   } catch (error) {
     if (error?.composeProxyReconciliationUncertain) throw error;
@@ -12935,8 +13032,30 @@ async function rollbackComposeCreateWorkload(item, runtimePlugin) {
   try {
     const inventory = await pluginOperation(runtimePlugin, 'list', {});
     if (parseRuntimeContainerNames(inventory).includes(item.id)) {
-      await pluginOperation(runtimePlugin, 'stop', { id: item.id }).catch(() => {});
-      await pluginOperation(runtimePlugin, 'remove', { id: item.id });
+      const candidate = runtimeContainerIdentityForWorkload(inventory, item.id);
+      if (!item.createdRuntimeId || !candidate) {
+        throw new Error(
+          `Could not establish the identity created for ${item.id}; leaving the runtime instance untouched.`,
+        );
+      }
+      if (candidate.expected_runtime_id !== item.createdRuntimeId) {
+        throw new Error(
+          `Runtime identity for ${item.id} changed during rollback; leaving the replacement untouched.`,
+        );
+      }
+      const state = parseRuntimeContainerState(inventory, item.id);
+      if (state === 'running') {
+        await pluginOperation(runtimePlugin, 'stop', {
+          id: item.id,
+          expected_runtime_id: item.createdRuntimeId,
+          expected_runtime_state: 'running',
+        });
+      }
+      await pluginOperation(runtimePlugin, 'remove', {
+        id: item.id,
+        expected_runtime_id: item.createdRuntimeId,
+        expected_runtime_state: 'stopped',
+      });
     }
   } catch (error) {
     errors.push(`runtime: ${errorMessage(error, 'candidate cleanup failed')}`);
@@ -13023,14 +13142,19 @@ async function retireComposeWorkload(item, runtimePlugin) {
     }
     if (runtimeRemoved) {
       try {
-        await createCatalogWorkload(
+        const restoredIdentity = await createCatalogWorkload(
           runtimePlugin,
           item.previous,
           item.previous.package.image,
           false,
+          { captureRuntimeIdentity: true },
         );
         if (item.state === 'running') {
-          await pluginOperation(runtimePlugin, 'start', { id: item.id });
+          await pluginOperation(runtimePlugin, 'start', {
+            id: item.id,
+            expected_runtime_id: restoredIdentity.expected_runtime_id,
+            expected_runtime_state: 'stopped',
+          });
         }
       } catch (rollbackError) {
         rollbackErrors.push(`runtime ${item.id}: ${errorMessage(rollbackError, 'restore failed')}`);
@@ -13042,7 +13166,11 @@ async function retireComposeWorkload(item, runtimePlugin) {
           parseRuntimeContainerNames(inventory).includes(item.id) &&
           parseRuntimeContainerState(inventory, item.id) !== 'running'
         ) {
-          await pluginOperation(runtimePlugin, 'start', { id: item.id });
+          await pluginOperation(runtimePlugin, 'start', {
+            id: item.id,
+            expected_runtime_id: item.expectedRuntimeId,
+            expected_runtime_state: 'stopped',
+          });
         }
       } catch (rollbackError) {
         rollbackErrors.push(`runtime ${item.id}: ${errorMessage(rollbackError, 'restart failed')}`);
@@ -13092,9 +13220,19 @@ async function restoreComposeWorkload(item, runtimePlugin) {
   }
   if (item.runtimePresent) {
     try {
-      await createCatalogWorkload(runtimePlugin, item.previous, item.previous.package.image, false);
+      const restoredIdentity = await createCatalogWorkload(
+        runtimePlugin,
+        item.previous,
+        item.previous.package.image,
+        false,
+        { captureRuntimeIdentity: true },
+      );
       if (item.state === 'running') {
-        await pluginOperation(runtimePlugin, 'start', { id: item.id });
+        await pluginOperation(runtimePlugin, 'start', {
+          id: item.id,
+          expected_runtime_id: restoredIdentity.expected_runtime_id,
+          expected_runtime_state: 'stopped',
+        });
       }
     } catch (error) {
       errors.push(`runtime ${item.id}: ${errorMessage(error, 'restore failed')}`);

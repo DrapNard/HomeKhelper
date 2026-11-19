@@ -3185,8 +3185,10 @@ pub fn handle_request(
                         | ContainerAction::Stop
                         | ContainerAction::Remove
                         | ContainerAction::Rename
+                        | ContainerAction::NetworkConnect
+                        | ContainerAction::NetworkDisconnect
                 ) {
-                    bail!("expected runtime ID is only valid for start, stop, remove, or rename")
+                    bail!("expected runtime ID is only valid for start, stop, remove, rename, or network connect/disconnect")
                 }
                 validate_expected_container_runtime_id(expected_runtime_id)?;
             }

@@ -1104,6 +1104,10 @@ function imageUpdateFixture({
   failVolumeCopy = false,
   failVolumeCopyAfterCommit = false,
   initiallyExists = true,
+  runtimeNameCollisionOnCreate = false,
+  replaceAfterCreateBeforeInventory = false,
+  loseCreateResponse = false,
+  replaceCandidateBeforeStart = false,
   proxyPublications = [],
   failProxyApply = false,
 } = {}) {
@@ -1147,7 +1151,7 @@ function imageUpdateFixture({
     });
   }
   const state = {};
-  for (const property of ['image', 'ports', 'running', 'writableLayer']) {
+  for (const property of ['image', 'ports', 'running', 'writableLayer', 'runtimeId']) {
     Object.defineProperty(state, property, {
       get: () => containers.get(entry.id)?.[property],
     });
@@ -1156,6 +1160,7 @@ function imageUpdateFixture({
   let transactionId = 0;
   let catalogEntry = JSON.parse(JSON.stringify(entry));
   let candidateStartFailurePending = failCandidateStart;
+  let replaceCreatedRuntimeBeforeInventory = false;
   let catalogFailurePending = failCatalogBeforeCommit || failCatalogAfterCommit;
   let proxyFailurePending = failProxyApply;
   const currentProxyPublications = JSON.parse(JSON.stringify(proxyPublications));
@@ -1245,6 +1250,10 @@ function imageUpdateFixture({
         return input;
       }
       if (operation === 'list') {
+        if (replaceCreatedRuntimeBeforeInventory && containers.has(entry.id)) {
+          containers.get(entry.id).runtimeId = 'c'.repeat(64);
+          replaceCreatedRuntimeBeforeInventory = false;
+        }
         const records = [...containers.entries()].map(([id, container]) => ({
           ID: container.runtimeId,
           Names: `/${id}`,
@@ -1263,6 +1272,31 @@ function imageUpdateFixture({
         };
       }
       if (operation === 'list_networks') return { output: '[{"Name":"media-private"}]' };
+      if (
+        operation === 'start' &&
+        replaceCandidateBeforeStart &&
+        containers.has(input.id)
+      ) {
+        containers.get(input.id).runtimeId = 'c'.repeat(64);
+        replaceCandidateBeforeStart = false;
+      }
+      if (
+        ['start', 'stop', 'remove', 'rename', 'connect_network', 'disconnect_network'].includes(
+          operation,
+        ) &&
+        input.expected_runtime_id
+      ) {
+        const container = containers.get(input.id);
+        if (!container || container.runtimeId !== input.expected_runtime_id) {
+          throw new Error('runtime identity changed before mutation');
+        }
+        if (
+          input.expected_runtime_state &&
+          (container.running ? 'running' : 'stopped') !== input.expected_runtime_state
+        ) {
+          throw new Error('runtime state changed before mutation');
+        }
+      }
       if (operation === 'stop') {
         const container = containers.get(input.id);
         if (!container) throw new Error('container missing');
@@ -1291,6 +1325,15 @@ function imageUpdateFixture({
         return {};
       }
       if (operation === 'create') {
+        if (runtimeNameCollisionOnCreate && !containers.has(input.id)) {
+          containers.set(input.id, {
+            runtimeId: 'c'.repeat(64),
+            image: input.image,
+            ports: input.ports,
+            running: true,
+            writableLayer: 'concurrent-workload-layer',
+          });
+        }
         if (containers.has(input.id)) throw new Error('container name is already taken');
         containers.set(input.id, {
           runtimeId: 'b'.repeat(64),
@@ -1299,8 +1342,10 @@ function imageUpdateFixture({
           running: false,
           writableLayer: 'candidate-writable-layer',
         });
+        replaceCreatedRuntimeBeforeInventory = replaceAfterCreateBeforeInventory;
         events.at(-1).volumes = input.volumes;
-        return {};
+        if (loseCreateResponse) throw new Error('create response lost after runtime mutation');
+        return { output: 'b'.repeat(64) };
       }
       if (operation === 'start') {
         const container = containers.get(input.id);
@@ -2742,7 +2787,7 @@ function composeExternalRouteEditFixture() {
           ports: structuredClone(input.ports),
           writableLayer: 'compose-candidate-layer',
         });
-        return {};
+        return { output: 'b'.repeat(64) };
       }
       return {};
     }
@@ -3249,7 +3294,7 @@ composePlanContext.pluginOperation = async (plugin, operation, input) => {
     if (operation === 'pull_image') return {};
     if (operation === 'create') {
       repairState.container = { runtimeId: 'f'.repeat(64), running: false };
-      return {};
+      return { output: 'f'.repeat(64) };
     }
     if (operation === 'start') {
       if (repairState.failStart) throw new Error('injected repair start failure');
@@ -3698,12 +3743,153 @@ assert.deepEqual(
   'the selected internal route is applied while unrelated publications remain intact',
 );
 
+const createCollision = imageUpdateFixture({
+  initiallyExists: false,
+  runtimeNameCollisionOnCreate: true,
+});
+const collisionItem = { id: createCollision.entry.id, next: createCollision.entry };
+await assert.rejects(
+  createCollision.context.createComposeWorkload(
+    collisionItem,
+    'containers.docker',
+    'https://media.example.home',
+  ),
+  /identity created for media-app.*leaving the runtime instance untouched/,
+  'a container that claims the name after preflight is not mistaken for the failed Compose create',
+);
+assert.equal(createCollision.state.runtimeId, 'c'.repeat(64));
+assert.equal(
+  createCollision.events.some((event) => ['stop', 'remove'].includes(event.operation)),
+  false,
+  'failed Compose create never stops or removes the colliding runtime instance',
+);
+
+const createReplacement = imageUpdateFixture({
+  initiallyExists: false,
+  replaceCandidateBeforeStart: true,
+});
+const replacementItem = { id: createReplacement.entry.id, next: createReplacement.entry };
+await assert.rejects(
+  createReplacement.context.createComposeWorkload(
+    replacementItem,
+    'containers.docker',
+    'https://media.example.home',
+  ),
+  /identity for media-app changed during rollback.*leaving the replacement untouched/,
+  'replacement after create is refused before start and preserved by rollback',
+);
+assert.equal(replacementItem.createdRuntimeId, 'b'.repeat(64));
+assert.equal(createReplacement.state.runtimeId, 'c'.repeat(64));
+assert.equal(
+  createReplacement.events.some((event) => ['stop', 'remove'].includes(event.operation)),
+  false,
+  'rollback does not act by name after the created runtime identity has been replaced',
+);
+
+const createInventoryReplacement = imageUpdateFixture({
+  initiallyExists: false,
+  replaceAfterCreateBeforeInventory: true,
+});
+const inventoryReplacementItem = {
+  id: createInventoryReplacement.entry.id,
+  next: createInventoryReplacement.entry,
+};
+await assert.rejects(
+  createInventoryReplacement.context.createComposeWorkload(
+    inventoryReplacementItem,
+    'containers.docker',
+    'https://media.example.home',
+  ),
+  /identity for newly created workload media-app changed before it could be attached/,
+  'inventory replacement after create is rejected before network attachment or start',
+);
+assert.equal(inventoryReplacementItem.createdRuntimeId, 'b'.repeat(64));
+assert.equal(createInventoryReplacement.state.runtimeId, 'c'.repeat(64));
+assert.equal(
+  createInventoryReplacement.events.some((event) =>
+    ['connect_network', 'start', 'stop', 'remove'].includes(event.operation),
+  ),
+  false,
+  'an inventory replacement remains untouched when create returned a different full runtime ID',
+);
+
+const lostCreateResponse = imageUpdateFixture({
+  initiallyExists: false,
+  loseCreateResponse: true,
+});
+const lostCreateItem = { id: lostCreateResponse.entry.id, next: lostCreateResponse.entry };
+await assert.rejects(
+  lostCreateResponse.context.createComposeWorkload(
+    lostCreateItem,
+    'containers.docker',
+    'https://media.example.home',
+  ),
+  /Cleanup failed: runtime: Could not establish the identity created for media-app; leaving the runtime instance untouched/,
+  'a lost create response never adopts the same-name inventory identity for cleanup',
+);
+assert.equal(lostCreateItem.createdRuntimeId, undefined);
+assert.equal(lostCreateResponse.state.runtimeId, 'b'.repeat(64));
+assert.equal(
+  lostCreateResponse.events.some((event) => ['stop', 'remove'].includes(event.operation)),
+  false,
+  'the runtime instance left by an ambiguous create response is preserved',
+);
+
+const updateReplacement = imageUpdateFixture({ replaceCandidateBeforeStart: true });
+await assert.rejects(
+  updateReplacement.context.updateCatalogWorkloadWithRollback(
+    updateReplacement.entry,
+    updateReplacement.withImage(updateReplacement.digest('b')),
+    'containers.docker',
+    () => {},
+    {
+      expectedRuntimeId: 'a'.repeat(64),
+      expectedRuntimeState: 'running',
+    },
+  ),
+  /identity for rollback candidate media-app changed; leaving it untouched/,
+  'a same-name runtime replacement during update cannot be started or removed by the updater',
+);
+assert.equal(updateReplacement.state.runtimeId, 'c'.repeat(64));
+assert.equal(
+  updateReplacement.events.some(
+    (event) => event.operation === 'remove' && event.input.id === 'media-app',
+  ),
+  false,
+  'update rollback leaves a replacement instance untouched',
+);
+
+const secondaryNetworkUpdate = imageUpdateFixture();
+const withSecondaryNetwork = secondaryNetworkUpdate.withImage(
+  secondaryNetworkUpdate.entry.package.image,
+);
+withSecondaryNetwork.package.deployment.networks.push({
+  name: 'media-secondary',
+  exposure: 'internal',
+});
+await secondaryNetworkUpdate.context.updateCatalogWorkloadWithRollback(
+  secondaryNetworkUpdate.entry,
+  withSecondaryNetwork,
+  'containers.docker',
+  () => {},
+  {
+    expectedRuntimeId: 'a'.repeat(64),
+    expectedRuntimeState: 'running',
+  },
+);
+const secondaryNetworkConnect = secondaryNetworkUpdate.events.find(
+  (event) => event.operation === 'connect_network',
+);
+assert.equal(secondaryNetworkConnect.input.id, 'media-app');
+assert.equal(secondaryNetworkConnect.input.network, 'media-secondary');
+assert.equal(secondaryNetworkConnect.input.expected_runtime_id, 'b'.repeat(64));
+
 const externalComposeEvents = [];
 const externalCatalog = [];
 const externalApps = [];
 const externalRoutes = [{ id: 'unrelated-route', provider_id: 'vpn.reverse-proxy.caddy' }];
 const externalIntents = [];
-const externalRuntime = { exists: false, running: false, ports: [] };
+const externalRuntime = { exists: false, running: false, ports: [], runtimeId: '9'.repeat(64) };
 let failExternalSaga = true;
 const externalOperation = async (plugin, operation, input) => {
   externalComposeEvents.push({ plugin, operation, input: structuredClone(input) });
@@ -3742,7 +3928,13 @@ const externalOperation = async (plugin, operation, input) => {
     if (operation === 'list')
       return {
         output: externalRuntime.exists
-          ? JSON.stringify([{ Names: ['/public-web'], State: 'running' }])
+          ? JSON.stringify([
+              {
+                ID: externalRuntime.runtimeId,
+                Names: ['/public-web'],
+                State: externalRuntime.running ? 'running' : 'created',
+              },
+            ])
           : '',
       };
     if (operation === 'list_networks') return { output: '[]' };
@@ -3750,6 +3942,7 @@ const externalOperation = async (plugin, operation, input) => {
     if (operation === 'create') {
       externalRuntime.exists = true;
       externalRuntime.ports = structuredClone(input.ports);
+      return { output: externalRuntime.runtimeId };
     }
     if (operation === 'start') externalRuntime.running = true;
     if (operation === 'stop') externalRuntime.running = false;

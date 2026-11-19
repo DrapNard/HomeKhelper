@@ -23,6 +23,30 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   single-node VM acceptance was run against this exact uncommitted source; a fresh signed candidate
   and Debian Podman guest run remain the next verification step.
 
+## Podman/Btrfs shared-volume and Compose identity fixes — 2026-11-19
+
+- A signed candidate from commit `97a4e25` was installed in a disposable Debian 13/KVM clone with
+  Podman 5.4.2 and `/var/lib` on a separate guest Btrfs QCOW. Install signature and payload hashes,
+  daemon identity, systemd health, managed-volume setup, mount-loss refusal/recovery, and backup /
+  restore checks passed. The targeted shared-volume checks exposed three real defects: a second
+  consumer could silently change an existing volume from `zstd` to `lzo`; Set and Recompress could
+  change a shared volume while two consumers were active if the request named a third nonexistent
+  workload. Test file hashes stayed unchanged, and the temporary Btrfs property was restored.
+- The helper now scans Docker and Podman mount inventories before changing or recompressing a shared
+  volume, and fails closed if either inventory cannot be checked. Creating another consumer
+  preserves an existing compression policy, accepts an identical declared policy, and rejects a
+  mismatch in favor of the explicit compression operation.
+- Compose now binds create/start/secondary-network/rollback actions to the exact full runtime ID.
+  The logical service name remains the ACL resource; the privileged action executes against the
+  checked runtime ID. A lost or malformed create response does not adopt an ID from a later name
+  lookup and cannot trigger stop/remove of a homonymous container.
+- Focused validation on the corrected source: privileged helper 141/141, Docker 14/14, Podman
+  12/12; strict targeted Clippy; and Compose/elevation/runtime-capability UI fixtures passed.
+  The corrected source still requires a fresh signed candidate and Debian Podman/Btrfs rerun; the
+  candidate above deliberately predates these fixes. The test VM was shut down, temporary secrets
+  removed, and guest overlays/backings passed `qemu-img check`; no host disk or network setting was
+  changed.
+
 ## Single-node Podman/Btrfs final acceptance — 2026-11-19
 
 - A disposable Debian guest verified `/var/lib` on a guest-only Btrfs QCOW while `/` remained
