@@ -108,6 +108,9 @@ const EXTERNAL_NFTABLES_STATE_FILE: &str =
 // before the caller gives up and retries.
 const SAMBA_ACCOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const SAMBA_ACCOUNT_LIST_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+/// A local immutable-image lookup should never inherit the (potentially long) registry pull
+/// deadline. This command must remain a short, offline-only cache probe.
+const CONTAINER_IMAGE_CACHE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MD_RAID_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 const MD_RAID_EXAMINE_TIMEOUT: Duration = Duration::from_secs(8);
 const MD_RAID_EXAMINE_OUTPUT_LIMIT: u64 = 16 * 1024;
@@ -589,6 +592,117 @@ fn system_command(program: &str) -> Command {
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LANG", "C");
     command
+}
+
+fn container_image_probe_args<'a>(runtime: &ContainerRuntime, image: &'a str) -> [&'a str; 3] {
+    match runtime {
+        ContainerRuntime::Docker => ["image", "inspect", image],
+        ContainerRuntime::Podman => ["image", "exists", image],
+    }
+}
+
+/// Check only the exact immutable image reference in the local runtime cache. The selected CLI
+/// operations are local queries; a cache hit avoids contacting the registry entirely.
+fn container_runtime_image_exists(
+    binary: &str,
+    runtime: &ContainerRuntime,
+    image: &str,
+) -> Result<bool> {
+    let args = container_image_probe_args(runtime, image);
+    let runtime_name = match runtime {
+        ContainerRuntime::Docker => "Docker",
+        ContainerRuntime::Podman => "Podman",
+    };
+    let mut child = system_command(binary)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("probe local {runtime_name} image cache"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("container image cache probe stderr was not captured")?;
+    let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
+    let status_result = wait_for_child_with_timeout(
+        &mut child,
+        CONTAINER_IMAGE_CACHE_PROBE_TIMEOUT,
+        "container image cache probe",
+    );
+    let stderr_result = join_capture(stderr_capture, "container image cache probe stderr");
+    let status = status_result?;
+    if stderr_result?.exceeded {
+        bail!("container image cache probe error output exceeds its limit")
+    }
+    Ok(status.success())
+}
+
+fn run_container_runtime_command(
+    mut command: Command,
+    timeout: Duration,
+    display_name: &str,
+    operation: &str,
+) -> Result<String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("run {display_name} {operation}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("container runtime stdout was not captured")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("container runtime stderr was not captured")?;
+    let stdout_capture = std::thread::spawn(move || {
+        drain_bounded(stdout, homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES)
+    });
+    // Error details are useful for an authorized administrator, but only a small prefix is
+    // retained. The rest is still drained to avoid deadlocking a noisy runtime process.
+    let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
+    let status_result = wait_for_child_with_timeout(&mut child, timeout, operation);
+    let stdout_result = join_capture(stdout_capture, "container runtime stdout");
+    let stderr_result = join_capture(stderr_capture, "container runtime stderr");
+    let status = status_result?;
+    let stdout = stdout_result?;
+    let stderr = stderr_result?;
+    if stdout.exceeded {
+        bail!("{display_name} {operation} output exceeds its limit")
+    }
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr.bytes);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("{display_name} {operation} failed")
+        }
+        // This response crosses back to an authorized container administrator. Bound it so a
+        // malicious image/runtime cannot turn an error into an unbounded helper response.
+        let detail: String = detail.chars().take(1024).collect();
+        bail!("{display_name} {operation} failed: {detail}")
+    }
+    String::from_utf8(stdout.bytes)
+        .with_context(|| format!("{display_name} {operation} output is not UTF-8"))
+}
+
+fn pull_container_image_if_missing(
+    binary: &str,
+    runtime: &ContainerRuntime,
+    display_name: &str,
+    image: &str,
+) -> Result<String> {
+    if container_runtime_image_exists(binary, runtime, image)? {
+        return Ok("immutable image digest is already present locally".to_owned());
+    }
+
+    let mut command = system_command(binary);
+    command.args(["image", "pull", image]);
+    run_container_runtime_command(
+        command,
+        homekhelper_privileged::container_action_timeout(&ContainerAction::PullImage),
+        display_name,
+        "image pull",
+    )
 }
 
 const TPM_CREDENTIAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -3786,7 +3900,12 @@ impl SystemActions for LinuxActions {
                     command.args(["inspect", "--format", template, id]);
                 }
                 ContainerAction::PullImage => {
-                    command.args(["image", "pull", image.expect("validated container image")]);
+                    return pull_container_image_if_missing(
+                        binary,
+                        runtime,
+                        display_name,
+                        image.expect("validated container image"),
+                    );
                 }
                 ContainerAction::Create => {
                     let id = id.expect("validated container id");
@@ -4009,50 +4128,12 @@ impl SystemActions for LinuxActions {
                     ]);
                 }
             };
-            command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = command
-                .spawn()
-                .with_context(|| format!("run {display_name} lifecycle command"))?;
-            let stdout = child
-                .stdout
-                .take()
-                .context("container runtime stdout was not captured")?;
-            let stderr = child
-                .stderr
-                .take()
-                .context("container runtime stderr was not captured")?;
-            let stdout_capture = std::thread::spawn(move || {
-                drain_bounded(stdout, homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES)
-            });
-            // Error details are useful for an authorized administrator, but only a small prefix is
-            // retained. The rest is still drained to avoid deadlocking a noisy runtime process.
-            let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, 1024));
-            let status_result = wait_for_child_with_timeout(
-                &mut child,
+            run_container_runtime_command(
+                command,
                 command_timeout,
-                &format!("{display_name} lifecycle command"),
-            );
-            let stdout_result = join_capture(stdout_capture, "container runtime stdout");
-            let stderr_result = join_capture(stderr_capture, "container runtime stderr");
-            let status = status_result?;
-            let stdout = stdout_result?;
-            let stderr = stderr_result?;
-            if stdout.exceeded {
-                bail!("{display_name} lifecycle command output exceeds its limit")
-            }
-            if !status.success() {
-                let stderr = String::from_utf8_lossy(&stderr.bytes);
-                let detail = stderr.trim();
-                if detail.is_empty() {
-                    bail!("{display_name} lifecycle command failed")
-                }
-                // This response crosses back to an authorized container administrator. Bound it so
-                // a malicious image/runtime cannot turn an error into an unbounded helper response.
-                let detail: String = detail.chars().take(1024).collect();
-                bail!("{display_name} lifecycle command failed: {detail}")
-            }
-            String::from_utf8(stdout.bytes)
-                .with_context(|| format!("{display_name} lifecycle output is not UTF-8"))
+                display_name,
+                "lifecycle command",
+            )
         })();
         if rollback_after_failure && result.is_err() {
             // A failed/lost runtime response does not prove that `create` failed. Query the fixed
@@ -15505,6 +15586,69 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn immutable_image_pull_dispatches_exact_local_probe_and_skips_cached_pull() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let image = format!("registry.example/media@sha256:{}", "a".repeat(64));
+        for runtime in [ContainerRuntime::Docker, ContainerRuntime::Podman] {
+            let probe = match runtime {
+                ContainerRuntime::Docker => "image inspect",
+                ContainerRuntime::Podman => "image exists",
+            };
+            for cache_hit in [true, false] {
+                let directory = std::env::temp_dir().join(format!(
+                    "homekhelper-image-cache-{}-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos(),
+                    if cache_hit { "hit" } else { "miss" }
+                ));
+                fs::create_dir(&directory).unwrap();
+                let binary = directory.join("runtime");
+                let calls = directory.join("calls");
+                let calls_path = calls.display().to_string();
+                assert!(!calls_path.contains('\''));
+                let script = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls_path}'\n\
+                     if [ \"$1 $2\" = '{probe}' ]; then exit {}; fi\n\
+                     if [ \"$1 $2\" = 'image pull' ]; then printf 'pulled\\n'; exit 0; fi\n\
+                     exit 90\n",
+                    if cache_hit { 0 } else { 1 }
+                );
+                fs::write(&binary, script).unwrap();
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+
+                let display_name = match runtime {
+                    ContainerRuntime::Docker => "Docker",
+                    ContainerRuntime::Podman => "Podman",
+                };
+                let output = pull_container_image_if_missing(
+                    binary.to_str().unwrap(),
+                    &runtime,
+                    display_name,
+                    &image,
+                )
+                .unwrap();
+                let expected_calls = if cache_hit {
+                    format!("{probe} {image}\n")
+                } else {
+                    format!("{probe} {image}\nimage pull {image}\n")
+                };
+                assert_eq!(fs::read_to_string(&calls).unwrap(), expected_calls);
+                if cache_hit {
+                    assert!(output.contains("already present locally"));
+                } else {
+                    assert_eq!(output, "pulled\n");
+                }
+                fs::remove_dir_all(directory).unwrap();
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
