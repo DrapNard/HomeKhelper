@@ -489,7 +489,15 @@ impl AuthService {
                 )
                 .context("user does not exist")?;
             let mut stored: StoredUser = serde_json::from_str(&value)?;
+            let external_groups = stored
+                .user
+                .groups
+                .iter()
+                .filter(|group| group.starts_with("oidc:"))
+                .cloned()
+                .collect::<BTreeSet<_>>();
             stored.user.groups = groups;
+            stored.user.groups.extend(external_groups);
             transaction.execute(
                 "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
                 (USERS_NAMESPACE, &username, serde_json::to_string(&stored)?),
@@ -1137,21 +1145,59 @@ impl AuthService {
 
     /// Issue an opaque bearer credential for a non-browser client. It intentionally has a
     /// distinct store from browser sessions, so presenting a browser cookie as a Bearer token is
-    /// never accepted.
+    /// never accepted. Account validation, capacity enforcement, and insertion share one SQLite
+    /// transaction with password/role/disable revocation, so a token cannot be inserted after a
+    /// concurrent account change has already revoked credentials.
     pub fn issue_api_token(&self, user_id: Uuid) -> Result<ApiToken> {
-        let user = self.load_user_by_id(user_id)?;
-        if !user.enabled {
-            bail!("user is disabled")
-        }
-        self.prune_api_tokens(now_unix()?)?;
         let token = random_token()?;
-        let expires_at_unix = now_unix()? + SESSION_LIFETIME.as_secs();
+        let now = now_unix()?;
+        let expires_at_unix = now + SESSION_LIFETIME.as_secs();
+        let key = token_hash(&token)?;
         let encoded = serde_json::to_string(&StoredApiToken {
-            user_id: user.id,
+            user_id,
             expires_at_unix,
         })?;
-        self.state
-            .put(API_TOKENS_NAMESPACE, &token_hash(&token)?, &encoded)?;
+        let user = self.state.transaction(|transaction| {
+            let user = Self::load_user_by_id_in_transaction(transaction, user_id)?;
+            if !user.user.enabled {
+                bail!("user is disabled")
+            }
+
+            let existing = {
+                let mut statement =
+                    transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+                let rows = statement.query_map([API_TOKENS_NAMESPACE], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut active = Vec::new();
+            for (existing_key, value) in existing {
+                let existing: StoredApiToken =
+                    serde_json::from_str(&value).context("stored API token is invalid")?;
+                if existing.expires_at_unix <= now {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (API_TOKENS_NAMESPACE, existing_key),
+                    )?;
+                } else {
+                    active.push((existing.expires_at_unix, existing_key));
+                }
+            }
+            active.sort_unstable_by_key(|(expiry, _)| *expiry);
+            while active.len() >= MAX_ACTIVE_API_TOKENS {
+                let (_, oldest_key) = active.remove(0);
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (API_TOKENS_NAMESPACE, oldest_key),
+                )?;
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (API_TOKENS_NAMESPACE, key, encoded),
+            )?;
+            Ok(user.user)
+        })?;
         Ok(ApiToken {
             token,
             subject: user.subject(),
@@ -1231,8 +1277,19 @@ impl AuthService {
             };
             let mut active = Vec::new();
             for (existing_key, encoded) in existing {
-                let elevation: StoredHostAccessToken = serde_json::from_str(&encoded)
-                    .context("stored host filesystem elevation token is invalid")?;
+                // A malformed row cannot authenticate as an elevation token. Remove it during
+                // the bounded-table sweep so one damaged record cannot permanently prevent an
+                // administrator from completing a fresh, verified step-up.
+                let elevation: StoredHostAccessToken = match serde_json::from_str(&encoded) {
+                    Ok(elevation) => elevation,
+                    Err(_) => {
+                        transaction.execute(
+                            "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                            (HOST_ACCESS_TOKENS_NAMESPACE, existing_key),
+                        )?;
+                        continue;
+                    }
+                };
                 if elevation.expires_at_unix <= now {
                     transaction.execute(
                         "DELETE FROM kv WHERE namespace=?1 AND key=?2",
@@ -1539,27 +1596,6 @@ impl AuthService {
         Ok(session)
     }
 
-    fn prune_api_tokens(&self, now: u64) -> Result<()> {
-        let mut active = Vec::new();
-        for (key, value) in self.state.list(API_TOKENS_NAMESPACE)? {
-            let token: StoredApiToken =
-                serde_json::from_str(&value).context("stored API token is invalid")?;
-            if token.expires_at_unix <= now {
-                self.state.delete(API_TOKENS_NAMESPACE, &key)?;
-            } else {
-                active.push((token.expires_at_unix, key));
-            }
-        }
-        let evictions = active.len().saturating_sub(MAX_ACTIVE_API_TOKENS - 1);
-        if evictions > 0 {
-            active.sort_unstable();
-            for (_, key) in active.into_iter().take(evictions) {
-                self.state.delete(API_TOKENS_NAMESPACE, &key)?;
-            }
-        }
-        Ok(())
-    }
-
     fn load_api_token(&self, token: &str) -> Result<StoredApiToken> {
         let token_hash = token_hash(token)?;
         let Some(encoded) = self.state.get(API_TOKENS_NAMESPACE, &token_hash)? else {
@@ -1591,6 +1627,22 @@ impl AuthService {
         for (_, value) in self.state.list(USERS_NAMESPACE)? {
             let stored: StoredUser =
                 serde_json::from_str(&value).context("stored user is invalid")?;
+            if stored.user.id == id {
+                return Ok(stored);
+            }
+        }
+        bail!("session user no longer exists")
+    }
+
+    fn load_user_by_id_in_transaction(
+        transaction: &Transaction<'_>,
+        id: Uuid,
+    ) -> Result<StoredUser> {
+        let mut statement = transaction.prepare("SELECT value FROM kv WHERE namespace=?1")?;
+        let rows = statement.query_map([USERS_NAMESPACE], |row| row.get::<_, String>(0))?;
+        for value in rows {
+            let stored: StoredUser =
+                serde_json::from_str(&value?).context("stored user is invalid")?;
             if stored.user.id == id {
                 return Ok(stored);
             }
@@ -2506,6 +2558,37 @@ mod tests {
     }
 
     #[test]
+    fn host_access_token_issuance_cleans_corrupt_rows_without_blocking_step_up() {
+        let auth = service();
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        auth.state
+            .put(HOST_ACCESS_TOKENS_NAMESPACE, "corrupt-row", "not-json")
+            .unwrap();
+
+        let elevation = auth
+            .issue_host_access_token(administrator.id, &session.token)
+            .unwrap();
+
+        assert_eq!(
+            auth.authenticate_host_access_token(&session.token, &elevation.token)
+                .unwrap()
+                .id,
+            administrator.id
+        );
+        assert!(
+            auth.state
+                .get(HOST_ACCESS_TOKENS_NAMESPACE, "corrupt-row")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn host_access_policy_bounds_lifetime_and_parses_required_second_factor() {
         let policy = HostAccessPolicy::from_values(Some("120"), Some("true")).unwrap();
         assert_eq!(policy.lifetime_seconds(), 120);
@@ -2611,8 +2694,15 @@ mod tests {
                 .is_err()
         );
         auth.create_group("local", "Local").unwrap();
+        auth.create_group("other", "Other").unwrap();
         auth.set_group_membership(&first.subject.username, "local", true)
             .unwrap();
+        let locally_updated = auth
+            .set_user_groups(&first.subject.username, BTreeSet::from(["other".into()]))
+            .unwrap();
+        assert!(locally_updated.groups.contains("other"));
+        assert!(!locally_updated.groups.contains("local"));
+        assert!(locally_updated.groups.contains("oidc:authentik:family"));
 
         let refreshed = auth
             .authenticate_external_identity(
@@ -2623,7 +2713,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(refreshed.subject.id, first.subject.id);
-        assert!(refreshed.subject.groups.contains("local"));
+        assert!(refreshed.subject.groups.contains("other"));
         assert!(refreshed.subject.groups.contains("oidc:authentik:guests"));
         assert!(!refreshed.subject.groups.contains("oidc:authentik:family"));
 
