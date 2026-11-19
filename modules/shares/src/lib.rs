@@ -715,6 +715,37 @@ impl SharesPlugin {
         applier.apply(self.applied_shares()?).await
     }
 
+    async fn compensate_failed_apply(
+        &self,
+        id: &str,
+        previous: Option<String>,
+        previous_applied: Option<Vec<AppliedShare>>,
+        apply_error: anyhow::Error,
+    ) -> anyhow::Error {
+        let state_result = self.restore(id, previous);
+        let runtime_result = match (&self.applier, previous_applied) {
+            (Some(applier), Some(previous_applied)) => applier.apply(previous_applied).await,
+            (None, None) => Ok(()),
+            _ => Err(anyhow!(
+                "previous share configuration was not available for compensation"
+            )),
+        };
+        match (state_result, runtime_result) {
+            (Ok(()), Ok(())) => {
+                apply_error.context("share apply failed; previous definition was restored")
+            }
+            (Err(state_error), Ok(())) => apply_error.context(format!(
+                "share apply failed; runtime was restored but database rollback failed: {state_error:#}"
+            )),
+            (Ok(()), Err(runtime_error)) => apply_error.context(format!(
+                "share apply failed; previous definition was restored but runtime compensation failed: {runtime_error:#}"
+            )),
+            (Err(state_error), Err(runtime_error)) => apply_error.context(format!(
+                "share apply failed; database rollback and runtime compensation also failed: {state_error:#}; {runtime_error:#}"
+            )),
+        }
+    }
+
     fn restore(&self, id: &str, previous: Option<String>) -> Result<()> {
         let store = self.store()?;
         match previous {
@@ -726,23 +757,35 @@ impl SharesPlugin {
     async fn upsert(&self, share: Share) -> Result<Share> {
         Self::validate(&share)?;
         self.managed_path(&share.path)?;
+        let previous_applied = self
+            .applier
+            .as_ref()
+            .map(|_| self.applied_shares())
+            .transpose()?;
         let store = self.store()?;
         let previous = store.get(SHARES_NAMESPACE, &share.id)?;
         store.put(SHARES_NAMESPACE, &share.id, &serde_json::to_string(&share)?)?;
         if let Err(error) = self.synchronize().await {
-            self.restore(&share.id, previous)?;
-            return Err(error);
+            return Err(self
+                .compensate_failed_apply(&share.id, previous, previous_applied, error)
+                .await);
         }
         Ok(share)
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
+        let previous_applied = self
+            .applier
+            .as_ref()
+            .map(|_| self.applied_shares())
+            .transpose()?;
         let store = self.store()?;
         let previous = store.get(SHARES_NAMESPACE, id)?;
         store.delete(SHARES_NAMESPACE, id)?;
         if let Err(error) = self.synchronize().await {
-            self.restore(id, previous)?;
-            return Err(error);
+            return Err(self
+                .compensate_failed_apply(id, previous, previous_applied, error)
+                .await);
         }
         Ok(())
     }
@@ -1111,6 +1154,13 @@ mod tests {
 
     struct RejectingApplier;
 
+    #[derive(Default)]
+    struct CommitThenLoseReplyApplier {
+        calls: Mutex<Vec<Vec<AppliedShare>>>,
+        active: Mutex<Vec<AppliedShare>>,
+        fail_next: AtomicBool,
+    }
+
     struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>, AtomicBool);
 
     #[tokio::test]
@@ -1302,6 +1352,18 @@ mod tests {
     impl ShareApplier for RejectingApplier {
         async fn apply(&self, _: Vec<AppliedShare>) -> Result<()> {
             bail!("intentional transport apply failure")
+        }
+    }
+
+    #[async_trait]
+    impl ShareApplier for CommitThenLoseReplyApplier {
+        async fn apply(&self, shares: Vec<AppliedShare>) -> Result<()> {
+            self.calls.lock().unwrap().push(shares.clone());
+            *self.active.lock().unwrap() = shares;
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                bail!("injected provider commit with lost response")
+            }
+            Ok(())
         }
     }
 
@@ -2121,6 +2183,58 @@ mod tests {
             original_json
         );
         assert_eq!(plugin.list().unwrap()[0].id, existing.id);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_share_apply_response_replays_the_previous_live_configuration() {
+        let root = root();
+        fs::create_dir_all(root.join("media")).unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let applier = Arc::new(CommitThenLoseReplyApplier::default());
+        let plugin = SharesPlugin::with_applier(&root, applier.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let existing = share(ShareProtocol::Smb);
+        state
+            .put(
+                SHARES_NAMESPACE,
+                &existing.id,
+                &serde_json::to_string(&existing).unwrap(),
+            )
+            .unwrap();
+        let previous_live = plugin.applied_shares().unwrap();
+
+        applier.fail_next.store(true, Ordering::SeqCst);
+        let replacement = Share {
+            name: "Updated family media".into(),
+            ..existing.clone()
+        };
+        assert!(plugin.upsert(replacement).await.is_err());
+        assert_eq!(
+            state.get(SHARES_NAMESPACE, &existing.id).unwrap(),
+            Some(serde_json::to_string(&existing).unwrap())
+        );
+        assert_eq!(*applier.active.lock().unwrap(), previous_live);
+        let calls = applier.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][0].name, "Updated family media");
+        assert_eq!(calls[1], previous_live);
+        drop(calls);
+
+        applier.fail_next.store(true, Ordering::SeqCst);
+        assert!(plugin.remove(&existing.id).await.is_err());
+        assert_eq!(
+            state.get(SHARES_NAMESPACE, &existing.id).unwrap(),
+            Some(serde_json::to_string(&existing).unwrap())
+        );
+        assert_eq!(*applier.active.lock().unwrap(), previous_live);
+        assert_eq!(applier.calls.lock().unwrap().len(), 4);
         fs::remove_dir_all(root).unwrap();
     }
 
