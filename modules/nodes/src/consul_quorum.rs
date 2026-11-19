@@ -1010,6 +1010,16 @@ pub struct ConsulKvRecord<T> {
     pub value: T,
 }
 
+struct TransferReceiptRead<'a> {
+    cluster_id: &'a str,
+    operation_id: &'a str,
+    request: &'a super::PrimaryTransferFenceRequest,
+    membership: &'a ConsulMembershipRevision,
+    trusted_primary_public_key: &'a str,
+    verifying_key: &'a VerifyingKey,
+    committed_at_unix_seconds: Option<u64>,
+}
+
 /// Typed, bounded Consul KV client. It implements consistent reads and compare-and-swap only;
 /// background refresh, fencing, and readiness registration belong to their own adapters.
 pub struct ConsulQuorumKvClient {
@@ -1312,15 +1322,15 @@ impl ConsulQuorumKvClient {
         trusted_primary_public_key: &str,
         verifying_key: &VerifyingKey,
     ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
-        self.read_transfer_receipt_inner(
+        self.read_transfer_receipt_inner(TransferReceiptRead {
             cluster_id,
             operation_id,
             request,
             membership,
             trusted_primary_public_key,
             verifying_key,
-            None,
-        )
+            committed_at_unix_seconds: None,
+        })
         .await
     }
 
@@ -1332,28 +1342,31 @@ impl ConsulQuorumKvClient {
         committed_at_unix_seconds: u64,
         verifying_key: &VerifyingKey,
     ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
-        self.read_transfer_receipt_inner(
-            &request.cluster_id,
-            &request.operation_id,
+        self.read_transfer_receipt_inner(TransferReceiptRead {
+            cluster_id: &request.cluster_id,
+            operation_id: &request.operation_id,
             request,
             membership,
             trusted_primary_public_key,
             verifying_key,
-            Some(committed_at_unix_seconds),
-        )
+            committed_at_unix_seconds: Some(committed_at_unix_seconds),
+        })
         .await
     }
 
     async fn read_transfer_receipt_inner(
         &self,
-        cluster_id: &str,
-        operation_id: &str,
-        request: &super::PrimaryTransferFenceRequest,
-        membership: &ConsulMembershipRevision,
-        trusted_primary_public_key: &str,
-        verifying_key: &VerifyingKey,
-        committed_at_unix_seconds: Option<u64>,
+        read: TransferReceiptRead<'_>,
     ) -> Result<Option<ConsulKvRecord<ConsulTransferReceipt>>> {
+        let TransferReceiptRead {
+            cluster_id,
+            operation_id,
+            request,
+            membership,
+            trusted_primary_public_key,
+            verifying_key,
+            committed_at_unix_seconds,
+        } = read;
         super::validate_node_id(cluster_id)?;
         if operation_id.is_empty()
             || operation_id.len() > 128
