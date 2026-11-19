@@ -57,6 +57,15 @@ pub trait ExternalExposureIntegration: Send + Sync {
     ) -> Result<()> {
         bail!("external proxy and DNS providers are not installed and configured")
     }
+    async fn preflight_disable(
+        &self,
+        _: &ExternalExposure,
+        _: Vec<PortForward>,
+        _: Vec<ExternalFirewallBinding>,
+        _: InvocationContext,
+    ) -> Result<()> {
+        bail!("external proxy and DNS providers do not support safe preflight-disable")
+    }
     /// Reapply a selected proxy provider after a conditional Compose rollback.
     async fn apply_proxy_provider(&self, _: &str, _: InvocationContext) -> Result<()> {
         bail!("external proxy and DNS providers are not installed and configured")
@@ -189,6 +198,8 @@ fn load_compose_recovery(state: &StateStore) -> Result<Option<ComposeRecoveryRec
             record.phase.as_str(),
             "prepared"
                 | "state_saved"
+                | "state_staged"
+                | "state_replaced"
                 | "provider_apply_started"
                 | "compensating"
                 | "state_rolled_back"
@@ -199,6 +210,7 @@ fn load_compose_recovery(state: &StateStore) -> Result<Option<ComposeRecoveryRec
         ) || record
             .phase
             .strip_prefix("applying:")
+            .or_else(|| record.phase.strip_prefix("disabling:"))
             .is_some_and(portable_id);
         if record.version != 1 || !valid_phase {
             bail!("Compose recovery journal version or phase is unsupported")
@@ -324,6 +336,93 @@ fn validate_compose_proxy_state_replacement(
             {
                 bail!("Compose external exposure does not match its proxy route binding")
             }
+        }
+    }
+    Ok(())
+}
+
+fn staged_compose_publications(request: &ComposeProxyStateReplacement) -> Result<Vec<Publication>> {
+    let mut staged = request.expected_publications.clone();
+    for publication in &mut staged {
+        if publication.mode != ExposureMode::ExternalTls {
+            continue;
+        }
+        let exposure = request
+            .expected_exposures
+            .iter()
+            .find(|exposure| exposure.publication_id == publication.id)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Compose cannot replace an active external route without its expected exposure"
+                )
+            })?;
+        publication.mode = ExposureMode::VpnOnly;
+        publication.bind_address = if exposure.public_address.is_ipv6() {
+            exposure
+                .vpn_bind_address
+                .context("replacing a direct IPv6 exposure requires its VPN bind address")?
+                .to_string()
+        } else {
+            exposure.proxy_address.to_string()
+        };
+    }
+    for publication in &request.publications {
+        if !staged.iter().any(|old| old.id == publication.id) {
+            staged.push(publication.clone());
+        }
+    }
+    staged.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(staged)
+}
+
+fn compose_desired_state_matches(
+    current: &[Publication],
+    desired: &[Publication],
+    exposures: &[ExternalExposure],
+) -> bool {
+    if current.len() != desired.len() {
+        return false;
+    }
+    let mut current = current.to_vec();
+    current.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut desired = desired.to_vec();
+    desired.sort_by(|left, right| left.id.cmp(&right.id));
+    current.iter().zip(&desired).all(|(actual, wanted)| {
+        if actual == wanted {
+            return true;
+        }
+        exposures
+            .iter()
+            .find(|exposure| exposure.publication_id == wanted.id)
+            .is_some_and(|exposure| external_publication(exposure, wanted) == *actual)
+    })
+}
+
+fn preflight_compose_replacement_constraints(
+    state: &StateStore,
+    request: &ComposeProxyStateReplacement,
+) -> Result<()> {
+    for previous in &request.expected_exposures {
+        let replacement = request
+            .exposures
+            .iter()
+            .find(|exposure| exposure.id == previous.id);
+        if replacement != Some(previous)
+            && state.get(PCP_AUTO_RENEW_NAMESPACE, &previous.id)?.is_some()
+        {
+            bail!("revoke PCP auto-renew consent before changing or removing this Compose exposure")
+        }
+    }
+    let expected_ids = request
+        .expected_exposures
+        .iter()
+        .map(|exposure| exposure.id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    for exposure in &request.exposures {
+        if !expected_ids.contains(exposure.id.as_str())
+            && state.get(NAMESPACE, &exposure.id)?.is_some()
+        {
+            bail!("Compose exposure identifier is already owned by unrelated state")
         }
     }
     Ok(())
@@ -1304,9 +1403,9 @@ impl ExternalExposurePlugin {
         }
 
         if !request.expected_publications.is_empty() || !request.expected_exposures.is_empty() {
-            bail!(
-                "Compose provider coordinator currently accepts only new application publications"
-            )
+            return self
+                .replace_existing_compose_proxy_state(request, context)
+                .await;
         }
         let vpn_only_routes = request.exposures.is_empty();
         let exposure_publications = request
@@ -1546,6 +1645,409 @@ impl ExternalExposurePlugin {
         }))
     }
 
+    async fn replace_existing_compose_proxy_state(
+        &self,
+        request: ComposeProxyStateReplacement,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        let state = self.store()?;
+        let staged_publications = staged_compose_publications(&request)?;
+        let expected_active_ids = request
+            .expected_exposures
+            .iter()
+            .filter(|exposure| {
+                request.expected_publications.iter().any(|publication| {
+                    publication.id == exposure.publication_id
+                        && publication.mode == ExposureMode::ExternalTls
+                })
+            })
+            .map(|exposure| exposure.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        if expected_active_ids.len() != request.expected_exposures.len() {
+            bail!("Compose expected exposures must match active external proxy routes")
+        }
+        let desired_route_providers = request
+            .publications
+            .iter()
+            .map(|publication| {
+                publication
+                    .provider_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Compose route must name its proxy provider"))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let desired_exposure_providers = request
+            .exposures
+            .iter()
+            .map(|exposure| {
+                request
+                    .publications
+                    .iter()
+                    .find(|publication| publication.id == exposure.publication_id)
+                    .and_then(|publication| publication.provider_id.as_deref())
+                    .ok_or_else(|| anyhow!("Compose exposure route must name its proxy provider"))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        if !request.exposures.is_empty() && desired_route_providers != desired_exposure_providers {
+            bail!(
+                "each Compose proxy provider must own an external exposure in this coordinated replacement"
+            )
+        }
+        let desired_active_ids = request
+            .exposures
+            .iter()
+            .map(|exposure| exposure.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let provider_ids = request
+            .expected_publications
+            .iter()
+            .chain(&request.publications)
+            .map(|publication| {
+                publication
+                    .provider_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Compose route must name its proxy provider"))
+            })
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+
+        // Preflight both halves before changing the stored route snapshot. Old public routes are
+        // explicitly checked for disable, while new publications are checked for their final
+        // external state. No DNS/NAT/firewall mutation happens in these calls.
+        for provider in &provider_ids {
+            self.integration
+                .preflight_proxy_provider(provider, context.clone())
+                .await?;
+        }
+        let (disabled_forwards, disabled_firewall) = self.provider_plan_for_compose_state(
+            &request.app_id,
+            &request.expected_publications,
+            &request.expected_exposures,
+            &std::collections::BTreeSet::new(),
+        )?;
+        for exposure in &request.expected_exposures {
+            self.integration
+                .preflight_disable(
+                    exposure,
+                    disabled_forwards.clone(),
+                    disabled_firewall.clone(),
+                    context.clone(),
+                )
+                .await?;
+        }
+        if !request.exposures.is_empty() {
+            let (desired_forwards, desired_firewall) = self.provider_plan_for_compose_state(
+                &request.app_id,
+                &request.publications,
+                &request.exposures,
+                &desired_active_ids,
+            )?;
+            self.firewall.preflight(&desired_firewall).await?;
+            for exposure in &request.exposures {
+                let publication = request
+                    .publications
+                    .iter()
+                    .find(|publication| publication.id == exposure.publication_id)
+                    .ok_or_else(|| {
+                        anyhow!("Compose exposure does not reference a requested route")
+                    })?;
+                self.integration
+                    .preflight(
+                        exposure,
+                        &external_publication(exposure, publication),
+                        desired_forwards.clone(),
+                        desired_firewall.clone(),
+                        context.clone(),
+                    )
+                    .await?;
+            }
+        }
+        preflight_compose_replacement_constraints(&state, &request)?;
+
+        let recovery = ComposeRecoveryRecord {
+            version: 1,
+            phase: "prepared".into(),
+            request: request.clone(),
+        };
+        write_compose_recovery(&state, &recovery)?;
+        if let Err(error) = replace_compose_proxy_state_transaction(
+            &state,
+            &request.app_id,
+            &request.expected_publications,
+            &staged_publications,
+            &request.expected_exposures,
+            &request.expected_exposures,
+        ) {
+            clear_compose_recovery(&state, &recovery)?;
+            return Err(error);
+        }
+        update_compose_recovery(&state, "state_staged")?;
+
+        let apply_result = async {
+            let mut disabled_ids = std::collections::BTreeSet::new();
+            for exposure in request.expected_exposures.iter().rev() {
+                update_compose_recovery(&state, &format!("disabling:{}", exposure.id))?;
+                let previous_ids = expected_active_ids
+                    .difference(&disabled_ids)
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut desired_ids = previous_ids.clone();
+                desired_ids.remove(exposure.id.as_str());
+                let (previous_forwards, previous_firewall) = self.provider_plan_for_compose_state(
+                    &request.app_id,
+                    &request.expected_publications,
+                    &request.expected_exposures,
+                    &previous_ids,
+                )?;
+                let (desired_forwards, desired_firewall) = self.provider_plan_for_compose_state(
+                    &request.app_id,
+                    &request.expected_publications,
+                    &request.expected_exposures,
+                    &desired_ids,
+                )?;
+                disabled_ids.insert(exposure.id.as_str());
+                self.integration
+                    .disable(
+                        exposure,
+                        previous_forwards,
+                        desired_forwards,
+                        previous_firewall,
+                        desired_firewall,
+                        context.clone(),
+                    )
+                    .await?;
+            }
+
+            replace_compose_proxy_state_transaction(
+                &state,
+                &request.app_id,
+                &staged_publications,
+                &request.publications,
+                &request.expected_exposures,
+                &request.exposures,
+            )?;
+            update_compose_recovery(&state, "state_replaced")?;
+
+            let (desired_forwards, desired_firewall) = self.provider_plan_for_compose_state(
+                &request.app_id,
+                &request.publications,
+                &request.exposures,
+                &desired_active_ids,
+            )?;
+            let mut applied_ids = std::collections::BTreeSet::new();
+            for exposure in &request.exposures {
+                update_compose_recovery(&state, &format!("applying:{}", exposure.id))?;
+                let (previous_forwards, previous_firewall) = self.provider_plan_for_compose_state(
+                    &request.app_id,
+                    &request.publications,
+                    &request.exposures,
+                    &applied_ids,
+                )?;
+                applied_ids.insert(exposure.id.as_str());
+                self.integration
+                    .apply(
+                        exposure,
+                        previous_forwards,
+                        desired_forwards.clone(),
+                        previous_firewall,
+                        desired_firewall.clone(),
+                        context.clone(),
+                    )
+                    .await?;
+            }
+            // Reconcile every adapter from the final complete route set. This clears staged
+            // VPN-only copies from a removed route's former provider when an app switches from,
+            // for example, Caddy to Traefik.
+            for provider in &provider_ids {
+                self.integration
+                    .apply_proxy_provider(provider, context.clone())
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+
+        if let Err(error) = apply_result {
+            let rollback = self
+                .restore_compose_proxy_replacement(&recovery, &context)
+                .await;
+            return match rollback {
+                Ok(()) => Err(error),
+                Err(rollback_error) => {
+                    let _ = update_compose_recovery(&state, "needs_recovery");
+                    bail!(
+                        "Compose replacement failed: {error:#}; compensation incomplete: {rollback_error:#}"
+                    )
+                }
+            };
+        }
+
+        let active_publications = load_publications(&state)?
+            .into_iter()
+            .filter(|publication| publication.app_id == request.app_id)
+            .collect::<Vec<_>>();
+        update_compose_recovery(&state, "providers_applied")?;
+        clear_compose_recovery(&state, &recovery)?;
+        Ok(serde_json::json!({
+            "app_id": request.app_id,
+            "publications": active_publications,
+            "exposures": request.exposures,
+            "providers_applied": true,
+            "replaced": true,
+        }))
+    }
+
+    async fn restore_compose_proxy_replacement(
+        &self,
+        recovery: &ComposeRecoveryRecord,
+        context: &InvocationContext,
+    ) -> Result<()> {
+        let request = &recovery.request;
+        let state = self.store()?;
+        let staged = staged_compose_publications(request)?;
+        let scoped_ids = request
+            .expected_publications
+            .iter()
+            .chain(&request.publications)
+            .map(|publication| publication.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let current_publications = load_publications(&state)?
+            .into_iter()
+            .filter(|publication| publication.app_id == request.app_id)
+            .collect::<Vec<_>>();
+        let current_exposures = self
+            .list()?
+            .into_iter()
+            .filter(|exposure| scoped_ids.contains(exposure.publication_id.as_str()))
+            .collect::<Vec<_>>();
+        let is_expected = current_publications == request.expected_publications
+            && current_exposures == request.expected_exposures;
+        let is_staged =
+            current_publications == staged && current_exposures == request.expected_exposures;
+        let is_desired = current_exposures == request.exposures
+            && compose_desired_state_matches(
+                &current_publications,
+                &request.publications,
+                &request.exposures,
+            );
+        if !is_expected && !is_staged && !is_desired {
+            bail!("Compose replacement recovery is blocked because route or exposure state changed")
+        }
+
+        if is_desired {
+            for exposure in request.exposures.iter().rev() {
+                let current = load_publications(&state)?;
+                let is_active = current.iter().any(|publication| {
+                    publication.id == exposure.publication_id
+                        && publication.mode == ExposureMode::ExternalTls
+                });
+                if !is_active {
+                    continue;
+                }
+                let previous_forwards = self.nat_forwards(None)?;
+                let previous_firewall = self.plan()?.firewall_bindings;
+                let desired_forwards = self.nat_forwards(Some((exposure, false)))?;
+                let desired_firewall = self.firewall_bindings_with_override(exposure, false)?;
+                self.integration
+                    .disable(
+                        exposure,
+                        previous_forwards,
+                        desired_forwards,
+                        previous_firewall,
+                        desired_firewall,
+                        context.clone(),
+                    )
+                    .await?;
+            }
+        }
+
+        let current_publications = load_publications(&state)?
+            .into_iter()
+            .filter(|publication| publication.app_id == request.app_id)
+            .collect::<Vec<_>>();
+        let current_exposures = self
+            .list()?
+            .into_iter()
+            .filter(|exposure| scoped_ids.contains(exposure.publication_id.as_str()))
+            .collect::<Vec<_>>();
+        if current_publications != request.expected_publications
+            || current_exposures != request.expected_exposures
+        {
+            let expected_current = if is_staged {
+                &staged
+            } else {
+                &request.publications
+            };
+            let current_exposure_snapshot = if is_staged {
+                &request.expected_exposures
+            } else {
+                &request.exposures
+            };
+            replace_compose_proxy_state_transaction(
+                &state,
+                &request.app_id,
+                expected_current,
+                &request.expected_publications,
+                current_exposure_snapshot,
+                &request.expected_exposures,
+            )?;
+        }
+
+        let expected_active_ids = request
+            .expected_exposures
+            .iter()
+            .filter(|exposure| {
+                request.expected_publications.iter().any(|publication| {
+                    publication.id == exposure.publication_id
+                        && publication.mode == ExposureMode::ExternalTls
+                })
+            })
+            .map(|exposure| exposure.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut restored_ids = std::collections::BTreeSet::new();
+        for exposure in &request.expected_exposures {
+            if !expected_active_ids.contains(exposure.id.as_str()) {
+                continue;
+            }
+            let mut next_ids = restored_ids.clone();
+            next_ids.insert(exposure.id.as_str());
+            let (previous_forwards, previous_firewall) = self.provider_plan_for_compose_state(
+                &request.app_id,
+                &request.expected_publications,
+                &request.expected_exposures,
+                &restored_ids,
+            )?;
+            let (desired_forwards, desired_firewall) = self.provider_plan_for_compose_state(
+                &request.app_id,
+                &request.expected_publications,
+                &request.expected_exposures,
+                &next_ids,
+            )?;
+            self.integration
+                .apply(
+                    exposure,
+                    previous_forwards,
+                    desired_forwards,
+                    previous_firewall,
+                    desired_firewall,
+                    context.clone(),
+                )
+                .await?;
+            restored_ids = next_ids;
+        }
+        let providers = request
+            .expected_publications
+            .iter()
+            .chain(&request.publications)
+            .filter_map(|publication| publication.provider_id.as_deref())
+            .collect::<std::collections::BTreeSet<_>>();
+        for provider in providers {
+            self.integration
+                .apply_proxy_provider(provider, context.clone())
+                .await?;
+        }
+        clear_compose_recovery(&state, recovery)
+    }
+
     async fn recover_compose_proxy_state(
         &self,
         context: &InvocationContext,
@@ -1586,6 +2088,20 @@ impl ExternalExposurePlugin {
             {
                 bail!("external exposure {id} is not authorized for Compose recovery")
             }
+        }
+
+        if !recovery.request.expected_publications.is_empty()
+            || !recovery.request.expected_exposures.is_empty()
+        {
+            let phase = recovery.phase.clone();
+            self.restore_compose_proxy_replacement(&recovery, context)
+                .await?;
+            return Ok(serde_json::json!({
+                "app_id": recovery.request.app_id,
+                "recovered": true,
+                "phase": phase,
+                "state_restored": true,
+            }));
         }
 
         let current_publications = load_publications(&state)?
@@ -1919,6 +2435,78 @@ impl ExternalExposurePlugin {
                 continue;
             }
             let effective_publication = if enabled_exposure_ids.contains(exposure.id.as_str()) {
+                external_publication(&exposure, publication)
+            } else {
+                publication.clone()
+            };
+            validate_matches(&exposure, &effective_publication)?;
+            firewall_bindings.push(ExternalFirewallBinding {
+                exposure_id: exposure.id.clone(),
+                address: exposure.proxy_address,
+                port: exposure.proxy_port,
+            });
+            if exposure.public_address.is_ipv4() {
+                forwards.push(PortForward {
+                    exposure_id: exposure.id,
+                    protocol: exposure.protocol,
+                    public_address: exposure.public_address,
+                    external_port: exposure.external_port,
+                    internal_address: exposure.proxy_address,
+                    internal_port: exposure.proxy_port,
+                });
+            }
+        }
+        forwards.sort_by(|left, right| left.exposure_id.cmp(&right.exposure_id));
+        firewall_bindings.sort_by(|left, right| left.exposure_id.cmp(&right.exposure_id));
+        homekhelper_privileged::validate_external_firewall_bindings(&firewall_bindings)?;
+        Ok((forwards, firewall_bindings))
+    }
+
+    fn provider_plan_for_compose_state(
+        &self,
+        app_id: &str,
+        app_publications: &[Publication],
+        app_exposures: &[ExternalExposure],
+        enabled_app_exposure_ids: &std::collections::BTreeSet<&str>,
+    ) -> Result<(Vec<PortForward>, Vec<ExternalFirewallBinding>)> {
+        let store = self.store()?;
+        let app_route_ids = load_publications(&store)?
+            .into_iter()
+            .filter(|publication| publication.app_id == app_id)
+            .chain(app_publications.iter().cloned())
+            .map(|publication| publication.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut publications = load_publications(&store)?
+            .into_iter()
+            .filter(|publication| publication.app_id != app_id)
+            .collect::<Vec<_>>();
+        publications.extend(app_publications.iter().cloned());
+        let mut exposures = self
+            .list()?
+            .into_iter()
+            .filter(|exposure| !app_route_ids.contains(&exposure.publication_id))
+            .collect::<Vec<_>>();
+        exposures.extend(app_exposures.iter().cloned());
+
+        let mut forwards = Vec::new();
+        let mut firewall_bindings = Vec::new();
+        for exposure in exposures {
+            let publication = publications
+                .iter()
+                .find(|publication| publication.id == exposure.publication_id)
+                .ok_or_else(|| {
+                    anyhow!("external exposure references a missing proxy publication")
+                })?;
+            let app_owned = publication.app_id == app_id;
+            let enabled = if app_owned {
+                enabled_app_exposure_ids.contains(exposure.id.as_str())
+            } else {
+                publication.mode == ExposureMode::ExternalTls
+            };
+            if !enabled {
+                continue;
+            }
+            let effective_publication = if app_owned {
                 external_publication(&exposure, publication)
             } else {
                 publication.clone()
@@ -3093,6 +3681,237 @@ mod tests {
             vec![
                 "preflight-proxy:vpn.reverse-proxy.caddy".to_owned(),
                 "apply-proxy:vpn.reverse-proxy.caddy".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_external_replacement_disables_old_preflights_new_and_rolls_back_on_failure() {
+        use homekhelper_auth::Subject;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct AllowAll;
+        #[async_trait]
+        impl InvocationAuthorizer for AllowAll {
+            async fn can(&self, _: &str, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+        }
+
+        #[derive(Default)]
+        struct ReplacementIntegration {
+            calls: Mutex<Vec<String>>,
+            fail_first_apply: AtomicBool,
+        }
+        #[async_trait]
+        impl ExternalExposureIntegration for ReplacementIntegration {
+            async fn preflight(
+                &self,
+                exposure: &ExternalExposure,
+                _: &Publication,
+                _: Vec<PortForward>,
+                _: Vec<ExternalFirewallBinding>,
+                _: InvocationContext,
+            ) -> Result<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("preflight-apply:{}", exposure.id));
+                Ok(())
+            }
+            async fn preflight_disable(
+                &self,
+                exposure: &ExternalExposure,
+                _: Vec<PortForward>,
+                _: Vec<ExternalFirewallBinding>,
+                _: InvocationContext,
+            ) -> Result<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("preflight-disable:{}", exposure.id));
+                Ok(())
+            }
+            async fn apply(
+                &self,
+                exposure: &ExternalExposure,
+                _: Vec<PortForward>,
+                _: Vec<PortForward>,
+                _: Vec<ExternalFirewallBinding>,
+                _: Vec<ExternalFirewallBinding>,
+                _: InvocationContext,
+            ) -> Result<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("apply:{}", exposure.id));
+                if self.fail_first_apply.swap(false, Ordering::SeqCst) {
+                    bail!("injected new exposure provider failure")
+                }
+                Ok(())
+            }
+            async fn disable(
+                &self,
+                exposure: &ExternalExposure,
+                _: Vec<PortForward>,
+                _: Vec<PortForward>,
+                _: Vec<ExternalFirewallBinding>,
+                _: Vec<ExternalFirewallBinding>,
+                _: InvocationContext,
+            ) -> Result<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("disable:{}", exposure.id));
+                Ok(())
+            }
+            async fn apply_proxy_provider(
+                &self,
+                provider: &str,
+                _: InvocationContext,
+            ) -> Result<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("apply-proxy:{provider}"));
+                Ok(())
+            }
+            async fn preflight_proxy_provider(
+                &self,
+                provider: &str,
+                _: InvocationContext,
+            ) -> Result<()> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("preflight-proxy:{provider}"));
+                Ok(())
+            }
+        }
+
+        let state = StateStore::open(":memory:").unwrap();
+        let old_publication = compose_publication(2283);
+        let old_exposure = exposure();
+        state
+            .put(
+                PROXY_NAMESPACE,
+                &old_publication.id,
+                &serde_json::to_string(&old_publication).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                NAMESPACE,
+                &old_exposure.id,
+                &serde_json::to_string(&old_exposure).unwrap(),
+            )
+            .unwrap();
+        let integration = Arc::new(ReplacementIntegration::default());
+        integration.fail_first_apply.store(true, Ordering::SeqCst);
+        let plugin = ExternalExposurePlugin::with_firewall(
+            Arc::new(LoopbackPcpNat::default()),
+            Arc::new(RecordingFirewall::default()),
+        )
+        .with_integration(integration.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut desired_publication = compose_publication(9000);
+        desired_publication.hostname = "photos-new.example.net".into();
+        desired_publication.mode = ExposureMode::VpnOnly;
+        let mut desired_exposure = old_exposure.clone();
+        desired_exposure.hostname = desired_publication.hostname.clone();
+        desired_exposure.public_address = "8.8.4.4".parse().unwrap();
+        let context = InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowAll));
+        let result = plugin
+            .invoke_with_context(
+                "replace_compose_state",
+                serde_json::json!({
+                    "app_id":"photos",
+                    "expected_publications":[old_publication.clone()],
+                    "publications":[desired_publication.clone()],
+                    "expected_exposures":[old_exposure.clone()],
+                    "exposures":[desired_exposure.clone()]
+                }),
+                context,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{result:#}").contains("injected new exposure provider failure"),
+            "unexpected Compose replacement error: {result:#}"
+        );
+        let restored_publication: Publication = serde_json::from_str(
+            &state
+                .get(PROXY_NAMESPACE, &old_publication.id)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let restored_exposure: ExternalExposure =
+            serde_json::from_str(&state.get(NAMESPACE, &old_exposure.id).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(restored_publication, old_publication);
+        assert_eq!(restored_exposure, old_exposure);
+        assert!(load_compose_recovery(&state).unwrap().is_none());
+        assert_eq!(
+            *integration.calls.lock().unwrap(),
+            vec![
+                "preflight-proxy:vpn.reverse-proxy.caddy",
+                "preflight-disable:photos",
+                "preflight-apply:photos",
+                "disable:photos",
+                "apply:photos",
+                "apply:photos",
+                "apply-proxy:vpn.reverse-proxy.caddy",
+            ]
+        );
+
+        integration.calls.lock().unwrap().clear();
+        let result = plugin
+            .invoke_with_context(
+                "replace_compose_state",
+                serde_json::json!({
+                    "app_id":"photos",
+                    "expected_publications":[old_publication],
+                    "publications":[desired_publication.clone()],
+                    "expected_exposures":[old_exposure],
+                    "exposures":[desired_exposure.clone()]
+                }),
+                InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowAll)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["replaced"], true);
+        assert_eq!(result["providers_applied"], true);
+        let final_publication: Publication = serde_json::from_str(
+            &state
+                .get(PROXY_NAMESPACE, &desired_publication.id)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let final_exposure: ExternalExposure =
+            serde_json::from_str(&state.get(NAMESPACE, &desired_exposure.id).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(final_publication, desired_publication);
+        assert_eq!(final_exposure, desired_exposure);
+        assert!(load_compose_recovery(&state).unwrap().is_none());
+        assert_eq!(
+            *integration.calls.lock().unwrap(),
+            vec![
+                "preflight-proxy:vpn.reverse-proxy.caddy",
+                "preflight-disable:photos",
+                "preflight-apply:photos",
+                "disable:photos",
+                "apply:photos",
+                "apply-proxy:vpn.reverse-proxy.caddy",
             ]
         );
     }

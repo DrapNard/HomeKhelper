@@ -258,6 +258,9 @@ impl CoreExternalExposureIntegration {
         {
             failures.push(format!("restore prior host firewall bindings: {error:#}"));
         }
+        if state.restore_dns_before_proxy && state.dns_touched {
+            self.restore_dns(state, context, &mut failures).await;
+        }
         if state.nat_enabled
             && state.nat_attempted
             && let Err(error) = self.nat.compensate(state.nat_previous.to_vec()).await
@@ -281,30 +284,39 @@ impl CoreExternalExposureIntegration {
                 failures.push(format!("reapply restored reverse-proxy state: {error:#}"));
             }
         }
-        if state.dns_touched {
-            let restore = match state.dns {
-                Some(record) => match serde_json::to_value(record) {
-                    Ok(input) => self
-                        .invoke(DNS_PLUGIN, "upsert", input, context)
-                        .await
-                        .map(|_| ()),
-                    Err(error) => Err(error.into()),
-                },
-                None => self
-                    .invoke(DNS_PLUGIN, "remove", json!({"id":state.dns_id}), context)
-                    .await
-                    .map(|_| ()),
-            };
-            if let Err(error) = restore {
-                failures.push(format!("restore DNS desired state: {error:#}"));
-            } else if let Err(error) = self
-                .invoke(state.dns_provider, "apply", json!({}), context)
-                .await
-            {
-                failures.push(format!("reapply restored DNS state: {error:#}"));
-            }
+        if !state.restore_dns_before_proxy && state.dns_touched {
+            self.restore_dns(state, context, &mut failures).await;
         }
         failures
+    }
+
+    async fn restore_dns(
+        &self,
+        state: RestoreState<'_>,
+        context: &InvocationContext,
+        failures: &mut Vec<String>,
+    ) {
+        let restore = match state.dns {
+            Some(record) => match serde_json::to_value(record) {
+                Ok(input) => self
+                    .invoke(DNS_PLUGIN, "upsert", input, context)
+                    .await
+                    .map(|_| ()),
+                Err(error) => Err(error.into()),
+            },
+            None => self
+                .invoke(DNS_PLUGIN, "remove", json!({"id":state.dns_id}), context)
+                .await
+                .map(|_| ()),
+        };
+        if let Err(error) = restore {
+            failures.push(format!("restore DNS desired state: {error:#}"));
+        } else if let Err(error) = self
+            .invoke(state.dns_provider, "apply", json!({}), context)
+            .await
+        {
+            failures.push(format!("reapply restored DNS state: {error:#}"));
+        }
     }
 }
 
@@ -357,6 +369,8 @@ struct RestoreState<'a> {
     nat_attempted: bool,
     firewall_attempted: bool,
     dns_touched: bool,
+    // Disable removes proxy, NAT, then DNS, so compensation restores them in reverse order.
+    restore_dns_before_proxy: bool,
 }
 
 #[async_trait]
@@ -409,6 +423,57 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             ),
             (proxy_provider, "apply", json!({})),
         ];
+        self.preflight(&operations, &context).await?;
+        if self.nat_enabled {
+            self.nat.prepare(&desired_forwards)?;
+        }
+        self.firewall.preflight(&desired_firewall).await?;
+        Ok(())
+    }
+
+    async fn preflight_disable(
+        &self,
+        exposure: &ExternalExposure,
+        desired_forwards: Vec<PortForward>,
+        desired_firewall: Vec<ExternalFirewallBinding>,
+        context: InvocationContext,
+    ) -> Result<()> {
+        let publication = self.publication(&exposure.publication_id, &context).await?;
+        Self::validate_publication(exposure, &publication)?;
+        let proxy_provider = Self::proxy_provider(&publication)?;
+        let public_dns_provider = self.selected_public_dns_provider()?;
+        let dns_id = Self::owned_dns_id(exposure);
+        let current_dns = self.dns_record(&dns_id, &context).await?;
+        let snapshot = self.snapshot(&exposure.id)?;
+        if snapshot.is_none() && current_dns.is_some() {
+            bail!("DNS record identifier is not owned by this external exposure")
+        }
+        if snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.accepts_current_dns(current_dns.as_ref()))
+        {
+            bail!("managed DNS record changed outside this external exposure")
+        }
+        if snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.provider_id.as_deref())
+            .is_some_and(|provider| provider != public_dns_provider)
+        {
+            bail!("external exposure is owned by a different public DNS provider")
+        }
+        let disabled_publication = Self::vpn_only_publication(exposure, &publication)?;
+        let mut operations = vec![
+            (
+                PROXY_PLUGIN,
+                "upsert",
+                serde_json::to_value(&disabled_publication)?,
+            ),
+            (proxy_provider, "apply", json!({})),
+        ];
+        if current_dns.is_some() {
+            operations.push((DNS_PLUGIN, "remove", json!({"id":dns_id})));
+        }
+        operations.push((public_dns_provider, "apply", json!({})));
         self.preflight(&operations, &context).await?;
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
@@ -553,6 +618,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                         nat_attempted,
                         firewall_attempted,
                         dns_touched,
+                        restore_dns_before_proxy: false,
                     },
                     &context,
                 )
@@ -585,6 +651,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                         nat_attempted,
                         firewall_attempted,
                         dns_touched: true,
+                        restore_dns_before_proxy: false,
                     },
                     &context,
                 )
@@ -712,6 +779,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                         nat_attempted,
                         firewall_attempted,
                         dns_touched,
+                        restore_dns_before_proxy: true,
                     },
                     &context,
                 )
@@ -741,6 +809,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
                         nat_attempted,
                         firewall_attempted,
                         dns_touched,
+                        restore_dns_before_proxy: true,
                     },
                     &context,
                 )
@@ -1585,7 +1654,7 @@ mod tests {
 
     #[tokio::test]
     async fn disable_restores_state_when_proxy_or_dns_ack_is_lost_after_mutation() {
-        let (integration, fixture, context) = setup(true, false).await;
+        let (integration, fixture, context) = setup(true, true).await;
         let exposure = fixture_exposure("8.8.8.8");
         integration
             .apply(
@@ -1605,9 +1674,9 @@ mod tests {
         integration
             .disable(
                 &exposure,
+                vec![fixture_forward()],
                 Vec::new(),
-                Vec::new(),
-                Vec::new(),
+                vec![fixture_firewall_binding()],
                 Vec::new(),
                 context.clone(),
             )
@@ -1619,20 +1688,36 @@ mod tests {
         );
         assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
 
+        fixture.events.lock().unwrap().clear();
         fixture
             .lose_dns_remove_response_once
             .store(true, Ordering::SeqCst);
         integration
             .disable(
                 &exposure,
+                vec![fixture_forward()],
                 Vec::new(),
-                Vec::new(),
-                Vec::new(),
+                vec![fixture_firewall_binding()],
                 Vec::new(),
                 context,
             )
             .await
             .unwrap_err();
+        assert_eq!(
+            &fixture.events.lock().unwrap()[..],
+            [
+                "proxy-upsert",
+                "proxy-apply",
+                "nat-disable",
+                "nat-apply",
+                "dns-remove",
+                "dns-upsert",
+                "dns-apply",
+                "nat-apply",
+                "proxy-upsert",
+                "proxy-apply",
+            ]
+        );
         assert_eq!(
             fixture.publication.lock().unwrap().as_ref().unwrap().mode,
             ExposureMode::ExternalTls
