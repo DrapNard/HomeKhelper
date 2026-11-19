@@ -2,6 +2,30 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Podman follow-up — 2026-11-19
+
+- The signed candidate for daemon commit `f00e80c9a95ced425ca2f6c928c0e9cc5797971c`
+  (candidate archive SHA-256 `f8db3a72e74c90f9502e4a16449734610a874212ed405470877edd4f13a07400`)
+  was installed into the existing disposable Debian 13 VM. The installed and running daemon
+  matched the candidate's recorded SHA-256. The VM root is ext4, so this development-only install
+  explicitly used `--allow-unsupported-filesystem`; it does not demonstrate Btrfs safety.
+- With HomeKhelper's Podman plugin enabled in that VM, the real runtime/API test passed container
+  create/start/restart/stop, network create/list/connect/disconnect, Compose import, catalog and
+  stack lifecycle, and malformed container-ID rejection. The VM used one vCPU and
+  `restrict=on` networking. A cached nginx image was used; image-pull and Btrfs managed-volume
+  phases were explicitly skipped because external network access was disabled and that guest did
+  not have `btrfs-progs`. Test objects and service overrides were removed, the services were
+  healthy, and the VM was shut down cleanly.
+- The signed-candidate installer harness now extracts only the verified installer inputs instead
+  of expanding the unused full debug/release build archive. The Podman VM harness supports explicit
+  offline runtime-only runs and reports failed operation names/status without echoing request data.
+  Shell syntax, packaging checks, and the runtime VM test pass. These harness changes are in
+  `09cc431`; the signed daemon payload itself is from `f00e80c`.
+- **Still outstanding:** rerun the complete signed-candidate Btrfs volume phase (subvolumes,
+  compression, data retention and mount-loss refusal), and exercise `pull_image` with a local
+  registry or controlled network-enabled disposable guest. The earlier Btrfs VM success remains
+  useful runtime evidence but is not tied to this candidate's digest.
+
 ## Focused Linux hardening — 2026-11-18
 
 - The privileged helper now revalidates each HomeKhelper-managed bind mount against its live
