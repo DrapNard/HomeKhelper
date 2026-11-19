@@ -11,7 +11,9 @@ use homekhelper_plugin_api::{OperationKind, Plugin, PluginMetadata, PluginOperat
 use reqwest::{Client, Url, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const HUB_SEARCH_API: &str = "https://hub.docker.com/v2/search/repositories/";
 const REGISTRY: &str = "https://registry-1.docker.io";
@@ -20,6 +22,8 @@ const MAX_RESPONSE: usize = 512 * 1024;
 const SEARCH_PAGE: u32 = 1;
 const SEARCH_PAGE_SIZE: usize = 25;
 const TAGS_PAGE_SIZE: usize = 25;
+const CACHE_TTL: Duration = Duration::from_secs(30);
+const CACHE_CAPACITY: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HubResult {
@@ -240,6 +244,26 @@ impl DockerHubApi for HttpDockerHubApi {
 
 pub struct DockerHubStorePlugin {
     api: Box<dyn DockerHubApi>,
+    cache: Mutex<HashMap<CacheKey, CacheEntry>>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum CacheKey {
+    Search(String),
+    Tags(String),
+    Resolve(String, String),
+}
+
+#[derive(Clone)]
+enum CachedValue {
+    Search(Vec<HubResult>),
+    Tags(Vec<HubTag>),
+    Resolve(String),
+}
+
+struct CacheEntry {
+    inserted: Instant,
+    value: CachedValue,
 }
 
 impl Default for DockerHubStorePlugin {
@@ -250,7 +274,45 @@ impl Default for DockerHubStorePlugin {
 
 impl DockerHubStorePlugin {
     pub fn new(api: impl DockerHubApi + 'static) -> Self {
-        Self { api: Box::new(api) }
+        Self {
+            api: Box::new(api),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn cached(&self, key: &CacheKey) -> Option<CachedValue> {
+        let now = Instant::now();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, entry| now.saturating_duration_since(entry.inserted) < CACHE_TTL);
+        cache.get(key).map(|entry| entry.value.clone())
+    }
+
+    fn cache(&self, key: CacheKey, value: CachedValue) {
+        let now = Instant::now();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|_, entry| now.saturating_duration_since(entry.inserted) < CACHE_TTL);
+        if !cache.contains_key(&key)
+            && cache.len() >= CACHE_CAPACITY
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            key,
+            CacheEntry {
+                inserted: now,
+                value,
+            },
+        );
     }
 }
 
@@ -338,7 +400,14 @@ impl Plugin for DockerHubStorePlugin {
                 self.operation_resource(operation, &input)?;
                 let query = input.get("query").and_then(Value::as_str).unwrap_or("");
                 validate_query(query)?;
-                Ok(serde_json::to_value(self.api.search(query).await?)?)
+                let query = query.trim();
+                let key = CacheKey::Search(query.to_owned());
+                if let Some(CachedValue::Search(results)) = self.cached(&key) {
+                    return Ok(serde_json::to_value(results)?);
+                }
+                let results = self.api.search(query).await?;
+                self.cache(key, CachedValue::Search(results.clone()));
+                Ok(serde_json::to_value(results)?)
             }
             "resolve" => {
                 self.operation_resource(operation, &input)?;
@@ -350,7 +419,13 @@ impl Plugin for DockerHubStorePlugin {
                 )?;
                 let tag = input.get("tag").and_then(Value::as_str).unwrap_or("");
                 validate_tag(tag)?;
-                Ok(serde_json::json!({"image":self.api.resolve(&repository, tag).await?}))
+                let key = CacheKey::Resolve(repository.clone(), tag.to_owned());
+                if let Some(CachedValue::Resolve(image)) = self.cached(&key) {
+                    return Ok(serde_json::json!({"image":image}));
+                }
+                let image = self.api.resolve(&repository, tag).await?;
+                self.cache(key, CachedValue::Resolve(image.clone()));
+                Ok(serde_json::json!({"image":image}))
             }
             "tags" => {
                 self.operation_resource(operation, &input)?;
@@ -360,7 +435,13 @@ impl Plugin for DockerHubStorePlugin {
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 )?;
-                Ok(serde_json::to_value(self.api.tags(&repository).await?)?)
+                let key = CacheKey::Tags(repository.clone());
+                if let Some(CachedValue::Tags(tags)) = self.cached(&key) {
+                    return Ok(serde_json::to_value(tags)?);
+                }
+                let tags = self.api.tags(&repository).await?;
+                self.cache(key, CachedValue::Tags(tags.clone()));
+                Ok(serde_json::to_value(tags)?)
             }
             _ => bail!("unknown Docker Hub operation"),
         }
@@ -459,9 +540,9 @@ fn valid_digest(digest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
-    struct FakeHub(Mutex<Vec<String>>);
+    struct FakeHub(Arc<Mutex<Vec<String>>>);
     #[async_trait]
     impl DockerHubApi for FakeHub {
         async fn search(&self, query: &str) -> Result<Vec<HubResult>> {
@@ -491,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn provider_returns_discoverable_and_pinned_images_without_network() {
-        let fake = FakeHub(Mutex::new(Vec::new()));
+        let fake = FakeHub(Arc::new(Mutex::new(Vec::new())));
         let plugin = DockerHubStorePlugin::new(fake);
         let results = plugin
             .invoke("search", serde_json::json!({"query":"nginx"}))
@@ -517,6 +598,75 @@ mod tests {
                 .unwrap()
                 .ends_with(&format!("@sha256:{}", "a".repeat(64)))
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_discovery_and_digest_resolution_use_bounded_short_lived_cache() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let plugin = DockerHubStorePlugin::new(FakeHub(Arc::clone(&calls)));
+
+        let first = plugin
+            .invoke("search", serde_json::json!({"query":" nginx "}))
+            .await
+            .unwrap();
+        let repeated = plugin
+            .invoke("search", serde_json::json!({"query":"nginx"}))
+            .await
+            .unwrap();
+        assert_eq!(first, repeated);
+
+        let tags = plugin
+            .invoke("tags", serde_json::json!({"repository":"nginx"}))
+            .await
+            .unwrap();
+        let repeated_tags = plugin
+            .invoke("tags", serde_json::json!({"repository":"library/nginx"}))
+            .await
+            .unwrap();
+        assert_eq!(tags, repeated_tags);
+
+        let first_resolve = plugin
+            .invoke(
+                "resolve",
+                serde_json::json!({"repository":"nginx","tag":"latest"}),
+            )
+            .await
+            .unwrap();
+        let repeated_resolve = plugin
+            .invoke(
+                "resolve",
+                serde_json::json!({"repository":"library/nginx","tag":"latest"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_resolve, repeated_resolve);
+
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "search:nginx".to_owned(),
+                "tags:library/nginx".to_owned(),
+                "resolve:library/nginx:latest".to_owned(),
+            ]
+        );
+
+        for index in 0..=CACHE_CAPACITY {
+            plugin.cache(
+                CacheKey::Search(format!("query-{index}")),
+                CachedValue::Search(Vec::new()),
+            );
+        }
+        assert!(plugin.cache.lock().unwrap().len() <= CACHE_CAPACITY);
+
+        let expired_key = CacheKey::Search("expired-query".into());
+        plugin.cache.lock().unwrap().insert(
+            expired_key.clone(),
+            CacheEntry {
+                inserted: Instant::now() - CACHE_TTL - Duration::from_secs(1),
+                value: CachedValue::Search(Vec::new()),
+            },
+        );
+        assert!(plugin.cached(&expired_key).is_none());
     }
 
     #[test]
