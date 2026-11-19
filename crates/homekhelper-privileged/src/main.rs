@@ -9201,6 +9201,13 @@ fn merge_configured_managed_volume_roots(
         {
             bail!("managed container storage root registry entry is invalid")
         }
+        // Root IDs are authorization resources (`storage:workload-root:<id>`). Two IDs that
+        // point at the same directory would therefore create an ACL alias: permission for one
+        // ID could be used to address the same data through the other. Registration already
+        // prevents this, but validate the persisted registry again at every read boundary.
+        if roots.values().any(|registered| registered == &path) {
+            bail!("managed container storage root registry contains a duplicate path")
+        }
         roots.insert(id, path);
     }
     Ok(roots)
@@ -16620,6 +16627,17 @@ mod tests {
             merge_configured_managed_volume_roots(
                 BTreeMap::from([("default".into(), PathBuf::from("/var/lib/homekhelper"))]),
                 default_override
+            )
+            .is_err()
+        );
+
+        let duplicate_path = ContainerVolumeRootRegistry {
+            roots: BTreeMap::from([("fast-btrfs".into(), PathBuf::from("/srv/containers"))]),
+        };
+        assert!(
+            merge_configured_managed_volume_roots(
+                BTreeMap::from([("default".into(), PathBuf::from("/srv/containers"))]),
+                duplicate_path
             )
             .is_err()
         );
