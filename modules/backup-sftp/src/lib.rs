@@ -3511,6 +3511,10 @@ mod tests {
                 }
                 bail!("simulated server commit with lost upload response")
             }
+            self.published
+                .lock()
+                .unwrap()
+                .insert(request.version_id.clone(), manifest);
             Ok(SftpTransferReport {
                 files: request.files,
                 bytes: request.bytes,
@@ -4572,6 +4576,74 @@ for line in batch.read_text(encoding='utf-8').splitlines():
         assert_eq!(adapter.uploads.load(Ordering::SeqCst), 1);
         assert!(adapter.cleanup_requests.lock().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn journal_delete_failure_after_publish_is_reconciled_without_duplicate_upload()
+    -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-sftp-journal-delete-failure-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_root = root.join("data");
+        fs::create_dir_all(data_root.join("source"))?;
+        fs::write(
+            data_root.join("source/settings.db"),
+            b"durable source payload",
+        )?;
+
+        let state_path = root.join("state.db");
+        let state = StateStore::open(&state_path)?;
+        state.put(PLANS_NAMESPACE, "offsite", &serde_json::to_string(&plan())?)?;
+        rusqlite::Connection::open(&state_path)?.execute_batch(
+            "CREATE TRIGGER fail_sftp_journal_delete BEFORE DELETE ON kv \
+                 WHEN OLD.namespace = 'backup.sftp.staging' \
+                 BEGIN SELECT RAISE(FAIL, 'injected journal delete failure'); END;",
+        )?;
+
+        let secrets = Arc::new(CountingSecrets(AtomicUsize::new(0)));
+        let adapter = Arc::new(RestartRecoveryAdapter::default());
+        let first = BackupSftpPlugin::with_secret_store_and_adapter(
+            &data_root,
+            secrets.clone(),
+            adapter.clone(),
+        );
+        first
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await?;
+
+        let first_report = first.run("offsite", "source", 1024).await?;
+        assert_eq!(adapter.uploads.load(Ordering::SeqCst), 1);
+        assert_eq!(state.list(STAGING_NAMESPACE)?.len(), 1);
+        assert_eq!(adapter.published.lock().unwrap().len(), 1);
+
+        rusqlite::Connection::open(&state_path)?
+            .execute_batch("DROP TRIGGER fail_sftp_journal_delete;")?;
+        drop(first);
+        drop(state);
+
+        let restarted_state = StateStore::open(&state_path)?;
+        let restarted =
+            BackupSftpPlugin::with_secret_store_and_adapter(&data_root, secrets, adapter.clone());
+        restarted
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: restarted_state.clone(),
+            })
+            .await?;
+
+        let recovered_report = restarted.run("offsite", "source", 1024).await?;
+        assert_eq!(recovered_report.remote_path, first_report.remote_path);
+        assert_eq!(adapter.uploads.load(Ordering::SeqCst), 1);
+        assert!(restarted_state.list(STAGING_NAMESPACE)?.is_empty());
+
+        drop(restarted);
+        drop(restarted_state);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[tokio::test]
