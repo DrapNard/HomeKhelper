@@ -946,7 +946,7 @@ fn parse_volume_restore_target(
 
 fn volume_restore_acl_resource(target: &AppVolumeRestoreTarget) -> String {
     format!(
-        "storage:workload-volume:{}/{}",
+        "storage:workload-volume/{}/{}",
         target.container, target.volume
     )
 }
@@ -2296,7 +2296,7 @@ mod tests {
     impl InvocationAuthorizer for VolumeRestorePolicy {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
             anyhow::ensure!(
-                resource == "storage:workload-volume:media-server/config"
+                resource == "storage:workload-volume/media-server/config"
                     && action == "storage.manage",
                 "unexpected app-volume restore ACL check"
             );
@@ -2514,7 +2514,7 @@ mod tests {
         assert_eq!(target.volume, "config");
         assert_eq!(
             volume_restore_acl_resource(&target),
-            "storage:workload-volume:media-server/config"
+            "storage:workload-volume/media-server/config"
         );
         assert!(
             parse_volume_restore_target(
