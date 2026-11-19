@@ -318,8 +318,16 @@ install_targets+=("$installed_inventory")
 # destination aliases. The private backup lives on the system temp filesystem and is removed on
 # either commit or rollback.
 readonly rollback_directory=$(mktemp -d /var/tmp/homekhelper-installer-rollback.XXXXXXXX)
-trap 'rm -rf -- "$rollback_directory"' EXIT
 chmod 0700 "$rollback_directory"
+inventory_source=''
+cleanup_staging() {
+    local status=$?
+    trap - EXIT
+    [[ -z $inventory_source ]] || rm -f -- "$inventory_source"
+    rm -rf -- "$rollback_directory"
+    exit "$status"
+}
+trap cleanup_staging EXIT
 transaction_started=false
 transaction_committed=false
 legacy_container_migrated=false
@@ -398,7 +406,7 @@ done
 # Make a complete, strictly parsed recovery journal durable before the first target is changed.
 # A crash while writing this temporary journal is safe: transaction_started is still false and
 # the recovery helper ignores journal-less staging directories.
-inventory_source="$rollback_directory/installed-artifacts.sha256.source"
+inventory_source=$(mktemp "$install_lock_directory/installed-artifacts.XXXXXXXX")
 {
     for binary in "${managed_binaries[@]}"; do
         digest=$(sha256sum -- "${target_sources[$binary_directory/$binary]}" | cut -d' ' -f1)
@@ -550,6 +558,13 @@ finish_install() {
         else
             printf '%s\n' 'HomeKhelper installer rollback restored the previous files and service state.' >&2
         fi
+    fi
+    if [[ -n $inventory_source ]]; then
+        rm -f -- "$inventory_source" || {
+            printf '%s\n' 'Could not remove the private candidate inventory staging file.' >&2
+            if (( status == 0 )); then status=1; fi
+        }
+        inventory_source=''
     fi
     if [[ $rollback_failed == true ]]; then
         printf 'Preserved recovery snapshot: %s\n' "$rollback_directory" >&2

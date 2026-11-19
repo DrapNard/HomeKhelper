@@ -35,6 +35,15 @@ mapfile -t journal_directory_flush_lines < <(
     && journal_directory_flush_lines[1] < first_replacement_line )) \
     || { printf '%s\n' 'installer can replace targets before its recovery snapshot is durable' >&2; exit 1; }
 
+# The candidate artifact inventory is needed as an install source but is not a rollback snapshot.
+# Keeping it inside the journal makes the recovery helper reject every post-manifest interruption
+# as an unexpected entry, so stage it in the root-private runtime lock directory instead.
+inventory_source_assignment=$(grep -F 'inventory_source=$(mktemp ' "$installer_script")
+[[ $inventory_source_assignment == *'"$install_lock_directory/installed-artifacts.'* ]] \
+    || { printf '%s\n' 'candidate inventory staging file must stay outside the rollback journal' >&2; exit 1; }
+! grep -Fq 'inventory_source="$rollback_directory/' "$installer_script" \
+    || { printf '%s\n' 'candidate inventory staging file is still inside the rollback journal' >&2; exit 1; }
+
 cat > "$stubs/systemctl" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_SYSTEMCTL_LOG"
