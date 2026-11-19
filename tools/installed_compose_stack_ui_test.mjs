@@ -142,6 +142,48 @@ assert.equal(
   'media',
   'Compose export retains the stack volume identity when the definition is edited or re-imported',
 );
+const privateThenSharedCatalog = [
+  {
+    ...catalog[0],
+    package: {
+      ...catalog[0].package,
+      deployment: {
+        ...catalog[0].package.deployment,
+        volumes: [{ name: 'database', mount_path: '/var/lib/database' }],
+      },
+    },
+  },
+  sharedCatalog[1],
+];
+assert.throws(
+  () => context.buildInstalledStackComposeDocument(stack, privateThenSharedCatalog),
+  /inconsistent shared-volume identity/,
+  'export refuses a private first declaration that would otherwise become a shared Compose volume',
+);
+const conflictingSharedCatalog = [
+  sharedCatalog[0],
+  {
+    ...sharedCatalog[1],
+    package: {
+      ...sharedCatalog[1].package,
+      deployment: {
+        ...sharedCatalog[1].package.deployment,
+        volumes: [
+          {
+            ...sharedCatalog[1].package.deployment.volumes[0],
+            storage_root: 'slow',
+            btrfs_compression: 'zlib',
+          },
+        ],
+      },
+    },
+  },
+];
+assert.throws(
+  () => context.buildInstalledStackComposeDocument(stack, conflictingSharedCatalog),
+  /inconsistent shared-volume identity or creation options/,
+  'export refuses conflicting Btrfs root or compression settings for one shared volume',
+);
 assert.throws(
   () => context.buildInstalledStackComposeDocument({ ...stack, runtime: 'native' }, catalog),
   /Docker and Podman/,

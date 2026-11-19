@@ -24,6 +24,27 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 This closes the targeted Podman/Btrfs regression gate for the shared-volume and runtime-identity
 fixes. It does not qualify the full V1, live registry access, Docker parity, or macOS.
 
+## Single-node Compose and storage follow-up — 2026-11-20
+
+- Compose lifecycle identity lookup now selects Docker's `{{.Id}}` or Podman's `{{.ID}}` explicitly.
+  A regression uses fake runtime binaries to verify both templates and the subsequent full-ID/state
+  check. This closes a Podman 5.x gap in identity-guarded stop, restart, rename and removal paths.
+- Compose export now refuses one named volume being represented as both private and shared, and
+  refuses consumers with conflicting Btrfs root, compression, UID/GID or APFS creation options.
+  This avoids exporting a document whose next import would silently change workload storage.
+- Managed storage roots now reject equal or nested paths both when loading persisted registry state
+  and when registering a new root. The inferred external mount point is checked too, preventing a
+  mount under an existing root (or over its managed-volume tree) from hiding that storage.
+- User/group deletion UI now preserves a real HTTP failure after readback confirms the identity is
+  gone, so a partial ACL-cleanup failure is visible. Lost transport responses still resolve through
+  authoritative directory readback.
+- Verification on this source: privileged helper library 103/103 and binary 142/142; targeted
+  Docker/Podman runtime-template regression 1/1; nested-root regression 1/1; Compose/admin UI
+  fixtures, Prettier, workspace formatting and `git diff --check` passed. All Cargo work used one
+  logical CPU. No VM, disk or macOS test was run for these follow-up edits. A fresh signed-candidate
+  Podman browser/Caddy run is the next integration gate; OpenVSCode is excluded from that priority
+  pass.
+
 ## Single-node Podman/Compose hardening — 2026-11-19
 
 - Compose **Restart** now restarts only workloads that were running before the action; stopped

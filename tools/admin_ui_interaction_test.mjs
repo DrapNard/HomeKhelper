@@ -628,6 +628,7 @@ async function groupCreateDeleteFlow() {
   const deletionToasts = [];
   let openedEditor;
   let loseDeleteResponse = true;
+  let failAclCleanup = false;
   const removeContext = vm.createContext({
     document: {
       querySelector: (selector) => (selector === '#server-groups' ? root : new ElementStub()),
@@ -640,6 +641,13 @@ async function groupCreateDeleteFlow() {
       requests.push([url, options]);
       if (url === '/api/v1/groups/family' && options.method === 'DELETE') {
         groups = [];
+        if (failAclCleanup) {
+          const error = new Error(
+            'Group was deleted, but old access rules could not be removed; remove them before reusing this group name.',
+          );
+          error.status = 500;
+          throw error;
+        }
         if (loseDeleteResponse) {
           loseDeleteResponse = false;
           throw new Error('The response was lost after the server deleted the group.');
@@ -685,6 +693,21 @@ async function groupCreateDeleteFlow() {
     'focus returns to Create group after deletion',
   );
   assert.deepEqual(deletionToasts, ['Group deleted']);
+
+  groups = [{ name: 'family', display_name: 'Family' }];
+  removeContext.serverGroups = groups;
+  removeContext.render(groups);
+  failAclCleanup = true;
+  const partialDelete = root.children[1].children[1].children.find(
+    (button) => button.textContent === 'Delete',
+  );
+  await partialDelete.onclick();
+  assert.equal(removeContext.serverGroups.length, 0);
+  assert.equal(
+    deletionToasts.at(-1),
+    'Group was deleted, but old access rules could not be removed; remove them before reusing this group name.',
+    'a partial HTTP failure remains visible after readback confirms the group was deleted',
+  );
 }
 
 async function directoryDisplayNameEditFlow() {

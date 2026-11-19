@@ -3819,7 +3819,7 @@ impl SystemActions for LinuxActions {
         };
         let resolved_runtime_id = if let Some(expected_runtime_id) = expected_runtime_id {
             let id = id.context("expected runtime identity requires a container id")?;
-            let actual_runtime_id = container_runtime_full_id(binary, id)?;
+            let actual_runtime_id = container_runtime_full_id(binary, runtime, id)?;
             verify_container_runtime_identity(expected_runtime_id, &actual_runtime_id)?;
             Some(expected_runtime_id.to_ascii_lowercase())
         } else if matches!(
@@ -3833,7 +3833,7 @@ impl SystemActions for LinuxActions {
         ) {
             match id {
                 Some(id) if container_runtime_has_id(binary, id)? => {
-                    Some(container_runtime_full_id(binary, id)?)
+                    Some(container_runtime_full_id(binary, runtime, id)?)
                 }
                 _ => None,
             }
@@ -3845,7 +3845,7 @@ impl SystemActions for LinuxActions {
             let runtime_id = resolved_runtime_id
                 .as_deref()
                 .context("expected runtime state requires a resolved runtime identity")?;
-            verify_expected_container_state(binary, id, runtime_id, expected_state)?;
+            verify_expected_container_state(binary, runtime, id, runtime_id, expected_state)?;
         }
         let rollback_after_failure = matches!(action, ContainerAction::Create);
         let container_id_for_rollback = id.map(str::to_owned);
@@ -4045,6 +4045,7 @@ impl SystemActions for LinuxActions {
                     if let Some(expected_state) = expected_runtime_state {
                         verify_expected_container_state(
                             binary,
+                            runtime,
                             id,
                             expected_runtime_id.unwrap_or(runtime_id),
                             expected_state,
@@ -4079,7 +4080,7 @@ impl SystemActions for LinuxActions {
                 ContainerAction::Restart => {
                     let id = id.expect("validated container id");
                     if container_runtime_has_id(binary, id)? {
-                        let runtime_id = container_runtime_full_id(binary, id)?;
+                        let runtime_id = container_runtime_full_id(binary, runtime, id)?;
                         if let Some(mount_units) =
                             managed_container_supervisor_mount_units(binary, id)?
                         {
@@ -4097,6 +4098,7 @@ impl SystemActions for LinuxActions {
                     if let Some(expected_state) = expected_runtime_state {
                         verify_expected_container_state(
                             binary,
+                            runtime,
                             id,
                             expected_runtime_id.unwrap_or(runtime_id),
                             expected_state,
@@ -4125,7 +4127,13 @@ impl SystemActions for LinuxActions {
                         .as_deref()
                         .context("container identity was not captured before rename")?;
                     if let Some(expected_state) = expected_runtime_state {
-                        verify_expected_container_state(binary, id, runtime_id, expected_state)?;
+                        verify_expected_container_state(
+                            binary,
+                            runtime,
+                            id,
+                            runtime_id,
+                            expected_state,
+                        )?;
                     }
                     command.args([
                         "rename",
@@ -8935,8 +8943,20 @@ fn container_runtime_inspect(binary: &str, format: &str, id: &str) -> Result<Str
     String::from_utf8(captured.bytes).context("managed-volume workload inspection is not UTF-8")
 }
 
-fn container_runtime_full_id(binary: &str, name: &str) -> Result<String> {
-    let id = container_runtime_inspect(binary, "{{.Id}}", name)?;
+fn container_runtime_id_inspect_template(runtime: &ContainerRuntime) -> &'static str {
+    match runtime {
+        ContainerRuntime::Docker => "{{.Id}}",
+        ContainerRuntime::Podman => "{{.ID}}",
+    }
+}
+
+fn container_runtime_full_id(
+    binary: &str,
+    runtime: &ContainerRuntime,
+    name: &str,
+) -> Result<String> {
+    let id =
+        container_runtime_inspect(binary, container_runtime_id_inspect_template(runtime), name)?;
     let id = id.trim();
     homekhelper_privileged::validate_expected_container_runtime_id(id)?;
     Ok(id.to_ascii_lowercase())
@@ -8961,11 +8981,12 @@ fn container_runtime_is_running(binary: &str, id: &str) -> Result<bool> {
 
 fn verify_expected_container_state(
     binary: &str,
+    runtime: &ContainerRuntime,
     name: &str,
     expected_runtime_id: &str,
     expected_state: &ContainerRuntimeState,
 ) -> Result<()> {
-    let actual_runtime_id = container_runtime_full_id(binary, name)?;
+    let actual_runtime_id = container_runtime_full_id(binary, runtime, name)?;
     verify_container_runtime_identity(expected_runtime_id, &actual_runtime_id)?;
     let actual_running = container_runtime_is_running(binary, &actual_runtime_id)?;
     validate_expected_container_running_state(expected_state, actual_running)
@@ -10331,13 +10352,16 @@ fn merge_configured_managed_volume_roots(
         {
             bail!("managed container storage root registry entry is invalid")
         }
-        // Root IDs are authorization resources (`storage:workload-root:<id>`). Two IDs that
-        // point at the same directory would therefore create an ACL alias: permission for one
-        // ID could be used to address the same data through the other. Registration already
-        // prevents this, but validate the persisted registry again at every read boundary.
-        if roots.values().any(|registered| registered == &path) {
-            bail!("managed container storage root registry contains a duplicate path")
+        if let Some(mount_path) = registered_managed_root_mount_path(&id, &path)? {
+            validate_managed_volume_root_path_available(&mount_path, roots.values())
+                .context("managed container storage mount overlaps an existing managed root")?;
         }
+        // Root IDs are authorization resources (`storage:workload-root:<id>`). Aliased or
+        // nested roots could expose the same data through different ACL resources, or allow a
+        // newly registered mount to hide an existing root's managed-volume tree. Validate the
+        // persisted registry again at every read boundary.
+        validate_managed_volume_root_path_available(&path, roots.values())
+            .context("managed container storage root registry contains overlapping paths")?;
         roots.insert(id, path);
     }
     Ok(roots)
@@ -10376,6 +10400,9 @@ fn register_managed_volume_root(id: &str, mount_path: &Path) -> Result<ManagedVo
         if roots.values().any(|root| root == &directory) {
             bail!("managed workload storage mount is already registered")
         }
+        validate_managed_volume_root_path_available(&directory, roots.values())?;
+        validate_managed_volume_root_path_available(mount_path, roots.values())
+            .context("managed workload storage mount overlaps an existing managed root")?;
 
         let reserved_parent = mount_path.join(".homekhelper");
         let created_parent = create_secure_managed_directory(&reserved_parent, true)?;
@@ -10424,6 +10451,20 @@ fn commit_managed_volume_root_registration(
     sync_directory(reserved_parent)
         .context("sync managed storage directory before registration")?;
     publish_registry().context("publish managed storage root registry")
+}
+
+fn validate_managed_volume_root_path_available<'a>(
+    candidate: &Path,
+    registered_roots: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    if registered_roots.into_iter().any(|registered| {
+        candidate == registered
+            || candidate.starts_with(registered)
+            || registered.starts_with(candidate)
+    }) {
+        bail!("managed workload storage roots must not alias or overlap")
+    }
+    Ok(())
 }
 
 fn unregister_managed_volume_root(id: &str) -> Result<()> {
@@ -15773,6 +15814,61 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn compose_runtime_id_lookup_uses_each_runtimes_inspect_template() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runtime_id = "a".repeat(64);
+        for (runtime, template) in [
+            (ContainerRuntime::Docker, "{{.Id}}"),
+            (ContainerRuntime::Podman, "{{.ID}}"),
+        ] {
+            let directory = std::env::temp_dir().join(format!(
+                "homekhelper-runtime-id-template-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&directory).unwrap();
+            let binary = directory.join("runtime");
+            let calls = directory.join("calls");
+            let calls_path = calls.display().to_string();
+            assert!(!calls_path.contains('\''));
+            fs::write(
+                &binary,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls_path}'\n\
+                     case \"$3\" in\n\
+                       '{template}') printf '%s\\n' '{runtime_id}' ;;\n\
+                       '{{{{.State.Running}}}}') printf 'true\\n' ;;\n\
+                       *) exit 90 ;;\n\
+                     esac\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+
+            verify_expected_container_state(
+                binary.to_str().unwrap(),
+                &runtime,
+                "media-app",
+                &runtime_id,
+                &ContainerRuntimeState::Running,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap(),
+                format!(
+                    "inspect --format {template} media-app\ninspect --format {{{{.State.Running}}}} {runtime_id}\n"
+                )
+            );
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
     #[test]
     fn shared_volume_identity_is_stack_scoped_and_not_a_workload_path() {
         let root = Path::new("/srv/apps/containers");
@@ -20491,12 +20587,15 @@ mod tests {
     fn configured_container_roots_require_opaque_ids_and_absolute_paths() {
         let defaults = BTreeMap::from([("default".into(), PathBuf::from("/var/lib/homekhelper"))]);
         let registry = ContainerVolumeRootRegistry {
-            roots: BTreeMap::from([("fast-btrfs".into(), PathBuf::from("/srv/containers"))]),
+            roots: BTreeMap::from([(
+                "fast-btrfs".into(),
+                PathBuf::from("/srv/.homekhelper/containers"),
+            )]),
         };
         let merged = merge_configured_managed_volume_roots(defaults.clone(), registry).unwrap();
         assert_eq!(
             merged.get("fast-btrfs"),
-            Some(&PathBuf::from("/srv/containers"))
+            Some(&PathBuf::from("/srv/.homekhelper/containers"))
         );
         assert_eq!(
             merged.get("default"),
@@ -20504,7 +20603,10 @@ mod tests {
         );
 
         let unsafe_id = ContainerVolumeRootRegistry {
-            roots: BTreeMap::from([("../../etc".into(), PathBuf::from("/srv/containers"))]),
+            roots: BTreeMap::from([(
+                "../../etc".into(),
+                PathBuf::from("/srv/.homekhelper/containers"),
+            )]),
         };
         assert!(merge_configured_managed_volume_roots(defaults.clone(), unsafe_id).is_err());
         let relative_path = ContainerVolumeRootRegistry {
@@ -20523,12 +20625,52 @@ mod tests {
         );
 
         let duplicate_path = ContainerVolumeRootRegistry {
-            roots: BTreeMap::from([("fast-btrfs".into(), PathBuf::from("/srv/containers"))]),
+            roots: BTreeMap::from([(
+                "fast-btrfs".into(),
+                PathBuf::from("/srv/.homekhelper/containers"),
+            )]),
         };
         assert!(
             merge_configured_managed_volume_roots(
-                BTreeMap::from([("default".into(), PathBuf::from("/srv/containers"))]),
+                BTreeMap::from([(
+                    "default".into(),
+                    PathBuf::from("/srv/.homekhelper/containers")
+                )]),
                 duplicate_path
+            )
+            .is_err()
+        );
+
+        for overlapping_path in [
+            "/var/lib/homekhelper/child/.homekhelper/containers",
+            "/var/lib/.homekhelper/containers",
+        ] {
+            let registry = ContainerVolumeRootRegistry {
+                roots: BTreeMap::from([("fast-btrfs".into(), PathBuf::from(overlapping_path))]),
+            };
+            assert!(
+                merge_configured_managed_volume_roots(
+                    BTreeMap::from([("default".into(), PathBuf::from("/var/lib/homekhelper"))]),
+                    registry
+                )
+                .is_err(),
+                "overlapping managed root should be rejected: {overlapping_path}"
+            );
+        }
+
+        // The registered data directory is a sibling of `homekhelper`, but its inferred mount
+        // point is `/var/lib`. That mount would hide the default managed root, so checking only
+        // the registered data directories is insufficient.
+        let parent_mount = ContainerVolumeRootRegistry {
+            roots: BTreeMap::from([(
+                "fast-btrfs".into(),
+                PathBuf::from("/var/lib/.homekhelper/containers"),
+            )]),
+        };
+        assert!(
+            merge_configured_managed_volume_roots(
+                BTreeMap::from([("default".into(), PathBuf::from("/var/lib/homekhelper"))]),
+                parent_mount,
             )
             .is_err()
         );

@@ -3382,6 +3382,11 @@ async function deleteDirectoryRecordAndConfirm(kind, identifier) {
   if (stillExists) {
     throw mutationError || new Error(`The ${kind} still exists on the server.`);
   }
+  // A real HTTP error may describe a partial server-side deletion (for example, the identity
+  // was removed but stale ACL rules could not be cleaned up). Readback confirms that the record
+  // is gone, but must not hide that actionable failure. A transport error has no HTTP status;
+  // in that case, the readback is the only available way to resolve a lost response.
+  if (mutationError?.status) throw mutationError;
 }
 
 function subjectLabel(subject) {
@@ -7775,14 +7780,30 @@ function buildInstalledStackComposeDocument(stack, catalog) {
     service.volumes = [];
     for (const volume of deployment.volumes || []) {
       const volumeOwner = volumeOwners.get(volume.name);
+      const sharedScope = volume.shared_scope || null;
+      const volumeOptions = {
+        sharedScope,
+        storageRoot: volume.storage_root || 'default',
+        btrfsCompression: volume.btrfs_compression || null,
+        ownerUid: volume.owner_uid ?? null,
+        ownerGid: volume.owner_gid ?? null,
+        apfs: volume.apfs ?? null,
+      };
       if (!volumeOwner) {
-        volumeOwners.set(volume.name, { id, sharedScope: volume.shared_scope || null });
+        volumeOwners.set(volume.name, {
+          id,
+          sharedScope,
+          options: volumeOptions,
+        });
       } else if (
         !volume.shared_scope ||
         volume.shared_scope !== stack.id ||
-        (volumeOwner.sharedScope && volumeOwner.sharedScope !== volume.shared_scope)
+        volumeOwner.sharedScope !== sharedScope ||
+        JSON.stringify(volumeOwner.options) !== JSON.stringify(volumeOptions)
       ) {
-        throw new Error(`Volume ${volume.name} has inconsistent shared-volume identity.`);
+        throw new Error(
+          `Volume ${volume.name} has inconsistent shared-volume identity or creation options.`,
+        );
       }
       service.volumes.push(`${volume.name}:${volume.mount_path}${volume.read_only ? ':ro' : ''}`);
       const options = {};
