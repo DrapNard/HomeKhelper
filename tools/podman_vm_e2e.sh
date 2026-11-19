@@ -90,6 +90,7 @@ readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
 readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
 managed_volume_mount_owned=false
 managed_volume_mount_temporarily_removed=false
+btrfs_image_owned=false
 backup_job_created=false
 shared_backup_job_created=false
 readonly cookie_jar=$(mktemp)
@@ -97,7 +98,7 @@ readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test passwo
 
 cleanup() {
   if [ "$managed_volume_mount_temporarily_removed" = true ]; then
-    mount -t btrfs -o nosuid,nodev "$btrfs_vm_device" "$managed_volume_root" || true
+    mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root" || true
     if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
       managed_volume_mount_temporarily_removed=false
     fi
@@ -154,7 +155,7 @@ cleanup() {
       && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
     umount "$managed_volume_root" || true
   fi
-  if [ "$managed_volume_mount_owned" = true ]; then
+  if [ "$btrfs_image_owned" = true ]; then
     rm -f -- "$btrfs_image"
   fi
   rmdir "$override_directory" 2>/dev/null || true
@@ -184,14 +185,32 @@ fi
 podman info >/dev/null
 if [ "$skip_btrfs_phase" != 1 ]; then
   install --directory --mode 0700 "$managed_volume_root"
-  if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
-    test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
-  else
+  if [ -n "$btrfs_vm_device" ]; then
+    # Explicit-device mode is reserved for a disposable guest-only Btrfs device. Never format
+    # this device or remove an image path while this mode is active.
+    test "$btrfs_vm_device" = /dev/vdb
+    test -b "$btrfs_vm_device"
+    test "$(findmnt --target / --noheadings --output SOURCE)" != "$btrfs_vm_device"
+    test "$(findmnt --target /var/lib --noheadings --output FSTYPE)" = btrfs
+    varlib_source=$(findmnt --target /var/lib --noheadings --output SOURCE)
+    test "${varlib_source%%\[*}" = "$btrfs_vm_device"
+    test "$(blkid --match-tag TYPE --output value "$btrfs_vm_device")" = btrfs
+    ! findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1
     test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
+    test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
     managed_volume_mount_owned=true
-    truncate --size=768M "$btrfs_image"
-    mkfs.btrfs --force "$btrfs_image" >/dev/null
-    mount -o loop "$btrfs_image" "$managed_volume_root"
+    mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+  else
+    if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
+      test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
+    else
+      test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
+      btrfs_image_owned=true
+      managed_volume_mount_owned=true
+      truncate --size=768M "$btrfs_image"
+      mkfs.btrfs --force "$btrfs_image" >/dev/null
+      mount -o loop "$btrfs_image" "$managed_volume_root"
+    fi
   fi
   chown root:root "$managed_volume_root"
   chmod 0700 "$managed_volume_root"
@@ -640,7 +659,7 @@ PY
   fi
   test "$(podman inspect --format '{{.State.Running}}' "$volume_container_name")" = false
   test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
-  mount -t btrfs -o nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+  mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
   managed_volume_mount_temporarily_removed=false
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
   btrfs subvolume show "$volume_path" >/dev/null

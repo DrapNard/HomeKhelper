@@ -2,6 +2,7 @@
 // Guard the Docker Hub discovery flow's safety and accessible feedback contract.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 
 const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 const provider = readFileSync(new URL('../modules/docker-hub/src/lib.rs', import.meta.url), 'utf8');
@@ -18,6 +19,232 @@ const body = (name) => {
   assert.fail(`${name} is complete`);
 };
 
+class ElementStub {
+  constructor(tagName = 'div') {
+    this.tagName = tagName;
+    this.children = [];
+    this.attributes = {};
+    this.classList = { add() {}, remove() {}, toggle() {} };
+    this.hidden = false;
+    this.value = '';
+    this.disabled = false;
+  }
+
+  append(...children) {
+    this.children.push(...children);
+  }
+
+  replaceChildren(...children) {
+    this.children = children;
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+
+  addEventListener(name, handler) {
+    this.listeners ||= {};
+    this.listeners[name] = handler;
+  }
+
+  querySelector(selector) {
+    const tagName = selector.toLowerCase();
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  querySelectorAll(selector) {
+    const tagName = selector.toLowerCase();
+    const found = [];
+    const visit = (element) => {
+      for (const child of element.children) {
+        if (child.tagName === tagName) found.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return found;
+  }
+
+  checkValidity() {
+    return true;
+  }
+
+  reportValidity() {}
+
+  focus() {}
+}
+
+function createDiscoveryHarness({ installedPluginIds, denyPreflight = false }) {
+  const requests = [];
+  const toasts = [];
+  const root = new ElementStub('main');
+  const context = vm.createContext({
+    document: { createElement: (tagName) => new ElementStub(tagName) },
+    visiblePluginIds: installedPluginIds,
+    runtimePluginId: (runtime) => `containers.${runtime}`,
+    managerTextField: (_label, name, value) => {
+      const wrapper = new ElementStub('label');
+      const input = new ElementStub('input');
+      input.name = name;
+      input.value = value;
+      wrapper.append(input);
+      return wrapper;
+    },
+    ui: {
+      selectField: (_label, name, options, config) => {
+        const wrapper = new ElementStub('label');
+        const select = new ElementStub('select');
+        select.name = name;
+        select.value = config.value;
+        select.options = options;
+        wrapper.append(select);
+        return wrapper;
+      },
+    },
+    FormData: class {
+      constructor(form) {
+        this.form = form;
+      }
+
+      get(name) {
+        return (
+          this.form.querySelectorAll('select').find((item) => item.name === name)?.value || null
+        );
+      }
+    },
+    window: { confirm: () => true },
+    pluginOperation: async (plugin, operation, input) => {
+      requests.push([plugin, operation, input]);
+      if (denyPreflight && operation === 'preflight_catalog') {
+        throw Object.assign(new Error('Catalog permission denied.'), { status: 403 });
+      }
+      if (operation === 'search') {
+        return [
+          {
+            repository: 'library/nginx',
+            description: 'Official web server image',
+            official: true,
+            stars: 100,
+          },
+        ];
+      }
+      if (operation === 'resolve') {
+        return { image: `library/nginx@sha256:${'a'.repeat(64)}` };
+      }
+      if (operation === 'list_catalog') return [];
+      if (operation === 'preflight_catalog') return { authorized: true, id: input.id };
+      if (operation === 'upsert_catalog') return input;
+      throw new Error(`Unexpected operation ${plugin}.${operation}`);
+    },
+    errorMessage: (error) => error.message,
+    toast: (message) => toasts.push(message),
+    renderAppsManager: async () => {},
+    refresh: async () => {},
+  });
+
+  vm.runInContext(
+    `${body('dockerHubRuntimeOptions')}\n${body('renderDockerHubDiscovery')}\nthis.render = renderDockerHubDiscovery;`,
+    context,
+  );
+  const section = context.render(root);
+  const [searchForm, selectedForm] = section.querySelectorAll('form');
+  const input = (form, name) => form.querySelectorAll('input').find((item) => item.name === name);
+  const button = (form, label) =>
+    form.querySelectorAll('button').find((item) => item.textContent === label);
+
+  return { requests, toasts, section, searchForm, selectedForm, input, button };
+}
+
+async function exerciseCatalogFlow({ denyPreflight = false, runtimeInstalled = true } = {}) {
+  const ids = new Set(['docker-hub.store', 'apps.core']);
+  if (runtimeInstalled) ids.add('containers.podman');
+  const harness = createDiscoveryHarness({ installedPluginIds: ids, denyPreflight });
+  const { requests, toasts, section, searchForm, selectedForm, input, button } = harness;
+  const query = input(searchForm, 'query');
+  query.value = 'nginx';
+  await searchForm.onsubmit({ preventDefault() {} });
+  const choose = section.querySelectorAll('button').find((item) => item.textContent === 'Choose');
+  assert.ok(choose, 'search results provide a repository choice');
+  choose.onclick();
+
+  await button(selectedForm, 'Resolve immutable digest').onclick();
+  const save = button(selectedForm, 'Add to catalog');
+  assert.ok(save, 'selected repository exposes catalog save action');
+  if (!runtimeInstalled) {
+    assert.equal(
+      save.disabled,
+      true,
+      'catalog save is disabled until Docker or Podman is installed',
+    );
+    return { requests, toasts, selectedForm };
+  }
+
+  assert.equal(save.disabled, false, 'resolved immutable image enables catalog save');
+  await selectedForm.onsubmit({ preventDefault() {} });
+  return { requests, toasts, selectedForm };
+}
+
+async function exercisePodmanDeployment({ denyPreflight = false } = {}) {
+  const requests = [];
+  const toasts = [];
+  const root = new ElementStub('main');
+  const entry = {
+    id: 'library-nginx',
+    name: 'nginx',
+    runtime: 'podman',
+    package: {
+      format_version: 1,
+      image: `library/nginx@sha256:${'a'.repeat(64)}`,
+    },
+  };
+  const context = vm.createContext({
+    document: { createElement: (tagName) => new ElementStub(tagName) },
+    visiblePluginIds: new Set(),
+    runtimePluginId: (runtime) => `containers.${runtime}`,
+    composeDependencyDefinitions: () => [],
+    applyCatalogDeploymentProxy: async () => {},
+    managerTextField: (_label, name, value) => {
+      const wrapper = new ElementStub('label');
+      const input = new ElementStub('input');
+      input.name = name;
+      input.value = value;
+      wrapper.append(input);
+      return wrapper;
+    },
+    applyAppsFormPrimitives() {},
+    FormData: class {
+      constructor(form) {
+        this.values = form.values;
+      }
+
+      get(name) {
+        return this.values?.[name] ?? null;
+      }
+    },
+    window: { confirm: () => true },
+    pluginOperation: async (plugin, operation, input) => {
+      requests.push([plugin, operation, input]);
+      if (denyPreflight && operation === 'preflight_workload') {
+        throw Object.assign(new Error('Workload permission denied.'), { status: 403 });
+      }
+      return { ok: true };
+    },
+    errorMessage: (error) => error.message,
+    toast: (message) => toasts.push(message),
+    renderAppsManager: async () => {},
+    refresh: async () => {},
+  });
+  vm.runInContext(
+    `${body('renderCatalogDeploymentEditor')}\nthis.render = renderCatalogDeploymentEditor;`,
+    context,
+  );
+  context.render(root, entry);
+  const form = root.querySelectorAll('form')[0];
+  form.values = { url: 'http://nginx.test', embed_url: '' };
+  await form.onsubmit({ preventDefault() {} });
+  return { requests, toasts, form };
+}
+
 const discovery = body('renderDockerHubDiscovery');
 const runtimeOptionsSource = body('dockerHubRuntimeOptions');
 const deployment = body('renderCatalogDeploymentEditor');
@@ -31,7 +258,10 @@ assert.deepEqual(
   evaluateRuntimeOptions(new Set(['containers.podman']), (runtime) => `containers.${runtime}`),
   [['podman', 'Podman']],
 );
-assert.deepEqual(evaluateRuntimeOptions(new Set(), (runtime) => `containers.${runtime}`), []);
+assert.deepEqual(
+  evaluateRuntimeOptions(new Set(), (runtime) => `containers.${runtime}`),
+  [],
+);
 assert.ok(apps.includes("visiblePluginIds?.has('docker-hub.store')"));
 assert.ok(discovery.includes("pluginOperation('docker-hub.store', 'search'"));
 assert.ok(discovery.includes('media server, postgres, nginx…'));
@@ -50,10 +280,12 @@ assert.ok(discovery.includes("pluginOperation('apps.core', 'preflight_catalog'")
 assert.ok(discovery.includes("pluginOperation('apps.core', 'upsert_catalog'"));
 assert.ok(discovery.includes('dockerHubRuntimeOptions(visiblePluginIds)'));
 assert.ok(discovery.includes("ui.selectField('Container runtime', 'runtime', runtimeOptions"));
-assert.ok(discovery.includes("runtimeSelect.disabled = true"));
+assert.ok(discovery.includes('runtimeSelect.disabled = true'));
 assert.ok(discovery.includes('if (!runtimeAvailable || !runtime)'));
 assert.ok(discovery.includes('Install and enable Docker or Podman before adding this image'));
-assert.ok(!discovery.includes("availableRuntimes.length ? availableRuntimes : ['docker', 'podman']"));
+assert.ok(
+  !discovery.includes("availableRuntimes.length ? availableRuntimes : ['docker', 'podman']"),
+);
 assert.ok(discovery.indexOf('preflight_catalog') < discovery.indexOf('upsert_catalog'));
 assert.ok(discovery.includes('/^.+@sha256:[a-fA-F0-9]{64}$/'));
 assert.ok(discovery.includes('window.confirm('));
@@ -78,4 +310,72 @@ assert.ok(provider.includes('fn search_url_is_fixed_and_limits_pagination'));
 assert.ok(provider.includes('repo_name'));
 assert.ok(!provider.includes('request(query)'));
 assert.ok(provider.includes('FakeHub'));
+
+const successfulFlow = await exerciseCatalogFlow();
+assert.deepEqual(
+  successfulFlow.requests.map(([plugin, operation]) => `${plugin}.${operation}`),
+  [
+    'docker-hub.store.search',
+    'docker-hub.store.resolve',
+    'apps.core.list_catalog',
+    'apps.core.preflight_catalog',
+    'apps.core.upsert_catalog',
+  ],
+  'catalog preflight must precede the persistent update',
+);
+assert.equal(successfulFlow.requests.at(-1)[2].runtime, 'podman');
+assert.equal(
+  successfulFlow.requests.at(-1)[2].package.image,
+  `library/nginx@sha256:${'a'.repeat(64)}`,
+);
+assert.equal(successfulFlow.requests.at(-1)[2].id, 'library-nginx');
+assert.deepEqual(successfulFlow.toasts, ['Pinned image definition added to the catalog.']);
+
+const deniedFlow = await exerciseCatalogFlow({ denyPreflight: true });
+assert.deepEqual(
+  deniedFlow.requests.map(([, operation]) => operation),
+  ['search', 'resolve', 'list_catalog', 'preflight_catalog'],
+  'denied catalog ACL must prevent the persistent update',
+);
+assert.equal(
+  deniedFlow.selectedForm
+    .querySelectorAll('button')
+    .find((item) => item.textContent === 'Add to catalog').disabled,
+  false,
+);
+
+const noRuntimeFlow = await exerciseCatalogFlow({ runtimeInstalled: false });
+assert.deepEqual(
+  noRuntimeFlow.requests.map(([, operation]) => operation),
+  ['search', 'resolve'],
+  'catalog mutation must not be available without an installed container runtime',
+);
+
+const podmanDeployment = await exercisePodmanDeployment();
+assert.deepEqual(
+  podmanDeployment.requests.map(([plugin, operation]) => `${plugin}.${operation}`),
+  [
+    'apps.core.preflight_workload',
+    'containers.podman.pull_image',
+    'containers.podman.create',
+    'apps.core.upsert',
+    'containers.podman.start',
+  ],
+  'Podman deployment must authorize before pulling and persist the launcher before start',
+);
+assert.equal(
+  podmanDeployment.requests[1][2].image,
+  `library/nginx@sha256:${'a'.repeat(64)}`,
+  'the exact immutable image saved from Docker Hub must reach Podman',
+);
+assert.equal(podmanDeployment.requests[2][2].id, 'library-nginx');
+assert.equal(podmanDeployment.requests[3][2].url, 'http://nginx.test');
+assert.deepEqual(podmanDeployment.toasts, ['Workload deployed and started']);
+
+const deniedDeployment = await exercisePodmanDeployment({ denyPreflight: true });
+assert.deepEqual(
+  deniedDeployment.requests.map(([, operation]) => operation),
+  ['preflight_workload'],
+  'workload ACL denial must prevent image pull, create, launcher mutation, and start',
+);
 console.log('Docker Hub store UI/API contract checks passed');

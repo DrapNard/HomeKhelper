@@ -8,7 +8,8 @@ set -euo pipefail
 }
 
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-readonly temporary_root=$(mktemp -d /tmp/homekhelper-wasm-systemd-e2e.XXXXXXXX)
+readonly temporary_parent=${TMPDIR:-/var/tmp}
+readonly temporary_root=$(mktemp -d "$temporary_parent/homekhelper-wasm-systemd-e2e.XXXXXXXX")
 readonly vm_root="$temporary_root/vm"
 readonly artifact_root="$temporary_root/artifacts"
 readonly generation_root="$artifact_root/generation"
@@ -47,7 +48,7 @@ cleanup() {
             "rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
     fi
     case "$temporary_root" in
-        /tmp/homekhelper-wasm-systemd-e2e.*)
+        "$temporary_parent"/homekhelper-wasm-systemd-e2e.*)
             if [[ -d $temporary_root && ! -L $temporary_root ]]; then
                 rm -rf -- "$temporary_root"
             fi
