@@ -140,8 +140,8 @@ impl Plugin for TraefikPlugin {
         vec![
             PluginOperation {
                 id: "preflight_apply".into(),
-                title: "Check Traefik apply access".into(),
-                description: "Authorize applying publications without reloading Traefik.".into(),
+                title: "Validate Traefik publications".into(),
+                description: "Validate the saved Traefik routes and check permission to apply them. This does not contact or reload Traefik.".into(),
                 kind: OperationKind::Query,
                 capability: "proxy.apply".into(),
                 input_example: serde_json::json!({}),
@@ -165,7 +165,22 @@ impl Plugin for TraefikPlugin {
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         if operation == "preflight_apply" && input == serde_json::json!({}) {
-            return Ok(serde_json::json!({"authorized":true}));
+            let state = self
+                .state
+                .read()
+                .map_err(|_| anyhow!("Traefik state lock poisoned"))?
+                .clone()
+                .ok_or_else(|| anyhow!("Traefik plugin is not initialized"))?;
+            return state
+                .operation_coordinator()
+                .run_exclusive(async {
+                    let publications = self.publications()?;
+                    Ok(serde_json::json!({
+                        "validated": true,
+                        "publication_count": publications.len()
+                    }))
+                })
+                .await;
         }
         if operation != "apply" || input != serde_json::json!({}) {
             bail!("unknown Traefik operation")
@@ -226,5 +241,36 @@ mod tests {
             .unwrap();
         plugin.invoke("apply", serde_json::json!({})).await.unwrap();
         assert_eq!(record.0.lock().unwrap()[0].id, "vpn");
+    }
+
+    #[tokio::test]
+    async fn preflight_validates_saved_routes_without_contacting_traefik() {
+        let state = StateStore::open(":memory:").unwrap();
+        let core = ReverseProxyPlugin::default();
+        core.init(PluginContext {
+            events: EventBus::default(),
+            state: state.clone(),
+        })
+        .await
+        .unwrap();
+        core.invoke("upsert", serde_json::json!({"id":"vpn","app_id":"app","hostname":"app.example.test","bind_address":"100.64.0.2","upstream_port":8080,"mode":"vpn_only"})).await.unwrap();
+        let record = Arc::new(Record::default());
+        let plugin = TraefikPlugin::new(record.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+
+        let result = plugin
+            .invoke("preflight_apply", serde_json::json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(result["validated"], true);
+        assert_eq!(result["publication_count"], 1);
+        assert!(record.0.lock().unwrap().is_empty());
     }
 }

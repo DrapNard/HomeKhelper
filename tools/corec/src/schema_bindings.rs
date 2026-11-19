@@ -182,8 +182,13 @@ fn schema_rust_type(
     ];
     reject_unknown_keys(object, ALLOWED, "property schema")?;
     match object.get("type").and_then(Value::as_str) {
-        Some("string") => match object.get("enum") {
-            Some(values) => {
+        Some("string") => match (
+            object.get("format").and_then(Value::as_str),
+            object.get("enum"),
+        ) {
+            (Some("char"), None) => Ok("char".into()),
+            (Some(format), _) => bail!("unsupported string format {format:?}"),
+            (None, Some(values)) => {
                 let variants = values
                     .as_array()
                     .context("string enum must be an array")?
@@ -219,7 +224,7 @@ fn schema_rust_type(
                 definitions.push(output);
                 Ok(enum_name.into())
             }
-            None => Ok("String".into()),
+            (None, None) => Ok("String".into()),
         },
         Some("boolean") => Ok("bool".into()),
         Some("integer") => match object.get("format").and_then(Value::as_str) {

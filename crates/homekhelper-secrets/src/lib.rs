@@ -882,14 +882,42 @@ impl RecoverableTpmVaultStore {
         let destination = host_root
             .join(Self::HOST_NAMESPACE)
             .join(format!("{}.cred", Self::HOST_KEY));
+        let previous_wrapper = match std::fs::symlink_metadata(&destination) {
+            Ok(_) => Some(read_private_bounded(
+                &destination,
+                SystemdCredentialsStore::MAX_CIPHERTEXT_BYTES,
+            )?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("inspect existing TPM wrapper"),
+        };
         create_private_directory(destination.parent().context("TPM wrapper has no parent")?)?;
-        atomic_private_write(&destination, &ciphertext)
-            .context("publish replacement TPM wrapper")?;
+        if let Err(publish_error) = atomic_private_write(&destination, &ciphertext) {
+            if let Err(rollback_error) =
+                restore_previous_tpm_wrapper(&destination, previous_wrapper.as_deref())
+            {
+                return Err(publish_error).context(format!(
+                    "publish replacement TPM wrapper failed and rollback also failed: {rollback_error:#}"
+                ));
+            }
+            return Err(publish_error).context("publish replacement TPM wrapper");
+        }
 
         // Verify the published wrapper against both the new TPM and the independent recovery
-        // wrapper. If verification fails, recovery-key access still remains available.
-        Self::verify_recovery_wrapper_with_tpm_provider(root, recovery_key, tpm_provider)
-            .context("verify rebound TPM and recovery wrappers")
+        // wrapper. If verification fails, restore the previous wrapper rather than discarding a
+        // still-usable TPM binding. Recovery-key access remains available either way.
+        if let Err(verify_error) =
+            Self::verify_recovery_wrapper_with_tpm_provider(root, recovery_key, tpm_provider)
+        {
+            if let Err(rollback_error) =
+                restore_previous_tpm_wrapper(&destination, previous_wrapper.as_deref())
+            {
+                return Err(verify_error).context(format!(
+                    "verify rebound TPM and recovery wrappers failed and rollback also failed: {rollback_error:#}"
+                ));
+            }
+            return Err(verify_error).context("verify rebound TPM and recovery wrappers");
+        }
+        Ok(())
     }
 
     pub fn verify_recovery_wrapper(root: impl AsRef<Path>, recovery_key: &[u8; 32]) -> Result<()> {
@@ -2633,6 +2661,17 @@ fn atomic_private_write(path: &Path, value: &[u8]) -> Result<()> {
     sync_parent_directory(path).context("persist encrypted vault secret replacement")
 }
 
+fn restore_previous_tpm_wrapper(path: &Path, previous: Option<&[u8]>) -> Result<()> {
+    if let Some(previous) = previous {
+        return atomic_private_write(path, previous).context("restore previous TPM wrapper");
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => sync_parent_directory(path).context("persist removal of unverified TPM wrapper"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("remove unverified TPM wrapper"),
+    }
+}
+
 fn private_temporary_path(path: &Path, extension: &str) -> Result<PathBuf> {
     let mut random = [0_u8; 16];
     random_fill(&mut random).map_err(|_| anyhow::anyhow!("generate secret temporary name"))?;
@@ -3343,6 +3382,90 @@ mod tests {
                 .unwrap()
                 .windows(b"preserve-this-encrypted-record".len())
                 .any(|window| window == b"preserve-this-encrypted-record")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_tpm_rebind_restores_the_previously_usable_wrapper() {
+        #[derive(Clone)]
+        struct TestTpmProvider([u8; 32]);
+        impl TpmCredentialProvider for TestTpmProvider {
+            fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+                seal_recovery_data(&self.0, b"test-rebind-rollback-v1", plaintext)
+            }
+
+            fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+                open_recovery_data(&self.0, b"test-rebind-rollback-v1", ciphertext)
+            }
+        }
+
+        struct FailsAfterStaging {
+            decryptions: std::sync::atomic::AtomicUsize,
+        }
+        impl TpmCredentialProvider for FailsAfterStaging {
+            fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+                seal_recovery_data(&[0x76; 32], b"test-rebind-rollback-v1", plaintext)
+            }
+
+            fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+                if self
+                    .decryptions
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    != 0
+                {
+                    bail!("simulated TPM became unavailable after staging")
+                }
+                open_recovery_data(&[0x76; 32], b"test-rebind-rollback-v1", ciphertext)
+            }
+        }
+
+        let root = temporary_vault_root();
+        create_private_directory(&root).unwrap();
+        let live_root = root.join("live");
+        let recovery_key = [0x77; 32];
+        let original_provider: Arc<dyn TpmCredentialProvider> =
+            Arc::new(TestTpmProvider([0x75; 32]));
+        let store = RecoverableTpmVaultStore::initialize_with_tpm_provider(
+            &live_root,
+            &recovery_key,
+            Some(Arc::clone(&original_provider)),
+        )
+        .unwrap();
+        store
+            .put("backup", "credential", b"still-recoverable")
+            .await
+            .unwrap();
+
+        let wrapper_path = live_root
+            .join(RecoverableTpmVaultStore::DIRECTORY)
+            .join(RecoverableTpmVaultStore::HOST_STORE)
+            .join(RecoverableTpmVaultStore::HOST_NAMESPACE)
+            .join(format!("{}.cred", RecoverableTpmVaultStore::HOST_KEY));
+        let original_wrapper = std::fs::read(&wrapper_path).unwrap();
+        let replacement_provider: Arc<dyn TpmCredentialProvider> = Arc::new(FailsAfterStaging {
+            decryptions: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        assert!(
+            RecoverableTpmVaultStore::rebind_tpm_wrapper_with_provider(
+                &live_root,
+                &recovery_key,
+                Some(replacement_provider),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&wrapper_path).unwrap(), original_wrapper);
+        let still_open =
+            RecoverableTpmVaultStore::open_with_tpm_provider(&live_root, Some(original_provider))
+                .unwrap();
+        assert_eq!(
+            still_open
+                .get("backup", "credential")
+                .await
+                .unwrap()
+                .unwrap(),
+            b"still-recoverable"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -1915,16 +1915,20 @@ fn validate_input_property_schema(
             "type",
         ],
     )?;
-    if let Some(format) = object.get("format")
-        && (object.get("type").and_then(serde_json::Value::as_str) != Some("integer")
-            || !matches!(
-                format.as_str(),
+    if let Some(format) = object.get("format") {
+        let format = format.as_str();
+        let kind = object.get("type").and_then(serde_json::Value::as_str);
+        let supported_integer_format = kind == Some("integer")
+            && matches!(
+                format,
                 Some(
                     "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
                 )
-            ))
-    {
-        return Err(anyhow!("plugin input integer format is unsupported"));
+            );
+        let supported_string_format = kind == Some("string") && format == Some("char");
+        if !supported_integer_format && !supported_string_format {
+            return Err(anyhow!("plugin input format is unsupported"));
+        }
     }
     match object.get("type").and_then(serde_json::Value::as_str) {
         Some("string" | "boolean" | "integer" | "number") => {
@@ -2104,7 +2108,15 @@ fn validate_input_value(
         ));
     }
     match object.get("type").and_then(serde_json::Value::as_str) {
-        Some("string") if input.as_str().is_some_and(|value| value.len() <= 65_536) => Ok(()),
+        Some("string")
+            if input.as_str().is_some_and(|value| {
+                value.len() <= 65_536
+                    && (object.get("format").and_then(serde_json::Value::as_str) != Some("char")
+                        || value.chars().count() == 1)
+            }) =>
+        {
+            Ok(())
+        }
         Some("boolean") if input.is_boolean() => Ok(()),
         Some("integer") if integer_input_matches_format(input, object) => Ok(()),
         Some("number") if input.as_f64().is_some() => Ok(()),

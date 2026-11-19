@@ -1,7 +1,8 @@
 //! Fail-closed WIT record binding and operation-schema generator for the flat core-Wasm JSON ABI.
 //!
 //! This is deliberately a parser for a small source subset, not a WebAssembly component parser.
-//! It extracts named WIT records composed of primitive fields, aliases, optional fields, lists of
+//! It extracts named WIT records composed of primitive fields (including Unicode scalar `char`),
+//! aliases, optional fields, lists of
 //! primitives, simple WIT enums or named records, and bounded acyclic record references.
 
 use anyhow::{Context, Result, bail};
@@ -452,6 +453,7 @@ fn parse_record_names(tokens: &[String]) -> Result<BTreeSet<String>> {
 #[derive(Clone, Debug)]
 enum ValueType {
     String,
+    Character,
     Boolean,
     Integer(IntegerWidth),
     Number,
@@ -492,6 +494,7 @@ impl ValueType {
     fn json_schema_name(&self) -> &'static str {
         match self {
             Self::String => "string",
+            Self::Character => "string",
             Self::Boolean => "boolean",
             Self::Integer(_) => "integer",
             Self::Number => "number",
@@ -521,6 +524,7 @@ fn value_type_schema(
             "format": width.schema_format(),
         })),
         ValueType::Record(name) => record_schema(name, records, visiting, depth + 1),
+        ValueType::Character => Ok(json!({"type": "string", "format": "char"})),
         primitive => Ok(json!({"type": primitive.json_schema_name()})),
     }
 }
@@ -536,6 +540,7 @@ fn parse_field_type(
     let token = tokens.get(cursor).context("WIT field type is missing")?;
     let primitive = match token.as_str() {
         "string" => Some(ValueType::String),
+        "char" => Some(ValueType::Character),
         "bool" => Some(ValueType::Boolean),
         "s8" => Some(ValueType::Integer(IntegerWidth::Signed8)),
         "s16" => Some(ValueType::Integer(IntegerWidth::Signed16)),
@@ -952,6 +957,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn generates_unicode_scalar_bindings_and_rejects_multi_scalar_values() {
+        let wit = "package x:y; interface i { record input { initial: char, optional-mark: option<char>, marks: list<char>, } }";
+        let (rust, schema) = generate_record(wit, "input").unwrap();
+        assert!(rust.contains("pub initial: char"), "{rust}");
+        assert!(rust.contains("pub optional_mark: Option<char>"), "{rust}");
+        assert!(rust.contains("pub marks: Vec<char>"), "{rust}");
+
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(schema["properties"]["initial"]["format"], "char");
+        assert_eq!(schema["properties"]["optional-mark"]["format"], "char");
+        assert_eq!(schema["properties"]["marks"]["items"]["format"], "char");
+        validate_ui_input_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
+
+        homekhelper_plugin_api::validate_operation_input(
+            &schema,
+            &serde_json::json!({"initial":"🦀", "optional-mark":"é", "marks":["x", "𝄞"]}),
+        )
+        .unwrap();
+        for invalid in [
+            serde_json::json!({"initial":"ab"}),
+            serde_json::json!({"initial":""}),
+            serde_json::json!({"initial":"a", "marks":["too long"]}),
+        ] {
+            assert!(
+                homekhelper_plugin_api::validate_operation_input(&schema, &invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

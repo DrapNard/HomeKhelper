@@ -6639,6 +6639,15 @@ function renderDockerHubDiscovery(root) {
   const descriptionField = managerTextField('Description', 'description', '', { type: 'text' });
   const descriptionInput = descriptionField.querySelector('input');
   descriptionInput.maxLength = 2048;
+  const availableRuntimes = ['docker', 'podman'].filter((runtime) =>
+    visiblePluginIds?.has(runtimePluginId(runtime)),
+  );
+  const runtimeOptions = (availableRuntimes.length ? availableRuntimes : ['docker', 'podman']).map(
+    (runtime) => [runtime, runtime === 'docker' ? 'Docker' : 'Podman'],
+  );
+  const runtimeField = ui.selectField('Container runtime', 'runtime', runtimeOptions, {
+    value: availableRuntimes[0] || 'docker',
+  });
   const resolve = document.createElement('button');
   resolve.type = 'button';
   resolve.className = 'ui-button ui-button--ghost';
@@ -6664,6 +6673,7 @@ function renderDockerHubDiscovery(root) {
     tagField,
     nameField,
     descriptionField,
+    runtimeField,
     pinResult,
     selectedFeedback,
     actions,
@@ -6830,7 +6840,7 @@ function renderDockerHubDiscovery(root) {
         manifest_version: 1,
         id,
         name,
-        runtime: 'docker',
+        runtime: String(new FormData(selected).get('runtime') || 'docker'),
         description,
         package: { format_version: 1, image: resolvedImage },
       };

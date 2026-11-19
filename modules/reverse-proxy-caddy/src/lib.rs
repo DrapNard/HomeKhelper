@@ -138,7 +138,7 @@ impl Plugin for CaddyPlugin {
     }
     fn operations(&self) -> Vec<PluginOperation> {
         vec![
-            PluginOperation { id:"preflight_apply".into(), title:"Check Caddy apply access".into(), description:"Authorize applying publications without reloading Caddy.".into(), kind:OperationKind::Query, capability:"proxy.apply".into(), input_example:serde_json::json!({}) },
+            PluginOperation { id:"preflight_apply".into(), title:"Validate Caddy publications".into(), description:"Validate the saved Caddy routes and check permission to apply them. This does not contact or reload Caddy.".into(), kind:OperationKind::Query, capability:"proxy.apply".into(), input_example:serde_json::json!({}) },
             PluginOperation { id:"apply".into(), title:"Apply Caddy publications".into(), description:"Validate and atomically apply all proxy publications through the privileged helper.".into(), kind:OperationKind::Command, capability:"proxy.apply".into(), input_example:serde_json::json!({}) }
         ]
     }
@@ -151,7 +151,22 @@ impl Plugin for CaddyPlugin {
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         if operation == "preflight_apply" && input == serde_json::json!({}) {
-            return Ok(serde_json::json!({"authorized":true}));
+            let state = self
+                .state
+                .read()
+                .map_err(|_| anyhow!("Caddy state lock poisoned"))?
+                .clone()
+                .ok_or_else(|| anyhow!("Caddy plugin is not initialized"))?;
+            return state
+                .operation_coordinator()
+                .run_exclusive(async {
+                    let publications = self.publications()?;
+                    Ok(serde_json::json!({
+                        "validated": true,
+                        "publication_count": publications.len()
+                    }))
+                })
+                .await;
         }
         if operation != "apply" || input != serde_json::json!({}) {
             bail!("unknown Caddy operation")
@@ -217,5 +232,36 @@ mod tests {
             .unwrap();
         plugin.invoke("apply", serde_json::json!({})).await.unwrap();
         assert_eq!(applier.0.lock().unwrap()[0].id, "vpn");
+    }
+
+    #[tokio::test]
+    async fn preflight_validates_saved_routes_without_contacting_caddy() {
+        let state = StateStore::open(":memory:").unwrap();
+        let core = ReverseProxyPlugin::default();
+        core.init(PluginContext {
+            events: EventBus::default(),
+            state: state.clone(),
+        })
+        .await
+        .unwrap();
+        core.invoke("upsert", serde_json::json!({"id":"vpn","app_id":"app","hostname":"app.example.test","bind_address":"100.64.0.2","upstream_port":8080,"mode":"vpn_only"})).await.unwrap();
+        let applier = Arc::new(RecordingApplier::default());
+        let plugin = CaddyPlugin::new(applier.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+
+        let result = plugin
+            .invoke("preflight_apply", serde_json::json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(result["validated"], true);
+        assert_eq!(result["publication_count"], 1);
+        assert!(applier.0.lock().unwrap().is_empty());
     }
 }

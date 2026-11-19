@@ -45,6 +45,8 @@ const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST_FILES: usize = 100_000;
 #[cfg(target_os = "linux")]
+const STALE_STAGING_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+#[cfg(target_os = "linux")]
 const MAX_UEVENT_BYTES: usize = 4096;
 #[cfg(target_os = "linux")]
 const MAX_UEVENTS_PER_BATCH: usize = 64;
@@ -1256,6 +1258,67 @@ impl RetentionDirectory {
     }
 }
 
+/// Recognize only staging directories created by this provider. The timestamp and UUID format
+/// make this namespace distinct from user data and published backup versions.
+fn is_removable_staging_name(name: &str) -> bool {
+    let Some(value) = name.strip_prefix(".homekhelper-") else {
+        return false;
+    };
+    let Some((version, id)) = value.split_once('-') else {
+        return false;
+    };
+    is_version(version)
+        && Uuid::parse_str(id).is_ok_and(|parsed| parsed.hyphenated().to_string() == id)
+}
+
+#[cfg(target_os = "linux")]
+fn staging_entry_is_stale(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= STALE_STAGING_AGE)
+}
+
+/// Reclaim abandoned copies left by a daemon crash or a media removal. Cleanup is deliberately
+/// conservative: only old, real directories in our private staging namespace qualify, and their
+/// tree is removed through a pinned descriptor for the same removable mount instance.
+#[cfg(target_os = "linux")]
+fn cleanup_stale_staging(
+    destination: &Path,
+    expected_identity: &RemovableMountIdentity,
+) -> Result<u32> {
+    let pinned_destination = RetentionDirectory::open(destination, Some(expected_identity))?;
+    let now = SystemTime::now();
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(pinned_destination.path())? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_removable_staging_name(&name) {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if staging_entry_is_stale(modified, now) {
+            stale.push(name);
+        }
+    }
+
+    for name in &stale {
+        pinned_destination.remove_version(name)?;
+    }
+    if !stale.is_empty() {
+        pinned_destination
+            .sync()
+            .context("synchronize abandoned removable backup cleanup")?;
+    }
+    Ok(stale.len() as u32)
+}
+
 #[cfg(target_os = "linux")]
 fn statx_removable_mount_identity_for_fd(fd: RawFd) -> Result<RemovableMountIdentity> {
     const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x0000_4000;
@@ -1687,6 +1750,20 @@ fn run_removable_backup_from_source(
     if !destination.starts_with(&mount) {
         bail!("removable-media backup destination escapes configured mount")
     }
+    let recovered_staging = {
+        #[cfg(target_os = "linux")]
+        {
+            // `removable_mount_with_identity` already verified the current mount. Opening the
+            // destination through a pinned descriptor below confirms that same identity without
+            // consuming another inspector check before staging begins. That matters on hot-unplug:
+            // a later failure must leave the partial staging tree untouched for safe recovery.
+            cleanup_stale_staging(&destination, &mount_identity)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    };
     let version = version_name()?;
     let staging = destination.join(format!(".homekhelper-{version}-{}", Uuid::new_v4()));
     let final_path = destination.join(&version);
@@ -1834,6 +1911,7 @@ fn run_removable_backup_from_source(
         "files": files,
         "bytes": bytes,
         "removed_versions": removed_versions,
+        "recovered_staging": recovered_staging,
     }))
 }
 
@@ -2303,6 +2381,30 @@ mod tests {
         assert_eq!(uevent_retry_delay(5), Duration::from_secs(32));
         assert_eq!(uevent_retry_delay(6), Duration::from_secs(60));
         assert_eq!(uevent_retry_delay(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_backup_recovery_only_matches_old_provider_staging() {
+        let uuid = Uuid::new_v4();
+        let staging = format!(".homekhelper-00000000000000000001-{uuid}");
+        assert!(is_removable_staging_name(&staging));
+        assert!(!is_removable_staging_name("00000000000000000001"));
+        assert!(!is_removable_staging_name(
+            ".homekhelper-00000000000000000001-not-a-uuid"
+        ));
+        assert!(!is_removable_staging_name(&format!(
+            ".homekhelper-00000000000000000001-{}-extra",
+            uuid.hyphenated()
+        )));
+
+        let now = SystemTime::now();
+        let threshold = now.checked_sub(STALE_STAGING_AGE).unwrap();
+        let recent = now.checked_sub(Duration::from_secs(1)).unwrap();
+        let future = now + Duration::from_secs(1);
+        assert!(staging_entry_is_stale(threshold, now));
+        assert!(!staging_entry_is_stale(recent, now));
+        assert!(!staging_entry_is_stale(future, now));
     }
 
     struct FileWritePolicy {
@@ -3388,7 +3490,7 @@ mod tests {
     async fn app_volume_lease_is_released_only_after_removable_version_publish() {
         let root = root("volume-source");
         let snapshot = root
-            .join("backup-snapshots")
+            .join(".homekhelper-backup-snapshots")
             .join("123e4567-e89b-42d3-a456-426614174000");
         let publication_root = root.join("mounts/usb1/homekhelper/documents");
         fs::create_dir_all(&snapshot).unwrap();
