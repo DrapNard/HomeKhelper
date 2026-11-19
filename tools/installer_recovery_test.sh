@@ -349,6 +349,28 @@ grep -Fq 'recovery snapshot digest mismatch: usr/bin/homekhelperd' "$temporary_r
 grep -Fxq 'new daemon' "$corrupt_root/usr/bin/homekhelperd"
 [[ -d $corrupt_root/var/tmp/$corrupt_transaction ]]
 
+# A successful replay deletes the journal directory. Preserve unexpected user data and refuse
+# before any service is stopped or install target is changed.
+readonly unexpected_entry_root="$temporary_root/unexpected-entry-root"
+readonly unexpected_entry_transaction='homekhelper-installer-rollback.unexpected-entry'
+mkdir -p -- "$unexpected_entry_root"
+make_fixture "$unexpected_entry_root" "$unexpected_entry_transaction"
+printf '%s\n' 'keep this evidence' \
+    > "$unexpected_entry_root/var/tmp/$unexpected_entry_transaction/operator-note"
+: > "$TEST_SYSTEMCTL_LOG"
+if "$recovery_helper" --recover --root "$unexpected_entry_root" \
+    > "$temporary_root/unexpected-entry.out" 2>&1; then
+    printf '%s\n' 'recovery deleted an unexpected file from its rollback journal' >&2
+    exit 1
+fi
+grep -Fq 'recovery journal contains an unexpected entry; preserving it: operator-note' \
+    "$temporary_root/unexpected-entry.out"
+[[ ! -s $TEST_SYSTEMCTL_LOG ]]
+grep -Fxq 'new daemon' "$unexpected_entry_root/usr/bin/homekhelperd"
+grep -Fxq 'keep this evidence' \
+    "$unexpected_entry_root/var/tmp/$unexpected_entry_transaction/operator-note"
+[[ -d $unexpected_entry_root/var/tmp/$unexpected_entry_transaction ]]
+
 # Do not overwrite a binary that an operator changed after an interrupted update. Validate every
 # live destination before stopping services or restoring any member of the transaction.
 readonly modified_target_root="$temporary_root/modified-target-root"

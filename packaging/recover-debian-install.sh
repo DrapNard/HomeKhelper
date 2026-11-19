@@ -291,6 +291,31 @@ for required_unit in homekhelperd.service homekhelper-privileged.service; do
         || fail "recovery manifest omits a mandatory service: $required_unit"
 done
 
+# Recovery removes the whole private journal after a successful replay. Reject unrelated entries
+# before stopping anything, so a partially written journal or operator-added file is preserved
+# for inspection instead of being silently deleted by the final rm -rf.
+declare -A expected_recovery_entries=([manifest]=1)
+for index in "${!target_paths[@]}"; do
+    if [[ ${target_presence[$index]} == present ]]; then
+        relative_path=${target_paths[$index]}
+        key=_${relative_path//\//_}
+        expected_recovery_entries[$key]=1
+    fi
+done
+mapfile -d '' -t pending_entries < <(
+    find "$pending" -mindepth 1 -maxdepth 1 -printf '%f\0'
+)
+for entry in "${pending_entries[@]}"; do
+    [[ -n ${expected_recovery_entries[$entry]+x} ]] \
+        || fail "recovery journal contains an unexpected entry; preserving it: $entry"
+    [[ -f $pending/$entry && ! -L $pending/$entry ]] \
+        || fail "recovery journal entry is not a regular file; preserving it: $entry"
+done
+for entry in "${!expected_recovery_entries[@]}"; do
+    [[ -f $pending/$entry && ! -L $pending/$entry ]] \
+        || fail "recovery journal entry is missing or unsafe: $entry"
+done
+
 for relative_path in "${target_paths[@]}"; do
     IFS=/ read -r -a path_components <<< "$relative_path"
     parent=$root_directory
