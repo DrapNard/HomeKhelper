@@ -10847,6 +10847,26 @@ fn remove_managed_volume_copy_receipt(
     Ok(())
 }
 
+fn require_published_managed_volume_copy_receipt(
+    ledger: &ManagedVolumeCopyReceiptLedger,
+    source_root: &str,
+    target_root: &str,
+    container: &str,
+    volume: &str,
+    expected_target_uuid: &str,
+) -> Result<()> {
+    let key = managed_volume_copy_receipt_key(source_root, target_root, container, volume);
+    let receipt = ledger
+        .receipts
+        .get(&key)
+        .context("managed-volume destructive action has no matching copy receipt")?;
+    validate_managed_volume_copy_receipt(receipt)?;
+    if !receipt.published || receipt.target_subvolume_uuid != expected_target_uuid {
+        bail!("managed-volume destructive action does not match a published copy receipt")
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ManagedVolumeCopyRetryAction {
     PublishStaged,
@@ -11091,7 +11111,13 @@ fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<
         validate_existing_managed_subvolume(&target, &target_container)?;
         ensure_no_nested_btrfs_subvolumes(&target)?;
         let actual_uuid = btrfs_subvolume_uuid(&target)?;
+        let receipt_ledger = read_managed_volume_copy_receipts()?;
         remove_copy_destination_after_receipt(
+            &receipt_ledger,
+            &rollback.source_root,
+            &rollback.target_root,
+            &rollback.container,
+            &rollback.volume,
             &source,
             &target,
             &rollback.target_subvolume_uuid,
@@ -11121,12 +11147,25 @@ fn finish_idempotent_managed_volume_copy_rollback(
 }
 
 fn remove_copy_destination_after_receipt(
+    ledger: &ManagedVolumeCopyReceiptLedger,
+    source_root: &str,
+    target_root: &str,
+    container: &str,
+    volume: &str,
     source: &Path,
     target: &Path,
     expected_uuid: &str,
     actual_uuid: &str,
     remove_target: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
+    require_published_managed_volume_copy_receipt(
+        ledger,
+        source_root,
+        target_root,
+        container,
+        volume,
+        expected_uuid,
+    )?;
     let source_metadata = fs::symlink_metadata(source)?;
     let target_metadata = fs::symlink_metadata(target)?;
     if source_metadata.file_type().is_symlink()
@@ -11214,6 +11253,15 @@ fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
             .context("old managed volume exists without a managed container root")?;
         validate_existing_managed_subvolume(&source, source_container)?;
         ensure_no_nested_btrfs_subvolumes(&source)?;
+        let receipt_ledger = read_managed_volume_copy_receipts()?;
+        require_published_managed_volume_copy_receipt(
+            &receipt_ledger,
+            &retirement.source_root,
+            &retirement.target_root,
+            &retirement.container,
+            &retirement.volume,
+            &retirement.target_subvolume_uuid,
+        )?;
         let runtime_present = container_runtime_has_id(binary, &retirement.container)?;
         let runtime_mounts = runtime_present
             .then(|| container_runtime_inspect(binary, "{{json .Mounts}}", &retirement.container))
@@ -16530,6 +16578,87 @@ mod tests {
     }
 
     #[test]
+    fn destructive_volume_migration_requires_exact_published_receipt() {
+        let mut receipt = ManagedVolumeCopyReceipt {
+            source_root: "default".into(),
+            target_root: "archive".into(),
+            container: "media-app".into(),
+            volume: "config".into(),
+            token: "123e4567-e89b-42d3-a456-426614174000".into(),
+            target_subvolume_uuid: "123e4567-e89b-42d3-a456-426614174001".into(),
+            published: false,
+        };
+        let key = managed_volume_copy_receipt_key(
+            &receipt.source_root,
+            &receipt.target_root,
+            &receipt.container,
+            &receipt.volume,
+        );
+        let mut ledger = ManagedVolumeCopyReceiptLedger::default();
+
+        assert!(
+            require_published_managed_volume_copy_receipt(
+                &ledger,
+                "default",
+                "archive",
+                "media-app",
+                "config",
+                &receipt.target_subvolume_uuid,
+            )
+            .is_err()
+        );
+
+        ledger.receipts.insert(key.clone(), receipt.clone());
+        assert!(
+            require_published_managed_volume_copy_receipt(
+                &ledger,
+                "default",
+                "archive",
+                "media-app",
+                "config",
+                &receipt.target_subvolume_uuid,
+            )
+            .is_err()
+        );
+
+        receipt.published = true;
+        ledger.receipts.insert(key, receipt.clone());
+        assert!(
+            require_published_managed_volume_copy_receipt(
+                &ledger,
+                "default",
+                "archive",
+                "media-app",
+                "config",
+                "123e4567-e89b-42d3-a456-426614174002",
+            )
+            .is_err()
+        );
+        assert!(
+            require_published_managed_volume_copy_receipt(
+                &ledger,
+                "default",
+                "archive",
+                "media-app",
+                "config",
+                &receipt.target_subvolume_uuid,
+            )
+            .is_ok()
+        );
+        assert!(
+            require_published_managed_volume_copy_receipt(
+                &ledger,
+                "default",
+                "other-target",
+                "media-app",
+                "config",
+                &receipt.target_subvolume_uuid,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn nested_btrfs_subvolume_inventory_is_empty_or_rejected_fail_closed() {
         assert!(!btrfs_subvolume_listing_has_children("\n  \n").unwrap());
         assert!(
@@ -16717,11 +16846,33 @@ mod tests {
         fs::write(source.join("keep"), "original volume").unwrap();
         fs::write(target.join("copied"), "copy from this transaction").unwrap();
 
+        let receipt = ManagedVolumeCopyReceipt {
+            source_root: "default".into(),
+            target_root: "archive".into(),
+            container: "app".into(),
+            volume: "config".into(),
+            token: "123e4567-e89b-42d3-a456-426614174000".into(),
+            target_subvolume_uuid: "123e4567-e89b-42d3-a456-426614174001".into(),
+            published: true,
+        };
+        let key = managed_volume_copy_receipt_key(
+            &receipt.source_root,
+            &receipt.target_root,
+            &receipt.container,
+            &receipt.volume,
+        );
+        let empty_ledger = ManagedVolumeCopyReceiptLedger::default();
+
         assert!(
             remove_copy_destination_after_receipt(
+                &empty_ledger,
+                "default",
+                "archive",
+                "app",
+                "config",
                 &source,
                 &target,
-                "123e4567-e89b-42d3-a456-426614174000",
+                &receipt.target_subvolume_uuid,
                 "123e4567-e89b-42d3-a456-426614174001",
                 |path| fs::remove_dir_all(path).map_err(Into::into),
             )
@@ -16729,11 +16880,35 @@ mod tests {
         );
         assert!(target.exists());
 
+        let mut ledger = ManagedVolumeCopyReceiptLedger::default();
+        ledger.receipts.insert(key, receipt.clone());
+        assert!(
+            remove_copy_destination_after_receipt(
+                &ledger,
+                "default",
+                "archive",
+                "app",
+                "config",
+                &source,
+                &target,
+                &receipt.target_subvolume_uuid,
+                "123e4567-e89b-42d3-a456-426614174000",
+                |path| fs::remove_dir_all(path).map_err(Into::into),
+            )
+            .is_err()
+        );
+        assert!(target.exists());
+
         remove_copy_destination_after_receipt(
+            &ledger,
+            "default",
+            "archive",
+            "app",
+            "config",
             &source,
             &target,
-            "123e4567-e89b-42d3-a456-426614174000",
-            "123e4567-e89b-42d3-a456-426614174000",
+            &receipt.target_subvolume_uuid,
+            &receipt.target_subvolume_uuid,
             |path| fs::remove_dir_all(path).map_err(Into::into),
         )
         .unwrap();
