@@ -21,10 +21,21 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   offline runtime-only runs and reports failed operation names/status without echoing request data.
   Shell syntax, packaging checks, and the runtime VM test pass. These harness changes are in
   `09cc431`; the signed daemon payload itself is from `f00e80c`.
+- The privileged helper, Docker and Podman now share per-operation IPC budgets, including a
+  30-minute image-pull window plus bounded response grace. Helper/client tests pass. The VM harness
+  can optionally require an uncached repository pinned by SHA-256 and pull it through the
+  HomeKhelper API. A real uncached pull is still unverified.
+- Persisted Compose stacks now reject dependencies outside the stack and dependency cycles; the
+  Apps suite passes 40/40. App-consistent snapshots detect a container restarted by an external
+  supervisor during snapshot creation and avoid issuing a duplicate start; the focused tests pass.
+- Removable-media hotplug listening retries failed netlink setup/receive with capped backoff and
+  reports availability accurately; the module passes 21/21 tests and strict Clippy. The installer
+  fallback without `curl` now requires bounded HTTP 200 plus JSON `status: ok`; loopback probe and
+  release-package tests pass.
 - **Still outstanding:** rerun the complete signed-candidate Btrfs volume phase (subvolumes,
-  compression, data retention and mount-loss refusal), and exercise `pull_image` with a local
-  registry or controlled network-enabled disposable guest. The earlier Btrfs VM success remains
-  useful runtime evidence but is not tied to this candidate's digest.
+  compression, data retention and mount-loss refusal), and exercise an uncached `pull_image` in a
+  disposable guest. The host has insufficient free space to safely start the existing QCOW test
+  environment; earlier Btrfs VM success is not tied to the latest candidate digest.
 
 ## Focused Linux hardening — 2026-11-18
 

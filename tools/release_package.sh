@@ -60,6 +60,7 @@ case "$target" in
         mkdir -p -- "$package_root/packaging/systemd"
         cp -- "$source_root/packaging/install-debian.sh" \
             "$source_root/packaging/install-verified-debian.sh" \
+            "$source_root/packaging/installer-health.sh" \
             "$source_root/packaging/release-inputs.sh" \
             "$source_root/packaging/recover-debian-install.sh" \
             "$source_root/packaging/verify-release.sh" \

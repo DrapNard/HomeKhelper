@@ -41,6 +41,7 @@ packaging-check:
 	bash tools/reproducible_archive_test.sh
 	bash tools/installer_buildd_upgrade_test.sh
 	bash tools/installer_recovery_test.sh
+	python3 tools/installer_health_test.py
 	bash tools/installed_diagnostics_test.sh
 	bash tools/release_inputs_test.sh
 	bash tools/candidate_artifact_test.sh

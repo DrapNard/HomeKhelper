@@ -86,9 +86,7 @@ wait_for_daemon_health() {
                 && grep --fixed-strings --quiet '"status":"ok"' <<<"$health"; then
                 return 0
             fi
-        elif (exec 3<>/dev/tcp/127.0.0.1/9080) 2>/dev/null; then
-            # Keep installations without curl supported while still waiting for the daemon's
-            # loopback listener to accept connections.
+        elif homekhelper_probe_health_without_curl 9080; then
             return 0
         fi
         sleep 1
@@ -130,6 +128,8 @@ chmod 0600 "$install_lock_path"
 flock --nonblock "$install_lock_fd" \
     || fail 'another HomeKhelper install or recovery transaction is already running'
 template_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=packaging/installer-health.sh
+source "$template_directory/installer-health.sh"
 recovery_helper="$template_directory/recover-debian-install.sh"
 [[ -f $recovery_helper && ! -L $recovery_helper && -x $recovery_helper ]] \
     || fail 'installer recovery helper is missing'
@@ -156,6 +156,7 @@ fi
 command -v systemctl >/dev/null || fail 'systemd is required'
 command -v systemd-analyze >/dev/null || fail 'systemd-analyze is required'
 command -v findmnt >/dev/null || fail 'findmnt is required'
+command -v timeout >/dev/null || fail 'coreutils timeout is required for bounded daemon health checks'
 command -v setfacl >/dev/null || fail 'the Debian acl package is required for managed Btrfs backup snapshots (install acl)'
 
 filesystem=$(findmnt --noheadings --output FSTYPE --target "$(dirname "$state_directory")" | tr -d '[:space:]')
