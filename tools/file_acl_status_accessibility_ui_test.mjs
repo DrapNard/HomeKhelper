@@ -75,10 +75,18 @@ const emptyStatus = empty.root.children[0];
 assert.equal(emptyStatus.attributes.role, 'status');
 assert.equal(emptyStatus.attributes['aria-live'], 'polite');
 assert.match(emptyStatus.textContent, /No exact or inherited/);
-const addRule = empty.root.children.find((child) => child.textContent === 'Add permission rule');
-assert.ok(addRule, 'the accessible empty state still offers the Add permission rule action');
-addRule.onclick();
+const addReadRule = empty.root.children.find((child) => child.textContent === 'Add read access');
+const addWriteRule = empty.root.children.find((child) => child.textContent === 'Add write access');
+assert.ok(addReadRule, 'the file permission editor offers a direct read grant');
+assert.ok(addWriteRule, 'the file permission editor offers a direct write grant');
+assert.equal(addReadRule.attributes['aria-label'], 'Add read access for family.jpg');
+assert.equal(addWriteRule.attributes['aria-label'], 'Add write access for family.jpg');
+addReadRule.onclick();
+addWriteRule.onclick();
 assert.equal(empty.openedRuleDialogs[0].resource, 'file:/photos/family.jpg');
+assert.equal(empty.openedRuleDialogs[0].action, 'files.read');
+assert.equal(empty.openedRuleDialogs[1].resource, 'file:/photos/family.jpg');
+assert.equal(empty.openedRuleDialogs[1].action, 'files.write');
 
 const denied = await openProperties(
   Object.assign(new Error('Permission rules are available to administrators only.'), {

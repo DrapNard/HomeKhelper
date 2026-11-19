@@ -491,7 +491,7 @@ fn validate_ui_node(value: &serde_json::Value, depth: usize, node_count: &mut us
             }
             text("label", 128, false)?;
             validate_operation_name(object.get("operation"))?;
-            validate_flat_input(object.get("input").filter(|value| !value.is_null()))?;
+            validate_bounded_input(object.get("input").filter(|value| !value.is_null()))?;
         }
         "form" => {
             if !has_only(&["type", "title", "submit_label", "operation", "fields"]) {
@@ -564,7 +564,7 @@ fn validate_operation_name(value: Option<&serde_json::Value>) -> Result<()> {
     Ok(())
 }
 
-fn validate_flat_input(value: Option<&serde_json::Value>) -> Result<()> {
+fn validate_bounded_input(value: Option<&serde_json::Value>) -> Result<()> {
     use serde_json::Value;
 
     if value.is_none() {
@@ -573,23 +573,69 @@ fn validate_flat_input(value: Option<&serde_json::Value>) -> Result<()> {
     let object = value
         .and_then(Value::as_object)
         .context("component tree operation input must be an object")?;
-    for value in object.values() {
-        let valid = match value {
-            Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_) => true,
-            Value::Array(items) => {
-                items.len() <= 32
-                    && items.iter().all(|item| {
-                        matches!(
-                            item,
-                            Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_)
-                        )
-                    })
-            }
-            Value::Object(_) => false,
-        };
-        if !valid {
-            bail!("component tree operation input must be flat primitive data")
+    const MAX_OBJECT_DEPTH: usize = 4;
+    const MAX_OBJECT_PROPERTIES: usize = 64;
+    const MAX_TOTAL_FIELDS: usize = 256;
+    const MAX_VALUES: usize = 4096;
+    const MAX_STRING_BYTES: usize = 65_536;
+
+    fn valid_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    }
+
+    fn visit(
+        value: &Value,
+        object_depth: usize,
+        total_fields: &mut usize,
+        budget: &mut usize,
+    ) -> Result<()> {
+        if *budget == 0 {
+            bail!("component tree operation input exceeds its value limit")
         }
+        *budget -= 1;
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+            Value::String(value) if value.len() <= MAX_STRING_BYTES => Ok(()),
+            Value::String(_) => bail!("component tree operation input string exceeds its limit"),
+            Value::Array(values) => {
+                if values.len() > MAX_VALUES || values.iter().any(Value::is_array) {
+                    bail!("component tree operation input array is nested or exceeds its limit")
+                }
+                for value in values {
+                    visit(value, object_depth, total_fields, budget)?;
+                }
+                Ok(())
+            }
+            Value::Object(values) => {
+                if object_depth >= MAX_OBJECT_DEPTH
+                    || values.len() > MAX_OBJECT_PROPERTIES
+                    || values.keys().any(|name| !valid_name(name))
+                {
+                    bail!("component tree operation input object is invalid or too deeply nested")
+                }
+                *total_fields = (*total_fields).saturating_add(values.len());
+                if *total_fields > MAX_TOTAL_FIELDS {
+                    bail!("component tree operation input exceeds its field limit")
+                }
+                for value in values.values() {
+                    visit(value, object_depth + 1, total_fields, budget)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    if object.len() > MAX_OBJECT_PROPERTIES || object.keys().any(|name| !valid_name(name)) {
+        bail!("component tree operation input root is invalid")
+    }
+    let mut total_fields = object.len();
+    let mut budget = MAX_VALUES;
+    for value in object.values() {
+        visit(value, 0, &mut total_fields, &mut budget)?;
     }
     Ok(())
 }
@@ -2078,11 +2124,33 @@ mod tests {
     }
 
     #[test]
+    fn component_tree_host_validator_accepts_bounded_nested_action_inputs() {
+        let result = serde_json::json!({
+            "component_tree": {
+                "type":"button",
+                "label":"Mount",
+                "operation":"storage.mount",
+                "input":{
+                    "options":{"recursive":true,"compression":"zstd"},
+                    "targets":[{"path":"data","read_only":false}]
+                }
+            }
+        });
+        assert!(validate_component_tree_result(&result).is_ok());
+    }
+
+    #[test]
     fn component_tree_host_validator_rejects_untrusted_shapes_and_excesses() {
+        let too_deep_input = (0..=4).fold(
+            serde_json::json!(true),
+            |child, _| serde_json::json!({"nested":child}),
+        );
         for result in [
             serde_json::json!({"component_tree":{"type":"raw_html", "html":"<b>bad</b>"}}),
             serde_json::json!({"component_tree":{"type":"text", "text":"hello", "html":"<img>"}}),
-            serde_json::json!({"component_tree":{"type":"button", "label":"Run", "operation":"run", "input":{"nested":{"x":1}}}}),
+            serde_json::json!({"component_tree":{"type":"button", "label":"Run", "operation":"run", "input":{"nested":too_deep_input}}}),
+            serde_json::json!({"component_tree":{"type":"button", "label":"Run", "operation":"run", "input":{"nested key":true}}}),
+            serde_json::json!({"component_tree":{"type":"button", "label":"Run", "operation":"run", "input":{"values":[[[1]]]}}}),
             serde_json::json!({"component_tree":{"type":"tabs", "items":[]}}),
         ] {
             assert!(

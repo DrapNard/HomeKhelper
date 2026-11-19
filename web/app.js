@@ -5656,20 +5656,25 @@ async function openFileProperties(path, entry) {
       row.append(text, remove);
       root.append(row);
     }
-    const add = document.createElement('button');
-    add.type = 'button';
-    add.className = 'soft-button';
-    add.textContent = 'Add permission rule';
-    add.onclick = () => {
-      dialog.close();
-      const pathId = path.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60) || 'root';
-      openRuleDialog({
-        id: `file-${pathId}-${crypto.randomUUID().replaceAll('-', '')}`,
-        resource: scopedResource,
-        action: entry.directory ? 'files.read' : 'files.read',
-      });
+    const addPermissionRule = (action, label) => {
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.className = 'soft-button';
+      add.textContent = label;
+      add.setAttribute('aria-label', `${label} for ${entry.name}`);
+      add.onclick = () => {
+        dialog.close();
+        const pathId = path.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60) || 'root';
+        openRuleDialog({
+          id: `file-${pathId}-${crypto.randomUUID().replaceAll('-', '')}`,
+          resource: scopedResource,
+          action,
+        });
+      };
+      root.append(add);
     };
-    root.append(add);
+    addPermissionRule('files.read', 'Add read access');
+    addPermissionRule('files.write', 'Add write access');
   } catch (error) {
     status.className = 'ui-alert ui-alert--warning';
     status.setAttribute('role', 'alert');
@@ -16792,25 +16797,50 @@ function escapeHtml(value) {
 }
 
 function simpleOperationExample(value) {
-  const simpleValue = (item, depth = 0) =>
-    item === null ||
-    ['string', 'number', 'boolean'].includes(typeof item) ||
-    (depth < 4 &&
-      Array.isArray(item) &&
-      item.length <= 32 &&
-      item.every((entry) => simpleValue(entry, depth + 1))) ||
-    (depth < 4 &&
-      item !== null &&
-      typeof item === 'object' &&
-      !Array.isArray(item) &&
-      Object.keys(item).length <= 64 &&
-      Object.values(item).every((entry) => simpleValue(entry, depth + 1)));
+  const maximumObjectDepth = 4;
+  const maximumObjectProperties = 64;
+  const maximumTotalFields = 256;
+  const maximumValues = 4096;
+  const maximumStringBytes = 65_536;
+  const textEncoder = new TextEncoder();
+  const budget = { fields: 0, values: maximumValues };
+  const validName = (name) => /^[A-Za-z0-9._-]{1,128}$/.test(name);
+  const simpleValue = (item, objectDepth = 0) => {
+    if (budget.values <= 0) return false;
+    budget.values -= 1;
+    if (item === null || typeof item === 'boolean') return true;
+    if (typeof item === 'number') return Number.isFinite(item);
+    if (typeof item === 'string') return textEncoder.encode(item).length <= maximumStringBytes;
+    if (Array.isArray(item)) {
+      return (
+        item.length <= maximumValues &&
+        item.every((entry) => !Array.isArray(entry) && simpleValue(entry, objectDepth))
+      );
+    }
+    if (typeof item !== 'object' || objectDepth >= maximumObjectDepth) return false;
+    const names = Object.keys(item);
+    if (names.length > maximumObjectProperties || names.some((name) => !validName(name))) {
+      return false;
+    }
+    budget.fields += names.length;
+    return (
+      budget.fields <= maximumTotalFields &&
+      Object.values(item).every((entry) => simpleValue(entry, objectDepth + 1))
+    );
+  };
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).length > maximumObjectProperties ||
+    Object.keys(value).some((name) => !validName(name))
+  ) {
+    return false;
+  }
+  budget.fields = Object.keys(value).length;
   return (
-    value !== null &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    Object.keys(value).length <= 64 &&
-    Object.values(value).every((entry) => simpleValue(entry, 0))
+    budget.fields <= maximumTotalFields &&
+    Object.values(value).every((item) => simpleValue(item, 0))
   );
 }
 
@@ -16970,7 +17000,7 @@ function sanitizePluginComponentTree(value) {
       case 'button': {
         const input = node.input ?? {};
         if (!simpleOperationExample(input))
-          throw new Error('Plugin UI buttons accept only flat primitive operation input.');
+          throw new Error('Plugin UI button input exceeds the bounded JSON operation contract.');
         return {
           type: 'button',
           label: text(node.label, 'button label', 128),

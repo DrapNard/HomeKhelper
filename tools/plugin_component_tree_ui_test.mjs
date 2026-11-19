@@ -64,22 +64,11 @@ class ElementFixture {
 const operationCalls = [];
 let rejectOperation = false;
 const context = vm.createContext({
+  TextEncoder,
   document: {
     createElement: (tagName) => new ElementFixture(tagName),
     createTextNode: (text) => ({ tagName: '#TEXT', textContent: String(text), children: [] }),
   },
-  simpleOperationExample: (value) =>
-    value &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    Object.values(value).every(
-      (item) =>
-        item === null ||
-        ['string', 'number', 'boolean'].includes(typeof item) ||
-        (Array.isArray(item) &&
-          item.length <= 32 &&
-          item.every((entry) => simpleOperationExample({ value: entry }))),
-    ),
   humanizeField: (value) => value.replaceAll('_', ' '),
   errorMessage: (error, fallback) => error?.message || fallback,
   ui: {
@@ -181,6 +170,30 @@ context.appendOperationResult(
 );
 assert.equal(malformedTarget.textContent, 'Plugin UI component type is not supported.');
 assert.equal(malformedTarget.children.length, 0);
+
+const structuredInput = {
+  options: { recursive: true, compression: 'zstd' },
+  targets: [{ path: 'data', read_only: false }],
+};
+assert.equal(context.simpleOperationExample(structuredInput), true);
+assert.deepEqual(
+  JSON.parse(
+    JSON.stringify(
+      context.sanitizePluginComponentTree({
+        type: 'button',
+        label: 'Mount',
+        operation: 'storage.mount',
+        input: structuredInput,
+      }),
+    ),
+  ).input,
+  structuredInput,
+);
+assert.equal(context.simpleOperationExample({ values: [[[1]]] }), false);
+assert.equal(context.simpleOperationExample({ 'invalid name': true }), false);
+let overDeepInput = true;
+for (let depth = 0; depth < 5; depth += 1) overDeepInput = { nested: overDeepInput };
+assert.equal(context.simpleOperationExample({ input: overDeepInput }), false);
 
 const progress = context.renderPluginComponentTree(
   { type: 'progress', label: 'Storage scan', value: 5, max: 10 },

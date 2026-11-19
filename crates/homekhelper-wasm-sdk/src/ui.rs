@@ -191,29 +191,69 @@ fn validate_component(component: &Component) -> Result<(), ComponentTreeError> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
     }
 
-    fn input_is_flat(value: &serde_json::Value) -> bool {
+    fn input_is_bounded(value: &serde_json::Value) -> bool {
+        const MAX_OBJECT_DEPTH: usize = 4;
+        const MAX_OBJECT_PROPERTIES: usize = 64;
+        const MAX_TOTAL_FIELDS: usize = 256;
+        const MAX_VALUES: usize = 4096;
+        const MAX_STRING_BYTES: usize = 65_536;
+
+        fn valid_name(name: &str) -> bool {
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        }
+
+        fn visit(
+            value: &serde_json::Value,
+            object_depth: usize,
+            total_fields: &mut usize,
+            budget: &mut usize,
+        ) -> bool {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            match value {
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_) => true,
+                serde_json::Value::String(value) => value.len() <= MAX_STRING_BYTES,
+                serde_json::Value::Array(values) => {
+                    values.len() <= MAX_VALUES
+                        && values.iter().all(|value| {
+                            !value.is_array() && visit(value, object_depth, total_fields, budget)
+                        })
+                }
+                serde_json::Value::Object(object) => {
+                    if object_depth >= MAX_OBJECT_DEPTH
+                        || object.len() > MAX_OBJECT_PROPERTIES
+                        || object.keys().any(|name| !valid_name(name))
+                    {
+                        return false;
+                    }
+                    *total_fields = (*total_fields).saturating_add(object.len());
+                    *total_fields <= MAX_TOTAL_FIELDS
+                        && object
+                            .values()
+                            .all(|value| visit(value, object_depth + 1, total_fields, budget))
+                }
+            }
+        }
+
         let Some(object) = value.as_object() else {
             return false;
         };
-        object.values().all(|value| match value {
-            serde_json::Value::Null
-            | serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::String(_) => true,
-            serde_json::Value::Array(items) => {
-                items.len() <= 32
-                    && items.iter().all(|item| {
-                        matches!(
-                            item,
-                            serde_json::Value::Null
-                                | serde_json::Value::Bool(_)
-                                | serde_json::Value::Number(_)
-                                | serde_json::Value::String(_)
-                        )
-                    })
-            }
-            serde_json::Value::Object(_) => false,
-        })
+        if object.len() > MAX_OBJECT_PROPERTIES || object.keys().any(|name| !valid_name(name)) {
+            return false;
+        }
+        let mut total_fields = object.len();
+        let mut budget = MAX_VALUES;
+        object
+            .values()
+            .all(|value| visit(value, 0, &mut total_fields, &mut budget))
     }
 
     fn visit(
@@ -264,7 +304,7 @@ fn validate_component(component: &Component) -> Result<(), ComponentTreeError> {
                 label,
                 operation: target,
                 input,
-            } => text(label, 128) && operation(target) && input_is_flat(input),
+            } => text(label, 128) && operation(target) && input_is_bounded(input),
             Component::Form {
                 title,
                 submit_label,
@@ -375,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn component_tree_sdk_accepts_bounded_nested_operation_input() {
+        let nested_input = Component::Button {
+            label: String::from("Run"),
+            operation: String::from("refresh"),
+            input: serde_json::json!({
+                "options": {"recursive": true, "compression": "zstd"},
+                "targets": [{"path": "data", "read_only": false}],
+            }),
+        };
+        let encoded = encode_component_tree_result(&nested_input).unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            result["component_tree"]["input"]["options"]["compression"],
+            "zstd"
+        );
+        assert_eq!(
+            result["component_tree"]["input"]["targets"][0]["path"],
+            "data"
+        );
+    }
+
+    #[test]
     fn component_tree_sdk_rejects_unbounded_or_non_declarative_values() {
         let mut nested = Component::Text {
             text: String::from("leaf"),
@@ -394,7 +456,10 @@ mod tests {
         let nested_input = Component::Button {
             label: String::from("Run"),
             operation: String::from("refresh"),
-            input: serde_json::json!({"options":{"recursive":true}}),
+            input: (0..=5).fold(
+                serde_json::json!(true),
+                |child, _| serde_json::json!({"nested":child}),
+            ),
         };
         assert_eq!(
             encode_component_tree_result(&nested_input),

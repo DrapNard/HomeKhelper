@@ -214,9 +214,10 @@ corec wit-rust \
 ```
 
 Named `type` aliases resolve through the same bounded WIT type subset as direct field types. Add
-`--ui-input` when the input will use the shell-generated operation form; this rejects nested
-object shapes and other schemas that the declarative renderer cannot display. Without the flag,
-valid nested record bindings remain available to non-form plugin clients.
+`--ui-input` when the input will use the shell-generated operation form; it checks that the schema
+fits the bounded declarative renderer, including closed nested records and arrays of records.
+Unsupported or over-budget schemas fail generation. Without the flag, valid nested record bindings
+remain available to non-form plugin clients.
 
 Put the generated schema in the plugin manifest's `input_schema` field. It is allowed only with
 invocation ABI v2. The schema is signed with the generation, checked during generation assembly,
@@ -239,8 +240,9 @@ form calls a normal declared operation, and the API checks the caller's current 
 capability on every request.
 
 The generator accepts a deliberately small JSON Schema subset: a closed root object with
-`additionalProperties: false`, primitive string/boolean/integer/number properties, finite string
-enums, and arrays of primitive values. String enums contain 1–32 unique values of at most 128 bytes;
+`additionalProperties: false`, bounded closed nested objects, primitive
+string/boolean/integer/number properties, finite string enums, and arrays of primitive values or
+closed object records. String enums contain 1–32 unique values of at most 128 bytes;
 the host rejects values outside that set and the generated Rust type is a serde enum with explicit
 wire names. Required properties become required Rust fields; other properties become `Option<T>`.
 It emits types deriving serde through the SDK's no-std serde re-export and uses `alloc::String` and
@@ -259,8 +261,8 @@ values remain unsupported. An enum has 1–32 unique identifier values and
 maps to a closed string enum in JSON Schema and a serde enum in Rust. `option<T>` fields become
 optional Rust `Option<T>` fields and are omitted from the JSON Schema `required` list; an absent
 field is accepted, while a JSON `null` is still rejected by the host schema validator. Narrower
-integer types and other unsupported forms are rejected instead of guessing at JSON range semantics.
-The host validates nested objects recursively and rejects unknown nested keys. This generator is for
+integer types retain their signedness and width in the generated Rust type and schema metadata. The
+host validates nested objects recursively and rejects unknown nested keys. This generator is for
 the bounded core-Wasm byte ABI. Component plugins use the separate fixed WIT world above; arbitrary
 WIT worlds and WASI are unsupported. The fixed component world supports explicitly granted bounded
 diagnostics and callback-scoped plugin state (`state-get`, `state-set`, `state-delete`). Before a
@@ -312,6 +314,14 @@ validate independently. ABI v3 component-model guests return the equivalent allo
 typed WIT values; the isolated worker validates and converts it to this renderer shape. Buttons
 and forms call the normal plugin operation API, so server-side capability and resource
 authorization still runs for every action. Neither ABI accepts a plugin-supplied browser runtime.
+
+Core-WASM JSON component trees may pass bounded nested objects and arrays of records as button
+input, matching generated closed operation schemas. The worker and shell limit object nesting to
+four levels, each object to 64 fields, the complete input to 256 fields and 4096 values, and reject
+nested arrays. The API still validates the declared operation schema and current ACL on invocation.
+Typed ABI v3 `run-ui` keeps its original WIT scalar/list-scalar input layout for compatibility, so
+those buttons remain limited to flat inputs until a separately versioned WIT world adds structured
+values.
 
 `npm run check` exercises the renderer with a DOM interaction fixture and, when Chromium is
 installed, with Chromium's real DOM. The browser check sends a result through
