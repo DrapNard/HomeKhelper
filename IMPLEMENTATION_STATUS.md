@@ -2,6 +2,28 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Latest single-node Podman acceptance — 2026-11-20
+
+- The signed candidate for commit `c46329b410bd497b26876e2420a1aeb7dbf6b1e7` was installed on a
+  fresh disposable Debian 13 guest with Podman and a separate guest-only Btrfs volume. Candidate
+  archive SHA-256: `645af8f56a70c4dd92aae22d3238d943111ac1a4a3c6a2a1bfa4b3b25524b2b5`. Signature,
+  archive digest, commit identity, payload hashes, installed daemon hash, service health and Btrfs
+  capability all verified.
+- The previously failing shared-volume cases now pass: a second consumer cannot change the
+  existing `zstd` policy by declaring `lzo`; Set and Recompress refuse while consumers are active,
+  even when the request names a different non-running service. The shared data SHA-256 remained
+  `e0a94f32…ef30fbe3` throughout.
+- Podman shared-volume backup/restore, consumer recovery, stopped-volume recompression, purge and
+  retry, catalog cleanup, and failed-create compensation passed on the same candidate.
+- Cleanup left zero test containers, only Podman's default network, no managed test mount or
+  service override, and a healthy guest with its original Btrfs UUID. The temporary account secret
+  was removed, the VM was shut down, and both new QCOW overlays and their backing COW images passed
+  `qemu-img check`. The VM used restricted user networking and no host disk or network setting was
+  changed.
+
+This closes the targeted Podman/Btrfs regression gate for the shared-volume and runtime-identity
+fixes. It does not qualify the full V1, live registry access, Docker parity, or macOS.
+
 ## Single-node Podman/Compose hardening — 2026-11-19
 
 - Compose **Restart** now restarts only workloads that were running before the action; stopped
