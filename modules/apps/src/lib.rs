@@ -1318,6 +1318,35 @@ impl AppsPlugin {
                 "every stack workload must be deployed and have a catalog package for the selected runtime; Apple Container workloads must declare the stack network before creation"
             ));
         }
+
+        let members: BTreeSet<_> = stack.app_ids.iter().map(String::as_str).collect();
+        let mut dependency_graph = BTreeMap::new();
+        for id in &stack.app_ids {
+            let entry = catalog
+                .iter()
+                .find(|entry| entry.id == *id && entry.runtime == runtime)
+                .ok_or_else(|| {
+                    anyhow!("application stack member {id} has no runtime catalog entry")
+                })?;
+            let dependencies = entry
+                .package
+                .as_ref()
+                .and_then(|package| package.deployment.as_ref())
+                .map(|deployment| deployment.depends_on.clone())
+                .unwrap_or_default();
+            if let Some(dependency) = dependencies
+                .iter()
+                .find(|dependency| !members.contains(dependency.as_str()))
+            {
+                bail!(
+                    "application stack member {id} depends on {dependency}, which is not part of stack {}",
+                    stack.id
+                )
+            }
+            dependency_graph.insert(id.clone(), dependencies);
+        }
+        validate_dependency_graph(&dependency_graph)
+            .map_err(|_| anyhow!("application stack workload dependencies contain a cycle"))?;
         Ok(())
     }
 }
@@ -2716,6 +2745,83 @@ mod tests {
         assert!(
             store.get(STACKS_NAMESPACE, "media").unwrap().is_none(),
             "a failed stale-membership write does not resurrect a stack after workload retirement"
+        );
+    }
+
+    #[test]
+    fn stack_membership_requires_closed_acyclic_workload_dependencies() {
+        let workload = |id: &str, dependencies: Vec<&str>| {
+            let mut entry = catalog_entry_with_volumes(Vec::new());
+            entry.id = id.into();
+            entry.name = id.into();
+            entry
+                .package
+                .as_mut()
+                .unwrap()
+                .deployment
+                .as_mut()
+                .unwrap()
+                .depends_on = dependencies.into_iter().map(str::to_owned).collect();
+            entry
+        };
+        let application = |id: &str| App {
+            id: id.into(),
+            name: id.into(),
+            url: format!("https://{id}.example"),
+            embed_url: None,
+            icon: None,
+            enabled: true,
+        };
+        let mut stack = AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: "media-stack".into(),
+            name: "Media stack".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["web".into()],
+            network: "media-private".into(),
+            enabled: true,
+        };
+        let web = workload("web", vec!["database"]);
+        let database = workload("database", Vec::new());
+
+        assert!(
+            AppsPlugin::validate_stack_members(
+                &stack,
+                &[application("web")],
+                std::slice::from_ref(&web),
+            )
+            .is_err(),
+            "a stack cannot silently omit a declared dependency"
+        );
+
+        stack.app_ids.push("database".into());
+        assert!(
+            AppsPlugin::validate_stack_members(
+                &stack,
+                &[application("web"), application("database")],
+                &[web.clone(), database.clone()],
+            )
+            .is_ok()
+        );
+
+        let mut cyclic_database = database;
+        cyclic_database
+            .package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .depends_on
+            .push("web".into());
+        assert!(
+            AppsPlugin::validate_stack_members(
+                &stack,
+                &[application("web"), application("database")],
+                &[web, cyclic_database],
+            )
+            .is_err(),
+            "persisted workload dependencies must be acyclic"
         );
     }
 
