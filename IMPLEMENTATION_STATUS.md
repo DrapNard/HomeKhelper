@@ -9,7 +9,7 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   service health remained good, and an actual managed-subvolume snapshot/restore/delete smoke passed.
   This exposed that Linux capability detection inspected `/` instead of HomeKhelper's managed
   state directory. The detector now inspects `/var/lib/homekhelper`; its focused unit tests,
--  Clippy, formatting and diff checks pass. A fresh signed candidate from commit `073d1d78689e64e9766cb0398b2b484fd3d26d5f`
+  Clippy, formatting and diff checks pass. A fresh signed candidate from commit `073d1d78689e64e9766cb0398b2b484fd3d26d5f`
   was then installed in a clone with `/var/lib` on Btrfs. The API returned `status=ok`,
   `snapshot_fs=btrfs`, and `capabilities.snapshot_fs=true`; all 19 install artifacts and both
   services verified. The installed/running daemon SHA-256 was
