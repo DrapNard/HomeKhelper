@@ -90,6 +90,10 @@ class AcceptanceHarnessTests(unittest.TestCase):
         )
         self.assertIn("groupadd --system homekhelper", PASSKEY_VM_GATE)
 
+    def test_passkey_https_proxy_preserves_nonstandard_origin_port(self) -> None:
+        self.assertIn("proxy_set_header Host \\$http_host;", PASSKEY_VM_GATE)
+        self.assertNotIn("proxy_set_header Host \\$host;", PASSKEY_VM_GATE)
+
     def test_passkey_browser_elevation_uses_visible_settings_ui(self) -> None:
         self.assertIn("document.querySelector('#login-form').requestSubmit()", PASSKEY_BROWSER_GATE)
         self.assertIn("document.querySelector('[data-action=\"settings\"]').click()", PASSKEY_BROWSER_GATE)

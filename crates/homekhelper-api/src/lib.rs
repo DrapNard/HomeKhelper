@@ -18,7 +18,9 @@ use homekhelper_auth::{
     AuthService, BrowserSession, HostAccessPolicy, HostAccessToken, SecondFactorRequirement,
     Session, Subject, UserUpdate,
 };
-use homekhelper_core::{AclRule, Core, PolicyRequest, ScheduledJob, ScheduledJobStatus};
+use homekhelper_core::{
+    AclRule, AclSubject, Core, PolicyRequest, ScheduledJob, ScheduledJobStatus,
+};
 use homekhelper_oidc::{OidcHttpClient, OidcProviderConfig, OidcService};
 use homekhelper_oidc_provider::{
     AuthorizationRequest as ProviderAuthorizationRequest, OidcProviderService, RegisterClient,
@@ -263,6 +265,7 @@ pub struct ApiState {
     pub secure_cookies: bool,
     trusted_proxy_ips: Arc<Vec<IpAddr>>,
     login_throttle: Arc<LoginThrottle>,
+    identity_acl_lock: Arc<tokio::sync::Mutex<()>>,
     host_access_policy: Arc<Mutex<HostAccessPolicy>>,
     oidc: Option<Arc<OidcApiConfiguration>>,
     oidc_provider: Option<Arc<OidcProviderApiConfiguration>>,
@@ -302,6 +305,7 @@ impl ApiState {
             secure_cookies,
             trusted_proxy_ips: Arc::new(Vec::new()),
             login_throttle: Arc::new(LoginThrottle::default()),
+            identity_acl_lock: Arc::new(tokio::sync::Mutex::new(())),
             host_access_policy: Arc::new(Mutex::new(HostAccessPolicy::default())),
             oidc: None,
             oidc_provider: None,
@@ -4322,6 +4326,28 @@ async fn users(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     }
 }
 
+fn acl_rules_for_subject(core: &Core, subject: &AclSubject) -> anyhow::Result<Vec<AclRule>> {
+    Ok(core
+        .policy
+        .rules()?
+        .into_iter()
+        .filter(|rule| &rule.subject == subject)
+        .collect())
+}
+
+fn remove_acl_rules_for_subject(core: &Core, subject: &AclSubject) -> anyhow::Result<Vec<String>> {
+    let rule_ids = acl_rules_for_subject(core, subject)?
+        .into_iter()
+        .map(|rule| rule.id)
+        .collect::<Vec<_>>();
+    for id in &rule_ids {
+        core.policy
+            .remove_rule(id)
+            .with_context(|| format!("remove ACL rule for deleted identity: {id}"))?;
+    }
+    Ok(rule_ids)
+}
+
 async fn create_user(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -4331,6 +4357,37 @@ async fn create_user(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
+    let username = request.username.trim().to_ascii_lowercase();
+    let existing_user = match state.core.auth.list_users() {
+        Ok(users) => users.iter().any(|user| user.username == username),
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not load users",
+            )
+            .into_response();
+        }
+    };
+    if !existing_user {
+        match acl_rules_for_subject(&state.core, &AclSubject::User(username.clone())) {
+            Ok(rules) if !rules.is_empty() => {
+                return ApiErrorResponse::new(
+                    StatusCode::CONFLICT,
+                    "this username still has access rules from a previous account; remove those rules before reusing the username",
+                )
+                .into_response();
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not inspect account access rules",
+                )
+                .into_response();
+            }
+        }
+    }
     match state.core.auth.create_user(
         &request.username,
         &request.display_name,
@@ -4408,6 +4465,7 @@ async fn delete_user(
     headers: HeaderMap,
     Path(username): Path<String>,
 ) -> Response {
+    let canonical_username = username.trim().to_ascii_lowercase();
     let subject = match authorize_mutating(
         &state,
         &headers,
@@ -4419,17 +4477,36 @@ async fn delete_user(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     match state.core.auth.delete_user(&username) {
-        Ok(()) => match record_operation_outcome(
-            &state,
-            &subject,
-            &format!("user:{username}"),
-            "users.delete",
-            true,
-        ) {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(error) => error.into_response(),
-        },
+        Ok(()) => {
+            let acl_cleanup =
+                remove_acl_rules_for_subject(&state.core, &AclSubject::User(canonical_username));
+            if acl_cleanup.is_err() {
+                let _ = record_operation_outcome(
+                    &state,
+                    &subject,
+                    &format!("user:{username}"),
+                    "users.delete",
+                    true,
+                );
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "user was deleted, but old access rules could not be removed; remove them before reusing this username",
+                )
+                .into_response();
+            }
+            match record_operation_outcome(
+                &state,
+                &subject,
+                &format!("user:{username}"),
+                "users.delete",
+                true,
+            ) {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
         Err(_) => {
             let _ = record_operation_outcome(
                 &state,
@@ -4463,6 +4540,37 @@ async fn create_group(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
+    let group_name = request.name.trim().to_ascii_lowercase();
+    let existing_group = match state.core.auth.list_groups() {
+        Ok(groups) => groups.iter().any(|group| group.name == group_name),
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not load groups",
+            )
+            .into_response();
+        }
+    };
+    if !existing_group {
+        match acl_rules_for_subject(&state.core, &AclSubject::Group(group_name.clone())) {
+            Ok(rules) if !rules.is_empty() => {
+                return ApiErrorResponse::new(
+                    StatusCode::CONFLICT,
+                    "this group name still has access rules from a previous group; remove those rules before reusing the name",
+                )
+                .into_response();
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not inspect group access rules",
+                )
+                .into_response();
+            }
+        }
+    }
     match state
         .core
         .auth
@@ -4501,17 +4609,37 @@ async fn delete_group(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     match state.core.auth.delete_group(&group) {
-        Ok(()) => match record_operation_outcome(
-            &state,
-            &subject,
-            &format!("group:{group}"),
-            "groups.delete",
-            true,
-        ) {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(error) => error.into_response(),
-        },
+        Ok(()) => {
+            let canonical_group = group.trim().to_ascii_lowercase();
+            let acl_cleanup =
+                remove_acl_rules_for_subject(&state.core, &AclSubject::Group(canonical_group));
+            if acl_cleanup.is_err() {
+                let _ = record_operation_outcome(
+                    &state,
+                    &subject,
+                    &format!("group:{group}"),
+                    "groups.delete",
+                    true,
+                );
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "group was deleted, but old access rules could not be removed; remove them before reusing this group name",
+                )
+                .into_response();
+            }
+            match record_operation_outcome(
+                &state,
+                &subject,
+                &format!("group:{group}"),
+                "groups.delete",
+                true,
+            ) {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
         Err(_) => {
             let _ = record_operation_outcome(
                 &state,
@@ -4661,6 +4789,38 @@ async fn acl_rules(State(state): State<ApiState>, headers: HeaderMap) -> Respons
     }
 }
 
+fn validate_acl_identity_subject(core: &Core, rule: &AclRule) -> anyhow::Result<bool> {
+    match &rule.subject {
+        AclSubject::User(username) => Ok(core
+            .auth
+            .list_users()?
+            .iter()
+            .any(|user| user.username == *username)),
+        AclSubject::Group(name) => Ok(core
+            .auth
+            .list_groups()?
+            .iter()
+            .any(|group| group.name == *name)),
+        _ => Ok(true),
+    }
+}
+
+fn reject_missing_acl_identity(core: &Core, rule: &AclRule) -> Result<(), Response> {
+    match validate_acl_identity_subject(core, rule) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiErrorResponse::new(
+            StatusCode::CONFLICT,
+            "ACL user or group subject must refer to an existing local identity",
+        )
+        .into_response()),
+        Err(_) => Err(ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not validate ACL identity subject",
+        )
+        .into_response()),
+    }
+}
+
 async fn upsert_acl_rule(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -4670,6 +4830,10 @@ async fn upsert_acl_rule(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
+    if let Err(response) = reject_missing_acl_identity(&state.core, &rule) {
+        return response;
+    }
     let resource = format!("policy:{}", rule.id);
     match state.core.policy.upsert_rule(&rule) {
         Ok(()) => {
@@ -4702,6 +4866,10 @@ async fn replace_acl_rule(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
+    if let Err(response) = reject_missing_acl_identity(&state.core, &rule) {
+        return response;
+    }
     let resource = format!("policy:{id}");
     match state.core.policy.upsert_rule(&rule) {
         Ok(()) => {
@@ -4733,6 +4901,7 @@ async fn delete_acl_rule(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     let resource = format!("policy:{id}");
     match state.core.policy.remove_rule(&id) {
         Ok(()) => {
@@ -8869,6 +9038,282 @@ mod tests {
         }));
     }
 
+    #[tokio::test]
+    async fn deleting_user_and_group_clears_acl_before_identifier_can_be_reused() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user(
+                "caseuser",
+                "Case User",
+                "case-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        core.auth.create_group("family", "Family").unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "deleted-user-file-access".into(),
+                priority: 100,
+                subject: AclSubject::User("caseuser".into()),
+                resource: "file:/photos".into(),
+                action: "file.read".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "deleted-group-app-access".into(),
+                priority: 100,
+                subject: AclSubject::Group("family".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+
+        let administrator = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", administrator.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&administrator.csrf_token).unwrap(),
+        );
+        let state = State(ApiState::new(Arc::clone(&core), false, true));
+
+        let user_delete =
+            delete_user(state.clone(), headers.clone(), Path("CaseUser".into())).await;
+        assert_eq!(user_delete.status(), StatusCode::NO_CONTENT);
+        let group_delete =
+            delete_group(state.clone(), headers.clone(), Path("family".into())).await;
+        assert_eq!(group_delete.status(), StatusCode::NO_CONTENT);
+        assert!(
+            acl_rules_for_subject(&core, &AclSubject::User("caseuser".into()))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            acl_rules_for_subject(&core, &AclSubject::Group("family".into()))
+                .unwrap()
+                .is_empty()
+        );
+
+        let user_recreated = create_user(
+            state.clone(),
+            headers.clone(),
+            Json(CreateUserRequest {
+                username: "caseuser".into(),
+                display_name: "Recreated User".into(),
+                password: "new-case-user-password-is-long-enough".into(),
+                administrator: false,
+            }),
+        )
+        .await;
+        assert_eq!(user_recreated.status(), StatusCode::CREATED);
+        let group_recreated = create_group(
+            state.clone(),
+            headers,
+            Json(CreateGroupRequest {
+                name: "family".into(),
+                display_name: "Recreated Family".into(),
+            }),
+        )
+        .await;
+        assert_eq!(group_recreated.status(), StatusCode::CREATED);
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "legacy-orphaned-user-access".into(),
+                priority: 100,
+                subject: AclSubject::User("legacyuser".into()),
+                resource: "file:/private".into(),
+                action: "file.read".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "legacy-orphaned-group-access".into(),
+                priority: 100,
+                subject: AclSubject::Group("legacygroup".into()),
+                resource: "app:jellyfin".into(),
+                action: "app.open".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let stale_user_rejected = create_user(
+            state.clone(),
+            {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "cookie",
+                    HeaderValue::from_str(&format!("homekhelper_session={}", administrator.token))
+                        .unwrap(),
+                );
+                headers.insert(
+                    "x-csrf-token",
+                    HeaderValue::from_str(&administrator.csrf_token).unwrap(),
+                );
+                headers
+            },
+            Json(CreateUserRequest {
+                username: "legacyuser".into(),
+                display_name: "Legacy User".into(),
+                password: "legacy-user-password-is-long-enough".into(),
+                administrator: false,
+            }),
+        )
+        .await;
+        assert_eq!(stale_user_rejected.status(), StatusCode::CONFLICT);
+        let stale_group_rejected = create_group(
+            state,
+            {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "cookie",
+                    HeaderValue::from_str(&format!("homekhelper_session={}", administrator.token))
+                        .unwrap(),
+                );
+                headers.insert(
+                    "x-csrf-token",
+                    HeaderValue::from_str(&administrator.csrf_token).unwrap(),
+                );
+                headers
+            },
+            Json(CreateGroupRequest {
+                name: "legacygroup".into(),
+                display_name: "Legacy Group".into(),
+            }),
+        )
+        .await;
+        assert_eq!(stale_group_rejected.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn concurrent_user_delete_and_acl_upsert_cannot_leave_a_future_grant() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user(
+                "reusable",
+                "Reusable",
+                "reusable-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let administrator = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", administrator.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&administrator.csrf_token).unwrap(),
+        );
+        let state = State(ApiState::new(Arc::clone(&core), false, true));
+        let not_yet_created_rule = AclRule {
+            id: "future-user-grant".into(),
+            priority: 100,
+            subject: AclSubject::User("futureuser".into()),
+            resource: "app:jellyfin".into(),
+            action: "app.open".into(),
+            effect: homekhelper_core::AclEffect::Allow,
+        };
+        let missing_subject =
+            upsert_acl_rule(state.clone(), headers.clone(), Json(not_yet_created_rule)).await;
+        assert_eq!(missing_subject.status(), StatusCode::CONFLICT);
+        let future_user = create_user(
+            state.clone(),
+            headers.clone(),
+            Json(CreateUserRequest {
+                username: "futureuser".into(),
+                display_name: "Future User".into(),
+                password: "future-user-password-is-long-enough".into(),
+                administrator: false,
+            }),
+        )
+        .await;
+        assert_eq!(future_user.status(), StatusCode::CREATED);
+        assert!(
+            acl_rules_for_subject(&core, &AclSubject::User("futureuser".into()))
+                .unwrap()
+                .is_empty()
+        );
+
+        let rule = AclRule {
+            id: "concurrent-reusable-user-grant".into(),
+            priority: 100,
+            subject: AclSubject::User("reusable".into()),
+            resource: "app:jellyfin".into(),
+            action: "app.open".into(),
+            effect: homekhelper_core::AclEffect::Allow,
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let delete_barrier = Arc::clone(&barrier);
+        let delete_state = state.clone();
+        let delete_headers = headers.clone();
+        let delete = tokio::spawn(async move {
+            delete_barrier.wait().await;
+            delete_user(delete_state, delete_headers, Path("reusable".into()))
+                .await
+                .status()
+        });
+        let upsert_barrier = Arc::clone(&barrier);
+        let upsert_state = state.clone();
+        let upsert_headers = headers.clone();
+        let upsert = tokio::spawn(async move {
+            upsert_barrier.wait().await;
+            upsert_acl_rule(upsert_state, upsert_headers, Json(rule))
+                .await
+                .status()
+        });
+        barrier.wait().await;
+        let delete_status = delete.await.unwrap();
+        let upsert_status = upsert.await.unwrap();
+
+        assert_eq!(delete_status, StatusCode::NO_CONTENT);
+        assert!(matches!(
+            upsert_status,
+            StatusCode::OK | StatusCode::CONFLICT
+        ));
+        assert!(
+            core.policy
+                .rules()
+                .unwrap()
+                .iter()
+                .all(|rule| rule.id != "concurrent-reusable-user-grant")
+        );
+        let recreated = core
+            .auth
+            .create_user(
+                "reusable",
+                "Recreated",
+                "recreated-user-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        assert_eq!(recreated.username, "reusable");
+        assert!(
+            acl_rules_for_subject(&core, &AclSubject::User("reusable".into()))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[async_trait]
     impl InvocationAuthorizer for StaticInvocationAuthorizer {
         async fn can(&self, resource: &str, action: &str) -> anyhow::Result<bool> {
@@ -8954,11 +9399,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::HOST,
-            HeaderValue::from_static("home.test"),
+            HeaderValue::from_static("home.test:8443"),
         );
         headers.insert(
             axum::http::header::ORIGIN,
-            HeaderValue::from_static("https://home.test"),
+            HeaderValue::from_static("https://home.test:8443"),
         );
         headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         headers
@@ -11666,6 +12111,22 @@ mod tests {
             .unwrap();
         let (recovery_code, _) = core.auth.issue_browser_recovery_code("admin").unwrap();
         let state = ApiState::new(core.clone(), false, true);
+        let mut stripped_proxy_port = browser_recovery_headers();
+        stripped_proxy_port.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("home.test"),
+        );
+        let rejected_stripped_port = begin_browser_recovery(
+            State(state.clone()),
+            stripped_proxy_port,
+            Json(BrowserRecoveryChallengeRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(rejected_stripped_port.status(), StatusCode::FORBIDDEN);
+
         let (recovery_headers, challenge_status) = begin_browser_recovery_for_test(
             state.clone(),
             browser_recovery_headers(),
