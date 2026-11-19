@@ -13342,12 +13342,17 @@ function renderComposeImportEditor(root) {
     try {
       if (file.size > 256 * 1024) throw new Error('Compose files are limited to 256 KiB.');
       const fields = new FormData(form);
-      const entries = await pluginOperation('apps.core', 'import_compose', {
-        runtime: String(fields.get('runtime')),
-        prefix: String(fields.get('prefix')).trim(),
-        document: await file.text(),
-      });
-      toast(`Imported ${entries.length} catalog entr${entries.length === 1 ? 'y' : 'ies'}.`);
+      const result = await importComposeCatalogWithRecovery(
+        String(fields.get('runtime')),
+        String(fields.get('prefix')).trim(),
+        await file.text(),
+      );
+      const count = result.entries.length;
+      toast(
+        result.verifiedAfterUncertainResponse
+          ? `Import response was unavailable; verified all ${count} catalog entr${count === 1 ? 'y' : 'ies'} are present.`
+          : `Imported ${count} catalog entr${count === 1 ? 'y' : 'ies'}.`,
+      );
       await renderAppsManager(root);
     } catch (error) {
       feedback.textContent = errorMessage(error, 'Compose import was rejected.');
@@ -13358,6 +13363,34 @@ function renderComposeImportEditor(root) {
   applyAppsFormPrimitives(form);
   editor.append(title, help, form);
   root.append(editor);
+}
+
+async function importComposeCatalogWithRecovery(
+  runtime,
+  prefix,
+  document,
+  invoke = pluginOperation,
+) {
+  const input = { runtime, prefix, document };
+  try {
+    const imported = await invoke('apps.core', 'import_compose', input);
+    if (Array.isArray(imported)) {
+      return { entries: imported, verifiedAfterUncertainResponse: false };
+    }
+    throw new Error('Compose import returned an invalid result.');
+  } catch (firstError) {
+    // The API makes Compose import idempotent for byte-for-byte equivalent typed entries. A
+    // retry therefore reconciles a lost response without requiring separate catalog-view ACL.
+    try {
+      const imported = await invoke('apps.core', 'import_compose', input);
+      if (!Array.isArray(imported)) throw new Error('Compose import returned an invalid result.');
+      return { entries: imported, verifiedAfterUncertainResponse: true };
+    } catch (retryError) {
+      throw new Error(
+        `${errorMessage(firstError, 'Compose import failed.')}; safe retry could not confirm it: ${errorMessage(retryError, 'import retry failed')}. Inspect the catalog before retrying.`,
+      );
+    }
+  }
 }
 
 function renderCatalogImportEditor(root) {

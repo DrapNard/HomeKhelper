@@ -1009,12 +1009,40 @@ impl AppsPlugin {
 
     /// Persist an imported Compose project as one all-or-nothing catalog transition.
     ///
-    /// Compose import is deliberately an *import*, not a catalogue update mechanism. Refusing an
-    /// existing ID avoids silently replacing a reviewed immutable workload definition merely
-    /// because another project happened to use the same prefix. The SQLite transaction means a
-    /// collision or storage error cannot leave only part of a multi-service project available.
+    /// Compose import is deliberately an *import*, not a catalogue update mechanism. Repeating
+    /// an identical import is safe after a lost API response, while a different definition under
+    /// an existing ID is still rejected. The SQLite transaction means a collision or storage
+    /// error cannot leave only part of a multi-service project available.
     fn insert_compose_catalog_entries(&self, entries: &[AppCatalogEntry]) -> Result<()> {
-        self.insert_catalog_entries_if_absent(entries, "Compose import")
+        let serialized = entries
+            .iter()
+            .map(|entry| Ok((entry.id.as_str(), serde_json::to_string(entry)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.store()?.transaction(|transaction| {
+            for (id, value) in &serialized {
+                let inserted = transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO NOTHING",
+                    (CATALOG_NAMESPACE, *id, value),
+                )?;
+                if inserted == 1 {
+                    continue;
+                }
+                let current: String = transaction.query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (CATALOG_NAMESPACE, *id),
+                    |row| row.get(0),
+                )?;
+                let current: AppCatalogEntry = serde_json::from_str(&current)
+                    .map_err(|error| anyhow!("existing Compose catalog entry {id} is invalid: {error}"))?;
+                let requested: AppCatalogEntry = serde_json::from_str(value)?;
+                if current != requested {
+                    bail!(
+                        "Compose import conflicts with existing catalog entry {id}; choose a different identifier or remove it explicitly"
+                    );
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Insert a reviewed catalog bundle as one all-or-nothing transition. Existing identifiers
@@ -3470,7 +3498,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_catalog_import_is_atomic_and_never_replaces_an_existing_entry() {
+    fn compose_catalog_import_is_idempotent_but_never_replaces_a_different_entry() {
         let store = StateStore::open(":memory:").unwrap();
         let plugin = AppsPlugin {
             state: RwLock::new(Some(store.clone())),
@@ -3493,13 +3521,20 @@ mod tests {
             .unwrap();
         assert_eq!(store.list(CATALOG_NAMESPACE).unwrap().len(), 2);
 
+        plugin
+            .insert_compose_catalog_entries(&[entry("project-web"), entry("project-db")])
+            .unwrap();
+        assert_eq!(store.list(CATALOG_NAMESPACE).unwrap().len(), 2);
+
         let preserved = store
             .get(CATALOG_NAMESPACE, "project-web")
             .unwrap()
             .unwrap();
+        let mut conflicting_entry = entry("project-web");
+        conflicting_entry.description = "Different reviewed definition".into();
         assert!(
             plugin
-                .insert_compose_catalog_entries(&[entry("project-api"), entry("project-web")])
+                .insert_compose_catalog_entries(&[entry("project-api"), conflicting_entry,])
                 .is_err()
         );
         assert_eq!(
