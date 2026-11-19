@@ -2491,6 +2491,11 @@ pub fn activate_transactionally<H: ActivationHooks>(
             // coherent. A failure at that point must not leave the existing generation down.
             match hooks.restart(old_current) {
                 Ok(()) => {
+                    if let Err(health_error) = hooks.recovery_health_check(old_current) {
+                        return Err(error.context(format!(
+                            "could not create activation snapshot; existing generation recovery health check failed: {health_error:#}"
+                        )));
+                    }
                     hooks.clear_activation_journal(root)?;
                     return Err(error.context("could not create activation snapshot"));
                 }
@@ -6540,7 +6545,40 @@ mod tests {
                 format!("intent:{id}"),
                 format!("snapshot:Some({id})"),
                 format!("restart:Some({id})"),
+                format!("recovery-health:Some({id})"),
                 "journal-clear".into(),
+            ]
+        );
+        assert_eq!(read_pointer(&install_root, "current").unwrap(), Some(id));
+
+        fs::remove_dir_all(source).unwrap();
+        remove_install_root(&install_root);
+    }
+
+    #[test]
+    fn snapshot_failure_keeps_activation_intent_when_recovery_health_fails() {
+        let source = temp_dir("transactional-snapshot-health-source");
+        let install_root = temp_dir("transactional-snapshot-health-root");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("daemon"), b"payload").unwrap();
+        let id = build(&source, &key(), false).unwrap();
+        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+        activate(&install_root, id).unwrap();
+
+        let mut hooks = TestActivationHooks {
+            fail_snapshot: true,
+            fail_recovery_health: true,
+            ..Default::default()
+        };
+        let error = activate_transactionally(&install_root, id, &mut hooks).unwrap_err();
+        assert!(format!("{error:#}").contains("existing generation recovery health check failed"));
+        assert_eq!(
+            hooks.events,
+            vec![
+                format!("intent:{id}"),
+                format!("snapshot:Some({id})"),
+                format!("restart:Some({id})"),
+                format!("recovery-health:Some({id})"),
             ]
         );
         assert_eq!(read_pointer(&install_root, "current").unwrap(), Some(id));
