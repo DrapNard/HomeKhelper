@@ -82,12 +82,25 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
     tools/candidate_artifact.sh verify "$candidate_directory"
     readonly candidate_unpack_directory="$artifact_root/candidate"
     mkdir -- "$candidate_unpack_directory"
-    tar --extract --file "$candidate_directory/candidate-artifact.tar" \
-        --directory "$candidate_unpack_directory" --no-same-owner --no-same-permissions
-    daemon_source_binary="$candidate_unpack_directory/target/debug/homekhelperd"
-    cp -a -- "$candidate_unpack_directory/packaging" "$packaging_directory"
+    candidate_members=(packaging)
     binaries=(homekhelperd homekhelper-privileged homekhelper-webdav \
         homekhelper-generation-resolver homekhelper-buildd homectl corec)
+    for binary in "${binaries[@]}"; do
+        candidate_members+=("target/debug/$binary")
+    done
+    worker_member='target/debug/homekhelper-wasm-component-worker'
+    if tar --list --file "$candidate_directory/candidate-artifact.tar" \
+        | grep --fixed-strings --line-regexp --quiet "$worker_member"; then
+        candidate_members+=("$worker_member")
+    fi
+    # Candidate archives also carry release binaries and build metadata that this VM installer
+    # path never uses. Extract only the signed package inputs so the E2E harness stays within the
+    # machine's temporary-disk quota.
+    tar --extract --file "$candidate_directory/candidate-artifact.tar" \
+        --directory "$candidate_unpack_directory" --no-same-owner --no-same-permissions \
+        "${candidate_members[@]}"
+    daemon_source_binary="$candidate_unpack_directory/target/debug/homekhelperd"
+    cp -a -- "$candidate_unpack_directory/packaging" "$packaging_directory"
     if [[ -x $candidate_unpack_directory/target/debug/homekhelper-wasm-component-worker ]]; then
         binaries+=(homekhelper-wasm-component-worker)
     fi

@@ -15,8 +15,18 @@ readonly test_image_base64=$(printf '%s' "$test_image" | base64 | tr -d '\n')
 readonly btrfs_vm_device="${HOMEKHELPER_BTRFS_VM_DEVICE:-}"
 readonly btrfs_vm_device_base64=$(printf '%s' "$btrfs_vm_device" | base64 | tr -d '\n')
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
+readonly skip_btrfs_phase="${HOMEKHELPER_PODMAN_SKIP_BTRFS:-0}"
+readonly skip_image_pull="${HOMEKHELPER_PODMAN_SKIP_PULL:-0}"
 [[ $skip_apt_update == 0 || $skip_apt_update == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_VM_SKIP_APT_UPDATE must be 0 or 1' >&2
+    exit 2
+}
+[[ $skip_btrfs_phase == 0 || $skip_btrfs_phase == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_PODMAN_SKIP_BTRFS must be 0 or 1' >&2
+    exit 2
+}
+[[ $skip_image_pull == 0 || $skip_image_pull == 1 ]] || {
+    printf '%s\n' 'HOMEKHELPER_PODMAN_SKIP_PULL must be 0 or 1' >&2
     exit 2
 }
 
@@ -24,7 +34,7 @@ readonly password_base64=$(printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" | base64
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64='$btrfs_vm_device_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' bash -s" <<'REMOTE'
+    "HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64='$btrfs_vm_device_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' HOMEKHELPER_PODMAN_SKIP_BTRFS='$skip_btrfs_phase' HOMEKHELPER_PODMAN_SKIP_PULL='$skip_image_pull' bash -s" <<'REMOTE'
 set -euo pipefail
 
 readonly override_directory='/etc/systemd/system/homekhelperd.service.d'
@@ -40,6 +50,8 @@ readonly stack_network_name='homekhelper-podman-stack-network-e2e'
 readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
 readonly btrfs_vm_device=$(printf '%s' "${HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64:-}" | base64 --decode)
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
+readonly skip_btrfs_phase="${HOMEKHELPER_PODMAN_SKIP_BTRFS:-0}"
+readonly skip_image_pull="${HOMEKHELPER_PODMAN_SKIP_PULL:-0}"
 readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
 readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
 managed_volume_mount_owned=false
@@ -62,11 +74,13 @@ cleanup() {
   podman network rm "$secondary_network_name" >/dev/null 2>&1 || true
   podman network rm "$removable_network_name" >/dev/null 2>&1 || true
   podman network rm "$stack_network_name" >/dev/null 2>&1 || true
-  btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
-  btrfs subvolume delete "$managed_volume_root/$volume_container_name/retained-data" >/dev/null 2>&1 || true
-  btrfs subvolume delete "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || true
-  btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
-  btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
+  if [ "$skip_btrfs_phase" != 1 ]; then
+    btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
+    btrfs subvolume delete "$managed_volume_root/$volume_container_name/retained-data" >/dev/null 2>&1 || true
+    btrfs subvolume delete "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$volume_container_name" >/dev/null 2>&1 || true
+    btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name/app-data" >/dev/null 2>&1 || true
+    btrfs subvolume delete "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || rmdir "$managed_volume_root/$rollback_volume_container_name" >/dev/null 2>&1 || true
+  fi
   rm -f -- "$override_file" "$cookie_jar"
   if [ "$managed_volume_mount_owned" = true ] \
       && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
@@ -84,7 +98,9 @@ trap cleanup EXIT
 export DEBIAN_FRONTEND=noninteractive
 missing_packages=()
 command -v podman >/dev/null 2>&1 || missing_packages+=(podman)
-command -v btrfs >/dev/null 2>&1 || missing_packages+=(btrfs-progs)
+if [ "$skip_btrfs_phase" != 1 ]; then
+  command -v btrfs >/dev/null 2>&1 || missing_packages+=(btrfs-progs)
+fi
 if ((${#missing_packages[@]} > 0)); then
   if [ "$skip_apt_update" != 1 ]; then
     apt-get update --quiet
@@ -92,18 +108,20 @@ if ((${#missing_packages[@]} > 0)); then
   apt-get install --yes --quiet "${missing_packages[@]}"
 fi
 podman info >/dev/null
-install --directory --mode 0700 "$managed_volume_root"
-if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
-  test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
-else
-  test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
-  managed_volume_mount_owned=true
-  truncate --size=768M "$btrfs_image"
-  mkfs.btrfs --force "$btrfs_image" >/dev/null
-  mount -o loop "$btrfs_image" "$managed_volume_root"
+if [ "$skip_btrfs_phase" != 1 ]; then
+  install --directory --mode 0700 "$managed_volume_root"
+  if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
+    test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
+  else
+    test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
+    managed_volume_mount_owned=true
+    truncate --size=768M "$btrfs_image"
+    mkfs.btrfs --force "$btrfs_image" >/dev/null
+    mount -o loop "$btrfs_image" "$managed_volume_root"
+  fi
+  chown root:root "$managed_volume_root"
+  chmod 0700 "$managed_volume_root"
 fi
-chown root:root "$managed_volume_root"
-chmod 0700 "$managed_volume_root"
 podman image inspect "$image" >/dev/null 2>&1 || podman pull --quiet "$image"
 
 image_digest=$(podman image inspect --format '{{index .RepoDigests 0}}' "$image")
@@ -144,9 +162,18 @@ touch "$cookie_jar"
 csrf=$(login | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 test -n "$csrf"
 invoke() {
-  curl --fail-with-body --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+  local response status body
+  response=$(curl --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
     --header 'content-type: application/json' --data "$2" \
-    "http://127.0.0.1:9080/api/v1/plugins/containers.podman/operations/$1"
+    --write-out $'\n%{http_code}' \
+    "http://127.0.0.1:9080/api/v1/plugins/containers.podman/operations/$1")
+  status=${response##*$'\n'}
+  body=${response%$'\n'*}
+  if [[ $status != 2* ]]; then
+    printf 'Podman operation %s failed with HTTP %s: %s\n' "$1" "$status" "$body" >&2
+    return 1
+  fi
+  printf '%s' "$body"
 }
 # A crafted volume name must be rejected before it can escape the managed Btrfs root.
 if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image_digest\",\"volumes\":[{\"name\":\"../../homekhelper-confinement-escape\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"}]}" >/dev/null 2>&1; then
@@ -159,7 +186,12 @@ plugins=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/
 printf '%s' "$plugins" | grep --fixed-strings --quiet 'containers.podman'
 printf '%s' "$(invoke list '{}')" | grep --fixed-strings --quiet "$container_name"
 # Image acquisition is a dedicated typed operation; `create` itself never pulls implicitly.
-invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
+# Restricted/offline VM runs assert the immutable image is already cached and skip network I/O.
+if [ "$skip_image_pull" = 1 ]; then
+  podman image inspect "$image_digest" >/dev/null
+else
+  invoke pull_image "{\"image\":\"$image_digest\"}" >/dev/null
+fi
 invoke start "{\"id\":\"$container_name\"}" >/dev/null
 test "$(podman inspect --format '{{.State.Running}}' "$container_name")" = true
 invoke restart "{\"id\":\"$container_name\"}" >/dev/null
@@ -202,9 +234,18 @@ print(json.dumps({
 PY
 )
 invoke_apps() {
-  curl --fail-with-body --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+  local response status body
+  response=$(curl --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
     --header 'content-type: application/json' --data "$2" \
-    "http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/$1"
+    --write-out $'\n%{http_code}' \
+    "http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/$1")
+  status=${response##*$'\n'}
+  body=${response%$'\n'*}
+  if [[ $status != 2* ]]; then
+    printf 'Apps operation %s failed with HTTP %s: %s\n' "$1" "$status" "$body" >&2
+    return 1
+  fi
+  printf '%s' "$body"
 }
 # Compose is interpreted only as bounded catalog metadata; it never executes a Compose CLI or
 # forwards YAML fields as runtime arguments. Exercise the Podman flavor explicitly.
@@ -233,6 +274,13 @@ podman inspect "$port_container_name" | grep --fixed-strings --quiet "$stack_net
 invoke_apps remove '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
 invoke_apps remove_catalog '{"id":"homekhelper-podman-port-e2e"}' >/dev/null
 
+unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+  --data '{"id":"podman;shutdown"}' \
+  http://127.0.0.1:9080/api/v1/plugins/containers.podman/operations/start)
+test "$unsafe_status" = 400
+
+if [ "$skip_btrfs_phase" != 1 ]; then
 # API-side purge requires an exact app-catalog volume declaration. Register the typed plan for
 # this disposable workload so the test reaches the Podman helper's confirmed purge path.
 volume_catalog_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
@@ -337,11 +385,11 @@ if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image
 fi
 ! test -e "/var/lib/homekhelper-privileged/containers/$rollback_volume_container_name/app-data"
 
-unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \
-  --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
-  --data '{"id":"podman;shutdown"}' \
-  http://127.0.0.1:9080/api/v1/plugins/containers.podman/operations/start)
-test "$unsafe_status" = 400
+fi
 REMOTE
 
-printf '%s\n' 'Podman plugin VM integration test passed.'
+if [[ $skip_btrfs_phase == 1 ]]; then
+    printf '%s\n' 'Podman runtime VM integration test passed; Btrfs managed-volume phase was skipped.'
+else
+    printf '%s\n' 'Podman plugin VM integration test passed.'
+fi
