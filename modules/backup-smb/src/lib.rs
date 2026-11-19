@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -641,10 +641,9 @@ fn verify_smb_backup_version(version_root: &Path) -> Result<SmbBackupManifest> {
     {
         bail!("SMB backup integrity manifest is missing or invalid")
     }
-    let manifest: SmbBackupManifest = serde_json::from_slice(
-        &fs::read(&manifest_path).context("read SMB backup integrity manifest")?,
-    )
-    .context("parse SMB backup integrity manifest")?;
+    let manifest_bytes = read_bounded_smb_manifest(&manifest_path)?;
+    let manifest: SmbBackupManifest =
+        serde_json::from_slice(&manifest_bytes).context("parse SMB backup integrity manifest")?;
     if manifest.schema_version != SMB_BACKUP_MANIFEST_SCHEMA
         || manifest.files.len() > SMB_BACKUP_MAX_FILES
     {
@@ -676,6 +675,54 @@ fn verify_smb_backup_version(version_root: &Path) -> Result<SmbBackupManifest> {
         bail!("SMB backup integrity verification failed")
     }
     Ok(manifest)
+}
+
+/// Read a manifest from a mounted share without trusting the length observed before `open`.
+/// CIFS contents can change concurrently, so use `O_NOFOLLOW`, verify the opened file again,
+/// and cap the actual read even if the remote file grows after its metadata check.
+fn read_bounded_smb_manifest(path: &Path) -> Result<Vec<u8>> {
+    let before = fs::symlink_metadata(path).context("inspect SMB backup integrity manifest")?;
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || before.len() > SMB_BACKUP_MANIFEST_MAX_BYTES
+    {
+        bail!("SMB backup integrity manifest is not a bounded regular file")
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options
+        .open(path)
+        .context("open SMB backup integrity manifest")?;
+    let opened = file
+        .metadata()
+        .context("inspect opened SMB backup integrity manifest")?;
+    if !opened.is_file()
+        || opened.len() > SMB_BACKUP_MANIFEST_MAX_BYTES
+        || opened.len() != before.len()
+    {
+        bail!("SMB backup integrity manifest changed while opening")
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    (&mut file)
+        .take(SMB_BACKUP_MANIFEST_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("read bounded SMB backup integrity manifest")?;
+    if bytes.len() as u64 > SMB_BACKUP_MANIFEST_MAX_BYTES {
+        bail!("SMB backup integrity manifest exceeds its size limit")
+    }
+    if file
+        .metadata()
+        .context("recheck opened SMB backup integrity manifest")?
+        .len()
+        != opened.len()
+    {
+        bail!("SMB backup integrity manifest changed while being read")
+    }
+    Ok(bytes)
 }
 
 fn write_smb_backup_manifest(root: &Path, manifest: &SmbBackupManifest) -> Result<()> {
@@ -1429,6 +1476,38 @@ mod tests {
     }
     fn root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("homekhelper-smb-{label}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn smb_manifest_reader_rejects_oversized_files_and_reads_valid_manifests() {
+        let root = root("bounded-manifest");
+        fs::create_dir_all(&root).unwrap();
+        let manifest = root.join(SMB_BACKUP_MANIFEST);
+        fs::write(&manifest, br#"{"schema_version":1,"files":[]}"#).unwrap();
+        assert_eq!(
+            read_bounded_smb_manifest(&manifest).unwrap(),
+            br#"{"schema_version":1,"files":[]}"#
+        );
+
+        let file = OpenOptions::new().write(true).open(&manifest).unwrap();
+        file.set_len(SMB_BACKUP_MANIFEST_MAX_BYTES + 1).unwrap();
+        assert!(read_bounded_smb_manifest(&manifest).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn smb_manifest_reader_rejects_symlink_replacement() {
+        use std::os::unix::fs::symlink;
+
+        let root = root("manifest-link");
+        fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside.json");
+        let manifest = root.join(SMB_BACKUP_MANIFEST);
+        fs::write(&outside, br#"{"schema_version":1,"files":[]}"#).unwrap();
+        symlink(&outside, &manifest).unwrap();
+        assert!(read_bounded_smb_manifest(&manifest).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
