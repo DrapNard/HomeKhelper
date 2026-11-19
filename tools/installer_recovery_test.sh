@@ -44,6 +44,13 @@ inventory_source_assignment=$(grep -F 'inventory_source=$(mktemp ' "$installer_s
 ! grep -Fq 'inventory_source="$rollback_directory/' "$installer_script" \
     || { printf '%s\n' 'candidate inventory staging file is still inside the rollback journal' >&2; exit 1; }
 
+grep -Fq 'usr/lib/homekhelper/installer-health.sh' "$recovery_helper" \
+    || { printf '%s\n' 'recovery does not allowlist the installed health probe' >&2; exit 1; }
+grep -Fq 'elif homekhelper_probe_health_without_curl 9080' "$recovery_helper" \
+    || { printf '%s\n' 'recovery can discard its rollback journal without checking health when curl is absent' >&2; exit 1; }
+! grep -Fq '&& command -v curl' "$recovery_helper" \
+    || { printf '%s\n' 'recovery still skips health verification when curl is absent' >&2; exit 1; }
+
 cat > "$stubs/systemctl" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_SYSTEMCTL_LOG"

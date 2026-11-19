@@ -5,6 +5,12 @@ umask 077
 
 fail() { printf 'HomeKhelper installer recovery: %s\n' "$1" >&2; exit 1; }
 
+health_helper=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/installer-health.sh
+[[ -f $health_helper && ! -L $health_helper ]] \
+    || fail 'bounded daemon health probe is missing beside the recovery helper'
+# shellcheck source=packaging/installer-health.sh
+source "$health_helper"
+
 root_directory=/
 lock_already_held=false
 while (($#)); do
@@ -224,7 +230,8 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
                 etc/systemd/system/mnt-homekhelper-storage.mount|\
                 etc/systemd/system/homekhelper-wasm-component-worker.service|\
                 etc/systemd/system/homekhelper-wasm-component-worker.socket|\
-                usr/lib/homekhelper/recover-debian-install.sh) ;;
+                usr/lib/homekhelper/recover-debian-install.sh|\
+                usr/lib/homekhelper/installer-health.sh) ;;
                 *) fail "recovery manifest contains an unmanaged path: $relative_path" ;;
             esac
             [[ -z ${seen_targets[$relative_path]+x} ]] || fail 'recovery manifest contains a duplicate path'
@@ -511,27 +518,34 @@ for index in "${!service_names[@]}"; do
 done
 for index in "${!service_names[@]}"; do
     if [[ ${service_names[$index]} == homekhelperd.service \
-        && ${service_active_states[$index]} == active ]] && command -v curl >/dev/null 2>&1; then
+        && ${service_active_states[$index]} == active ]]; then
         health=''
         last_health_error=''
         health_ready=false
         for health_attempt in {1..30}; do
-            if health=$(curl --fail --silent --show-error --connect-timeout 1 --max-time 3 \
-                http://127.0.0.1:9080/api/v1/health 2>&1); then
-                if ! printf '%s' "$health" | python3 -c '
+            if command -v curl >/dev/null 2>&1; then
+                if health=$(curl --fail --silent --show-error --connect-timeout 1 --max-time 3 \
+                    http://127.0.0.1:9080/api/v1/health 2>&1); then
+                    if ! printf '%s' "$health" | python3 -c '
 import json, sys
 try:
     value = json.load(sys.stdin)
 except (ValueError, TypeError):
     raise SystemExit(1)
 raise SystemExit(0 if isinstance(value, dict) and value.get("status") == "ok" else 1)
-'; then
-                    fail "restored daemon health endpoint returned a non-ok response: ${health:0:256}"
+                    '; then
+                        fail "restored daemon health endpoint returned a non-ok response: ${health:0:256}"
+                    fi
+                    health_ready=true
+                    break
                 fi
+                last_health_error=${health:0:256}
+            elif homekhelper_probe_health_without_curl 9080; then
                 health_ready=true
                 break
+            else
+                last_health_error='bounded HTTP health probe failed'
             fi
-            last_health_error=${health:0:256}
             sleep 1
         done
         [[ $health_ready == true ]] \

@@ -312,6 +312,9 @@ done
 recovery_target='/usr/lib/homekhelper/recover-debian-install.sh'
 install_targets+=("$recovery_target")
 target_sources[$recovery_target]="$recovery_helper"
+health_helper_target='/usr/lib/homekhelper/installer-health.sh'
+install_targets+=("$health_helper_target")
+target_sources[$health_helper_target]="$template_directory/installer-health.sh"
 install_targets+=("$installed_inventory")
 
 # Snapshot every destination before replacing any executable or service file. Only regular files
@@ -604,6 +607,7 @@ fi
 # Install the recovery code before writing the container migration marker, so an interrupted
 # migration is always interpreted by a recovery helper that understands that marker.
 install_atomically "$recovery_helper" "$recovery_target" 0755
+install_atomically "$template_directory/installer-health.sh" "$health_helper_target" 0644
 # The legacy directory's parent was daemon-writable, so stop both services before inspecting or
 # moving it. The old tree is accepted only with a root-owned, mode-0700 top directory and the new
 # root must be absent. The move preserves all data; rollback moves it back if installation fails.
