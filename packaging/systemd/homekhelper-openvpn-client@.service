@@ -1,6 +1,7 @@
 [Unit]
 Description=HomeKhelper managed OpenVPN client %i
-After=network-online.target
+Requires=homekhelper-installer-recovery.service
+After=homekhelper-installer-recovery.service network-online.target
 Wants=network-online.target
 ConditionPathExists=/run/homekhelper/openvpn/clients/%i/server.conf
 

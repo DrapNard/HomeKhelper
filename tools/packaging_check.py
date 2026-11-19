@@ -208,6 +208,10 @@ def check_optional_builder_deployment() -> None:
             unit_directory = isolated_root / "etc/systemd/system"
             unit_directory.mkdir(parents=True)
             (unit_directory / "homekhelper-builder.service").write_text(builder_unit)
+            shutil.copy2(
+                ROOT / "packaging/systemd/homekhelper-installer-recovery.service",
+                unit_directory / "homekhelper-installer-recovery.service",
+            )
 
             executable = isolated_root / "usr/bin/corec"
             executable.parent.mkdir(parents=True)
@@ -217,6 +221,14 @@ def check_optional_builder_deployment() -> None:
             target = isolated_root / "usr/lib/systemd/system/network-online.target"
             target.parent.mkdir(parents=True)
             target.write_text("[Unit]\nDescription=Fixture network online target\n")
+            for target_name in ("local-fs.target", "multi-user.target"):
+                (target.parent / target_name).write_text(
+                    f"[Unit]\nDescription=Fixture {target_name}\n"
+                )
+            recovery_helper = isolated_root / "usr/lib/homekhelper/recover-debian-install.sh"
+            recovery_helper.parent.mkdir(parents=True)
+            recovery_helper.write_text("#!/bin/sh\nexit 0\n")
+            recovery_helper.chmod(0o755)
 
             result = subprocess.run(
                 [
@@ -793,7 +805,7 @@ def check_storage_mount_propagation() -> None:
     recovery = (ROOT / "packaging/recover-debian-install.sh").read_text()
     required_daemon = (
         "Requires=mnt-homekhelper-storage.mount",
-        "After=network-online.target homekhelper-privileged.service mnt-homekhelper-storage.mount",
+        "After=network-online.target homekhelper-installer-recovery.service homekhelper-privileged.service mnt-homekhelper-storage.mount",
         "MountFlags=slave",
     )
     for expected in required_daemon:
@@ -857,6 +869,7 @@ def check_daemon_unit_in_isolated_root() -> None:
         root = Path(directory)
         unit_path = root / "etc/systemd/system/homekhelperd.service"
         privileged_unit_path = root / "etc/systemd/system/homekhelper-privileged.service"
+        recovery_unit_path = root / "etc/systemd/system/homekhelper-installer-recovery.service"
         buildd_unit_path = root / "etc/systemd/system/homekhelper-buildd@.service"
         luks_unit_path = root / "etc/systemd/system/homekhelper-luks-boot@.service"
         mount_unit_path = root / "etc/systemd/system/mnt-homekhelper-storage.mount"
@@ -865,6 +878,7 @@ def check_daemon_unit_in_isolated_root() -> None:
         install = root / "usr/bin/install"
         buildd = root / "usr/bin/homekhelper-buildd"
         corec = root / "usr/bin/corec"
+        recovery_helper = root / "usr/lib/homekhelper/recover-debian-install.sh"
         mountpoint = root / "mnt/homekhelper/storage"
         unit_path.parent.mkdir(parents=True)
         system_units = root / "usr/lib/systemd/system"
@@ -893,6 +907,10 @@ def check_daemon_unit_in_isolated_root() -> None:
         (root / "var/lib/homekhelper-privileged/luks-boot/credentials").mkdir(parents=True)
         shutil.copy2(unit, unit_path)
         shutil.copy2(ROOT / "packaging/systemd/homekhelper-privileged.service", privileged_unit_path)
+        shutil.copy2(
+            ROOT / "packaging/systemd/homekhelper-installer-recovery.service",
+            recovery_unit_path,
+        )
         shutil.copy2(ROOT / "packaging/systemd/homekhelper-buildd@.service", buildd_unit_path)
         shutil.copy2(ROOT / "packaging/systemd/homekhelper-luks-boot@.service", luks_unit_path)
         shutil.copy2(ROOT / "packaging/systemd/mnt-homekhelper-storage.mount", mount_unit_path)
@@ -901,11 +919,14 @@ def check_daemon_unit_in_isolated_root() -> None:
         install.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         buildd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         corec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        recovery_helper.parent.mkdir(parents=True)
+        recovery_helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         resolver.chmod(0o755)
         helper.chmod(0o755)
         install.chmod(0o755)
         buildd.chmod(0o755)
         corec.chmod(0o755)
+        recovery_helper.chmod(0o755)
         result = subprocess.run(
             [
                 analyzer,
@@ -913,6 +934,7 @@ def check_daemon_unit_in_isolated_root() -> None:
                 "verify",
                 "/etc/systemd/system/homekhelperd.service",
                 "/etc/systemd/system/homekhelper-privileged.service",
+                "/etc/systemd/system/homekhelper-installer-recovery.service",
                 "/etc/systemd/system/homekhelper-buildd@.service",
                 "/etc/systemd/system/homekhelper-luks-boot@.service",
                 "/etc/systemd/system/mnt-homekhelper-storage.mount",

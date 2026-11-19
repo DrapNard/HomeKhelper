@@ -45,6 +45,30 @@ fixes. It does not qualify the full V1, live registry access, Docker parity, or 
   Podman browser/Caddy run is the next integration gate; OpenVSCode is excluded from that priority
   pass.
 
+## Single-node vertical follow-up — 2026-11-20
+
+- Signed candidate `186ff53f0d41eb7eb88efa475a57d84c604db5d3` (archive SHA-256
+  `8eed0fea5e3ce74a85ef6f67a1a8b1755360defbad8d3eb4b31bfef73a5fa483`) installed and passed the
+  Podman browser flow on Debian 13: Compose catalog import, workload deployment, image/port update,
+  live Nginx response through Caddy HTTPS, deletion and cleanup. Images were already cached; no
+  external pull was used. The clone was shut down cleanly and its new overlay plus both backings
+  passed `qemu-img check`. This candidate predates the source changes in this section.
+- The broader browser script stopped before Compose because its separate app fixture did not render
+  the expected “Embed” action. Its partial fixtures were removed. The dedicated Podman Compose gate
+  passed after that failure; this does not count as a pass for the broader browser suite.
+- Apps/catalog removal now checks stack references and deletes in one SQLite transaction, matching
+  the transaction used to add/update stacks. Regression coverage proves installed or referenced
+  entries remain, then become removable after the stack is removed.
+- Backup restores for SFTP, SMB, S3 and removable media now authorize the destination, every
+  intermediate directory created, and every file before staging or publication. Current-source
+  tests passed: Apps 41, removable 23, S3 22 + 3 loopback, SFTP 29, SMB 12 (130 total).
+- A root-owned systemd recovery oneshot now restores interrupted installer files before HomeKhelper
+  units start. The boot path does not restart its own systemd dependency chain, defers safely while
+  a live installer owns the lock, is idempotent, and fails closed on a corrupt journal. Recovery,
+  packaging and release-package scripts passed; full installed-VM recovery remains unverified.
+- These Apps/backup changes and the recovery service are newer than the signed `186ff53` candidate.
+  A new exact-candidate install gate is still required before release sign-off.
+
 ## Single-node Podman/Compose hardening — 2026-11-19
 
 - Compose **Restart** now restarts only workloads that were running before the action; stopped

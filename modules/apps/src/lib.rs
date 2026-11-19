@@ -1189,6 +1189,62 @@ impl AppsPlugin {
         })
     }
 
+    /// Delete a launcher only if no stack references it, checking and deleting under the same
+    /// state transaction as `upsert_stack`. A separate preflight followed by `delete` lets a
+    /// concurrent stack write commit between the check and removal.
+    fn remove_unstacked_launcher(&self, app_id: &str) -> Result<()> {
+        if !portable_identifier(app_id) {
+            bail!("application id is invalid")
+        }
+        self.store()?.transaction(|transaction| {
+            let stacks = read_transaction_namespace::<AppStack>(transaction, STACKS_NAMESPACE)?;
+            if let Some(stack) = stacks
+                .iter()
+                .find(|stack| stack.app_ids.iter().any(|member| member == app_id))
+            {
+                bail!(
+                    "application {app_id} is still referenced by stack {}; remove or update that stack first",
+                    stack.id
+                )
+            }
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (APPS_NAMESPACE, app_id),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Remove catalog data only while it is both uninstalled and unreferenced by every stack.
+    /// The checks share the write transaction with deletion to preserve stack referential
+    /// integrity when a Compose import/update races catalog cleanup.
+    fn remove_uninstalled_catalog_entry(&self, app_id: &str) -> Result<()> {
+        if !portable_identifier(app_id) {
+            bail!("catalog id is invalid")
+        }
+        self.store()?.transaction(|transaction| {
+            let apps = read_transaction_namespace::<App>(transaction, APPS_NAMESPACE)?;
+            if apps.iter().any(|app| app.id == app_id) {
+                bail!("catalog entry {app_id} is installed; remove the workload and launcher first")
+            }
+            let stacks = read_transaction_namespace::<AppStack>(transaction, STACKS_NAMESPACE)?;
+            if let Some(stack) = stacks
+                .iter()
+                .find(|stack| stack.app_ids.iter().any(|member| member == app_id))
+            {
+                bail!(
+                    "application {app_id} is still referenced by stack {}; remove or update that stack first",
+                    stack.id
+                )
+            }
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (CATALOG_NAMESPACE, app_id),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Atomically detach one already-stopped/removed runtime workload from every persisted stack
     /// and remove its launcher record. Runtime and optional volume teardown are performed by the
     /// selected provider before this metadata-only transaction.
@@ -1252,33 +1308,6 @@ impl AppsPlugin {
         })
     }
 
-    /// Reject metadata removal that would leave a persisted stack pointing at a missing member.
-    /// Runtime teardown is deliberately owned by Docker/Podman providers; `apps.core` only
-    /// protects its own declarative graph. Callers must remove or amend the stack first, then
-    /// remove the launcher/catalog record after the workload has been stopped and removed.
-    fn ensure_not_referenced_by_stack(&self, app_id: &str) -> Result<()> {
-        if let Some(stack) = self
-            .stacks()?
-            .into_iter()
-            .find(|stack| stack.app_ids.iter().any(|member| member == app_id))
-        {
-            bail!(
-                "application {app_id} is still referenced by stack {}; remove or update that stack first",
-                stack.id
-            );
-        }
-        Ok(())
-    }
-
-    /// A reviewed catalog package remains the source of truth for an installed launcher. Do not
-    /// permit its removal while the launcher exists: otherwise a later stack operation would
-    /// lose the digest-pinned runtime declaration needed to validate the workload.
-    fn ensure_catalog_is_not_installed_or_stacked(&self, app_id: &str) -> Result<()> {
-        if self.list()?.iter().any(|app| app.id == app_id) {
-            bail!("catalog entry {app_id} is installed; remove the workload and launcher first");
-        }
-        self.ensure_not_referenced_by_stack(app_id)
-    }
     fn validate_catalog(entry: &AppCatalogEntry) -> Result<()> {
         if entry.manifest_version != APP_MANIFEST_VERSION || !portable_identifier(&entry.id) {
             return Err(anyhow!(
@@ -2070,8 +2099,7 @@ impl Plugin for AppsPlugin {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow!("id is required"))?;
-                self.ensure_not_referenced_by_stack(id)?;
-                self.store()?.delete(APPS_NAMESPACE, id)?;
+                self.remove_unstacked_launcher(id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
             "retire_workload" => {
@@ -2115,8 +2143,7 @@ impl Plugin for AppsPlugin {
                     .and_then(|value| value.as_str())
                     .filter(|id| portable_identifier(id))
                     .ok_or_else(|| anyhow!("catalog id is required"))?;
-                self.ensure_catalog_is_not_installed_or_stacked(id)?;
-                self.store()?.delete(CATALOG_NAMESPACE, id)?;
+                self.remove_uninstalled_catalog_entry(id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
             "list_stacks" => Ok(serde_json::to_value(self.stacks()?)?),
@@ -2744,7 +2771,7 @@ mod tests {
     }
 
     #[test]
-    fn installed_or_stacked_catalog_metadata_cannot_be_removed() {
+    fn launcher_and_catalog_removal_preserve_stack_references_atomically() {
         let store = StateStore::open(":memory:").unwrap();
         let plugin = AppsPlugin {
             state: RwLock::new(Some(store.clone())),
@@ -2757,6 +2784,7 @@ mod tests {
             icon: None,
             enabled: true,
         };
+        let catalog = catalog_entry_with_volumes(Vec::new());
         store
             .put(
                 APPS_NAMESPACE,
@@ -2764,13 +2792,19 @@ mod tests {
                 &serde_json::to_string(&app).unwrap(),
             )
             .unwrap();
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &catalog.id,
+                &serde_json::to_string(&catalog).unwrap(),
+            )
+            .unwrap();
         assert!(
-            plugin
-                .ensure_catalog_is_not_installed_or_stacked("jellyfin")
-                .is_err()
+            ready(plugin.invoke("remove_catalog", serde_json::json!({"id":"jellyfin"}))).is_err(),
+            "catalog removal must refuse an installed launcher"
         );
+        assert!(store.get(CATALOG_NAMESPACE, "jellyfin").unwrap().is_some());
 
-        store.delete(APPS_NAMESPACE, "jellyfin").unwrap();
         let stack = AppStack {
             manifest_version: APP_STACK_MANIFEST_VERSION,
             id: "media".into(),
@@ -2788,16 +2822,20 @@ mod tests {
             )
             .unwrap();
         assert!(
-            plugin
-                .ensure_catalog_is_not_installed_or_stacked("jellyfin")
-                .is_err()
+            ready(plugin.invoke("remove", serde_json::json!({"id":"jellyfin"}))).is_err(),
+            "launcher removal must refuse a stack reference"
         );
-        assert!(plugin.ensure_not_referenced_by_stack("jellyfin").is_err());
+        assert!(store.get(APPS_NAMESPACE, "jellyfin").unwrap().is_some());
         assert!(
-            plugin
-                .ensure_catalog_is_not_installed_or_stacked("unrelated")
-                .is_ok()
+            ready(plugin.invoke("remove_catalog", serde_json::json!({"id":"jellyfin"}))).is_err()
         );
+        assert!(store.get(CATALOG_NAMESPACE, "jellyfin").unwrap().is_some());
+
+        store.delete(STACKS_NAMESPACE, "media").unwrap();
+        ready(plugin.invoke("remove", serde_json::json!({"id":"jellyfin"}))).unwrap();
+        ready(plugin.invoke("remove_catalog", serde_json::json!({"id":"jellyfin"}))).unwrap();
+        assert!(store.get(APPS_NAMESPACE, "jellyfin").unwrap().is_none());
+        assert!(store.get(CATALOG_NAMESPACE, "jellyfin").unwrap().is_none());
     }
 
     #[test]

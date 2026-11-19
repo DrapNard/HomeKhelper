@@ -1,0 +1,15 @@
+[Unit]
+Description=Recover an interrupted HomeKhelper installation before startup
+Documentation=https://github.com/HomeKhelper/HomeKhelper
+DefaultDependencies=no
+After=local-fs.target
+Before=multi-user.target homekhelper-privileged.service homekhelperd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=0
+ExecStart=/usr/lib/homekhelper/recover-debian-install.sh --recover --boot-recover --skip-if-locked
+
+[Install]
+WantedBy=multi-user.target

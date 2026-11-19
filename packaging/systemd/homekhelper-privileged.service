@@ -1,7 +1,8 @@
 [Unit]
 Description=HomeKhelper restricted share helper
 Documentation=https://github.com/HomeKhelper/HomeKhelper
-After=local-fs.target netfilter-persistent.service nftables.service
+Requires=homekhelper-installer-recovery.service
+After=local-fs.target homekhelper-installer-recovery.service netfilter-persistent.service nftables.service
 Before=homekhelperd.service
 
 [Service]

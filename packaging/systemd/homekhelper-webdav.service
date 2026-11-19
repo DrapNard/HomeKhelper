@@ -1,8 +1,8 @@
 [Unit]
 Description=HomeKhelper optional WebDAV sidecar
 Documentation=https://github.com/HomeKhelper/HomeKhelper
-After=homekhelperd.service
-Requires=homekhelperd.service
+After=homekhelper-installer-recovery.service homekhelperd.service
+Requires=homekhelper-installer-recovery.service homekhelperd.service
 # The privileged helper creates this typed file before it asks systemd to start the optional
 # sidecar. A fresh installation therefore has no listener and no restart loop.
 ConditionPathExists=/etc/homekhelper/webdav.json

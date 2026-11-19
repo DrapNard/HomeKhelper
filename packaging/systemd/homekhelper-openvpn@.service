@@ -1,7 +1,8 @@
 [Unit]
 Description=HomeKhelper managed OpenVPN server %i
 Documentation=https://github.com/HomeKhelper/HomeKhelper
-After=network-online.target
+Requires=homekhelper-installer-recovery.service
+After=homekhelper-installer-recovery.service network-online.target
 Wants=network-online.target
 # The privileged helper writes this root-only volatile tree only after validating a typed plan.
 ConditionPathExists=/run/homekhelper/openvpn/%i/server.conf

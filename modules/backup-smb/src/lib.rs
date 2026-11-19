@@ -1357,10 +1357,6 @@ impl Plugin for BackupSmbPlugin {
             .clone();
         let target = resolve_restore_target(&files_root, relative)?;
         let target_relative = manifest_relative_path(Path::new(relative))?;
-        let directory_resource = format!("file:/{target_relative}");
-        if !context.can(&directory_resource, "file.write").await? {
-            bail!("SMB restore is not authorized for its destination directory")
-        }
         let plan = self.plan(id)?;
         let mount_root = self.mount_root.clone();
         let inspector = self.inspector.clone();
@@ -1377,10 +1373,9 @@ impl Plugin for BackupSmbPlugin {
         })
         .await
         .map_err(|_| anyhow!("SMB backup verification worker terminated unexpectedly"))??;
-        for file in &manifest.files {
-            let resource = format!("file:/{target_relative}/{}", file.path);
+        for resource in smb_restore_acl_resources(&target_relative, &manifest.files)? {
             if !context.can(&resource, "file.write").await? {
-                bail!("SMB restore is not authorized for every file in the manifest")
+                bail!("SMB restore is not authorized for its destination, directories, and files")
             }
         }
         let mount_root = self.mount_root.clone();
@@ -1401,6 +1396,37 @@ impl Plugin for BackupSmbPlugin {
         let _ = target;
         Ok(result)
     }
+}
+
+fn smb_restore_acl_resources(
+    destination: &str,
+    files: &[SmbBackupManifestFile],
+) -> Result<Vec<String>> {
+    let destination_resource = format!("file:/{destination}");
+    let mut descendants = Vec::with_capacity(files.len() * 2);
+    for file in files {
+        validate_relative_path(&file.path, "SMB restore manifest path")?;
+        if file.path.contains('\\')
+            || file
+                .path
+                .split('/')
+                .any(|part| part.is_empty() || matches!(part, "." | ".."))
+        {
+            bail!("SMB restore manifest path is not normalized")
+        }
+        let mut resource = destination_resource.clone();
+        for component in file.path.split('/') {
+            resource.push('/');
+            resource.push_str(component);
+            descendants.push(resource.clone());
+        }
+    }
+    descendants.sort();
+    descendants.dedup();
+    let mut resources = Vec::with_capacity(descendants.len() + 1);
+    resources.push(destination_resource);
+    resources.extend(descendants);
+    Ok(resources)
 }
 
 #[cfg(test)]
@@ -1587,6 +1613,38 @@ mod tests {
                 .operation_resource("run", &serde_json::json!({"id":"../nas"}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn restore_acl_resources_include_every_created_directory_and_file() {
+        let files = vec![
+            SmbBackupManifestFile {
+                path: "photos/2026/a.jpg".into(),
+                size: 12,
+                sha256: "a".repeat(64),
+            },
+            SmbBackupManifestFile {
+                path: "photos/2026/b.jpg".into(),
+                size: 16,
+                sha256: "b".repeat(64),
+            },
+        ];
+        assert_eq!(
+            smb_restore_acl_resources("restored", &files).unwrap(),
+            vec![
+                "file:/restored".to_owned(),
+                "file:/restored/photos".to_owned(),
+                "file:/restored/photos/2026".to_owned(),
+                "file:/restored/photos/2026/a.jpg".to_owned(),
+                "file:/restored/photos/2026/b.jpg".to_owned(),
+            ]
+        );
+        let invalid = vec![SmbBackupManifestFile {
+            path: "photos/../escape".into(),
+            size: 1,
+            sha256: "c".repeat(64),
+        }];
+        assert!(smb_restore_acl_resources("restored", &invalid).is_err());
     }
 
     #[test]

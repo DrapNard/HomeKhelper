@@ -73,6 +73,9 @@ test -x "$extracted_package/packaging/homekhelper-builder-setup.sh"
 test -f "$extracted_package/packaging/reverse-proxy/nginx/homekhelper-builder.conf"
 test -x "$extracted_package/packaging/homekhelper-release-attest.sh"
 test -f "$extracted_package/packaging/systemd/homekhelper-luks-boot@.service"
+test -f "$extracted_package/packaging/systemd/homekhelper-installer-recovery.service"
+grep --fixed-strings --quiet 'ExecStart=/usr/lib/homekhelper/recover-debian-install.sh --recover --boot-recover --skip-if-locked' \
+    "$extracted_package/packaging/systemd/homekhelper-installer-recovery.service"
 if grep --fixed-strings --quiet 'RestrictSUIDSGID=yes' \
     "$extracted_package/packaging/systemd/homekhelper-privileged.service"; then
     printf '%s\n' 'privileged helper must permit the OCI runtime to prepare container rootfs entries' >&2

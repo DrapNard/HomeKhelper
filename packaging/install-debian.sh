@@ -208,6 +208,7 @@ fi
 managed_units=(homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service \
     mnt-homekhelper-storage.mount \
     homekhelper-buildd@.service homekhelper-builder.service \
+    homekhelper-installer-recovery.service \
     homekhelper-openvpn@.service homekhelper-openvpn-client@.service \
     homekhelper-luks-boot@.service)
 worker_units_present=false
@@ -393,7 +394,8 @@ for target in "${install_targets[@]}"; do
     fi
 done
 sync -f "$rollback_staging_directory"
-state_units=(homekhelper-privileged.service homekhelperd.service homekhelper-builder.service)
+state_units=(homekhelper-privileged.service homekhelperd.service homekhelper-builder.service \
+    homekhelper-installer-recovery.service)
 buildd_units=()
 capture_active_buildd_units() {
     local buildd_unit buildd_load buildd_active buildd_sub
@@ -675,6 +677,7 @@ install_atomically "$inventory_source" "$installed_inventory" 0644
 # optional binary exists.
 systemd-analyze verify "$unit_directory/homekhelperd.service" \
     "$unit_directory/homekhelper-privileged.service" \
+    "$unit_directory/homekhelper-installer-recovery.service" \
     "$unit_directory/homekhelper-buildd@.service" \
     "$unit_directory/homekhelper-builder.service" \
     "$unit_directory/homekhelper-webdav.service" \
@@ -689,6 +692,9 @@ if [[ $worker_units_present == true ]]; then
         "$unit_directory/homekhelper-wasm-component-worker.socket"
 fi
 systemctl daemon-reload
+# Keep the recovery oneshot enabled even when the operator chooses not to start HomeKhelper yet.
+# It has no resident process after boot and guards both core units before their normal startup.
+systemctl enable homekhelper-installer-recovery.service
 if [[ $enable_services == true ]]; then
     # `enable --now` starts an inactive unit but does not replace an already running process.
     # Artifacts were installed in place above, so restart in dependency order to guarantee the

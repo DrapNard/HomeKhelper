@@ -1,7 +1,8 @@
 [Unit]
 Description=HomeKhelper signed generation deployment job %i
 Documentation=https://github.com/HomeKhelper/HomeKhelper
-After=network-online.target homekhelperd.service
+Requires=homekhelper-installer-recovery.service
+After=homekhelper-installer-recovery.service network-online.target homekhelperd.service
 Wants=network-online.target
 
 [Service]

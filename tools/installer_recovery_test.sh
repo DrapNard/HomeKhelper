@@ -53,6 +53,19 @@ grep -Fq "printf '%s  usr/bin/homekhelper-diagnostics\\n' \"\$digest\"" "$instal
     || { printf '%s\n' 'installed artifact inventory omits the diagnostics command' >&2; exit 1; }
 grep -Fq "printf '%s  usr/lib/homekhelper/%s\\n' \"\$digest\" \"\$helper\"" "$installer_script" \
     || { printf '%s\n' 'installed artifact inventory does not digest privileged recovery helpers' >&2; exit 1; }
+grep -Fq 'homekhelper-installer-recovery.service' "$installer_script" \
+    || { printf '%s\n' 'installer does not deploy the boot recovery unit' >&2; exit 1; }
+grep -Fq 'systemctl enable homekhelper-installer-recovery.service' "$installer_script" \
+    || { printf '%s\n' 'installer does not enable boot recovery transactionally' >&2; exit 1; }
+grep -Fq 'ExecStart=/usr/lib/homekhelper/recover-debian-install.sh --recover --boot-recover --skip-if-locked' \
+    "$repository_root/packaging/systemd/homekhelper-installer-recovery.service" \
+    || { printf '%s\n' 'boot recovery unit does not invoke the constrained recovery helper' >&2; exit 1; }
+grep -Fq 'Requires=homekhelper-installer-recovery.service' \
+    "$repository_root/packaging/systemd/homekhelperd.service" \
+    || { printf '%s\n' 'daemon startup is not gated on boot recovery' >&2; exit 1; }
+grep -Fq 'Requires=homekhelper-installer-recovery.service' \
+    "$repository_root/packaging/systemd/homekhelper-privileged.service" \
+    || { printf '%s\n' 'privileged helper startup is not gated on boot recovery' >&2; exit 1; }
 
 grep -Fq 'usr/lib/homekhelper/installer-health.sh' "$recovery_helper" \
     || { printf '%s\n' 'recovery does not allowlist the installed health probe' >&2; exit 1; }
@@ -71,7 +84,12 @@ case "${1:-}" in
         fi
         exit 3
         ;;
-    show) printf '%s\n' "${TEST_SYSTEMCTL_LOAD_STATE:-loaded}" ;;
+    show)
+        case "${2:-}" in
+            --property=ActiveState) printf '%s\n' "${TEST_SYSTEMCTL_ACTIVE_STATE:-inactive}" ;;
+            *) printf '%s\n' "${TEST_SYSTEMCTL_LOAD_STATE:-loaded}" ;;
+        esac
+        ;;
     stop) [[ ${TEST_SYSTEMCTL_STOP_FAILURE:-no} != yes ]] ;;
     *) exit 0 ;;
 esac
@@ -152,6 +170,13 @@ make_fixture() {
     printf '%s\n' 'new daemon unit' > "$root/etc/systemd/system/homekhelperd.service"
     chmod 0644 "$root/etc/systemd/system/homekhelperd.service"
 
+    printf '%s\n' 'old recovery unit' > "$root/etc/systemd/system/homekhelper-installer-recovery.service"
+    chmod 0640 "$root/etc/systemd/system/homekhelper-installer-recovery.service"
+    cp -a -- "$root/etc/systemd/system/homekhelper-installer-recovery.service" \
+        "$directory/_etc_systemd_system_homekhelper-installer-recovery.service"
+    printf '%s\n' 'new recovery unit' > "$root/etc/systemd/system/homekhelper-installer-recovery.service"
+    chmod 0644 "$root/etc/systemd/system/homekhelper-installer-recovery.service"
+
     printf '%s\n' 'new shared storage mount unit' \
         > "$root/etc/systemd/system/mnt-homekhelper-storage.mount"
     chmod 0644 "$root/etc/systemd/system/mnt-homekhelper-storage.mount"
@@ -174,10 +199,14 @@ make_fixture() {
         printf 'file etc/systemd/system/homekhelperd.service present %s %s\n' \
             "$(sha "$root/etc/systemd/system/homekhelperd.service")" \
             "$(sha "$directory/_etc_systemd_system_homekhelperd.service")"
+        printf 'file etc/systemd/system/homekhelper-installer-recovery.service present %s %s\n' \
+            "$(sha "$root/etc/systemd/system/homekhelper-installer-recovery.service")" \
+            "$(sha "$directory/_etc_systemd_system_homekhelper-installer-recovery.service")"
         printf 'file etc/systemd/system/mnt-homekhelper-storage.mount absent %s -\n' \
             "$(sha "$root/etc/systemd/system/mnt-homekhelper-storage.mount")"
         printf '%s\n' 'service homekhelper-privileged.service active enabled'
         printf '%s\n' 'service homekhelperd.service active enabled'
+        printf '%s\n' 'service homekhelper-installer-recovery.service active enabled'
         printf '%s\n' ready
     } > "$directory/manifest"
     chmod 0600 "$directory/manifest"
@@ -270,6 +299,63 @@ grep -Fxq 'stop homekhelper-privileged.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq -- "-f -- $success_root/usr/bin/homekhelperd" "$TEST_SYNC_LOG"
 grep -Fxq -- "-f -- $success_root/etc/systemd/system" "$TEST_SYNC_LOG"
 grep -Fxq -- "-f -- $success_root/var/tmp" "$TEST_SYNC_LOG"
+
+# Boot recovery is ordered ahead of both HomeKhelper services. It restores a complete interrupted
+# update without stopping/restarting a unit from its own startup dependency chain, and a second
+# boot-helper invocation is an idempotent no-op.
+readonly boot_root="$temporary_root/boot-recovery-root"
+readonly boot_transaction='homekhelper-installer-rollback.boot-recovery'
+mkdir -p -- "$boot_root"
+make_fixture "$boot_root" "$boot_transaction"
+: > "$TEST_SYSTEMCTL_LOG"
+"$recovery_helper" --recover --boot-recover --root "$boot_root" \
+    > "$temporary_root/boot-recovery.out"
+grep -Fxq 'previous daemon' "$boot_root/usr/bin/homekhelperd"
+grep -Fxq 'old recovery unit' \
+    "$boot_root/etc/systemd/system/homekhelper-installer-recovery.service"
+[[ ! -e $boot_root/var/tmp/$boot_transaction ]]
+grep -Fq 'restored before systemd starts the services' "$temporary_root/boot-recovery.out"
+! grep -E '^(stop|restart|start) ' "$TEST_SYSTEMCTL_LOG"
+boot_commands_after_recovery=$(wc -l < "$TEST_SYSTEMCTL_LOG")
+"$recovery_helper" --recover --boot-recover --root "$boot_root" \
+    > "$temporary_root/boot-recovery-idempotent.out"
+[[ $(wc -l < "$TEST_SYSTEMCTL_LOG") == "$boot_commands_after_recovery" ]]
+[[ ! -e $boot_root/var/tmp/$boot_transaction ]]
+
+# A corrupt journal or already-running core service blocks boot recovery before any package file
+# is changed. Systemd must then fail closed instead of launching a mixed install.
+readonly boot_corrupt_root="$temporary_root/boot-corrupt-root"
+readonly boot_corrupt_transaction='homekhelper-installer-rollback.boot-corrupt'
+mkdir -p -- "$boot_corrupt_root"
+make_fixture "$boot_corrupt_root" "$boot_corrupt_transaction"
+printf '%s\n' 'corrupt boot snapshot' \
+    >> "$boot_corrupt_root/var/tmp/$boot_corrupt_transaction/_usr_bin_homekhelperd"
+: > "$TEST_SYSTEMCTL_LOG"
+if "$recovery_helper" --recover --boot-recover --root "$boot_corrupt_root" \
+    > "$temporary_root/boot-corrupt.out" 2>&1; then
+    printf '%s\n' 'boot recovery accepted a corrupt snapshot' >&2
+    exit 1
+fi
+grep -Fq 'recovery snapshot digest mismatch' "$temporary_root/boot-corrupt.out"
+grep -Fxq 'new daemon' "$boot_corrupt_root/usr/bin/homekhelperd"
+[[ -d $boot_corrupt_root/var/tmp/$boot_corrupt_transaction ]]
+! grep -E '^(stop|restart|start) ' "$TEST_SYSTEMCTL_LOG"
+
+readonly boot_active_root="$temporary_root/boot-active-root"
+readonly boot_active_transaction='homekhelper-installer-rollback.boot-active'
+mkdir -p -- "$boot_active_root"
+make_fixture "$boot_active_root" "$boot_active_transaction"
+: > "$TEST_SYSTEMCTL_LOG"
+if TEST_SYSTEMCTL_ACTIVE_STATE=active "$recovery_helper" \
+    --recover --boot-recover --root "$boot_active_root" \
+    > "$temporary_root/boot-active.out" 2>&1; then
+    printf '%s\n' 'boot recovery rewrote binaries while a HomeKhelper service was active' >&2
+    exit 1
+fi
+grep -Fq 'is already active during boot recovery' "$temporary_root/boot-active.out"
+grep -Fxq 'new daemon' "$boot_active_root/usr/bin/homekhelperd"
+[[ -d $boot_active_root/var/tmp/$boot_active_transaction ]]
+! grep -E '^(stop|restart|start) ' "$TEST_SYSTEMCTL_LOG"
 
 # Version two recovery journals require the installed LUKS template and accept only validated
 # per-volume unit instances. The template remains uninstalled/disabled if it was originally absent.
@@ -372,6 +458,31 @@ grep -Fq 'another HomeKhelper install or recovery transaction is already running
     "$temporary_root/locked.out"
 exec {test_lock_fd}>&-
 "$recovery_helper" --recover --root "$locked_root"
+
+# The systemd dependency can run while the first installer is finishing its own service restart.
+# Its explicit skip-on-contention mode must not deadlock that installer or consume the journal;
+# after the lock is released, the same boot helper can replay the transaction.
+readonly boot_locked_root="$temporary_root/boot-locked-root"
+readonly boot_locked_transaction='homekhelper-installer-rollback.boot-locked'
+mkdir -p -- "$boot_locked_root"
+make_fixture "$boot_locked_root" "$boot_locked_transaction"
+mkdir -p -- "$boot_locked_root/run/homekhelper-installer"
+chmod 0700 -- "$boot_locked_root/run/homekhelper-installer"
+exec {boot_test_lock_fd}> "$boot_locked_root/run/homekhelper-installer/installer.lock"
+flock --nonblock "$boot_test_lock_fd"
+: > "$TEST_SYSTEMCTL_LOG"
+"$recovery_helper" --recover --boot-recover --skip-if-locked --root "$boot_locked_root" \
+    > "$temporary_root/boot-locked.out"
+grep -Fq 'boot recovery deferred while an installer transaction owns the lock' \
+    "$temporary_root/boot-locked.out"
+grep -Fxq 'new daemon' "$boot_locked_root/usr/bin/homekhelperd"
+[[ -d $boot_locked_root/var/tmp/$boot_locked_transaction ]]
+! grep -E '^(stop|restart|start) ' "$TEST_SYSTEMCTL_LOG"
+exec {boot_test_lock_fd}>&-
+"$recovery_helper" --recover --boot-recover --skip-if-locked --root "$boot_locked_root" \
+    > "$temporary_root/boot-lock-released.out"
+grep -Fxq 'previous daemon' "$boot_locked_root/usr/bin/homekhelperd"
+[[ ! -e $boot_locked_root/var/tmp/$boot_locked_transaction ]]
 
 # Refuse to remove a changed file at a path that was absent before the interrupted install.
 readonly conflict_root="$temporary_root/conflict-root"

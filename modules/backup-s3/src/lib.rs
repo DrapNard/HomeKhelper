@@ -643,7 +643,7 @@ impl BackupS3Plugin {
         let acl_resources = restore_authorization_resources(destination, &manifest.files)?;
         for resource in &acl_resources {
             if !context.can(resource, "file.write").await? {
-                bail!("S3 restore is not authorized for its destination and every restored file")
+                bail!("S3 restore is not authorized for its destination, directories, and files")
             }
         }
 
@@ -1469,12 +1469,23 @@ fn restore_authorization_resources(
     let relative_destination = destination.strip_prefix("files/").unwrap_or(destination);
     validate_restore_name(relative_destination)?;
     let destination_resource = format!("file:/{relative_destination}");
-    let mut resources = Vec::with_capacity(files.len() + 1);
-    resources.push(destination_resource.clone());
+    let mut descendants = Vec::with_capacity(files.len() * 2);
     for file in files {
         validate_object_key(&file.path)?;
-        resources.push(format!("{destination_resource}/{}", file.path));
+        let mut resource = destination_resource.clone();
+        for component in file.path.split('/') {
+            resource.push('/');
+            resource.push_str(component);
+            // Restoring creates every parent directory as well as the file. Check each path so
+            // an explicit deny on a nested directory cannot be bypassed by an allowed descendant.
+            descendants.push(resource.clone());
+        }
     }
+    descendants.sort();
+    descendants.dedup();
+    let mut resources = Vec::with_capacity(descendants.len() + 1);
+    resources.push(destination_resource);
+    resources.extend(descendants);
     Ok(resources)
 }
 
@@ -2436,7 +2447,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_acl_resources_cover_the_destination_and_all_manifest_files() {
+    fn restore_acl_resources_cover_destination_ancestor_directories_and_manifest_files() {
         let files = vec![
             ManifestFile {
                 path: "photos/2026/a.jpg".into(),
@@ -2454,6 +2465,8 @@ mod tests {
             restore_authorization_resources("files/restored", &files).unwrap(),
             vec![
                 "file:/restored".to_owned(),
+                "file:/restored/photos".to_owned(),
+                "file:/restored/photos/2026".to_owned(),
                 "file:/restored/photos/2026/a.jpg".to_owned(),
                 "file:/restored/photos/2026/b.jpg".to_owned(),
             ]

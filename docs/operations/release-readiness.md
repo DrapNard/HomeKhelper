@@ -119,11 +119,13 @@ rejects non-regular files and bounds the archive to 4 GiB, the release manifest 
 signature to 4 KiB. Its copy path reads at most one byte over each limit and rejects an oversized
 staged copy before signature verification or extraction.
 
-The installer writes a digest-checked rollback snapshot before replacing files. If the process is
-interrupted, the next signed install replays that snapshot before proceeding. To recover without
-starting a new upgrade, run `sudo /usr/lib/homekhelper/recover-debian-install.sh --recover`. The
-diagnostic command reports a pending snapshot; malformed or ambiguous snapshots remain untouched
-for manual review.
+The installer writes a digest-checked rollback snapshot before replacing files. A root-owned,
+one-shot systemd recovery unit runs before the daemon and privileged helper at boot. It restores a
+complete interrupted transaction before either service starts; it does not start services itself.
+The next signed install also replays a pending snapshot before proceeding. To recover without
+rebooting or starting a new upgrade, run `sudo /usr/lib/homekhelper/recover-debian-install.sh
+--recover`. The diagnostic command reports a pending snapshot; malformed or ambiguous snapshots
+remain untouched for manual review.
 
 Before claiming the production install wrapper is validated, run its signed-release vertical path
 against a freshly provisioned disposable Debian 13 VM with no activated generation. The script

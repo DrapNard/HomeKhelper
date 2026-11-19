@@ -3,7 +3,8 @@ Description=HomeKhelper home-server daemon
 Documentation=https://github.com/HomeKhelper/HomeKhelper
 Wants=network-online.target homekhelper-privileged.service
 Requires=mnt-homekhelper-storage.mount
-After=network-online.target homekhelper-privileged.service mnt-homekhelper-storage.mount
+Requires=homekhelper-installer-recovery.service
+After=network-online.target homekhelper-installer-recovery.service homekhelper-privileged.service mnt-homekhelper-storage.mount
 
 [Service]
 Type=simple

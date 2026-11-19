@@ -1,7 +1,8 @@
 [Unit]
 Description=HomeKhelper TPM-backed LUKS unlock for volume %i
 Documentation=https://github.com/HomeKhelper/HomeKhelper
-After=local-fs.target systemd-cryptsetup.target
+Requires=homekhelper-installer-recovery.service
+After=homekhelper-installer-recovery.service local-fs.target systemd-cryptsetup.target
 Before=homekhelper-privileged.service homekhelperd.service
 ConditionPathExists=/var/lib/homekhelper-privileged/luks-boot/registry.json
 

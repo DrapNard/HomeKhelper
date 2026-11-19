@@ -13,6 +13,8 @@ source "$health_helper"
 
 root_directory=/
 lock_already_held=false
+boot_recovery=false
+skip_if_locked=false
 while (($#)); do
     case "$1" in
         --root)
@@ -23,17 +25,32 @@ while (($#)); do
         --recover)
             shift
             ;;
+        --boot-recover)
+            boot_recovery=true
+            shift
+            ;;
+        --skip-if-locked)
+            skip_if_locked=true
+            shift
+            ;;
         --lock-held)
             lock_already_held=true
             shift
             ;;
         --help)
-            printf 'Usage: recover-debian-install.sh [--recover] [--root FIXTURE_ROOT]\n'
+            printf 'Usage: recover-debian-install.sh [--recover] [--boot-recover] [--skip-if-locked] [--root FIXTURE_ROOT]\n'
             exit 0
             ;;
         *) fail "unknown argument: $1" ;;
     esac
 done
+
+if [[ $skip_if_locked == true && $boot_recovery != true ]]; then
+    fail '--skip-if-locked requires --boot-recover'
+fi
+if [[ $boot_recovery == true && $lock_already_held == true ]]; then
+    fail '--boot-recover cannot be combined with --lock-held'
+fi
 
 [[ -d $root_directory && ! -L $root_directory ]] || fail 'root must be a real directory'
 root_directory=$(cd -- "$root_directory" && pwd -P)
@@ -117,8 +134,28 @@ if [[ $lock_already_held != true ]]; then
         || fail 'recovery lock path is not a regular file'
     exec {recovery_lock_fd}> "$lock_path"
     chmod 0600 "$lock_path"
-    flock --nonblock "$recovery_lock_fd" \
-        || fail 'another HomeKhelper install or recovery transaction is already running'
+    if [[ $boot_recovery == true ]]; then
+        # The boot oneshot can also be pulled in by a daemon restart during the first install.
+        # In that case the installer owns the lock and is responsible for commit/rollback; skip
+        # its own transaction instead of deadlocking the systemd job that the installer awaits.
+        if [[ $skip_if_locked == true ]]; then
+            if flock --nonblock "$recovery_lock_fd"; then
+                :
+            else
+                lock_status=$?
+                [[ $lock_status == 1 ]] \
+                    || fail 'could not acquire the installer lock for boot recovery'
+                printf '%s\n' 'HomeKhelper boot recovery deferred while an installer transaction owns the lock.'
+                exit 0
+            fi
+        else
+            flock "$recovery_lock_fd" \
+                || fail 'could not acquire the installer lock for boot recovery'
+        fi
+    else
+        flock --nonblock "$recovery_lock_fd" \
+            || fail 'another HomeKhelper install or recovery transaction is already running'
+    fi
 elif [[ $root_directory != / || $EUID -ne 0 ]]; then
     fail '--lock-held is reserved for the root system installer'
 fi
@@ -156,6 +193,7 @@ for staging in "${staging_directories[@]}"; do
             _etc_systemd_system_homekhelper-webdav.service|\
             _etc_systemd_system_homekhelper-buildd@.service|\
             _etc_systemd_system_homekhelper-builder.service|\
+            _etc_systemd_system_homekhelper-installer-recovery.service|\
             _etc_systemd_system_homekhelper-openvpn@.service|\
             _etc_systemd_system_homekhelper-openvpn-client@.service|\
             _etc_systemd_system_homekhelper-luks-boot@.service|\
@@ -277,6 +315,7 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
                 etc/systemd/system/homekhelper-webdav.service|\
                 etc/systemd/system/homekhelper-buildd@.service|\
                 etc/systemd/system/homekhelper-builder.service|\
+                etc/systemd/system/homekhelper-installer-recovery.service|\
                 etc/systemd/system/homekhelper-openvpn@.service|\
                 etc/systemd/system/homekhelper-openvpn-client@.service|\
                 etc/systemd/system/homekhelper-luks-boot@.service|\
@@ -309,6 +348,7 @@ while IFS=' ' read -r record field_a field_b field_c field_d extra; do
             [[ -z ${field_d:-} ]] || fail 'service entry has extra fields'
             case "$unit" in
                 homekhelper-privileged.service|homekhelperd.service|homekhelper-builder.service|\
+                homekhelper-installer-recovery.service|\
                 homekhelper-wasm-component-worker.service|homekhelper-wasm-component-worker.socket) ;;
                 homekhelper-buildd@*.service)
                     buildd_request_id=${unit#homekhelper-buildd@}
@@ -456,23 +496,38 @@ if [[ -e $migration_marker || -L $migration_marker ]]; then
 fi
 
 command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required to restore captured service state'
-for ((index = ${#service_names[@]} - 1; index >= 0; index--)); do
-    unit=${service_names[$index]}
-    load_state=$(systemctl show --property=LoadState --value "$unit") \
-        || fail "cannot inspect $unit before restoring interrupted install files; snapshot preserved"
-    case "$load_state" in
-        not-found)
-            continue
-            ;;
-        loaded|merged|masked|stub)
-            ;;
-        *)
-            fail "cannot determine whether $unit is safe to stop; snapshot preserved"
-            ;;
-    esac
-    systemctl stop "$unit" >/dev/null 2>&1 \
-        || fail "cannot stop $unit before restoring interrupted install files; snapshot preserved"
-done
+if [[ $boot_recovery == true ]]; then
+    # The boot oneshot is ordered before the daemon/helper units. Refuse to rewrite executable
+    # files if an operator started it manually after those services were already running.
+    for unit in "${service_names[@]}"; do
+        [[ $unit == homekhelper-installer-recovery.service ]] && continue
+        active_state=$(systemctl show --property=ActiveState --value "$unit") \
+            || fail "cannot inspect $unit before boot recovery; snapshot preserved"
+        case "$active_state" in
+            inactive|failed|not-found) ;;
+            *) fail "$unit is already active during boot recovery; snapshot preserved" ;;
+        esac
+    done
+else
+    for ((index = ${#service_names[@]} - 1; index >= 0; index--)); do
+        unit=${service_names[$index]}
+        [[ $unit == homekhelper-installer-recovery.service ]] && continue
+        load_state=$(systemctl show --property=LoadState --value "$unit") \
+            || fail "cannot inspect $unit before restoring interrupted install files; snapshot preserved"
+        case "$load_state" in
+            not-found)
+                continue
+                ;;
+            loaded|merged|masked|stub)
+                ;;
+            *)
+                fail "cannot determine whether $unit is safe to stop; snapshot preserved"
+                ;;
+        esac
+        systemctl stop "$unit" >/dev/null 2>&1 \
+            || fail "cannot stop $unit before restoring interrupted install files; snapshot preserved"
+    done
+fi
 
 migration_marker=$(rooted_path var/lib/homekhelper-privileged/container-root-migration-v1.pending)
 if [[ -e $migration_marker || -L $migration_marker ]]; then
@@ -552,34 +607,39 @@ for index in "${!service_names[@]}"; do
         *) : ;;
     esac
 done
-for index in "${!service_names[@]}"; do
-    unit=${service_names[$index]}
-    if [[ ${service_active_states[$index]} == active ]]; then
-        if [[ $unit == homekhelper-buildd@*.service ]]; then
-            # These request-scoped services are Type=oneshot jobs. Resume the same UUID without
-            # making recovery wait for a full plugin build to finish.
-            systemctl start --no-block "$unit" >/dev/null 2>&1 \
-                || fail "cannot resume restored build request $unit"
-            continue
+if [[ $boot_recovery != true ]]; then
+    for index in "${!service_names[@]}"; do
+        unit=${service_names[$index]}
+        if [[ ${service_active_states[$index]} == active ]]; then
+            if [[ $unit == homekhelper-buildd@*.service ]]; then
+                # These request-scoped services are Type=oneshot jobs. Resume the same UUID without
+                # making recovery wait for a full plugin build to finish.
+                systemctl start --no-block "$unit" >/dev/null 2>&1 \
+                    || fail "cannot resume restored build request $unit"
+                continue
+            elif [[ $unit == homekhelper-installer-recovery.service ]]; then
+                # This oneshot may itself be the caller during boot recovery. Its restored
+                # enablement is sufficient; restarting it here would recurse into this helper.
+                continue
+            else
+                systemctl restart "$unit" >/dev/null 2>&1 || fail "cannot restart restored $unit"
+            fi
+            systemctl is-active --quiet "$unit" || fail "restored service did not remain active: $unit"
         else
-            systemctl restart "$unit" >/dev/null 2>&1 || fail "cannot restart restored $unit"
+            systemctl stop "$unit" >/dev/null 2>&1 || true
         fi
-        systemctl is-active --quiet "$unit" || fail "restored service did not remain active: $unit"
-    else
-        systemctl stop "$unit" >/dev/null 2>&1 || true
-    fi
-done
-for index in "${!service_names[@]}"; do
-    if [[ ${service_names[$index]} == homekhelperd.service \
-        && ${service_active_states[$index]} == active ]]; then
-        health=''
-        last_health_error=''
-        health_ready=false
-        for health_attempt in {1..30}; do
-            if command -v curl >/dev/null 2>&1; then
-                if health=$(curl --fail --silent --show-error --connect-timeout 1 --max-time 3 \
-                    http://127.0.0.1:9080/api/v1/health 2>&1); then
-                    if ! printf '%s' "$health" | python3 -c '
+    done
+    for index in "${!service_names[@]}"; do
+        if [[ ${service_names[$index]} == homekhelperd.service \
+            && ${service_active_states[$index]} == active ]]; then
+            health=''
+            last_health_error=''
+            health_ready=false
+            for health_attempt in {1..30}; do
+                if command -v curl >/dev/null 2>&1; then
+                    if health=$(curl --fail --silent --show-error --connect-timeout 1 --max-time 3 \
+                        http://127.0.0.1:9080/api/v1/health 2>&1); then
+                        if ! printf '%s' "$health" | python3 -c '
 import json, sys
 try:
     value = json.load(sys.stdin)
@@ -589,23 +649,26 @@ raise SystemExit(0 if isinstance(value, dict) and value.get("status") == "ok" el
                     '; then
                         fail "restored daemon health endpoint returned a non-ok response: ${health:0:256}"
                     fi
+                        health_ready=true
+                        break
+                    fi
+                    last_health_error=${health:0:256}
+                elif homekhelper_probe_health_without_curl 9080; then
                     health_ready=true
                     break
+                else
+                    last_health_error='bounded HTTP health probe failed'
                 fi
-                last_health_error=${health:0:256}
-            elif homekhelper_probe_health_without_curl 9080; then
-                health_ready=true
-                break
-            else
-                last_health_error='bounded HTTP health probe failed'
-            fi
-            sleep 1
-        done
-        [[ $health_ready == true ]] \
-            || fail "restored daemon did not answer its local health endpoint after 30 attempts: $last_health_error"
-        printf 'restored daemon health endpoint passed after %d attempt(s)\n' "$health_attempt"
-    fi
-done
+                sleep 1
+            done
+            [[ $health_ready == true ]] \
+                || fail "restored daemon did not answer its local health endpoint after 30 attempts: $last_health_error"
+            printf 'restored daemon health endpoint passed after %d attempt(s)\n' "$health_attempt"
+        fi
+    done
+else
+    printf '%s\n' 'HomeKhelper interrupted installer files restored before systemd starts the services.'
+fi
 
 rm -rf -- "$pending" || fail 'restored state but could not remove the recovery snapshot'
 sync -f -- "$rollback_parent" || fail 'restored state but could not flush the recovery journal removal'

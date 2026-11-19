@@ -31,8 +31,11 @@ installer checks for `setfacl`, which the privileged helper uses to expose lease
 backup snapshots to the daemon service account.
 
 Before replacing binaries or units, the installer writes a private, digest-checked snapshot and
-recovery manifest. If power loss or a forced termination interrupts an upgrade, the next signed
-installer run replays that snapshot before starting a new transaction. The read-only diagnostic
+recovery manifest. A root-owned one-shot systemd service replays a complete pending snapshot at
+boot, before the daemon and privileged helper start. It restores files and unit enablement, then
+lets systemd start the recovered units normally. If power loss or a forced termination interrupts
+an upgrade while the host is running, the next signed installer run also replays that snapshot
+before starting a new transaction. The read-only diagnostic
 command is installed at `/usr/bin/homekhelper-diagnostics`; it checks installed file digests,
 service health and pending recovery state. It is covered by the same transactional rollback journal
 as the daemon and systemd units. An administrator can request recovery explicitly:

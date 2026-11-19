@@ -2534,13 +2534,22 @@ fn restore_target(
 }
 
 fn restore_acl_resources(acl_resource: &str, files: &[SftpManifestFile]) -> Vec<String> {
-    let mut resources = Vec::with_capacity(files.len() + 1);
+    let mut descendants = Vec::with_capacity(files.len() * 2);
+    for file in files {
+        let mut resource = acl_resource.to_owned();
+        for component in file.path.split('/') {
+            resource.push('/');
+            resource.push_str(component);
+            // Every intermediate directory is created during publication and must receive its
+            // own file.write decision before a local staging directory is created.
+            descendants.push(resource.clone());
+        }
+    }
+    descendants.sort();
+    descendants.dedup();
+    let mut resources = Vec::with_capacity(descendants.len() + 1);
     resources.push(acl_resource.to_owned());
-    resources.extend(
-        files
-            .iter()
-            .map(|file| format!("{acl_resource}/{}", file.path)),
-    );
+    resources.extend(descendants);
     resources
 }
 
@@ -2560,7 +2569,7 @@ async fn authorize_restore_resources(
         match context.can(resource, "file.write").await {
             Ok(true) => {}
             Ok(false) => {
-                bail!("SFTP restore is not authorized for every file in the manifest")
+                bail!("SFTP restore is not authorized for every directory and file in the manifest")
             }
             Err(error) => return Err(error).context("authorize SFTP restore manifest path"),
         }
@@ -3325,11 +3334,12 @@ mod tests {
     struct RestoreAuthorizationProbe {
         files_root: PathBuf,
         saw_staging_before_authorization: AtomicBool,
+        denied_resource: String,
     }
 
     #[async_trait]
     impl InvocationAuthorizer for RestoreAuthorizationProbe {
-        async fn can(&self, _: &str, _: &str) -> Result<bool> {
+        async fn can(&self, resource: &str, _: &str) -> Result<bool> {
             let found_staging = fs::read_dir(&self.files_root)?.any(|entry| {
                 entry.is_ok_and(|entry| {
                     entry
@@ -3340,7 +3350,7 @@ mod tests {
             });
             self.saw_staging_before_authorization
                 .store(found_staging, Ordering::SeqCst);
-            Ok(false)
+            Ok(resource != self.denied_resource)
         }
     }
 
@@ -4893,8 +4903,8 @@ for line in batch.read_text(encoding='utf-8').splitlines():
         let source = root.join("source");
         fs::create_dir_all(&data_root).unwrap();
         fs::create_dir_all(&files_root).unwrap();
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("backup.txt"), b"backup data").unwrap();
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/backup.txt"), b"backup data").unwrap();
 
         let signing_key = SigningKey::from_bytes(&[42; 32]);
         let version_id = format!("version-1-{}", uuid::Uuid::new_v4());
@@ -4936,6 +4946,7 @@ for line in batch.read_text(encoding='utf-8').splitlines():
         let authorizer = Arc::new(RestoreAuthorizationProbe {
             files_root: files_root.clone(),
             saw_staging_before_authorization: AtomicBool::new(false),
+            denied_resource: "file:/restored/nested".into(),
         });
         let context = InvocationContext::new(
             homekhelper_auth::Subject::bootstrap_admin(),

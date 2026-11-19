@@ -1544,12 +1544,23 @@ fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Res
     let relative_destination = destination.strip_prefix("files/").unwrap_or(destination);
     validate_acl_relative_path(relative_destination, "restore destination")?;
     let destination_resource = format!("file:/{relative_destination}");
-    let mut resources = Vec::with_capacity(files.len() + 1);
-    resources.push(destination_resource.clone());
+    let mut descendants = Vec::with_capacity(files.len() * 2);
     for file in files {
         validate_acl_relative_path(&file.path, "backup manifest path")?;
-        resources.push(format!("{destination_resource}/{}", file.path));
+        let mut resource = destination_resource.clone();
+        for component in file.path.split('/') {
+            resource.push('/');
+            resource.push_str(component);
+            // Restore creates every ancestor directory, so a deny on one of them must be
+            // checked before any removable-media data is downloaded or staging is created.
+            descendants.push(resource.clone());
+        }
     }
+    descendants.sort();
+    descendants.dedup();
+    let mut resources = Vec::with_capacity(descendants.len() + 1);
+    resources.push(destination_resource);
+    resources.extend(descendants);
     Ok(resources)
 }
 
@@ -2311,7 +2322,7 @@ impl Plugin for BackupRemovablePlugin {
         for resource in &resources {
             if !context.can(resource, "file.write").await? {
                 bail!(
-                    "removable-media restore is not authorized for its destination and every restored file"
+                    "removable-media restore is not authorized for its destination, directories, and files"
                 )
             }
         }
@@ -3038,6 +3049,20 @@ mod tests {
             .await;
         assert!(denied_restore.is_err());
         assert!(!files_root.join("denied-restore").exists());
+
+        let denied_nested_directory = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":version,
+                    "destination":"files/denied-restore-directory",
+                }),
+                file_write_context(Some("file:/denied-restore-directory/nested")),
+            )
+            .await;
+        assert!(denied_nested_directory.is_err());
+        assert!(!files_root.join("denied-restore-directory").exists());
 
         let restored = plugin
             .invoke_with_context(

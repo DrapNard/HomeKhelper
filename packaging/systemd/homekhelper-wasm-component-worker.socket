@@ -1,7 +1,7 @@
 [Unit]
 Description=HomeKhelper WebAssembly component worker socket
-Requires=homekhelper-privileged.service
-After=homekhelper-privileged.service
+Requires=homekhelper-installer-recovery.service homekhelper-privileged.service
+After=homekhelper-installer-recovery.service homekhelper-privileged.service
 
 [Socket]
 ListenStream=/run/homekhelper/wasm-component.sock

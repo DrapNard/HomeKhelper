@@ -1,7 +1,7 @@
 [Unit]
 Description=HomeKhelper isolated WebAssembly component worker
-Requires=homekhelper-wasm-component-worker.socket
-After=homekhelper-wasm-component-worker.socket
+Requires=homekhelper-installer-recovery.service homekhelper-wasm-component-worker.socket
+After=homekhelper-installer-recovery.service homekhelper-wasm-component-worker.socket
 
 [Service]
 Type=simple
