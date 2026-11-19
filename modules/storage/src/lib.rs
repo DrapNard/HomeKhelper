@@ -1152,13 +1152,19 @@ impl Plugin for StoragePlugin {
                         volume,
                         source_root,
                         target_root,
-                    } => Ok(serde_json::json!({
+                    } => {
+                        let mut result = serde_json::json!({
                         "ready":true,
                         "container":container,
                         "volume":volume,
                         "source_root":source_root,
                         "target_root":target_root
-                    })),
+                        });
+                        if let Some(scope) = copy.shared_scope {
+                            result["shared_scope"] = serde_json::json!(scope);
+                        }
+                        Ok(result)
+                    }
                     _ => {
                         bail!("privileged storage helper returned an unexpected preflight response")
                     }
@@ -1180,14 +1186,20 @@ impl Plugin for StoragePlugin {
                         source_root,
                         target_root,
                         target_subvolume_uuid,
-                    } => Ok(serde_json::json!({
+                    } => {
+                        let mut result = serde_json::json!({
                         "container":container,
                         "volume":volume,
                         "source_root":source_root,
                         "target_root":target_root,
                         "source_retained":true,
                         "target_subvolume_uuid":target_subvolume_uuid
-                    })),
+                        });
+                        if let Some(scope) = copy.shared_scope {
+                            result["shared_scope"] = serde_json::json!(scope);
+                        }
+                        Ok(result)
+                    }
                     _ => bail!("privileged storage helper returned an unexpected response"),
                 }
             }
@@ -1229,14 +1241,20 @@ impl Plugin for StoragePlugin {
                         source_root,
                         target_root,
                         already_rolled_back,
-                    } => Ok(serde_json::json!({
+                    } => {
+                        let mut result = serde_json::json!({
                         "container":container,
                         "volume":volume,
                         "source_root":source_root,
                         "target_root":target_root,
                         "already_rolled_back":already_rolled_back,
                         "source_retained":true
-                    })),
+                        });
+                        if let Some(scope) = rollback.shared_scope {
+                            result["shared_scope"] = serde_json::json!(scope);
+                        }
+                        Ok(result)
+                    }
                     _ => bail!("privileged storage helper returned an unexpected response"),
                 }
             }
@@ -1254,14 +1272,20 @@ impl Plugin for StoragePlugin {
                         volume,
                         source_root,
                         target_root,
-                    } => Ok(serde_json::json!({
+                    } => {
+                        let mut result = serde_json::json!({
                         "container":container,
                         "volume":volume,
                         "source_root":source_root,
                         "target_root":target_root,
                         "source_retired":true,
                         "target_retained":true
-                    })),
+                        });
+                        if let Some(scope) = retirement.shared_scope {
+                            result["shared_scope"] = serde_json::json!(scope);
+                        }
+                        Ok(result)
+                    }
                     _ => bail!("privileged storage helper returned an unexpected response"),
                 }
             }
@@ -1828,6 +1852,7 @@ mod tests {
                 serde_json::to_value(ManagedVolumeCopy {
                     runtime: ContainerRuntime::Docker,
                     container: "media-server".into(),
+                    shared_scope: None,
                     stopped_container: None,
                     volume: "config".into(),
                     source_root: "default".into(),
@@ -2013,6 +2038,7 @@ mod tests {
                 serde_json::to_value(ManagedVolumeCopyRollback {
                     runtime: ContainerRuntime::Podman,
                     container: "media-app".into(),
+                    shared_scope: None,
                     volume: "config".into(),
                     source_root: "default".into(),
                     target_root: "fast-btrfs".into(),

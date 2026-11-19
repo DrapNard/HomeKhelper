@@ -10128,10 +10128,94 @@ function managedVolumeRootMigrations(previousVolumes = [], nextVolumes = []) {
             name: previous.name,
             source_root: sourceRoot,
             target_root: targetRoot,
+            shared_scope: previous.shared_scope || next.shared_scope || null,
             compression: next.btrfs_compression || null,
           },
         ];
   });
+}
+
+function prepareSharedStackVolumeMigrations(plan) {
+  const candidates = new Map();
+  for (const item of plan.actions) {
+    if (!item.previous?.package || !item.next?.package) continue;
+    for (const migration of managedVolumeRootMigrations(
+      item.previous.package.deployment?.volumes || [],
+      item.next.package.deployment?.volumes || [],
+    )) {
+      if (!migration.shared_scope) continue;
+      if (!plan.nextStack || migration.shared_scope !== plan.nextStack.id) {
+        throw new Error(`Shared volume “${migration.name}” can only move in its owning stack.`);
+      }
+      const key = `${migration.shared_scope}\0${migration.name}`;
+      const current = candidates.get(key);
+      if (
+        current &&
+        (current.source_root !== migration.source_root ||
+          current.target_root !== migration.target_root)
+      ) {
+        throw new Error(`Shared volume “${migration.name}” has conflicting root changes.`);
+      }
+      candidates.set(key, { ...migration, key, stack_id: plan.nextStack.id });
+    }
+  }
+
+  const migrations = [...candidates.values()];
+  for (const migration of migrations) {
+    const consumers = (plan.nextStack.app_ids || [])
+      .map((id) => plan.actions.find((item) => item.id === id))
+      .filter((item) =>
+        (item?.previous?.package?.deployment?.volumes || []).some(
+          (volume) =>
+            volume.name === migration.name &&
+            volume.shared_scope === migration.shared_scope &&
+            (volume.storage_root || 'default') === migration.source_root,
+        ),
+      );
+    const expectedConsumers = (plan.catalogSnapshot || []).filter((entry) =>
+      (entry.package?.deployment?.volumes || []).some(
+        (volume) =>
+          volume.name === migration.name &&
+          volume.shared_scope === migration.shared_scope &&
+          (volume.storage_root || 'default') === migration.source_root,
+      ),
+    );
+    if (
+      !consumers.length ||
+      consumers.length !== expectedConsumers.length ||
+      expectedConsumers.some((entry) => !consumers.some((item) => item.id === entry.id))
+    ) {
+      throw new Error(
+        `Every service using shared volume “${migration.name}” must be present in this stack update.`,
+      );
+    }
+    for (const item of consumers) {
+      const volume = item.next.package?.deployment?.volumes?.find(
+        (candidate) =>
+          candidate.name === migration.name &&
+          candidate.shared_scope === migration.shared_scope,
+      );
+      if (!volume || !['docker', 'podman'].includes(item.previous.runtime)) {
+        throw new Error(`Service ${item.id} cannot be safely migrated with shared volume “${migration.name}”.`);
+      }
+      const declaredRoot = volume.storage_root || 'default';
+      if (declaredRoot !== migration.source_root && declaredRoot !== migration.target_root) {
+        throw new Error(`Service ${item.id} declares a conflicting root for shared volume “${migration.name}”.`);
+      }
+      volume.storage_root = migration.target_root === 'default' ? undefined : migration.target_root;
+      if (JSON.stringify(item.previous.package) !== JSON.stringify(item.next.package)) {
+        item.action = 'update';
+        item.packageChanged = true;
+      }
+      item.sharedMigrationMember = true;
+    }
+    migration.consumers = consumers.map((item) => ({
+      id: item.id,
+      wasRunning: item.runtimeState === 'running',
+    }));
+    migration.runtime = plan.runtime;
+  }
+  return migrations;
 }
 
 async function updateCatalogWorkloadWithRollback(
@@ -10139,6 +10223,7 @@ async function updateCatalogWorkloadWithRollback(
   nextEntry,
   runtimePlugin,
   onMigrationProgress = () => {},
+  options = {},
 ) {
   const deployment = nextEntry.package?.deployment || {};
   const networks = deployment.networks || [];
@@ -10146,7 +10231,19 @@ async function updateCatalogWorkloadWithRollback(
   const previousVolumes = entry.package?.deployment?.volumes || [];
   const nextVolumes = deployment.volumes || [];
   const nextVolumesByName = new Map(nextVolumes.map((volume) => [volume.name, volume]));
-  const volumeMigrations = managedVolumeRootMigrations(previousVolumes, nextVolumes);
+  const requestedMigrations = managedVolumeRootMigrations(previousVolumes, nextVolumes);
+  const sharedMigrations = requestedMigrations.filter((migration) => migration.shared_scope);
+  if (sharedMigrations.length && !options.stackSharedMigration) {
+    throw new Error(
+      `Shared Compose volume “${sharedMigrations[0].name}” can only migrate through its owning stack editor.`,
+    );
+  }
+  const migratedSharedKeys = new Set(options.migratedSharedKeys || []);
+  const volumeMigrations = requestedMigrations.filter(
+    (migration) =>
+      !migration.shared_scope ||
+      !migratedSharedKeys.has(`${migration.shared_scope}\0${migration.name}`),
+  );
   const volumeCopies = [];
   const volumeCompressionChanges = [];
   for (const previous of previousVolumes) {
@@ -10181,11 +10278,12 @@ async function updateCatalogWorkloadWithRollback(
     volumeCopies.push({
       runtime: entry.runtime,
       container: entry.id,
+      shared_scope: migration.shared_scope || undefined,
       volume: migration.name,
       source_root: migration.source_root,
       target_root: migration.target_root,
       compression: migration.compression || undefined,
-      confirmation: `COPY MANAGED VOLUME ${entry.id}/${migration.name} FROM ${migration.source_root} TO ${migration.target_root}`,
+      confirmation: `COPY MANAGED VOLUME ${entry.id}/${migration.name} FROM ${migration.source_root} TO ${migration.target_root}${migration.shared_scope ? ` SHARED SCOPE ${migration.shared_scope}` : ''}`,
     });
   }
   const hadApfsAllocation = [entry, nextEntry].some((candidate) =>
@@ -10946,6 +11044,7 @@ function managedVolumeCopyRollbackInput(copy, result) {
   const uuid = result?.target_subvolume_uuid;
   if (
     result?.container !== copy.container ||
+    (result?.shared_scope || null) !== (copy.shared_scope || null) ||
     result?.volume !== copy.volume ||
     result?.source_root !== copy.source_root ||
     result?.target_root !== copy.target_root ||
@@ -10959,11 +11058,12 @@ function managedVolumeCopyRollbackInput(copy, result) {
   return {
     runtime: copy.runtime,
     container: copy.container,
+    shared_scope: copy.shared_scope || undefined,
     volume: copy.volume,
     source_root: copy.source_root,
     target_root: copy.target_root,
     target_subvolume_uuid: uuid,
-    confirmation: `ROLL BACK MANAGED VOLUME COPY ${copy.container}/${copy.volume} FROM ${copy.source_root} TO ${copy.target_root} UUID ${uuid}`,
+    confirmation: `ROLL BACK MANAGED VOLUME COPY ${copy.container}/${copy.volume} FROM ${copy.source_root} TO ${copy.target_root} UUID ${uuid}${copy.shared_scope ? ` SHARED SCOPE ${copy.shared_scope}` : ''}`,
   };
 }
 
@@ -11320,6 +11420,7 @@ async function preflightComposeReconciliation(
   proxyConfigurations = new Map(),
 ) {
   const runtimePlugin = runtimePluginId(plan.runtime);
+  const sharedMigrations = prepareSharedStackVolumeMigrations(plan);
   const proxyStateAppIds = new Set([
     ...plan.actions.map((item) => item.id),
     ...plan.removalCandidates
@@ -11510,6 +11611,7 @@ async function preflightComposeReconciliation(
         for (const volume of oldVolumes) {
           const next = nextByName.get(volume.name);
           if (next && (volume.storage_root || 'default') !== (next.storage_root || 'default')) {
+            if (volume.shared_scope || next.shared_scope) continue;
             if (!visiblePluginIds?.has('storage.core')) {
               throw new Error(
                 'Install and enable storage.core before migrating a Compose workload volume.',
@@ -11545,6 +11647,21 @@ async function preflightComposeReconciliation(
   const missingNetworks = [...networkNames].filter((name) => !existingNetworks.includes(name));
   for (const id of missingNetworks) {
     await pluginOperation(runtimePlugin, 'preflight_network', { id });
+  }
+  for (const migration of sharedMigrations) {
+    if (!visiblePluginIds?.has('storage.core')) {
+      throw new Error('Install and enable storage.core before moving a shared Compose volume.');
+    }
+    await pluginOperation('storage.core', 'preflight_managed_volume_copy', {
+      runtime: plan.runtime,
+      container: migration.stack_id,
+      shared_scope: migration.shared_scope,
+      volume: migration.name,
+      source_root: migration.source_root,
+      target_root: migration.target_root,
+      compression: migration.compression || undefined,
+      confirmation: `COPY MANAGED VOLUME ${migration.stack_id}/${migration.name} FROM ${migration.source_root} TO ${migration.target_root} SHARED SCOPE ${migration.shared_scope}`,
+    });
   }
   if (
     plan.nextStack &&
@@ -11734,7 +11851,7 @@ async function preflightComposeReconciliation(
       }
     }
   }
-  return { existingNetworks, missingNetworks };
+  return { existingNetworks, missingNetworks, sharedMigrations };
 }
 
 async function verifyComposeReconciliationApplied(
@@ -11989,7 +12106,7 @@ async function reconcileComposeWorkloads(
   if (selectedRemovals.size && removalConfirmation !== confirmation) {
     throw new Error(`Confirm deletions by entering ${confirmation}.`);
   }
-  const { existingNetworks, missingNetworks } = await preflightComposeReconciliation(
+  const { existingNetworks, missingNetworks, sharedMigrations } = await preflightComposeReconciliation(
     plan,
     selectedRemovals,
     proxyConfigurations,
@@ -11999,12 +12116,27 @@ async function reconcileComposeWorkloads(
       ? managedVolumeRootMigrations(
           item.previous?.package?.deployment?.volumes || [],
           item.next?.package?.deployment?.volumes || [],
-        ).map((migration) => ({ ...migration, id: item.id }))
+        )
+          .filter((migration) => !migration.shared_scope)
+          .map((migration) => ({ ...migration, id: item.id }))
       : [],
   );
-  if (migrations.length) {
+  if (sharedMigrations.length && !visiblePluginIds?.has('storage.core')) {
+    throw new Error('Install and enable storage.core before moving a shared Compose volume.');
+  }
+  const sharedCopies = sharedMigrations.map((migration) => ({
+    runtime: plan.runtime,
+    container: migration.stack_id,
+    shared_scope: migration.shared_scope,
+    volume: migration.name,
+    source_root: migration.source_root,
+    target_root: migration.target_root,
+    compression: migration.compression || undefined,
+    confirmation: `COPY MANAGED VOLUME ${migration.stack_id}/${migration.name} FROM ${migration.source_root} TO ${migration.target_root} SHARED SCOPE ${migration.shared_scope}`,
+  }));
+  if (migrations.length || sharedMigrations.length) {
     onMigrationProgress(
-      `Preflight passed for ${migrations.length} managed volume migration(s). Confirm administrator access before any network or workload changes.`,
+      `Preflight passed for ${migrations.length + sharedMigrations.length} managed volume migration(s). Confirm administrator access before any network or workload changes.`,
     );
     await confirmAdministratorElevation();
     onMigrationProgress(
@@ -12013,10 +12145,52 @@ async function reconcileComposeWorkloads(
   }
   const createdNetworks = [];
   const applied = [];
+  const migratedSharedKeys = new Set();
+  const sharedCopyReceipts = [];
+  const stoppedSharedConsumers = new Map();
   let stackWriteAttempted = false;
   const nextStack = composeStackAfterSelectedRemovals(plan.nextStack, selectedRemovals);
   try {
     const knownNetworks = new Set(existingNetworks);
+    for (const migration of sharedMigrations) {
+      for (const consumer of migration.consumers) {
+        if (!consumer.wasRunning || stoppedSharedConsumers.has(consumer.id)) continue;
+        stoppedSharedConsumers.set(consumer.id, true);
+        await pluginOperation(runtimePlugin, 'stop', { id: consumer.id });
+      }
+    }
+    for (const [index, copy] of sharedCopies.entries()) {
+      onMigrationProgress(
+        `Copying shared stack volume ${copy.shared_scope}/${copy.volume} (${index + 1}/${sharedCopies.length})…`,
+      );
+      try {
+        const result = await pluginOperation('storage.core', 'copy_managed_volume', copy);
+        sharedCopyReceipts.push(managedVolumeCopyRollbackInput(copy, result));
+        migratedSharedKeys.add(`${copy.shared_scope}\0${copy.volume}`);
+      } catch (error) {
+        const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
+          container: copy.container,
+        }).catch(() => []);
+        const receipt = Array.isArray(receipts)
+          ? receipts.find(
+              (item) =>
+                item.shared_scope === copy.shared_scope &&
+                item.volume === copy.volume &&
+                item.source_root === copy.source_root &&
+                item.target_root === copy.target_root,
+            )
+          : null;
+        if (receipt) {
+          sharedCopyReceipts.push(
+            managedVolumeCopyRollbackInput(copy, {
+              ...receipt,
+              container: copy.container,
+            }),
+          );
+        }
+        throw error;
+      }
+    }
     for (const id of missingNetworks) {
       try {
         await pluginOperation(runtimePlugin, 'ensure_network', { id });
@@ -12050,6 +12224,7 @@ async function reconcileComposeWorkloads(
           item.next,
           runtimePlugin,
           onMigrationProgress,
+          { stackSharedMigration: true, migratedSharedKeys },
         );
         applied.push(item);
         if (item.proxyPlan?.length) {
@@ -12094,6 +12269,9 @@ async function reconcileComposeWorkloads(
     )) {
       await retireComposeWorkload(candidate, runtimePlugin);
       applied.push({ action: 'remove', ...candidate });
+    }
+    for (const id of stoppedSharedConsumers.keys()) {
+      await pluginOperation(runtimePlugin, 'start', { id });
     }
     await verifyComposeLauncherUpdates(plan);
     if (nextStack && JSON.stringify(plan.previousStack) !== JSON.stringify(nextStack)) {
@@ -12162,7 +12340,10 @@ async function reconcileComposeWorkloads(
       }
       try {
         if (item.action === 'update') {
-          await updateCatalogWorkloadWithRollback(item.next, item.previous, runtimePlugin);
+          await updateCatalogWorkloadWithRollback(item.next, item.previous, runtimePlugin, () => {}, {
+            stackSharedMigration: true,
+            migratedSharedKeys,
+          });
         } else if (item.action === 'catalog') {
           await upsertComposeCatalogAndConfirm(item.previous);
         } else if (item.action === 'create') {
@@ -12180,6 +12361,24 @@ async function reconcileComposeWorkloads(
       } catch (rollbackError) {
         rollbackErrors.push(
           `${item.id} launcher: ${errorMessage(rollbackError, 'restore failed')}`,
+        );
+      }
+    }
+    for (const receipt of [...sharedCopyReceipts].reverse()) {
+      try {
+        await pluginOperation('storage.core', 'rollback_managed_volume_copy', receipt);
+      } catch (rollbackError) {
+        rollbackErrors.push(
+          `shared volume ${receipt.shared_scope}/${receipt.volume}: ${errorMessage(rollbackError, 'copy rollback failed')}`,
+        );
+      }
+    }
+    for (const id of stoppedSharedConsumers.keys()) {
+      try {
+        await pluginOperation(runtimePlugin, 'start', { id });
+      } catch (rollbackError) {
+        rollbackErrors.push(
+          `${id} restart: ${errorMessage(rollbackError, 'workload restart failed')}`,
         );
       }
     }

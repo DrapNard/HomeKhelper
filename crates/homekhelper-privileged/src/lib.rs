@@ -326,6 +326,9 @@ impl OpenVsCodeAction {
 pub struct ManagedVolumeCopy {
     pub runtime: ContainerRuntime,
     pub container: String,
+    /// Compose stack identity for a volume in the shared-volume namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     /// Optional stopped runtime name that currently holds the source bind mount. During an app
     /// replacement this is the renamed rollback container; it must remain stopped for the full
     /// copy operation and is serialized with starts through the privileged helper.
@@ -346,6 +349,8 @@ pub struct ManagedVolumeCopy {
 #[serde(deny_unknown_fields)]
 pub struct ManagedVolumeCopyReceiptSummary {
     pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     pub volume: String,
     pub source_root: String,
     pub target_root: String,
@@ -362,6 +367,8 @@ pub struct ManagedVolumeCopyReceiptSummary {
 pub struct ManagedVolumeCopyRollback {
     pub runtime: ContainerRuntime,
     pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     pub volume: String,
     pub source_root: String,
     pub target_root: String,
@@ -377,6 +384,8 @@ pub struct ManagedVolumeCopyRollback {
 pub struct ManagedVolumeRetirement {
     pub runtime: ContainerRuntime,
     pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     pub volume: String,
     pub source_root: String,
     pub target_root: String,
@@ -449,6 +458,8 @@ pub struct ManagedBackupSnapshotCleanup {
 pub struct ManagedVolumeCopyRecovery {
     pub runtime: ContainerRuntime,
     pub container: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_scope: Option<String>,
     pub source_root: String,
     pub target_root: String,
     pub confirmation: String,
@@ -4050,12 +4061,16 @@ pub fn validate_managed_volume_copy(copy: &ManagedVolumeCopy) -> Result<()> {
     {
         bail!("managed workload volume copy identity is invalid")
     }
+    validate_managed_volume_copy_scope(&copy.container, copy.shared_scope.as_deref())?;
     let mut expected = format!(
         "COPY MANAGED VOLUME {}/{} FROM {} TO {}",
         copy.container, copy.volume, copy.source_root, copy.target_root
     );
     if let Some(stopped_container) = &copy.stopped_container {
         expected.push_str(&format!(" WITH STOPPED CONTAINER {stopped_container}"));
+    }
+    if let Some(scope) = &copy.shared_scope {
+        expected.push_str(&format!(" SHARED SCOPE {scope}"));
     }
     if copy.confirmation != expected {
         bail!("managed workload volume copy confirmation does not match the request")
@@ -4074,12 +4089,13 @@ pub fn validate_managed_volume_copy_rollback(rollback: &ManagedVolumeCopyRollbac
     {
         bail!("managed workload volume rollback identity is invalid")
     }
+    validate_managed_volume_copy_scope(&rollback.container, rollback.shared_scope.as_deref())?;
     let target_uuid = uuid::Uuid::parse_str(&rollback.target_subvolume_uuid)
         .context("managed volume rollback receipt is not a Btrfs subvolume UUID")?;
     if target_uuid.is_nil() || target_uuid.to_string() != rollback.target_subvolume_uuid {
         bail!("managed volume rollback receipt is not a canonical Btrfs subvolume UUID")
     }
-    let expected = format!(
+    let mut expected = format!(
         "ROLL BACK MANAGED VOLUME COPY {}/{} FROM {} TO {} UUID {}",
         rollback.container,
         rollback.volume,
@@ -4087,6 +4103,9 @@ pub fn validate_managed_volume_copy_rollback(rollback: &ManagedVolumeCopyRollbac
         rollback.target_root,
         rollback.target_subvolume_uuid
     );
+    if let Some(scope) = &rollback.shared_scope {
+        expected.push_str(&format!(" SHARED SCOPE {scope}"));
+    }
     if rollback.confirmation != expected {
         bail!("managed volume rollback confirmation does not match the copy receipt")
     }
@@ -4104,12 +4123,13 @@ pub fn validate_managed_volume_retirement(retirement: &ManagedVolumeRetirement) 
     {
         bail!("managed workload volume retirement identity is invalid")
     }
+    validate_managed_volume_copy_scope(&retirement.container, retirement.shared_scope.as_deref())?;
     let target_uuid = uuid::Uuid::parse_str(&retirement.target_subvolume_uuid)
         .context("managed volume retirement receipt is not a Btrfs subvolume UUID")?;
     if target_uuid.is_nil() || target_uuid.to_string() != retirement.target_subvolume_uuid {
         bail!("managed volume retirement receipt is not a canonical Btrfs subvolume UUID")
     }
-    let expected = format!(
+    let mut expected = format!(
         "RETIRE OLD MANAGED VOLUME {}/{} FROM {} AFTER COPY TO {} UUID {}",
         retirement.container,
         retirement.volume,
@@ -4117,6 +4137,9 @@ pub fn validate_managed_volume_retirement(retirement: &ManagedVolumeRetirement) 
         retirement.target_root,
         retirement.target_subvolume_uuid
     );
+    if let Some(scope) = &retirement.shared_scope {
+        expected.push_str(&format!(" SHARED SCOPE {scope}"));
+    }
     if retirement.confirmation != expected {
         bail!("managed workload volume retirement confirmation does not match the request")
     }
@@ -4185,10 +4208,14 @@ pub fn validate_managed_volume_copy_recovery(recovery: &ManagedVolumeCopyRecover
     {
         bail!("managed workload volume recovery identity is invalid")
     }
-    let expected = format!(
+    validate_managed_volume_copy_scope(&recovery.container, recovery.shared_scope.as_deref())?;
+    let mut expected = format!(
         "RECOVER MANAGED VOLUME COPIES {} FROM {} TO {}",
         recovery.container, recovery.source_root, recovery.target_root
     );
+    if let Some(scope) = &recovery.shared_scope {
+        expected.push_str(&format!(" SHARED SCOPE {scope}"));
+    }
     if recovery.confirmation != expected {
         bail!("managed workload volume recovery confirmation does not match the request")
     }
@@ -4580,6 +4607,15 @@ fn valid_managed_volume_identifier(value: &str) -> bool {
     valid_container_identifier(value)
         && !matches!(value, "." | "..")
         && !value.starts_with("homekhelper-copy-")
+}
+
+fn validate_managed_volume_copy_scope(container: &str, scope: Option<&str>) -> Result<()> {
+    if let Some(scope) = scope
+        && (!valid_container_identifier(scope) || scope != container)
+    {
+        bail!("shared managed-volume scope must match its stack identity")
+    }
+    Ok(())
 }
 
 fn validate_container_devices(devices: &[ContainerDevice]) -> Result<()> {
@@ -6662,6 +6698,7 @@ mod tests {
         let mut copy = ManagedVolumeCopy {
             runtime: ContainerRuntime::Docker,
             container: "media-server".into(),
+            shared_scope: None,
             stopped_container: None,
             volume: "config".into(),
             source_root: "default".into(),
@@ -6721,6 +6758,21 @@ mod tests {
         }
         copy.stopped_container = Some("../outside".into());
         assert!(validate_managed_volume_copy(&copy).is_err());
+
+        let mut shared = ManagedVolumeCopy {
+            runtime: ContainerRuntime::Docker,
+            container: "media-stack".into(),
+            shared_scope: Some("media-stack".into()),
+            stopped_container: None,
+            volume: "database".into(),
+            source_root: "default".into(),
+            target_root: "fast-storage".into(),
+            compression: None,
+            confirmation: "COPY MANAGED VOLUME media-stack/database FROM default TO fast-storage SHARED SCOPE media-stack".into(),
+        };
+        assert!(validate_managed_volume_copy(&shared).is_ok());
+        shared.shared_scope = Some("another-stack".into());
+        assert!(validate_managed_volume_copy(&shared).is_err());
     }
 
     #[test]
@@ -6729,6 +6781,7 @@ mod tests {
         let mut rollback = ManagedVolumeCopyRollback {
             runtime: ContainerRuntime::Docker,
             container: "media-server".into(),
+            shared_scope: None,
             volume: "config".into(),
             source_root: "default".into(),
             target_root: "fast-storage".into(),
@@ -6770,6 +6823,7 @@ mod tests {
         let mut retirement = ManagedVolumeRetirement {
             runtime: ContainerRuntime::Docker,
             container: "media-server".into(),
+            shared_scope: None,
             volume: "config".into(),
             source_root: "default".into(),
             target_root: "fast-storage".into(),
@@ -6923,6 +6977,7 @@ mod tests {
         let mut recovery = ManagedVolumeCopyRecovery {
             runtime: ContainerRuntime::Podman,
             container: "media-server".into(),
+            shared_scope: None,
             source_root: "fast-storage".into(),
             target_root: "archive-storage".into(),
             confirmation:
