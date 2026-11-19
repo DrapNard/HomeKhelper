@@ -18,6 +18,8 @@ use zeroize::Zeroizing;
 const STATE_NAMESPACE: &str = "dns.cloudflare.owned-records";
 const SECRET_NAMESPACE: &str = "dns.cloudflare";
 const MAX_RECORDS: usize = 256;
+const DNS_LIST_PAGE_SIZE: usize = 100;
+const MAX_DNS_LOOKUP_PAGES: usize = 8;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const API_ORIGIN: &str = "https://api.cloudflare.com/client/v4";
 const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -109,7 +111,9 @@ impl HttpCloudflareApi {
         })
     }
 
-    async fn decode<T: for<'de> Deserialize<'de>>(mut response: reqwest::Response) -> Result<T> {
+    async fn decode_envelope<T: for<'de> Deserialize<'de>>(
+        mut response: reqwest::Response,
+    ) -> Result<ApiEnvelope<T>> {
         let status = response.status();
         if response
             .content_length()
@@ -138,6 +142,11 @@ impl HttpCloudflareApi {
         if !envelope.success {
             bail!("Cloudflare API rejected the DNS operation")
         }
+        Ok(envelope)
+    }
+
+    async fn decode<T: for<'de> Deserialize<'de>>(response: reqwest::Response) -> Result<T> {
+        let envelope = Self::decode_envelope(response).await?;
         envelope
             .result
             .ok_or_else(|| anyhow!("Cloudflare API response has no result"))
@@ -167,6 +176,17 @@ impl HttpCloudflareApi {
 struct ApiEnvelope<T> {
     success: bool,
     result: Option<T>,
+    #[serde(default)]
+    result_info: Option<ApiResultInfo>,
+}
+
+#[derive(Deserialize)]
+struct ApiResultInfo {
+    page: Option<usize>,
+    per_page: Option<usize>,
+    count: Option<usize>,
+    total_count: Option<usize>,
+    total_pages: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -270,28 +290,76 @@ impl CloudflareApi for HttpCloudflareApi {
     ) -> Result<ProviderRecord> {
         // A crash after the remote create but before StateStore::put leaves an orphan managed
         // record. Recover it by its exact ownership marker instead of creating a duplicate.
-        // Cap the query and fail closed when the result may be truncated.
-        let response = self
-            .client
-            .get(self.record_url(zone_id, None))
-            .query(&[
-                ("type", provider_record_type(record)),
-                ("name", record.name.as_str()),
-                ("per_page", "100"),
-            ])
-            .bearer_auth(token)
-            .send()
-            .await
-            .context("search Cloudflare DNS records before create")?;
-        let existing: Vec<ApiRecordResult> = Self::decode(response).await?;
-        if existing.len() >= 100 {
-            bail!("Cloudflare DNS lookup may be truncated; refusing an unsafe create")
-        }
         let expected_comment = owner_comment(record);
-        let owned: Vec<_> = existing
-            .into_iter()
-            .filter(|candidate| candidate.comment.as_deref() == Some(expected_comment.as_str()))
-            .collect();
+        let mut page = 1;
+        let mut total_pages = None;
+        let mut owned = Vec::new();
+        loop {
+            let page_parameter = page.to_string();
+            let page_size_parameter = DNS_LIST_PAGE_SIZE.to_string();
+            let response = self
+                .client
+                .get(self.record_url(zone_id, None))
+                .query(&[
+                    ("type", provider_record_type(record)),
+                    ("name", record.name.as_str()),
+                    ("per_page", page_size_parameter.as_str()),
+                    ("page", page_parameter.as_str()),
+                ])
+                .bearer_auth(token)
+                .send()
+                .await
+                .context("search Cloudflare DNS records before create")?;
+            let envelope = Self::decode_envelope::<Vec<ApiRecordResult>>(response).await?;
+            let existing = envelope
+                .result
+                .ok_or_else(|| anyhow!("Cloudflare DNS lookup returned no result"))?;
+            let page_info = envelope
+                .result_info
+                .ok_or_else(|| anyhow!("Cloudflare DNS lookup omitted pagination metadata"))?;
+            let reported_page = page_info
+                .page
+                .ok_or_else(|| anyhow!("Cloudflare DNS lookup omitted its current page"))?;
+            let reported_total_pages = page_info
+                .total_pages
+                .ok_or_else(|| anyhow!("Cloudflare DNS lookup omitted its total page count"))?;
+            if reported_page != page {
+                bail!("Cloudflare DNS lookup returned an unexpected page")
+            }
+            if page_info
+                .per_page
+                .is_some_and(|per_page| per_page == 0 || per_page > DNS_LIST_PAGE_SIZE)
+                || page_info.count.is_some_and(|count| count != existing.len())
+                || page_info
+                    .total_count
+                    .is_some_and(|total_count| total_count < existing.len())
+            {
+                bail!("Cloudflare DNS lookup returned inconsistent pagination metadata")
+            }
+            if reported_total_pages == 0 {
+                if page != 1 || !existing.is_empty() {
+                    bail!("Cloudflare DNS lookup returned an invalid empty page range")
+                }
+                break;
+            }
+            if reported_total_pages > MAX_DNS_LOOKUP_PAGES || reported_page > reported_total_pages {
+                bail!("Cloudflare DNS lookup exceeds its safe pagination limit")
+            }
+            if total_pages
+                .replace(reported_total_pages)
+                .is_some_and(|previous| previous != reported_total_pages)
+            {
+                bail!("Cloudflare DNS pagination changed while records were being listed")
+            }
+
+            owned.extend(existing.into_iter().filter(|candidate| {
+                candidate.comment.as_deref() == Some(expected_comment.as_str())
+            }));
+            if page == reported_total_pages {
+                break;
+            }
+            page += 1;
+        }
         match owned.as_slice() {
             [record] => {
                 validate_owned_id(&record.id)?;
@@ -1250,7 +1318,7 @@ mod tests {
                 request.extend_from_slice(&buffer[..read]);
                 assert!(request.len() <= MAX_RESPONSE_BYTES);
             }
-            let response = r#"{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","comment":"homekhelper-managed:home"}]}"#;
+            let response = r#"{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","comment":"homekhelper-managed:home"}],"result_info":{"page":1,"per_page":100,"count":1,"total_count":1,"total_pages":1}}"#;
             socket
                 .write_all(
                     format!(
@@ -1283,6 +1351,85 @@ mod tests {
         assert!(first_line.starts_with("GET /zones/0123456789abcdef0123456789abcdef/dns_records?"));
         assert!(first_line.contains("name=home.example.test"));
         assert!(first_line.contains("type=A"));
+        assert!(first_line.contains("&page=1 HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn retry_safe_create_searches_all_bounded_dns_record_pages() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for page in 1..=2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert_ne!(read, 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    assert!(request.len() <= MAX_RESPONSE_BYTES);
+                }
+                let records = if page == 1 {
+                    (0..DNS_LIST_PAGE_SIZE)
+                        .map(|index| {
+                            serde_json::json!({
+                                "id": format!("{:032x}", 1000 + index),
+                                "comment": "externally-managed"
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![serde_json::json!({
+                        "id": "0123456789abcdef0123456789abcdef",
+                        "comment": "homekhelper-managed:home"
+                    })]
+                };
+                let body = serde_json::json!({
+                    "success": true,
+                    "result": records,
+                    "result_info": {
+                        "page": page,
+                        "per_page": DNS_LIST_PAGE_SIZE,
+                        "count": if page == 1 { DNS_LIST_PAGE_SIZE } else { 1 },
+                        "total_count": DNS_LIST_PAGE_SIZE + 1,
+                        "total_pages": 2
+                    }
+                })
+                .to_string();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                requests.push(String::from_utf8(request).unwrap());
+            }
+            requests
+        });
+
+        let api = HttpCloudflareApi::with_test_origin(format!("http://{address}"));
+        let recovered = api
+            .create_or_find(
+                "fixture-token",
+                "0123456789abcdef0123456789abcdef",
+                &record("home"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.id, "0123456789abcdef0123456789abcdef");
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for (index, request) in requests.iter().enumerate() {
+            let first_line = request.lines().next().unwrap_or_default();
+            assert!(first_line.starts_with("GET "));
+            assert!(first_line.contains(&format!("&page={} HTTP/1.1", index + 1)));
+        }
     }
 
     #[tokio::test]
