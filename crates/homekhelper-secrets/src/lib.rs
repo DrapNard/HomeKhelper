@@ -1292,11 +1292,14 @@ impl EncryptedVaultStore {
 
     fn get_sync(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
         let path = self.path(namespace, key)?;
-        if !path.exists() {
-            return Ok(None);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("encrypted vault path must not be a symbolic link")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("inspect encrypted vault secret"),
         }
-        reject_symlink(&path)?;
-        require_private_file(&path)?;
         let stored = read_private_bounded(&path, MAX_RECOVERY_RECORD_BYTES)?;
         if stored.len() <= Self::NONCE_LENGTH {
             bail!("encrypted vault ciphertext is malformed")
@@ -2364,16 +2367,14 @@ fn sync_parent_directory(path: &Path) -> Result<()> {
 }
 
 fn read_private_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>> {
-    reject_symlink(path)?;
-    require_private_file(path)?;
-    let metadata = std::fs::metadata(path)?;
+    let file = open_private_regular_file(path)?;
+    let metadata = file.metadata()?;
     if metadata.len() > maximum {
         bail!("recovery package file exceeds its size limit")
     }
     let capacity = usize::try_from(metadata.len()).context("recovery package file is too large")?;
     let mut bytes = Vec::with_capacity(capacity);
-    std::fs::File::open(path)?
-        .take(maximum.saturating_add(1))
+    file.take(maximum.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > maximum {
         bail!("recovery package file grew beyond its size limit while being read")
@@ -2458,10 +2459,14 @@ impl SecretStore for EncryptedVaultStore {
 
     async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
         let path = self.path(namespace, key)?;
-        if !path.exists() {
-            return Ok(());
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("encrypted vault path must not be a symbolic link")
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("inspect encrypted vault secret"),
         }
-        reject_symlink(&path)?;
         std::fs::remove_file(path).context("delete encrypted vault secret")?;
         Ok(())
     }
@@ -2508,7 +2513,10 @@ fn create_private_directory(path: &Path) -> Result<()> {
 }
 
 fn require_private_file(path: &Path) -> Result<()> {
-    let metadata = std::fs::metadata(path).with_context(|| format!("inspect {path:?}"))?;
+    let file = open_private_regular_file(path)?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect {path:?}"))?;
     if !metadata.is_file() {
         bail!("encrypted vault secret must be a regular file")
     }
@@ -2520,6 +2528,37 @@ fn require_private_file(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Open a private regular file without following a final symbolic link. The file mode is checked
+/// on the opened descriptor so a path replacement between inspection and open cannot redirect a
+/// secret read to another file.
+fn open_private_regular_file(path: &Path) -> Result<std::fs::File> {
+    reject_symlink(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("open private secret file {path:?}"))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspect private secret file {path:?}"))?;
+    if !metadata.is_file() {
+        bail!("encrypted vault secret must be a regular file")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!("encrypted vault secret permissions are too broad")
+        }
+    }
+    Ok(file)
 }
 
 fn restrict_file_permissions(path: &Path) -> Result<()> {
@@ -2558,21 +2597,7 @@ fn load_or_create_master_key(root: &Path, path: &Path) -> Result<Zeroizing<[u8; 
 }
 
 fn load_existing_master_key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-    reject_symlink(path)?;
-    let mut file = std::fs::File::open(path).context("open encrypted vault master key")?;
-    let metadata = file
-        .metadata()
-        .context("inspect encrypted vault master key")?;
-    if !metadata.is_file() {
-        bail!("encrypted vault master key must be a regular file")
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            bail!("encrypted vault master key permissions are too broad")
-        }
-    }
+    let mut file = open_private_regular_file(path).context("open encrypted vault master key")?;
     let mut key = Zeroizing::new([0_u8; 32]);
     file.read_exact(&mut key[..])
         .context("read encrypted vault master key")?;
@@ -4032,6 +4057,32 @@ mod tests {
         let store = EncryptedVaultStore::new(&root).unwrap();
         assert!(store.put("../oidc", "client", b"secret").await.is_err());
         assert!(store.put("oidc", "client/name", b"secret").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn encrypted_vault_rejects_dangling_secret_symlinks_for_read_and_delete() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_vault_root();
+        let store = EncryptedVaultStore::new(&root).unwrap();
+        let namespace = root.join("oidc");
+        std::fs::create_dir(&namespace).unwrap();
+        let path = namespace.join("client.secret");
+        symlink(root.join("missing-secret-target"), &path).unwrap();
+
+        assert!(store.get("oidc", "client").await.is_err());
+        assert!(store.delete("oidc", "client").await.is_err());
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!root.join("missing-secret-target").exists());
+
+        std::fs::remove_file(path).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
