@@ -40,6 +40,7 @@ const TEST_BUILDER_TOKEN: &str = "1234567890123456789012345678901234567890123";
 enum BuilderCapacityError {
     Unavailable,
     Insufficient,
+    ResponseCacheFull,
 }
 
 impl std::fmt::Display for BuilderCapacityError {
@@ -47,6 +48,7 @@ impl std::fmt::Display for BuilderCapacityError {
         formatter.write_str(match self {
             Self::Unavailable => "builder state capacity is unavailable",
             Self::Insufficient => "builder state filesystem has insufficient free space",
+            Self::ResponseCacheFull => "builder response cache has insufficient capacity",
         })
     }
 }
@@ -815,6 +817,23 @@ fn ensure_builder_capacity(state_directory: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_builder_response_cache_capacity(state_directory: &Path) -> Result<()> {
+    let database = rusqlite::Connection::open_with_flags(
+        state_directory.join("requests.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .context("open builder response cache read-only")?;
+    let (entry_count, cached_bytes): (i64, i64) = database.query_row(
+        "SELECT response_count, response_bytes FROM builder_cache_stats WHERE singleton = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if entry_count >= CACHE_ENTRY_LIMIT || cached_bytes >= CACHE_BYTE_LIMIT {
+        return Err(BuilderCapacityError::ResponseCacheFull.into());
+    }
+    Ok(())
+}
+
 fn cached_response_before_capacity_check(
     cached_response: Option<Vec<u8>>,
     check_capacity: impl FnOnce() -> Result<()>,
@@ -1004,6 +1023,9 @@ async fn handle_request(
                     BuilderCapacityError::Insufficient => {
                         "builder state filesystem has insufficient free space"
                     }
+                    BuilderCapacityError::ResponseCacheFull => {
+                        "builder response cache has insufficient capacity"
+                    }
                 };
                 return failure(StatusCode::SERVICE_UNAVAILABLE, message);
             }
@@ -1155,7 +1177,10 @@ async fn cached_or_build_install(
 ) -> Result<Vec<u8>> {
     if let Some(response) = cached_response_before_capacity_check(
         load_cached_response(state, "install", request.request_id, request_hash)?,
-        || ensure_builder_capacity(&state.config.state_directory),
+        || {
+            ensure_builder_capacity(&state.config.state_directory)?;
+            ensure_builder_response_cache_capacity(&state.config.state_directory)
+        },
     )? {
         return Ok(response);
     }
@@ -1215,7 +1240,10 @@ async fn cached_or_build_remove(
 ) -> Result<Vec<u8>> {
     if let Some(response) = cached_response_before_capacity_check(
         load_cached_response(state, "remove_plugin", request.request_id, request_hash)?,
-        || ensure_builder_capacity(&state.config.state_directory),
+        || {
+            ensure_builder_capacity(&state.config.state_directory)?;
+            ensure_builder_response_cache_capacity(&state.config.state_directory)
+        },
     )? {
         return Ok(response);
     }
@@ -1766,7 +1794,7 @@ fn persist_idempotent_response(
     if entry_count >= CACHE_ENTRY_LIMIT
         || cached_bytes.saturating_add(response.len() as i64) > CACHE_BYTE_LIMIT
     {
-        bail!("builder idempotency cache reached its configured storage limit")
+        return Err(BuilderCapacityError::ResponseCacheFull.into());
     }
     transaction.execute(
         "INSERT INTO builder_responses(operation, request_id, request_sha256, response_json) VALUES (?1, ?2, ?3, ?4)",
@@ -2534,6 +2562,26 @@ mod tests {
                 b"other".to_vec()
             )
             .is_ok()
+        );
+        let database = rusqlite::Connection::open(state.join("requests.sqlite3")).unwrap();
+        database
+            .execute(
+                "UPDATE builder_cache_stats SET response_count = ?1 WHERE singleton = 1",
+                [CACHE_ENTRY_LIMIT],
+            )
+            .unwrap();
+        drop(database);
+        let cache_full = ensure_builder_response_cache_capacity(&state).unwrap_err();
+        assert!(matches!(
+            cache_full.downcast_ref::<BuilderCapacityError>(),
+            Some(BuilderCapacityError::ResponseCacheFull)
+        ));
+        assert_eq!(
+            cached_response_before_capacity_check(Some(response.clone()), || {
+                ensure_builder_response_cache_capacity(&state)
+            })
+            .unwrap(),
+            Some(response)
         );
         fs::remove_dir_all(state).unwrap();
     }
