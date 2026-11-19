@@ -9341,11 +9341,12 @@ fn managed_volume_root(requested_root: Option<&str>) -> Result<PathBuf> {
     if root_id == "default" {
         validate_privileged_state_parent(&root, true)?;
     }
-    if let Some(mount_path) = registered_managed_root_mount_path(root_id, &root)? {
+    let registered_mount_path = registered_managed_root_mount_path(root_id, &root)?;
+    if let Some(mount_path) = &registered_mount_path {
         // A removable or otherwise external Btrfs root may disappear after registration. Check
         // the exact live mount before inspecting or creating anything below its former path;
         // otherwise an ordinary directory left underneath the mount could receive app data.
-        validate_live_btrfs_mountpoint(&mount_path)?;
+        validate_live_btrfs_mountpoint(mount_path)?;
         validate_secure_managed_directory(&mount_path.join(".homekhelper"))?;
     }
     let metadata = fs::symlink_metadata(&root)
@@ -9357,7 +9358,44 @@ fn managed_volume_root(requested_root: Option<&str>) -> Result<PathBuf> {
     {
         bail!("managed container volume root is not securely owned")
     }
-    fs::canonicalize(&root).context("canonicalize managed container volume root")
+    let canonical_root =
+        fs::canonicalize(&root).context("canonicalize managed container volume root")?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+        .context("read mount inventory for managed volume root")?;
+    validate_managed_volume_root_mount_layout(
+        &canonical_root,
+        registered_mount_path.as_deref(),
+        &parse_mountinfo_mounts(&mountinfo),
+    )?;
+    Ok(canonical_root)
+}
+
+/// The managed root is a directory inside its registered filesystem, not another mount target.
+/// A nested mount can otherwise hide the registered `.homekhelper/containers` tree or redirect
+/// one app-volume path onto an unrelated filesystem while the parent mount still appears healthy.
+fn validate_managed_volume_root_mount_layout(
+    root: &Path,
+    expected_mount_path: Option<&Path>,
+    mounts: &[LiveMount],
+) -> Result<()> {
+    let visible_mount = mounts
+        .iter()
+        .filter(|mount| root.starts_with(&mount.mount_path))
+        .max_by_key(|mount| mount.mount_path.components().count())
+        .context("managed container volume root is not on a mounted filesystem")?;
+    if let Some(expected_mount_path) = expected_mount_path
+        && (visible_mount.mount_path != expected_mount_path
+            || visible_mount.filesystem_type != "btrfs"
+            || visible_mount.read_only)
+    {
+        bail!("managed workload root is covered by an unexpected or unsafe mount")
+    }
+    if mounts.iter().any(|mount| {
+        mount.mount_path != visible_mount.mount_path && mount.mount_path.starts_with(root)
+    }) {
+        bail!("managed container volume root contains a nested mount")
+    }
+    Ok(())
 }
 
 fn registered_managed_root_mount_path(root_id: &str, root: &Path) -> Result<Option<PathBuf>> {
@@ -14845,6 +14883,42 @@ mod tests {
         assert!(!mounts[0].read_only);
         assert!(mounts[1].read_only);
         assert_eq!(mounts[2].filesystem_type, "ext4");
+    }
+
+    #[test]
+    fn managed_volume_root_rejects_nested_or_replaced_mounts() {
+        let root = Path::new("/mnt/archive/.homekhelper/containers");
+        let expected = Path::new("/mnt/archive");
+        let safe = parse_mountinfo_mounts(
+            "36 25 0:32 / /mnt/archive rw,nosuid,nodev - btrfs /dev/vdb rw\n",
+        );
+        assert!(validate_managed_volume_root_mount_layout(root, Some(expected), &safe).is_ok());
+
+        let root_overmount = parse_mountinfo_mounts(
+            "36 25 0:32 / /mnt/archive rw,nosuid,nodev - btrfs /dev/vdb rw\n\
+             37 36 0:33 / /mnt/archive/.homekhelper/containers rw,nosuid,nodev - ext4 /dev/vdc rw\n",
+        );
+        assert!(
+            validate_managed_volume_root_mount_layout(root, Some(expected), &root_overmount)
+                .is_err()
+        );
+
+        let child_overmount = parse_mountinfo_mounts(
+            "36 25 0:32 / /mnt/archive rw,nosuid,nodev - btrfs /dev/vdb rw\n\
+             37 36 0:33 / /mnt/archive/.homekhelper/containers/media/config rw - ext4 /dev/vdc rw\n",
+        );
+        assert!(
+            validate_managed_volume_root_mount_layout(root, Some(expected), &child_overmount)
+                .is_err()
+        );
+
+        let replaced_parent = parse_mountinfo_mounts(
+            "36 25 0:32 / /mnt/archive rw,nosuid,nodev - ext4 /dev/vdb rw\n",
+        );
+        assert!(
+            validate_managed_volume_root_mount_layout(root, Some(expected), &replaced_parent)
+                .is_err()
+        );
     }
 
     #[test]
