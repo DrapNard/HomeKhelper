@@ -205,7 +205,8 @@ assert.ok(imageUpdate.includes('async function updateCatalogWorkloadWithRollback
 assert.ok(
   imageUpdate.includes('planCatalogProxyRouteSync') &&
     imageUpdate.includes('applyCatalogProxyRoutePlan') &&
-    imageUpdate.includes("pluginOperation('vpn.reverse-proxy', 'upsert'") &&
+    imageUpdate.includes("pluginOperation('vpn.reverse-proxy', 'replace_if_unchanged'") &&
+    imageUpdate.includes("pluginOperation('vpn.reverse-proxy', 'preflight_replace_if_unchanged'") &&
     imageUpdate.includes('upstream_port: nextPort.host_port') &&
     imageUpdate.includes('catalogPublishedPorts(previousDeployment)'),
   'workload edits must update only proxy routes tied to changed, managed published ports',
@@ -412,12 +413,7 @@ assert.equal(sharedStackPurge.length, 1, 'one stack volume is purged only once')
 assert.equal(sharedStackPurge[0].stack_id, 'media');
 assert.equal(sharedStackPurge[0].volumes[0].shared_scope, 'media');
 assert.throws(
-  () =>
-    stackPurgeContext.planStackManagedVolumePurge(
-      ['media-web'],
-      'docker',
-      sharedPurgeCatalog,
-    ),
+  () => stackPurgeContext.planStackManagedVolumePurge(['media-web'], 'docker', sharedPurgeCatalog),
   /complete owning stack/,
   'a single-workload removal cannot purge shared stack data',
 );
@@ -2243,6 +2239,9 @@ const proxyContext = vm.createContext({
   visiblePluginIds: new Set(['vpn.reverse-proxy', 'vpn.reverse-proxy.caddy']),
   pluginOperation: async (plugin, operation, input) => {
     if (plugin === 'vpn.reverse-proxy' && operation === 'list') return [proxyRoute];
+    if (plugin === 'vpn.reverse-proxy' && operation === 'preflight_replace_if_unchanged') {
+      return { ready: true };
+    }
     if (plugin === 'vpn.reverse-proxy' && operation === 'upsert') return input;
     if (plugin === 'vpn.reverse-proxy.caddy' && operation === 'apply') return { applied: true };
     throw new Error(`Unexpected proxy operation: ${plugin}/${operation}`);
@@ -2322,14 +2321,16 @@ proxyContext.pluginOperation = async (plugin, operation, input) => {
   }
   return listedProxyOperation(plugin, operation, input);
 };
-assert.deepEqual(
-  await proxyContext.planCatalogProxyRouteSync('media', previousDeployment, {
-    ports: [
-      { host_port: 18096, container_port: 8096, protocol: 'tcp' },
-      { host_port: 8123, container_port: 8123, protocol: 'tcp' },
-    ],
-  }),
-  [],
+assert.equal(
+  (
+    await proxyContext.planCatalogProxyRouteSync('media', previousDeployment, {
+      ports: [
+        { host_port: 18096, container_port: 8096, protocol: 'tcp' },
+        { host_port: 8123, container_port: 8123, protocol: 'tcp' },
+      ],
+    })
+  ).length,
+  0,
   'changing another port must not move a route targeting a different published port',
 );
 proxyContext.pluginOperation = listedProxyOperation;
@@ -2348,10 +2349,22 @@ const proxyEffects = { applies: 0 };
 proxyContext.visiblePluginIds.delete('vpn.reverse-proxy.traefik');
 proxyContext.pluginOperation = async (plugin, operation, input) => {
   if (plugin === 'vpn.reverse-proxy' && operation === 'list') return [{ ...currentPublication }];
-  if (plugin === 'vpn.reverse-proxy' && operation === 'upsert') {
+  if (plugin === 'vpn.reverse-proxy' && operation === 'preflight_replace_if_unchanged') {
+    const current = JSON.stringify(currentPublication);
+    if (current !== JSON.stringify(input.expected) && current !== JSON.stringify(input.next)) {
+      throw new Error('proxy publication changed since the Compose plan');
+    }
+    return { ready: true };
+  }
+  if (plugin === 'vpn.reverse-proxy' && operation === 'replace_if_unchanged') {
+    const current = JSON.stringify(currentPublication);
+    if (current === JSON.stringify(input.next)) return { applied: false };
+    if (current !== JSON.stringify(input.expected)) {
+      throw new Error('proxy publication changed since the Compose plan');
+    }
     Object.keys(currentPublication).forEach((key) => delete currentPublication[key]);
-    Object.assign(currentPublication, input);
-    return input;
+    Object.assign(currentPublication, input.next);
+    return { applied: true };
   }
   if (plugin === 'vpn.reverse-proxy.caddy' && operation === 'apply') {
     proxyEffects.applies += 1;
@@ -2382,8 +2395,8 @@ let loseProxyWriteResponseOnce = true;
 proxyContext.pluginOperation = async (plugin, operation, input) => {
   if (
     plugin === 'vpn.reverse-proxy' &&
-    operation === 'upsert' &&
-    input.upstream_port === 18096 &&
+    operation === 'replace_if_unchanged' &&
+    input.next.upstream_port === 18096 &&
     loseProxyWriteResponseOnce
   ) {
     loseProxyWriteResponseOnce = false;
@@ -2773,9 +2786,7 @@ function composeExternalRouteEditFixture() {
     appsSnapshot: [structuredClone(app)],
     stacksSnapshot: [],
     inventorySnapshot: {
-      output: JSON.stringify([
-        { ID: 'a'.repeat(64), Names: ['demo-web'], State: 'running' },
-      ]),
+      output: JSON.stringify([{ ID: 'a'.repeat(64), Names: ['demo-web'], State: 'running' }]),
     },
     networkSnapshot: ['demo-private'],
   };
@@ -2992,9 +3003,7 @@ const composePlan = composePlanContext.planComposeWorkloadChanges(
   [composePrevious],
   [{ id: 'media-web', name: 'Web', url: 'https://web.example', enabled: true }],
   {
-    output: JSON.stringify([
-      { ID: 'c'.repeat(64), Names: ['media-web'], State: 'running' },
-    ]),
+    output: JSON.stringify([{ ID: 'c'.repeat(64), Names: ['media-web'], State: 'running' }]),
   },
   [],
   'media',
@@ -3042,9 +3051,7 @@ const staleRuntimePlan = composePlanContext.planComposeWorkloadChanges(
     { id: 'media-old', name: 'Old service', url: 'https://old.example', enabled: true },
   ],
   {
-    output: JSON.stringify([
-      { ID: 'd'.repeat(64), Names: ['media-web'], State: 'running' },
-    ]),
+    output: JSON.stringify([{ ID: 'd'.repeat(64), Names: ['media-web'], State: 'running' }]),
   },
   [],
   'media',
@@ -3276,9 +3283,7 @@ const runtimeStatePlan = composePlanContext.planComposeWorkloadChanges(
   [composePrevious],
   [repairState.app],
   {
-    output: JSON.stringify([
-      { ID: 'e'.repeat(64), Names: ['media-web'], State: 'running' },
-    ]),
+    output: JSON.stringify([{ ID: 'e'.repeat(64), Names: ['media-web'], State: 'running' }]),
   },
   [],
   'media',
@@ -3413,9 +3418,7 @@ const podmanComposePlan = composePlanContext.planComposeWorkloadChanges(
   [podmanPrevious],
   [{ id: 'media-web', name: 'Web', url: 'https://web.example', enabled: true }],
   {
-    output: JSON.stringify([
-      { ID: '1'.repeat(64), Names: ['media-web'], State: 'running' },
-    ]),
+    output: JSON.stringify([{ ID: '1'.repeat(64), Names: ['media-web'], State: 'running' }]),
   },
   [],
   'media',

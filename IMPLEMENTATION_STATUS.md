@@ -2,6 +2,27 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Podman/Compose hardening — 2026-11-19
+
+- Compose **Restart** now restarts only workloads that were running before the action; stopped
+  workloads remain stopped. A focused Podman-runtime UI fixture and the installed-stack lifecycle
+  checks pass.
+- App port edits now preflight and replace reverse-proxy routes with an ACL-checked compare-and-
+  swap operation. Rollback is also conditional, so a concurrent administrator route edit is not
+  overwritten. The reverse-proxy module tests cover create/update/delete, retries and stale state.
+- Retrying a shared Btrfs volume copy rechecks that all Compose consumers are stopped before it
+  can reuse a durable copy receipt. Backup restore preflight now checks ACLs for every intermediate
+  directory it may create.
+- Candidate/install VM artifacts now default to `/var/tmp` and honor `TMPDIR`, avoiding the small
+  `/tmp` quota. Their packaging and harness checks pass.
+- Verification on this working source: formatting/Prettier, documentation, packaging, strict
+  workspace Clippy, all workspace unit/doc tests, browser/UI and accessibility checks, the 56-test
+  acceptance harness, 4 WebSocket diagnostics, `cargo audit`, and the enforced optimized build
+  budget passed. Work was pinned to one logical CPU. The release daemon measured 11.23 ms median
+  startup (23.59 ms maximum), 19.3 MiB RSS and 180,774 compressed web-shell bytes. No real
+  single-node VM acceptance was run against this exact uncommitted source; a fresh signed candidate
+  and Debian Podman guest run remain the next verification step.
+
 ## Single-node Podman/Btrfs final acceptance — 2026-11-19
 
 - A disposable Debian guest verified `/var/lib` on a guest-only Btrfs QCOW while `/` remained

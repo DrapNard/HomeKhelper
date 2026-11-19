@@ -8,6 +8,7 @@ use homekhelper_plugin_api::{
     UiContribution,
 };
 use homekhelper_state::StateStore;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::sync::RwLock;
 
@@ -34,6 +35,45 @@ pub struct Publication {
     pub bind_address: String,
     pub upstream_port: u16,
     pub mode: ExposureMode,
+}
+
+/// Atomically replace or remove one publication only if the exact state observed by a
+/// Compose reconciliation is still current. `next: None` means delete; `expected: None` means
+/// create only when the identifier is unused. Replaying an already completed transition is safe.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PublicationCompareAndSwap {
+    expected: Option<Publication>,
+    next: Option<Publication>,
+}
+
+fn validate_compare_and_swap(request: &PublicationCompareAndSwap) -> Result<&str> {
+    let publication_id = request
+        .next
+        .as_ref()
+        .or(request.expected.as_ref())
+        .map(|publication| publication.id.as_str())
+        .ok_or_else(|| {
+            anyhow!("publication compare-and-swap requires an expected or next route")
+        })?;
+    if request
+        .expected
+        .as_ref()
+        .is_some_and(|publication| publication.id != publication_id)
+        || request
+            .next
+            .as_ref()
+            .is_some_and(|publication| publication.id != publication_id)
+    {
+        bail!("proxy publication compare-and-swap cannot change route identity")
+    }
+    if let Some(publication) = &request.expected {
+        validate(publication)?;
+    }
+    if let Some(publication) = &request.next {
+        validate(publication)?;
+    }
+    Ok(publication_id)
 }
 
 #[derive(Default)]
@@ -112,6 +152,82 @@ impl ReverseProxyPlugin {
     fn list(&self) -> Result<Vec<Publication>> {
         load_publications(&self.store()?)
     }
+
+    fn preflight_replace_if_unchanged(
+        &self,
+        request: &PublicationCompareAndSwap,
+    ) -> Result<serde_json::Value> {
+        let publication_id = validate_compare_and_swap(request)?;
+        let current = self
+            .store()?
+            .get(NAMESPACE, publication_id)?
+            .as_deref()
+            .map(serde_json::from_str::<Publication>)
+            .transpose()?;
+        if current != request.expected && current != request.next {
+            bail!("proxy publication changed since the Compose plan; refusing stale update")
+        }
+        Ok(serde_json::json!({
+            "ready": true,
+            "id": publication_id,
+            "already_applied": current == request.next,
+        }))
+    }
+
+    fn replace_if_unchanged(
+        &self,
+        request: PublicationCompareAndSwap,
+    ) -> Result<serde_json::Value> {
+        let publication_id = validate_compare_and_swap(&request)?;
+
+        let state = self.store()?;
+        state.transaction(|transaction| {
+            let current_json: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (NAMESPACE, publication_id),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = current_json
+                .as_deref()
+                .map(serde_json::from_str::<Publication>)
+                .transpose()?;
+
+            // A client can lose the reply after the commit. Treat a replay of the desired state
+            // as success while refusing any third-party edit that no longer matches `expected`.
+            if current == request.next {
+                return Ok(serde_json::json!({
+                    "id": publication_id,
+                    "applied": false,
+                    "current": current,
+                }));
+            }
+            if current != request.expected {
+                bail!("proxy publication changed since the Compose plan; refusing stale update")
+            }
+
+            match &request.next {
+                Some(publication) => {
+                    transaction.execute(
+                        "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                        (NAMESPACE, publication_id, serde_json::to_string(publication)?),
+                    )?;
+                }
+                None => {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (NAMESPACE, publication_id),
+                    )?;
+                }
+            }
+            Ok(serde_json::json!({
+                "id": publication_id,
+                "applied": true,
+                "current": request.next,
+            }))
+        })
+    }
 }
 
 /// Read complete desired state for a provider. The provider still validates every field again at
@@ -184,6 +300,8 @@ impl Plugin for ReverseProxyPlugin {
         PluginOperation { id:"list".into(), title:"List publications".into(), description:"List separately authorized VPN and external TLS publications.".into(), kind:OperationKind::Query, capability:"proxy.view".into(), input_example:serde_json::json!({}) },
         PluginOperation { id:"preflight_upsert".into(), title:"Check publication update access".into(), description:"Authorize a typed route update without changing the publication.".into(), kind:OperationKind::Query, capability:"proxy.manage".into(), input_example:serde_json::json!({"id":"jellyfin-external","app_id":"jellyfin","hostname":"jellyfin.example.test","bind_address":"0.0.0.0","upstream_port":8096,"mode":"external_tls"}) },
         PluginOperation { id:"upsert".into(), title:"Create or update publication".into(), description:"Persist one validated declarative proxy route; provider application remains separately privileged.".into(), kind:OperationKind::Command, capability:"proxy.manage".into(), input_example:serde_json::json!({"id":"jellyfin-vpn","app_id":"jellyfin","hostname":"jellyfin.tailnet.example","bind_address":"100.64.0.2","upstream_port":8096,"mode":"vpn_only"}) },
+        PluginOperation { id:"replace_if_unchanged".into(), title:"Conditionally replace a publication".into(), description:"Atomically create, replace, or remove one route only if its stored value still matches the Compose plan; exact retries are idempotent.".into(), kind:OperationKind::Command, capability:"proxy.manage".into(), input_example:serde_json::json!({"expected":{"id":"jellyfin-vpn","app_id":"jellyfin","provider_id":"vpn.reverse-proxy.caddy","hostname":"jellyfin.tailnet.example","bind_address":"100.64.0.2","upstream_port":8096,"mode":"vpn_only"},"next":{"id":"jellyfin-vpn","app_id":"jellyfin","provider_id":"vpn.reverse-proxy.caddy","hostname":"jellyfin.tailnet.example","bind_address":"100.64.0.2","upstream_port":8097,"mode":"vpn_only"}}) },
+        PluginOperation { id:"preflight_replace_if_unchanged".into(), title:"Check a conditional publication change".into(), description:"Authorize a typed Compose route change and reject plans that are already stale before workload replacement begins.".into(), kind:OperationKind::Query, capability:"proxy.manage".into(), input_example:serde_json::json!({"expected":{"id":"jellyfin-vpn","app_id":"jellyfin","provider_id":"vpn.reverse-proxy.caddy","hostname":"jellyfin.tailnet.example","bind_address":"100.64.0.2","upstream_port":8096,"mode":"vpn_only"},"next":{"id":"jellyfin-vpn","app_id":"jellyfin","provider_id":"vpn.reverse-proxy.caddy","hostname":"jellyfin.tailnet.example","bind_address":"100.64.0.2","upstream_port":8097,"mode":"vpn_only"}}) },
         PluginOperation { id:"remove".into(), title:"Remove publication".into(), description:"Remove one declarative publication.".into(), kind:OperationKind::Command, capability:"proxy.manage".into(), input_example:serde_json::json!({"id":"jellyfin-vpn"}) },
     ]
     }
@@ -194,6 +312,18 @@ impl Plugin for ReverseProxyPlugin {
                 let p: Publication = serde_json::from_value(input.clone())?;
                 validate(&p)?;
                 Ok(format!("proxy:{}", p.id))
+            }
+            "replace_if_unchanged" | "preflight_replace_if_unchanged" => {
+                if input.as_object().is_none_or(|object| {
+                    object.len() != 2
+                        || !object.contains_key("expected")
+                        || !object.contains_key("next")
+                }) {
+                    bail!("proxy compare-and-swap requires exactly expected and next fields")
+                }
+                let request: PublicationCompareAndSwap = serde_json::from_value(input.clone())?;
+                let id = validate_compare_and_swap(&request)?;
+                Ok(format!("proxy:{id}"))
             }
             "remove" => {
                 let id = input
@@ -219,6 +349,19 @@ impl Plugin for ReverseProxyPlugin {
                         validate(&p)?;
                         Ok(serde_json::json!({"authorized":true,"id":p.id}))
                     }
+                    "preflight_replace_if_unchanged" => {
+                        if input.as_object().is_none_or(|object| {
+                            object.len() != 2
+                                || !object.contains_key("expected")
+                                || !object.contains_key("next")
+                        }) {
+                            bail!(
+                                "proxy compare-and-swap requires exactly expected and next fields"
+                            )
+                        }
+                        let request: PublicationCompareAndSwap = serde_json::from_value(input)?;
+                        self.preflight_replace_if_unchanged(&request)
+                    }
                     "list" => Ok(serde_json::to_value(self.list()?)?),
                     "upsert" => {
                         let p: Publication = serde_json::from_value(input)?;
@@ -226,6 +369,19 @@ impl Plugin for ReverseProxyPlugin {
                         self.store()?
                             .put(NAMESPACE, &p.id, &serde_json::to_string(&p)?)?;
                         Ok(serde_json::to_value(p)?)
+                    }
+                    "replace_if_unchanged" => {
+                        if input.as_object().is_none_or(|object| {
+                            object.len() != 2
+                                || !object.contains_key("expected")
+                                || !object.contains_key("next")
+                        }) {
+                            bail!(
+                                "proxy compare-and-swap requires exactly expected and next fields"
+                            )
+                        }
+                        let request: PublicationCompareAndSwap = serde_json::from_value(input)?;
+                        self.replace_if_unchanged(request)
                     }
                     "remove" => {
                         let id = input
@@ -371,6 +527,270 @@ mod tests {
         assert_eq!(
             plugin.invoke("list", serde_json::json!({})).await.unwrap()[0]["id"],
             "vpn"
+        );
+    }
+
+    fn publication(id: &str, hostname: &str, upstream_port: u16) -> Publication {
+        Publication {
+            id: id.into(),
+            app_id: "media-app".into(),
+            provider_id: Some("vpn.reverse-proxy.caddy".into()),
+            hostname: hostname.into(),
+            bind_address: "100.64.0.2".into(),
+            upstream_port,
+            mode: ExposureMode::VpnOnly,
+        }
+    }
+
+    fn cas_input(expected: Option<&Publication>, next: Option<&Publication>) -> serde_json::Value {
+        serde_json::json!({
+            "expected": expected,
+            "next": next,
+        })
+    }
+
+    #[tokio::test]
+    async fn compose_publication_compare_and_swap_covers_create_update_delete_and_retries() {
+        let plugin = ReverseProxyPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let first = publication("media-caddy", "media.example.test", 8096);
+        let first_input = cas_input(None, Some(&first));
+        assert_eq!(
+            plugin
+                .operation_resource("replace_if_unchanged", &first_input)
+                .unwrap(),
+            "proxy:media-caddy",
+            "the CAS operation checks the same proxy.manage resource as direct route edits",
+        );
+        let created = plugin
+            .invoke("replace_if_unchanged", first_input.clone())
+            .await
+            .unwrap();
+        assert_eq!(created["applied"], true);
+        assert_eq!(
+            plugin
+                .invoke("replace_if_unchanged", first_input)
+                .await
+                .unwrap()["applied"],
+            false,
+            "a lost create response can be retried without changing route state",
+        );
+
+        let second = publication("media-caddy", "media.example.test", 8181);
+        let update_input = cas_input(Some(&first), Some(&second));
+        assert_eq!(
+            plugin
+                .invoke("replace_if_unchanged", update_input.clone())
+                .await
+                .unwrap()["applied"],
+            true,
+        );
+        assert_eq!(
+            plugin
+                .invoke("replace_if_unchanged", update_input)
+                .await
+                .unwrap()["applied"],
+            false,
+            "a lost update response can be retried against the already-published next state",
+        );
+        assert_eq!(
+            plugin.invoke("list", serde_json::json!({})).await.unwrap()[0]["upstream_port"],
+            8181
+        );
+
+        let delete_input = cas_input(Some(&second), None);
+        assert_eq!(
+            plugin
+                .invoke("replace_if_unchanged", delete_input.clone())
+                .await
+                .unwrap()["applied"],
+            true,
+        );
+        assert_eq!(
+            plugin
+                .invoke("replace_if_unchanged", delete_input)
+                .await
+                .unwrap()["applied"],
+            false,
+            "a lost delete response can be retried without deleting a later route",
+        );
+        assert!(
+            plugin
+                .invoke("list", serde_json::json!({}))
+                .await
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_publication_compare_and_swap_rejects_stale_create_update_delete_and_identity()
+    {
+        let plugin = ReverseProxyPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let first = publication("media-caddy", "media.example.test", 8096);
+        let changed_by_another_admin = publication("media-caddy", "new.example.test", 8443);
+        plugin
+            .invoke(
+                "upsert",
+                serde_json::to_value(&changed_by_another_admin).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let stale_update = cas_input(
+            Some(&first),
+            Some(&publication("media-caddy", "media.example.test", 8181)),
+        );
+        assert!(
+            plugin
+                .invoke("replace_if_unchanged", stale_update)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("refusing stale update")
+        );
+        assert_eq!(
+            plugin.invoke("list", serde_json::json!({})).await.unwrap()[0]["hostname"],
+            "new.example.test",
+            "a stale Compose plan cannot overwrite another administrator's publication",
+        );
+
+        let conflicting_create = cas_input(None, Some(&first));
+        assert!(
+            plugin
+                .invoke("replace_if_unchanged", conflicting_create)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("refusing stale update")
+        );
+
+        let stale_delete = cas_input(Some(&first), None);
+        assert!(
+            plugin
+                .invoke("replace_if_unchanged", stale_delete)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("refusing stale update")
+        );
+
+        let mut different_identity = changed_by_another_admin.clone();
+        different_identity.id = "other-route".into();
+        let invalid_identity =
+            cas_input(Some(&changed_by_another_admin), Some(&different_identity));
+        assert!(
+            plugin
+                .invoke("replace_if_unchanged", invalid_identity)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cannot change route identity")
+        );
+    }
+
+    #[tokio::test]
+    async fn compare_and_swap_operation_rejects_missing_or_extra_fields() {
+        let plugin = ReverseProxyPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        for input in [
+            serde_json::json!({"next": publication("route", "media.example.test", 8096)}),
+            serde_json::json!({"expected": null, "next": publication("route", "media.example.test", 8096), "id":"route"}),
+            serde_json::json!({"expected": null, "next": null}),
+        ] {
+            assert!(
+                plugin
+                    .operation_resource("replace_if_unchanged", &input)
+                    .is_err()
+            );
+            assert!(plugin.invoke("replace_if_unchanged", input).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn compare_and_swap_preflight_checks_acl_resource_and_rejects_stale_state() {
+        let plugin = ReverseProxyPlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let preflight = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "preflight_replace_if_unchanged")
+            .unwrap();
+        assert_eq!(preflight.capability, "proxy.manage");
+        let first = publication("media-caddy", "media.example.test", 8096);
+        let desired = publication("media-caddy", "media.example.test", 8181);
+        let request = cas_input(Some(&first), Some(&desired));
+        assert_eq!(
+            plugin
+                .operation_resource("preflight_replace_if_unchanged", &request)
+                .unwrap(),
+            "proxy:media-caddy",
+            "the core authorizes preflight against the same route resource as the mutation",
+        );
+
+        // A preflight of a missing route is refused before a caller can stop the workload.
+        assert!(
+            plugin
+                .invoke("preflight_replace_if_unchanged", request.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("refusing stale update")
+        );
+
+        plugin
+            .invoke("upsert", serde_json::to_value(&first).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            plugin
+                .invoke("preflight_replace_if_unchanged", request.clone())
+                .await
+                .unwrap()["ready"],
+            true,
+            "a matching expected state is authorized for the planned replacement",
+        );
+
+        let changed = publication("media-caddy", "changed.example.test", 8443);
+        plugin
+            .invoke("upsert", serde_json::to_value(&changed).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            plugin
+                .invoke("preflight_replace_if_unchanged", request)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("refusing stale update")
         );
     }
 }

@@ -87,7 +87,7 @@ case "$command_name" in
             }
         done
 
-        readonly stage_directory=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-candidate.XXXXXXXX")
+        readonly stage_directory=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-candidate.XXXXXXXX")
         readonly signing_key="$stage_directory/.candidate-signing-key.pem"
         cleanup() {
             rm -f -- "$signing_key"

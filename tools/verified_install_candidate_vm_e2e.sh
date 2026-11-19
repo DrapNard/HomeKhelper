@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build a fresh source candidate in /tmp, then run the signed installer/recovery guest check.
+# Build a fresh source candidate under a configurable temp root, then run the signed
+# installer/recovery guest check.
 set -Eeuo pipefail
 
 : "${HOMEKHELPER_RUN_VERIFIED_INSTALL_CANDIDATE_VM_E2E:?set to 1 to run the focused candidate gate}"
@@ -10,7 +11,7 @@ set -Eeuo pipefail
 : "${HOMEKHELPER_VM_ROOT:?set the root of a freshly provisioned disposable Debian 13 VM}"
 
 readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-readonly record_directory=$(mktemp -d /tmp/homekhelper-verified-candidate.XXXXXXXX)
+readonly record_directory=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-verified-candidate.XXXXXXXX")
 readonly temporary_directory="$record_directory/tmp"
 readonly target_directory=$(realpath --canonicalize-missing -- \
     "${CARGO_TARGET_DIR:-$root_directory/target}")
@@ -31,9 +32,9 @@ printf 'Fresh candidate records: %s\n' "$record_directory"
     exit 1
 }
 case "$target_directory" in
-    "$root_directory"/*|/tmp/*) ;;
+    "$root_directory"/*|/tmp/*|/var/tmp/*) ;;
     *)
-        printf '%s\n' 'CARGO_TARGET_DIR must remain inside the workspace or /tmp' >&2
+        printf '%s\n' 'CARGO_TARGET_DIR must remain inside the workspace, /tmp, or /var/tmp' >&2
         exit 1
         ;;
 esac

@@ -887,7 +887,10 @@ class AcceptanceHarnessTests(unittest.TestCase):
         )
 
     def test_focused_installer_candidate_is_fresh_pinned_and_under_tmp(self) -> None:
-        self.assertIn('/tmp/homekhelper-verified-candidate.XXXXXXXX', CANDIDATE_GATE)
+        self.assertIn(
+            '"${TMPDIR:-/var/tmp}/homekhelper-verified-candidate.XXXXXXXX"',
+            CANDIDATE_GATE,
+        )
         self.assertIn("CARGO_BUILD_JOBS=1", CANDIDATE_GATE)
         self.assertIn("taskset -c 2", CANDIDATE_GATE)
         self.assertIn('candidate_artifact.sh" create', CANDIDATE_GATE)

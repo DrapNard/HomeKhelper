@@ -42,6 +42,54 @@ grant access to the application:
 HomeKhelper authorization, application authentication, and any Tailnet policy
 remain independently enforced.
 
+Compose route edits use `vpn.reverse-proxy.replace_if_unchanged` when no
+cross-provider exposure coordinator is installed. Its JSON input must contain
+exactly two fields:
+
+```json
+{
+  "expected": {
+    "id": "media-caddy",
+    "app_id": "media-app",
+    "provider_id": "vpn.reverse-proxy.caddy",
+    "hostname": "media.example.test",
+    "bind_address": "100.64.0.2",
+    "upstream_port": 8096,
+    "mode": "vpn_only"
+  },
+  "next": {
+    "id": "media-caddy",
+    "app_id": "media-app",
+    "provider_id": "vpn.reverse-proxy.caddy",
+    "hostname": "media.example.test",
+    "bind_address": "100.64.0.2",
+    "upstream_port": 8181,
+    "mode": "vpn_only"
+  }
+}
+```
+
+`expected: null` means create only if the identifier is unused; `next: null`
+means delete only if the stored publication still equals `expected`. At least
+one side must contain a publication, and both sides must use the same route ID.
+The operation checks `proxy.manage` for that ID, compares and writes in one
+SQLite transaction, and rejects stale state without mutation. Replaying an
+already committed `next` state is an idempotent success, so a lost response
+does not make a retry overwrite another administrator's later edit. When the
+`network.external-exposure` coordinator is installed, Compose replaces the full
+per-app publication and exposure snapshot through its journaled
+`replace_compose_state` operation instead; that path also compensates Caddy,
+DNS, NAT, and firewall provider failures.
+
+Before stopping or replacing a workload, Compose should call
+`preflight_replace_if_unchanged` with the same object. It requires the same
+`proxy.manage` capability and route resource, and verifies the observed state
+is still `expected` (or already `next` after an uncertain prior response).
+This preflight avoids beginning a disruptive workload update when its route
+permission is denied or the plan is already stale; the subsequent CAS remains
+the authoritative write because another actor can still change state after
+preflight returns.
+
 For HomeKhelper itself, a TLS-terminating proxy is trusted only when the TCP
 peer is an exact configured `HOMEKHELPER_TRUSTED_PROXY_IPS` entry. Forwarded
 client headers from other peers are ignored. A Tailnet or Headscale address is

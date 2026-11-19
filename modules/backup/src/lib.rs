@@ -900,8 +900,18 @@ fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Res
     resources.push(destination_resource.clone());
     for file in files {
         validate_acl_relative_path(&file.path, "backup manifest path")?;
-        resources.push(format!("{destination_resource}/{}", file.path));
+        let mut resource = destination_resource.clone();
+        for component in file.path.split('/') {
+            resource.push('/');
+            resource.push_str(component);
+            // A restore creates every parent directory as well as the file. Authorize each
+            // concrete path so an explicit deny on a nested directory cannot be bypassed by
+            // granting write access only to a descendant file.
+            resources.push(resource.clone());
+        }
     }
+    resources.sort();
+    resources.dedup();
     Ok(resources)
 }
 
@@ -2605,9 +2615,9 @@ mod tests {
     }
 
     #[test]
-    fn restore_acl_resources_cover_destination_and_each_manifest_file() {
+    fn restore_acl_resources_cover_destination_intermediate_directories_and_files() {
         let files = vec![BackupManifestFile {
-            path: "nested/note.txt".into(),
+            path: "nested/deep/note.txt".into(),
             size: 4,
             sha256: "a".repeat(64),
             mode: Some(0o600),
@@ -2616,7 +2626,9 @@ mod tests {
             restore_acl_resources("files/restored", &files).unwrap(),
             vec![
                 "file:/restored".to_owned(),
-                "file:/restored/nested/note.txt".to_owned(),
+                "file:/restored/nested".to_owned(),
+                "file:/restored/nested/deep".to_owned(),
+                "file:/restored/nested/deep/note.txt".to_owned(),
             ]
         );
         assert!(restore_acl_resources("files/../escape", &files).is_err());
@@ -2727,6 +2739,20 @@ mod tests {
             .await;
         assert!(denied_file.is_err());
         assert!(!files_root.join("denied-file").exists());
+
+        let denied_nested_directory = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"files/denied-nested-directory"
+                }),
+                file_write_context(Some("file:/denied-nested-directory/nested")),
+            )
+            .await;
+        assert!(denied_nested_directory.is_err());
+        assert!(!files_root.join("denied-nested-directory").exists());
 
         let restored = plugin
             .invoke_with_context(

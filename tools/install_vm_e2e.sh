@@ -60,7 +60,7 @@ else
         fi'
 fi
 
-readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-install-artifacts.XXXXXX")
+readonly artifact_root=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-install-artifacts.XXXXXX")
 readonly artifacts_directory="$artifact_root/artifacts"
 readonly packaging_directory="$artifact_root/packaging"
 readonly remote_root='/tmp/homekhelper-installer-e2e'

@@ -1860,6 +1860,7 @@ dependencies = [
  "homekhelper-events",
  "homekhelper-plugin-api",
  "homekhelper-state",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

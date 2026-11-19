@@ -21,7 +21,7 @@ readonly known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
 # The disposable guest mounts /tmp as a small tmpfs. A signed candidate plus the broken and
 # upgrade fixtures can exceed that limit, so stage the large test archives on guest /var/tmp.
 readonly remote_root="/var/tmp/homekhelper-verified-install-e2e-$RANDOM-$$"
-readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-verified-install-e2e.XXXXXXXX")
+readonly temporary_root=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-verified-install-e2e.XXXXXXXX")
 readonly version="0.0.0-e2e.$(date -u +%Y%m%d%H%M%S)"
 readonly upgrade_version="$version.upgrade"
 readonly package_name="homekhelper-$version-linux-x86_64"

@@ -99,7 +99,7 @@ readonly available_kib=$(df -Pk "$PWD" | awk 'NR == 2 { print $4 }')
     exit 2
 }
 
-readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-generation-artifacts.XXXXXX")
+readonly artifact_root=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-generation-artifacts.XXXXXX")
 readonly release_archive="${artifact_root}.tar.gz"
 readonly release_checksum="${release_archive}.sha256"
 

@@ -51,9 +51,7 @@ assert.deepEqual(Array.from(document.services.server.expose), ['8053', '53/udp']
 const createInput = context.catalogWorkloadCreateInput(catalog[0], catalog[0].package.image);
 assert.deepEqual(
   JSON.parse(JSON.stringify(createInput.ports)),
-  [
-    { host_port: 5353, container_port: 53, protocol: 'udp' },
-  ],
+  [{ host_port: 5353, container_port: 53, protocol: 'udp' }],
   'private TCP/UDP declarations remain catalog metadata and are not accidentally host-published',
 );
 
@@ -98,10 +96,15 @@ const route = {
   mode: 'vpn_only',
 };
 context.visiblePluginIds = new Set(['vpn.reverse-proxy', 'vpn.reverse-proxy.caddy']);
-context.pluginOperation = async (plugin, operation) => {
+context.pluginOperation = async (plugin, operation, input) => {
   assert.equal(plugin, 'vpn.reverse-proxy');
-  assert.equal(operation, 'list');
-  return [route];
+  if (operation === 'list') return [route];
+  if (operation === 'preflight_replace_if_unchanged') {
+    assert.deepEqual(JSON.parse(JSON.stringify(input.expected)), route);
+    assert.equal(input.next.upstream_port, 19090);
+    return { ready: true };
+  }
+  throw new Error(`Unexpected proxy operation ${operation}`);
 };
 const proxyStart = source.indexOf('async function planCatalogProxyRouteSync(');
 const proxyEnd = source.indexOf('\nasync function applyCatalogProxyRoutePlan(', proxyStart);

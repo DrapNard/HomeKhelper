@@ -681,8 +681,15 @@ def check_debian_installer() -> None:
 def check_privileged_state_boundary() -> None:
     """Keep privileged durable state outside the daemon's writable systemd paths."""
     daemon_unit = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
-    if "/var/lib/homekhelper-privileged" in daemon_unit:
-        raise RuntimeError("daemon unit must not receive access to privileged state")
+    privileged_paths = [
+        line.strip()
+        for line in daemon_unit.splitlines()
+        if not line.lstrip().startswith("#") and "/var/lib/homekhelper-privileged" in line
+    ]
+    if privileged_paths != ["ReadWritePaths=/var/lib/homekhelper-privileged/containers"]:
+        raise RuntimeError(
+            "daemon unit may access only the managed-container staging root within privileged state"
+        )
     helper = (ROOT / "crates/homekhelper-privileged/src/main.rs").read_text()
     for expected in (
         'const PRIVILEGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper-privileged"',
@@ -1082,7 +1089,7 @@ def check_verified_debian_release_path() -> None:
     candidate_gate = (ROOT / "tools/verified_install_candidate_vm_e2e.sh").read_text()
     for expected in (
         "HOMEKHELPER_RUN_VERIFIED_INSTALL_CANDIDATE_VM_E2E",
-        "/tmp/homekhelper-verified-candidate.XXXXXXXX",
+        '"${TMPDIR:-/var/tmp}/homekhelper-verified-candidate.XXXXXXXX"',
         "CARGO_BUILD_JOBS=1",
         "CARGO_NET_OFFLINE=true",
         "candidate_artifact.sh\" create",

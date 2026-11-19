@@ -134,9 +134,7 @@ const sharedCatalog = [
     },
   },
 ];
-const sharedDocument = JSON.parse(
-  context.buildInstalledStackComposeDocument(stack, sharedCatalog),
-);
+const sharedDocument = JSON.parse(context.buildInstalledStackComposeDocument(stack, sharedCatalog));
 assert.deepEqual(Array.from(sharedDocument.services.web.volumes), ['database:/var/lib/database']);
 assert.deepEqual(Array.from(sharedDocument.services.db.volumes), ['database:/var/lib/database']);
 assert.equal(
@@ -156,7 +154,10 @@ const dependencyOrder = context.orderComposeItemsByDependencies(
   ],
   (item) => item.dependencies,
 );
-assert.deepEqual(Array.from(dependencyOrder, (item) => item.id), ['db', 'web']);
+assert.deepEqual(
+  Array.from(dependencyOrder, (item) => item.id),
+  ['db', 'web'],
+);
 const removalOrder = context.orderComposeItemsByDependencies(
   [
     { id: 'web', dependencies: ['db'] },
@@ -165,7 +166,10 @@ const removalOrder = context.orderComposeItemsByDependencies(
   (item) => item.dependencies,
   true,
 );
-assert.deepEqual(Array.from(removalOrder, (item) => item.id), ['web', 'db']);
+assert.deepEqual(
+  Array.from(removalOrder, (item) => item.id),
+  ['web', 'db'],
+);
 assert.throws(
   () =>
     context.orderComposeItemsByDependencies(
@@ -257,7 +261,10 @@ const postCheckEnd = source.indexOf(
   postCheckStart,
 );
 const proxySnapshotStart = source.indexOf('function composeProxyRouteSnapshot(');
-const proxySnapshotEnd = source.indexOf('\nasync function createComposeWorkload(', proxySnapshotStart);
+const proxySnapshotEnd = source.indexOf(
+  '\nasync function createComposeWorkload(',
+  proxySnapshotStart,
+);
 assert.ok(postCheckStart >= 0 && postCheckEnd > postCheckStart);
 assert.ok(proxySnapshotStart >= 0 && proxySnapshotEnd > proxySnapshotStart);
 const runtimeContext = vm.createContext({
@@ -359,25 +366,19 @@ const reorderedRoutePublication = {
   app_id: 'media-web',
   bind_address: '100.64.0.2',
 };
-await runtimeContext.verifyComposeReconciliationApplied(
-  plan,
-  async (plugin, operation) => {
+await runtimeContext.verifyComposeReconciliationApplied(plan, async (plugin, operation) => {
+  if (plugin === 'vpn.reverse-proxy' && operation === 'list') {
+    return [reorderedRoutePublication];
+  }
+  return invoke(plugin, operation);
+});
+await assert.rejects(
+  runtimeContext.verifyComposeReconciliationApplied(plan, async (plugin, operation) => {
     if (plugin === 'vpn.reverse-proxy' && operation === 'list') {
-      return [reorderedRoutePublication];
+      return [{ ...reorderedRoutePublication, provider_id: 'vpn.reverse-proxy.traefik' }];
     }
     return invoke(plugin, operation);
-  },
-);
-await assert.rejects(
-  runtimeContext.verifyComposeReconciliationApplied(
-    plan,
-    async (plugin, operation) => {
-      if (plugin === 'vpn.reverse-proxy' && operation === 'list') {
-        return [{ ...reorderedRoutePublication, provider_id: 'vpn.reverse-proxy.traefik' }];
-      }
-      return invoke(plugin, operation);
-    },
-  ),
+  }),
   /unexpected proxy route/,
   'route verification accepts object key order changes while still checking provider ownership',
 );
@@ -626,7 +627,7 @@ assert.ok(
   'the first Compose deploy persists its stack metadata before final-state verification',
 );
 assert.ok(
-  reconcile.includes("expected_runtime_id: consumerAction.expectedRuntimeId") &&
+  reconcile.includes('expected_runtime_id: consumerAction.expectedRuntimeId') &&
     reconcile.includes("expected_runtime_state: 'running'"),
   'shared-volume quiescing stops each original consumer by its planned runtime identity and state',
 );
@@ -881,8 +882,27 @@ const updateProxyContext = vm.createContext({
   pluginOperation: async (plugin, operation, input) => {
     updateProxyEvents.push(`${plugin}/${operation}`);
     if (plugin === 'vpn.reverse-proxy' && operation === 'list') return updateRoutes;
-    if (plugin === 'vpn.reverse-proxy' && operation === 'upsert') {
-      updateRoutes = [...updateRoutes.filter((route) => route.id !== input.id), input];
+    if (plugin === 'vpn.reverse-proxy' && operation === 'preflight_replace_if_unchanged') {
+      const current = updateRoutes.find((route) => route.id === input.expected.id) || null;
+      if (
+        JSON.stringify(current) !== JSON.stringify(input.expected) &&
+        JSON.stringify(current) !== JSON.stringify(input.next)
+      ) {
+        throw new Error('proxy publication changed since the Compose plan');
+      }
+      return { ready: true };
+    }
+    if (plugin === 'vpn.reverse-proxy' && operation === 'replace_if_unchanged') {
+      const routeId = input.next?.id || input.expected?.id;
+      const current = updateRoutes.find((route) => route.id === routeId) || null;
+      if (JSON.stringify(current) === JSON.stringify(input.next)) return { applied: false };
+      if (JSON.stringify(current) !== JSON.stringify(input.expected)) {
+        throw new Error('proxy publication changed since the Compose plan');
+      }
+      updateRoutes = [
+        ...updateRoutes.filter((route) => route.id !== routeId),
+        ...(input.next ? [input.next] : []),
+      ];
       return input;
     }
     if (plugin === 'vpn.reverse-proxy.caddy' && operation === 'apply') {
@@ -969,7 +989,10 @@ const composeManifestEnd = source.indexOf(
   composeManifestStart,
 );
 const composeOrderingStart = source.indexOf('function orderComposeItemsByDependencies(');
-const composeOrderingEnd = source.indexOf('\n// Stack metadata is intentionally separate', composeOrderingStart);
+const composeOrderingEnd = source.indexOf(
+  '\n// Stack metadata is intentionally separate',
+  composeOrderingStart,
+);
 assert.ok(
   composePlanStart >= 0 &&
     composePlanEnd > composePlanStart &&
@@ -1062,10 +1085,7 @@ const composePreflightEnd = source.indexOf(
   composePreflightStart,
 );
 assert.ok(composePreflightStart >= 0 && composePreflightEnd > composePreflightStart);
-vm.runInContext(
-  source.slice(composePreflightStart, composePreflightEnd),
-  runtimeContext,
-);
+vm.runInContext(source.slice(composePreflightStart, composePreflightEnd), runtimeContext);
 runtimeContext.prepareSharedStackVolumeMigrations = () => [];
 runtimeContext.visiblePluginIds = new Set();
 const identityCatalog = firstDeployEntries.map((entry) =>
@@ -1281,7 +1301,9 @@ await assert.rejects(
 assert.equal(composeWorkloadDefinition, 'previous');
 assert.equal(composeRoutePort, 8080);
 assert.deepEqual(
-  composeRollbackEvents.filter((event) => event.startsWith('proxy:') || event.startsWith('workload:')),
+  composeRollbackEvents.filter(
+    (event) => event.startsWith('proxy:') || event.startsWith('workload:'),
+  ),
   ['workload:next', 'proxy:8181', 'proxy:8080', 'workload:previous'],
   'a later stack-write failure restores the reverse-proxy upstream before rolling back the workload',
 );
@@ -1532,11 +1554,7 @@ readinessResponses.push(
   }),
 );
 await assert.rejects(
-  readinessContext.waitForComposeDependency(
-    'containers.docker',
-    'media-db',
-    'service_healthy',
-  ),
+  readinessContext.waitForComposeDependency('containers.docker', 'media-db', 'service_healthy'),
   /no configured healthcheck/,
   'service_healthy fails closed when the image has no probe',
 );
@@ -1554,11 +1572,7 @@ readinessResponses.push(
     health_status: 'healthy',
   }),
 );
-await readinessContext.waitForComposeDependency(
-  'containers.docker',
-  'media-db',
-  'service_healthy',
-);
+await readinessContext.waitForComposeDependency('containers.docker', 'media-db', 'service_healthy');
 readinessResponses.push(
   inspection({
     state: 'running',
@@ -1568,11 +1582,7 @@ readinessResponses.push(
   }),
 );
 await assert.rejects(
-  readinessContext.waitForComposeDependency(
-    'containers.docker',
-    'media-db',
-    'service_healthy',
-  ),
+  readinessContext.waitForComposeDependency('containers.docker', 'media-db', 'service_healthy'),
   /is unhealthy/,
 );
 readinessResponses.push(
@@ -1584,12 +1594,7 @@ readinessResponses.push(
   }),
 );
 await assert.rejects(
-  readinessContext.waitForComposeDependency(
-    'containers.docker',
-    'media-db',
-    'service_healthy',
-    5,
-  ),
+  readinessContext.waitForComposeDependency('containers.docker', 'media-db', 'service_healthy', 5),
   /bounded wait expired/,
   'health probes that remain starting hit the configured wait deadline',
 );

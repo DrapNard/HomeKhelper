@@ -2186,24 +2186,35 @@ const sharedEntry = (id, action, root) => ({
   previous: {
     id,
     runtime: 'docker',
-    package: { deployment: { volumes: [{ name: 'database', shared_scope: 'media', storage_root: 'fast' }] } },
+    package: {
+      deployment: { volumes: [{ name: 'database', shared_scope: 'media', storage_root: 'fast' }] },
+    },
   },
   next: {
     id,
-    package: { deployment: { volumes: [{ name: 'database', shared_scope: 'media', storage_root: root }] } },
+    package: {
+      deployment: { volumes: [{ name: 'database', shared_scope: 'media', storage_root: root }] },
+    },
   },
 });
 const sharedStackPlan = {
   runtime: 'docker',
   nextStack: { id: 'media', app_ids: ['media-api', 'media-worker'] },
-  actions: [sharedEntry('media-api', 'update', 'bulk'), sharedEntry('media-worker', 'unchanged', 'fast')],
+  actions: [
+    sharedEntry('media-api', 'update', 'bulk'),
+    sharedEntry('media-worker', 'unchanged', 'fast'),
+  ],
   catalogSnapshot: [
     sharedEntry('media-api', 'unchanged', 'fast').previous,
     sharedEntry('media-worker', 'unchanged', 'fast').previous,
   ],
 };
 const sharedMigrationPlans = sharedPlanContext.plan(sharedStackPlan);
-assert.equal(sharedMigrationPlans.length, 1, 'one shared volume yields one copy regardless of consumers');
+assert.equal(
+  sharedMigrationPlans.length,
+  1,
+  'one shared volume yields one copy regardless of consumers',
+);
 assert.equal(sharedMigrationPlans[0].consumers.length, 2, 'the whole stack is included');
 assert.equal(sharedStackPlan.actions[0].action, 'update');
 assert.equal(sharedStackPlan.actions[1].action, 'update');
@@ -2215,16 +2226,21 @@ assert.ok(
 );
 const sharedStackFlow = app.slice(
   app.indexOf('async function reconcileComposeWorkloads('),
-  app.indexOf('\nasync function removeComposeProxyPublications', app.indexOf('async function reconcileComposeWorkloads(')),
+  app.indexOf(
+    '\nasync function removeComposeProxyPublications',
+    app.indexOf('async function reconcileComposeWorkloads('),
+  ),
 );
 assert.ok(sharedStackFlow.length > 0, 'shared Compose reconciliation flow is present');
 assert.ok(sharedStackFlow.includes('shared_scope: migration.shared_scope'));
 assert.ok(sharedStackFlow.includes("'copy_managed_volume'"));
 assert.ok(sharedStackFlow.includes("'rollback_managed_volume_copy'"));
-assert.ok(sharedStackFlow.includes("'stop', { id: consumer.id }"));
-assert.ok(sharedStackFlow.includes("'start', { id }"));
+assert.ok(sharedStackFlow.includes("'stop', {\n          id: consumer.id,"));
+assert.ok(sharedStackFlow.includes('expected_runtime_id: consumerAction.expectedRuntimeId'));
+assert.ok(sharedStackFlow.includes("'start', {\n        id,"));
+assert.ok(sharedStackFlow.includes("expected_runtime_state: 'stopped'"));
 assert.ok(
-  sharedStackFlow.indexOf("'stop', { id: consumer.id }") <
+  sharedStackFlow.indexOf("'stop', {\n          id: consumer.id,") <
     sharedStackFlow.indexOf("'copy_managed_volume'") &&
     sharedStackFlow.indexOf("'copy_managed_volume'") <
       sharedStackFlow.indexOf('updateCatalogWorkloadWithRollback('),

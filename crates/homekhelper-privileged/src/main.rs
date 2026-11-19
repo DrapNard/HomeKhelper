@@ -8860,6 +8860,18 @@ fn ensure_shared_volume_consumers_stopped(source: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_managed_volume_copy_source_quiescent(
+    shared_scope: Option<&str>,
+    source: &Path,
+    inspect_consumers: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    if shared_scope.is_some() {
+        inspect_consumers(source)
+    } else {
+        Ok(())
+    }
+}
+
 fn container_runtime_all_ids(binary: &str) -> Result<Vec<String>> {
     let output = system_command(binary)
         .args(["ps", "--all", "--format", "{{.Names}}"])
@@ -11352,6 +11364,22 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
                 bail!("stop the rollback workload before copying its managed volume")
             }
         }
+        let source_root = managed_volume_root(Some(&copy.source_root))?;
+        if copy.shared_scope.is_some() {
+            let source_container = managed_volume_migration_container_root(
+                &source_root,
+                &copy.container,
+                copy.shared_scope.as_deref(),
+                false,
+            )?;
+            let source = source_container.join(&copy.volume);
+            validate_existing_managed_subvolume(&source, &source_container)?;
+            ensure_managed_volume_copy_source_quiescent(
+                copy.shared_scope.as_deref(),
+                &source,
+                ensure_shared_volume_consumers_stopped,
+            )?;
+        }
         let receipt_key = managed_volume_copy_request_key(copy);
         let mut receipt_ledger = read_managed_volume_copy_receipts()?;
         if let Some(receipt) = receipt_ledger.receipts.get(&receipt_key) {
@@ -11363,7 +11391,6 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
                 copy.compression.as_ref(),
             );
         }
-        let source_root = managed_volume_root(Some(&copy.source_root))?;
         let target_root = managed_volume_root(Some(&copy.target_root))?;
         validate_distinct_managed_volume_roots(&source_root, &target_root)?;
         if !filesystem_is_btrfs(&source_root)? || !filesystem_is_btrfs(&target_root)? {
@@ -11379,9 +11406,6 @@ fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
         let source = source_container.join(&copy.volume);
         validate_existing_managed_subvolume(&source, &source_container)?;
         ensure_no_nested_btrfs_subvolumes(&source)?;
-        if copy.shared_scope.is_some() {
-            ensure_shared_volume_consumers_stopped(&source)?;
-        }
         if let Some(stopped_container) = &copy.stopped_container
             && !container_runtime_has_managed_source_mount(binary, stopped_container, &source)?
         {
@@ -17133,6 +17157,27 @@ mod tests {
             "the simulated concurrent start cannot alter the copied source snapshot"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_volume_copy_retry_requires_a_fresh_consumer_quiescence_check() {
+        let source = Path::new("/managed/.homekhelper-shared/media-stack/database");
+        let mut inspected_source = None;
+        let result =
+            ensure_managed_volume_copy_source_quiescent(Some("media-stack"), source, |path| {
+                inspected_source = Some(path.to_path_buf());
+                bail!("a running container still uses this shared Compose volume")
+            });
+        assert!(result.is_err());
+        assert_eq!(inspected_source.as_deref(), Some(source));
+
+        let mut inspected_private_source = false;
+        ensure_managed_volume_copy_source_quiescent(None, source, |_| {
+            inspected_private_source = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!inspected_private_source);
     }
 
     #[test]

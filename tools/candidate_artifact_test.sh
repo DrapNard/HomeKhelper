@@ -3,11 +3,24 @@
 set -Eeuo pipefail
 
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-candidate-test.XXXXXXXX")
+readonly temporary_root=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-candidate-test.XXXXXXXX")
 readonly fixture="$temporary_root/fixture"
 readonly output="$temporary_root/candidate"
 readonly stubs="$temporary_root/stubs"
 trap 'rm -rf -- "$temporary_root"' EXIT
+for script in candidate_artifact.sh generation_vm_e2e.sh install_vm_e2e.sh \
+    verified_install_vm_e2e.sh verified_install_candidate_vm_e2e.sh; do
+    grep -Fq '${TMPDIR:-/var/tmp}' "$source_root/tools/$script" || {
+        printf 'candidate/install harness does not default temporary artifacts to /var/tmp: %s\n' \
+            "$script" >&2
+        exit 1
+    }
+done
+grep -Fq '"$root_directory"/*|/tmp/*|/var/tmp/*)' \
+    "$source_root/tools/verified_install_candidate_vm_e2e.sh" || {
+    printf '%s\n' 'verified candidate harness rejects a CARGO_TARGET_DIR under /var/tmp' >&2
+    exit 1
+}
 mkdir -p -- "$fixture/tools" "$fixture/target/debug" \
     "$fixture/target/release" "$fixture/web" "$output" "$stubs"
 cp -- "$source_root/tools/candidate_artifact.sh" \

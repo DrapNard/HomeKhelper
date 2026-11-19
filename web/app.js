@@ -7582,9 +7582,11 @@ async function runStackLifecycle(
       }
       workload.state = parseRuntimeContainerState(inventory, workload.id);
     }
+    const workloadsToStart = new Set(stackLifecycleStartWorkloadIds(action, ordered));
 
     const startInDependencyOrder = async () => {
       for (const workload of ordered) {
+        if (!workloadsToStart.has(workload.id)) continue;
         if (workload.state === 'running') continue;
         for (const dependency of workload.dependencies) {
           await waitForDependency(runtimePlugin, dependency.service, dependency.condition);
@@ -7613,13 +7615,15 @@ async function runStackLifecycle(
       }
       // The stop pass is complete before any service starts again, then readiness gates each
       // dependent so a restart does not race a database/cache that is still recovering.
-      for (const workload of ordered) workload.state = 'stopped';
+      for (const workload of ordered) {
+        if (workloadsToStart.has(workload.id)) workload.state = 'stopped';
+      }
       await startInDependencyOrder();
     }
     const finalInventory = await invoke(runtimePlugin, 'list', {});
     const finalNames = new Set(parseRuntimeContainerNames(finalInventory));
     for (const workload of ordered) {
-      const expected = action === 'stop' ? 'stopped' : 'running';
+      const expected = workloadsToStart.has(workload.id) ? 'running' : 'stopped';
       const actual = finalNames.has(workload.id)
         ? parseRuntimeContainerState(finalInventory, workload.id)
         : 'missing';
@@ -7632,7 +7636,7 @@ async function runStackLifecycle(
     toast(
       changed.size
         ? `${stack.name}: ${action} completed for ${changed.size} workload${changed.size === 1 ? '' : 's'}`
-        : `${stack.name}: all workloads were already ${action === 'stop' ? 'stopped' : 'running'}`,
+        : `${stack.name}: all workloads were already ${workloadsToStart.size ? 'running' : 'stopped'}`,
     );
   } catch (error) {
     const progress = changed.size
@@ -7658,6 +7662,16 @@ async function runStackLifecycle(
   } finally {
     trigger.disabled = false;
   }
+}
+
+function stackLifecycleStartWorkloadIds(action, workloads) {
+  if (action === 'restart') {
+    return workloads
+      .filter((workload) => workload.state === 'running')
+      .map((workload) => workload.id);
+  }
+  if (action === 'start') return workloads.map((workload) => workload.id);
+  return [];
 }
 
 function buildInstalledStackComposeDocument(stack, catalog) {
@@ -10223,15 +10237,18 @@ function prepareSharedStackVolumeMigrations(plan) {
     for (const item of consumers) {
       const volume = item.next.package?.deployment?.volumes?.find(
         (candidate) =>
-          candidate.name === migration.name &&
-          candidate.shared_scope === migration.shared_scope,
+          candidate.name === migration.name && candidate.shared_scope === migration.shared_scope,
       );
       if (!volume || !['docker', 'podman'].includes(item.previous.runtime)) {
-        throw new Error(`Service ${item.id} cannot be safely migrated with shared volume “${migration.name}”.`);
+        throw new Error(
+          `Service ${item.id} cannot be safely migrated with shared volume “${migration.name}”.`,
+        );
       }
       const declaredRoot = volume.storage_root || 'default';
       if (declaredRoot !== migration.source_root && declaredRoot !== migration.target_root) {
-        throw new Error(`Service ${item.id} declares a conflicting root for shared volume “${migration.name}”.`);
+        throw new Error(
+          `Service ${item.id} declares a conflicting root for shared volume “${migration.name}”.`,
+        );
       }
       volume.storage_root = migration.target_root === 'default' ? undefined : migration.target_root;
       if (JSON.stringify(item.previous.package) !== JSON.stringify(item.next.package)) {
@@ -10348,9 +10365,10 @@ async function updateCatalogWorkloadWithRollback(
     );
     const containerInventory = await pluginOperation(runtimePlugin, 'list', {});
     originalContainerExisted = parseRuntimeContainerNames(containerInventory).includes(entry.id);
-    const originalIdentity = originalContainerExisted && resolveRuntimeIdentity
-      ? resolveRuntimeIdentity(containerInventory, entry.id)
-      : null;
+    const originalIdentity =
+      originalContainerExisted && resolveRuntimeIdentity
+        ? resolveRuntimeIdentity(containerInventory, entry.id)
+        : null;
     if (originalContainerExisted && options.expectedRuntimeId && !originalIdentity) {
       throw new Error(`Runtime identity for ${entry.id} is unavailable; refusing replacement.`);
     }
@@ -10527,12 +10545,14 @@ async function updateCatalogWorkloadWithRollback(
       const containerNames = parseRuntimeContainerNames(inventory);
       const candidateExists = containerNames.includes(entry.id);
       const backupExists = containerNames.includes(backupContainerId);
-      const candidateIdentity = candidateExists && resolveRuntimeIdentity
-        ? resolveRuntimeIdentity(inventory, entry.id)
-        : null;
-      const backupIdentity = backupExists && resolveRuntimeIdentity
-        ? resolveRuntimeIdentity(inventory, backupContainerId)
-        : null;
+      const candidateIdentity =
+        candidateExists && resolveRuntimeIdentity
+          ? resolveRuntimeIdentity(inventory, entry.id)
+          : null;
+      const backupIdentity =
+        backupExists && resolveRuntimeIdentity
+          ? resolveRuntimeIdentity(inventory, backupContainerId)
+          : null;
       if (candidateExists && options.expectedRuntimeId && !candidateIdentity) {
         throw new Error(`Runtime identity for rollback candidate ${entry.id} is unavailable.`);
       }
@@ -10713,8 +10733,8 @@ async function planCatalogProxyRouteSync(appId, previousDeployment, nextDeployme
   const installedProviders = ['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].filter(
     (providerId) => visiblePluginIds.has(providerId),
   );
-  return appPublications
-    .map((previous) => {
+  const routePlans = await Promise.all(
+    appPublications.map(async (previous) => {
       const previousMatches = previousPorts.filter(
         (port) => port.host_port === previous.upstream_port,
       );
@@ -10776,11 +10796,15 @@ async function planCatalogProxyRouteSync(appId, previousDeployment, nextDeployme
         provider_id: providerId,
         upstream_port: nextPort.host_port,
       };
-      return JSON.stringify(previous) === JSON.stringify(next)
-        ? null
-        : { previous, next, providerId };
-    })
-    .filter(Boolean);
+      if (JSON.stringify(previous) === JSON.stringify(next)) return null;
+      await pluginOperation('vpn.reverse-proxy', 'preflight_replace_if_unchanged', {
+        expected: previous,
+        next,
+      });
+      return { previous, next, providerId };
+    }),
+  );
+  return routePlans.filter(Boolean);
 }
 
 function catalogPublishedPorts(deployment) {
@@ -10806,10 +10830,13 @@ async function applyCatalogProxyRoutePlan(plan) {
   const appliedProviders = new Set();
   try {
     for (const item of plan) {
-      // Stage the prior value before the write: the API response can be lost after SQLite
-      // commits, so restoring the old value is safe whether or not this write was observed.
+      // Stage the compare-and-swap before the write: it is idempotent if the response is lost,
+      // and rollback cannot overwrite a route another administrator changed afterward.
       changed.push(item);
-      await pluginOperation('vpn.reverse-proxy', 'upsert', item.next);
+      await pluginOperation('vpn.reverse-proxy', 'replace_if_unchanged', {
+        expected: item.previous,
+        next: item.next,
+      });
       appliedProviders.add(item.providerId);
       // Stage before dispatch: a failed/lost reload may still have partially applied the new
       // route, so the compensation path must reload the restored previous route as well.
@@ -10819,7 +10846,10 @@ async function applyCatalogProxyRoutePlan(plan) {
     const rollbackErrors = [];
     for (const item of changed.reverse()) {
       try {
-        await pluginOperation('vpn.reverse-proxy', 'upsert', item.previous);
+        await pluginOperation('vpn.reverse-proxy', 'replace_if_unchanged', {
+          expected: item.next,
+          next: item.previous,
+        });
         appliedProviders.add(item.providerId);
       } catch (rollbackError) {
         rollbackErrors.push(errorMessage(rollbackError, `could not restore ${item.previous.id}`));
@@ -12314,11 +12344,8 @@ async function reconcileComposeWorkloads(
   if (selectedRemovals.size && removalConfirmation !== confirmation) {
     throw new Error(`Confirm deletions by entering ${confirmation}.`);
   }
-  const { existingNetworks, missingNetworks, sharedMigrations } = await preflightComposeReconciliation(
-    plan,
-    selectedRemovals,
-    proxyConfigurations,
-  );
+  const { existingNetworks, missingNetworks, sharedMigrations } =
+    await preflightComposeReconciliation(plan, selectedRemovals, proxyConfigurations);
   const migrations = plan.actions.flatMap((item) =>
     item.action === 'update'
       ? managedVolumeRootMigrations(
@@ -12579,17 +12606,23 @@ async function reconcileComposeWorkloads(
       }
       try {
         if (item.action === 'update') {
-          await updateCatalogWorkloadWithRollback(item.next, item.previous, runtimePlugin, () => {}, {
-            stackSharedMigration: true,
-            migratedSharedKeys,
-            expectedRuntimeId: item.appliedRuntimeId,
-            expectedRuntimeState: item.sharedMigrationMember ? 'stopped' : item.runtimeState,
-            onReplacementRuntimeId: (runtimeId) => {
-              if (item.sharedMigrationMember && stoppedSharedConsumers.has(item.id)) {
-                stoppedSharedConsumers.set(item.id, runtimeId);
-              }
+          await updateCatalogWorkloadWithRollback(
+            item.next,
+            item.previous,
+            runtimePlugin,
+            () => {},
+            {
+              stackSharedMigration: true,
+              migratedSharedKeys,
+              expectedRuntimeId: item.appliedRuntimeId,
+              expectedRuntimeState: item.sharedMigrationMember ? 'stopped' : item.runtimeState,
+              onReplacementRuntimeId: (runtimeId) => {
+                if (item.sharedMigrationMember && stoppedSharedConsumers.has(item.id)) {
+                  stoppedSharedConsumers.set(item.id, runtimeId);
+                }
+              },
             },
-          });
+          );
         } else if (item.action === 'catalog') {
           await upsertComposeCatalogAndConfirm(item.previous);
         } else if (item.action === 'create') {
@@ -14287,10 +14320,7 @@ function parseRuntimeContainerIdentityRecords(result) {
       throw new Error('Runtime returned a container without one unambiguous full runtime ID.');
     }
 
-    const runtimeState = parseRuntimeContainerState(
-      { output: JSON.stringify(record) },
-      names[0],
-    );
+    const runtimeState = parseRuntimeContainerState({ output: JSON.stringify(record) }, names[0]);
     return {
       names,
       expected_runtime_id: idValues[0].toLowerCase(),
@@ -14377,9 +14407,7 @@ async function removeRuntimeWorkloadWithCompensation(
     );
   }
   const runtimeId = expectedRuntimeId || initialIdentity?.expected_runtime_id || null;
-  const identityInput = runtimeId
-    ? { expected_runtime_id: runtimeId }
-    : {};
+  const identityInput = runtimeId ? { expected_runtime_id: runtimeId } : {};
 
   const wasRunning = initialState === 'running';
   if (wasRunning) {
@@ -14403,7 +14431,8 @@ async function removeRuntimeWorkloadWithCompensation(
       }
       if (
         runtimeId &&
-        runtimeContainerIdentityForWorkload(afterStop, workloadId)?.expected_runtime_id !== runtimeId
+        runtimeContainerIdentityForWorkload(afterStop, workloadId)?.expected_runtime_id !==
+          runtimeId
       ) {
         throw new Error(
           `Runtime identity for ${workloadId} changed while stopping; leaving it untouched.`,
@@ -14434,7 +14463,8 @@ async function removeRuntimeWorkloadWithCompensation(
     }
     if (
       runtimeId &&
-      runtimeContainerIdentityForWorkload(afterRemove, workloadId)?.expected_runtime_id !== runtimeId
+      runtimeContainerIdentityForWorkload(afterRemove, workloadId)?.expected_runtime_id !==
+        runtimeId
     ) {
       throw new Error(
         `Runtime identity for ${workloadId} changed during removal; leaving it untouched.`,
@@ -17577,7 +17607,13 @@ async function renderS3BackupDestinations(shell, root) {
   shell.append(section);
 }
 
-function buildPrivateAppVolumeRestoreTargets(apps, catalog, roots, filesystems, runtimeInventories) {
+function buildPrivateAppVolumeRestoreTargets(
+  apps,
+  catalog,
+  roots,
+  filesystems,
+  runtimeInventories,
+) {
   if (
     !Array.isArray(apps) ||
     !Array.isArray(catalog) ||
@@ -17633,7 +17669,14 @@ function buildPrivateAppVolumeRestoreTargets(apps, catalog, roots, filesystems, 
   );
 }
 
-function buildSharedComposeVolumeRestoreTargets(apps, catalog, stacks, roots, filesystems, runtimeInventories) {
+function buildSharedComposeVolumeRestoreTargets(
+  apps,
+  catalog,
+  stacks,
+  roots,
+  filesystems,
+  runtimeInventories,
+) {
   if (
     !Array.isArray(apps) ||
     !Array.isArray(catalog) ||
@@ -17765,7 +17808,9 @@ function sharedAppVolumeRestoreRequest(jobId, version, target) {
     !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(target.container || '') ||
     !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(target.volume || '')
   ) {
-    throw new Error('Choose a shared Docker or Podman volume from an installed Btrfs Compose stack.');
+    throw new Error(
+      'Choose a shared Docker or Podman volume from an installed Btrfs Compose stack.',
+    );
   }
   const destination = `volume-shared:${target.storageRootId}/${target.container}/${target.volume}`;
   return {
@@ -17793,7 +17838,10 @@ function sharedVolumeRestoreDestination(recovery) {
 }
 
 function canFinalizeSharedVolumeRestore(recovery) {
-  if (!['published', 'finalizing'].includes(recovery?.state) || !Array.isArray(recovery.consumers)) {
+  if (
+    !['published', 'finalizing'].includes(recovery?.state) ||
+    !Array.isArray(recovery.consumers)
+  ) {
     return false;
   }
   return recovery.consumers.every((consumer) =>
@@ -17867,7 +17915,12 @@ async function appendSharedVolumeRestoreRecoveries(editor, job) {
       // delete the preserved original. Keep that destructive retry behind the explicit button.
       resume.hidden = recovery.state === 'finalizing';
       resume.onclick = async () => {
-        if (!window.confirm(`Resume the interrupted restore for ${destination}? The preserved original volume will remain untouched.`)) return;
+        if (
+          !window.confirm(
+            `Resume the interrupted restore for ${destination}? The preserved original volume will remain untouched.`,
+          )
+        )
+          return;
         resume.disabled = true;
         try {
           await pluginOperation(
@@ -17943,17 +17996,9 @@ async function loadPrivateAppVolumeRestoreTargets(invoke = pluginOperation) {
       .map(async (runtime) => [runtime, await invoke(runtimePluginId(runtime), 'list', {})]),
   );
   const runtimeInventories = new Map(
-    runtimeResults
-      .filter((result) => result.status === 'fulfilled')
-      .map((result) => result.value),
+    runtimeResults.filter((result) => result.status === 'fulfilled').map((result) => result.value),
   );
-  return buildPrivateAppVolumeRestoreTargets(
-    apps,
-    catalog,
-    roots,
-    filesystems,
-    runtimeInventories,
-  );
+  return buildPrivateAppVolumeRestoreTargets(apps, catalog, roots, filesystems, runtimeInventories);
 }
 
 async function loadSharedComposeVolumeRestoreTargets(invoke = pluginOperation) {
@@ -17973,9 +18018,7 @@ async function loadSharedComposeVolumeRestoreTargets(invoke = pluginOperation) {
       .map(async (runtime) => [runtime, await invoke(runtimePluginId(runtime), 'list', {})]),
   );
   const runtimeInventories = new Map(
-    runtimeResults
-      .filter((result) => result.status === 'fulfilled')
-      .map((result) => result.value),
+    runtimeResults.filter((result) => result.status === 'fulfilled').map((result) => result.value),
   );
   return buildSharedComposeVolumeRestoreTargets(
     apps,
@@ -18034,7 +18077,10 @@ async function backupVersionsEditor(root, job) {
       volumeMode.type = 'radio';
       volumeMode.name = modeName;
       volumeMode.value = 'volume';
-      volumeModeLabel.append(volumeMode, document.createTextNode(' Replace an existing private app volume'));
+      volumeModeLabel.append(
+        volumeMode,
+        document.createTextNode(' Replace an existing private app volume'),
+      );
       const sharedVolumeModeLabel = document.createElement('label');
       sharedVolumeModeLabel.className = 'check-label';
       const sharedVolumeMode = document.createElement('input');
@@ -18045,7 +18091,12 @@ async function backupVersionsEditor(root, job) {
         sharedVolumeMode,
         document.createTextNode(' Replace a shared Compose volume'),
       );
-      destinationModes.append(destinationLegend, folderModeLabel, volumeModeLabel, sharedVolumeModeLabel);
+      destinationModes.append(
+        destinationLegend,
+        folderModeLabel,
+        volumeModeLabel,
+        sharedVolumeModeLabel,
+      );
       const folderPanel = document.createElement('div');
       folderPanel.className = 'manager-form';
       const destinationLabel = document.createElement('label');
@@ -18113,8 +18164,7 @@ async function backupVersionsEditor(root, job) {
           return;
         }
         const request = appVolumeRestoreRequest(job.id, version.version, selected);
-        volumeWarning.textContent =
-          `Destructive: this replaces the existing Btrfs volume ${request.destination} using ${selected.runtime}. The current volume will be replaced after the verified restore is ready.`;
+        volumeWarning.textContent = `Destructive: this replaces the existing Btrfs volume ${request.destination} using ${selected.runtime}. The current volume will be replaced after the verified restore is ready.`;
         volumeWarning.hidden = false;
         confirmationLabel.querySelector('span')?.remove();
         const hint = document.createElement('span');
@@ -18173,8 +18223,7 @@ async function backupVersionsEditor(root, job) {
           return;
         }
         const request = sharedAppVolumeRestoreRequest(job.id, version.version, selected);
-        sharedVolumeWarning.textContent =
-          `Destructive: this replaces ${request.destination} (${selected.runtime}). The existing volume remains preserved until you explicitly finalize a successful restore.`;
+        sharedVolumeWarning.textContent = `Destructive: this replaces ${request.destination} (${selected.runtime}). The existing volume remains preserved until you explicitly finalize a successful restore.`;
         sharedVolumeWarning.hidden = false;
         sharedConfirmationLabel.querySelector('span')?.remove();
         const hint = document.createElement('span');
@@ -18348,13 +18397,7 @@ async function backupVersionsEditor(root, job) {
             volumeSelect.focus();
             return;
           }
-          request = backupVersionRestoreRequest(
-            job.id,
-            version.version,
-            'volume',
-            '',
-            selected,
-          );
+          request = backupVersionRestoreRequest(job.id, version.version, 'volume', '', selected);
           if (volumeConfirmation.value.trim() !== request.confirmation) {
             restoreFeedback.textContent = `The confirmation must exactly match: ${request.confirmation}`;
             volumeConfirmation.focus();
