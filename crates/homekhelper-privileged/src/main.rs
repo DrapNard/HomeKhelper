@@ -610,35 +610,6 @@ fn systemd_creds_tpm_named(
     finish_tpm_credential_output(output, status, max_output)
 }
 
-fn container_action_timeout(action: &ContainerAction) -> Duration {
-    match action {
-        // Pulling a large image can take a while on a slow or metered connection. Keep a firm
-        // ceiling, but don't apply the short interactive timeout used by local lifecycle calls.
-        ContainerAction::PullImage => Duration::from_secs(30 * 60),
-        ContainerAction::RecompressManagedVolume => {
-            Duration::from_secs(homekhelper_privileged::MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS)
-        }
-        ContainerAction::Create => Duration::from_secs(5 * 60),
-        ContainerAction::Start | ContainerAction::Stop | ContainerAction::Restart => {
-            Duration::from_secs(150)
-        }
-        ContainerAction::Inspect => Duration::from_secs(30),
-        ContainerAction::Remove
-        | ContainerAction::Rename
-        | ContainerAction::NetworkCreate
-        | ContainerAction::NetworkRemove
-        | ContainerAction::NetworkConnect
-        | ContainerAction::NetworkDisconnect => Duration::from_secs(120),
-        ContainerAction::List | ContainerAction::NetworkList | ContainerAction::Logs => {
-            Duration::from_secs(30)
-        }
-        // These operations are implemented without starting a runtime process.
-        ContainerAction::PurgeManagedVolumes | ContainerAction::SetManagedVolumeCompression => {
-            Duration::from_secs(120)
-        }
-    }
-}
-
 /// Wait for a fixed privileged provider command without allowing a stuck runtime client to
 /// block the helper forever. On timeout the child is killed and reaped before returning.
 fn wait_for_child_with_timeout(
@@ -3594,7 +3565,7 @@ impl SystemActions for LinuxActions {
         };
         let rollback_after_failure = matches!(action, ContainerAction::Create);
         let container_id_for_rollback = id.map(str::to_owned);
-        let command_timeout = container_action_timeout(action);
+        let command_timeout = homekhelper_privileged::container_action_timeout(action);
         let mut newly_created_volumes = Vec::new();
         let result = (|| -> Result<String> {
             let mut command = system_command(binary);
@@ -14012,11 +13983,11 @@ mod tests {
     #[test]
     fn container_action_timeouts_allow_image_pulls_longer_than_local_queries() {
         assert!(
-            container_action_timeout(&ContainerAction::PullImage)
-                > container_action_timeout(&ContainerAction::List)
+            homekhelper_privileged::container_action_timeout(&ContainerAction::PullImage)
+                > homekhelper_privileged::container_action_timeout(&ContainerAction::List)
         );
         assert_eq!(
-            container_action_timeout(&ContainerAction::List),
+            homekhelper_privileged::container_action_timeout(&ContainerAction::List),
             Duration::from_secs(30)
         );
     }

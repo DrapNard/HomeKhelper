@@ -13,14 +13,9 @@ use homekhelper_secrets::SecretStore;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-// Docker lifecycle requests deliberately allow a ten-second graceful stop. Leave transport
-// headroom for process start-up and Unix-socket scheduling so a valid restart cannot race the
-// client-side timeout.
-const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
 const DOCKER_BINARY: &str = "/usr/bin/docker";
 
 pub struct DockerPlugin {
@@ -107,11 +102,7 @@ impl DockerPlugin {
         network: Option<String>,
         confirmation: Option<String>,
     ) -> Result<serde_json::Value> {
-        let timeout = if matches!(&action, ContainerAction::RecompressManagedVolume) {
-            Duration::from_secs(homekhelper_privileged::MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS + 30)
-        } else {
-            HELPER_TIMEOUT
-        };
+        let timeout = homekhelper_privileged::container_client_timeout(&action);
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
             runtime: ContainerRuntime::Docker,
             action,

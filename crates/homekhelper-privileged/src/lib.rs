@@ -236,6 +236,41 @@ pub enum ContainerAction {
     RecompressManagedVolume,
 }
 
+/// Maximum time the privileged helper allows each typed container runtime command to run.
+/// Keep client IPC deadlines derived from this policy so a helper cannot continue a pull or
+/// lifecycle command after Docker/Podman has already reported a client-side timeout.
+pub fn container_action_timeout(action: &ContainerAction) -> Duration {
+    match action {
+        ContainerAction::PullImage => Duration::from_secs(30 * 60),
+        ContainerAction::RecompressManagedVolume => {
+            Duration::from_secs(MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS)
+        }
+        ContainerAction::Create => Duration::from_secs(5 * 60),
+        ContainerAction::Start | ContainerAction::Stop | ContainerAction::Restart => {
+            Duration::from_secs(150)
+        }
+        ContainerAction::Inspect => Duration::from_secs(30),
+        ContainerAction::Remove
+        | ContainerAction::Rename
+        | ContainerAction::NetworkCreate
+        | ContainerAction::NetworkRemove
+        | ContainerAction::NetworkConnect
+        | ContainerAction::NetworkDisconnect => Duration::from_secs(120),
+        ContainerAction::List | ContainerAction::NetworkList | ContainerAction::Logs => {
+            Duration::from_secs(30)
+        }
+        ContainerAction::PurgeManagedVolumes | ContainerAction::SetManagedVolumeCompression => {
+            Duration::from_secs(120)
+        }
+    }
+}
+
+/// Client socket deadline includes a fixed grace period for helper response serialization and
+/// Unix socket scheduling after the runtime command has completed.
+pub fn container_client_timeout(action: &ContainerAction) -> Duration {
+    container_action_timeout(action) + Duration::from_secs(30)
+}
+
 /// Editor lifecycle operations are separate from generic workload creation so they can carry a
 /// fixed, helper-enforced isolation profile instead of caller-selected container options.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -6214,6 +6249,31 @@ mod tests {
         cell::Cell,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn container_client_deadline_covers_helper_pull_and_create_budgets() {
+        let legacy_timeout = Duration::from_secs(20);
+        for action in [ContainerAction::PullImage, ContainerAction::Create] {
+            assert!(container_action_timeout(&action) > legacy_timeout);
+            assert!(container_client_timeout(&action) > container_action_timeout(&action));
+        }
+        assert_eq!(
+            container_action_timeout(&ContainerAction::PullImage),
+            Duration::from_secs(30 * 60)
+        );
+        assert_eq!(
+            container_action_timeout(&ContainerAction::Create),
+            Duration::from_secs(5 * 60)
+        );
+        assert_eq!(
+            container_client_timeout(&ContainerAction::PullImage),
+            Duration::from_secs(30 * 60 + 30)
+        );
+        assert_eq!(
+            container_client_timeout(&ContainerAction::Create),
+            Duration::from_secs(5 * 60 + 30)
+        );
+    }
 
     #[test]
     fn podman_runtime_request_is_typed_and_rejects_extra_command_fields() {

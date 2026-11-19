@@ -12,17 +12,19 @@ use homekhelper_privileged::{
 use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
 use homekhelper_secrets::SecretStore;
 #[cfg(target_os = "macos")]
+use std::time::Duration;
+#[cfg(target_os = "macos")]
 use std::{ffi::OsString, process::Stdio};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 #[cfg(not(target_os = "macos"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(target_os = "macos")]
 use tokio::process::Command;
 
+#[cfg(target_os = "macos")]
 const HELPER_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(not(target_os = "macos"))]
 const PODMAN_BINARY: &str = "/usr/bin/podman";
@@ -140,13 +142,7 @@ impl PodmanPlugin {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let timeout = if matches!(&action, ContainerAction::RecompressManagedVolume) {
-                Duration::from_secs(
-                    homekhelper_privileged::MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS + 30,
-                )
-            } else {
-                HELPER_TIMEOUT
-            };
+            let timeout = homekhelper_privileged::container_client_timeout(&action);
             let request = serde_json::to_vec(&PrivilegedRequest::Container {
                 runtime: ContainerRuntime::Podman,
                 action,
@@ -1298,6 +1294,7 @@ fn parse_secret_environment(input: &serde_json::Value) -> Result<Vec<SecretEnvir
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     #[test]
     fn existing_volume_recompression_is_explicit_and_scoped_to_the_container() {
@@ -1318,6 +1315,70 @@ mod tests {
                 .unwrap(),
             "container:jellyfin"
         );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn pull_and_create_wait_for_a_delayed_privileged_helper_reply() {
+        use homekhelper_privileged::{ContainerRuntime, PrivilegedRequest, PrivilegedResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        for action in [ContainerAction::PullImage, ContainerAction::Create] {
+            let socket = std::env::temp_dir().join(format!(
+                "hk-podman-slow-{}-{}.sock",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let listener = UnixListener::bind(&socket).unwrap();
+            let expected_action = action.clone();
+            let helper = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).await.unwrap();
+                let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+                assert!(matches!(
+                    request,
+                    PrivilegedRequest::Container {
+                        runtime: ContainerRuntime::Podman,
+                        action,
+                        ..
+                    } if action == expected_action
+                ));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                stream
+                    .write_all(
+                        &serde_json::to_vec(&PrivilegedResponse::Containers {
+                            output: "completed".into(),
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            });
+
+            let plugin = PodmanPlugin::new(&socket);
+            let result = plugin
+                .call(
+                    action.clone(),
+                    matches!(action, ContainerAction::Create).then(|| "demo-app".into()),
+                    matches!(action, ContainerAction::Create).then(|| {
+                        "registry.example/demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()
+                    }),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result["output"], "completed");
+            helper.await.unwrap();
+            tokio::fs::remove_file(socket).await.unwrap();
+        }
     }
 
     struct TestSecrets;
