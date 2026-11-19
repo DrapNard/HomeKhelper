@@ -14,7 +14,7 @@ use std::ffi::CString;
 use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, RwLock,
@@ -27,6 +27,8 @@ use uuid::Uuid;
 const BACKUP_JOBS_NAMESPACE: &str = "backup.jobs";
 const BACKUP_MANIFEST: &str = ".homekhelper-manifest.json";
 const BACKUP_MANIFEST_VERSION: u32 = 1;
+const MAX_BACKUP_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BACKUP_MANIFEST_FILES: usize = 100_000;
 const RESTORE_STAGING_RECEIPT_PREFIX: &str = ".homekhelper-restore-";
 const RESTORE_STAGING_RECEIPT_SUFFIX: &str = ".owner.json";
 const RESTORE_STAGING_SCHEMA: u32 = 1;
@@ -954,6 +956,9 @@ fn copy_tree(
             if relative_text == BACKUP_MANIFEST {
                 bail!("backup source contains a reserved HomeKhelper manifest filename")
             }
+            if manifest.len() >= MAX_BACKUP_MANIFEST_FILES {
+                bail!("backup source exceeds the {MAX_BACKUP_MANIFEST_FILES}-file limit")
+            }
             manifest.push(copy_regular_file(
                 &source_path,
                 &destination_path,
@@ -1077,6 +1082,9 @@ fn manifest_files(root: &Path, relative: &Path, output: &mut Vec<String>) -> Res
             let relative_path = relative.join(name);
             let text = manifest_path_string(&relative_path)?;
             if text != BACKUP_MANIFEST {
+                if output.len() >= MAX_BACKUP_MANIFEST_FILES {
+                    bail!("backup version exceeds the {MAX_BACKUP_MANIFEST_FILES}-file limit")
+                }
                 output.push(text);
             }
         } else {
@@ -1089,17 +1097,14 @@ fn manifest_files(root: &Path, relative: &Path, output: &mut Vec<String>) -> Res
 /// Verify a version's inventory and content hashes before exposing it or restoring any data.
 fn verify_backup(backup: &Path) -> Result<BackupManifest> {
     let manifest_path = backup.join(BACKUP_MANIFEST);
-    let metadata = fs::symlink_metadata(&manifest_path)
-        .context("backup integrity manifest is missing (legacy version is not verified)")?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        bail!("backup integrity manifest is not a regular file")
-    }
-    let manifest: BackupManifest = serde_json::from_reader(
-        fs::File::open(&manifest_path).context("open backup integrity manifest")?,
-    )
-    .context("parse backup integrity manifest")?;
+    let manifest_bytes = read_bounded_backup_manifest(&manifest_path)?;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&manifest_bytes).context("parse backup integrity manifest")?;
     if manifest.schema_version != BACKUP_MANIFEST_VERSION {
         bail!("backup integrity manifest version is unsupported")
+    }
+    if manifest.files.len() > MAX_BACKUP_MANIFEST_FILES {
+        bail!("backup integrity manifest exceeds the file-count limit")
     }
     let mut expected = Vec::with_capacity(manifest.files.len());
     for file in &manifest.files {
@@ -1118,6 +1123,76 @@ fn verify_backup(backup: &Path) -> Result<BackupManifest> {
     }
     verify_payload(backup, &manifest)?;
     Ok(manifest)
+}
+
+fn read_bounded_backup_manifest(path: &Path) -> Result<Vec<u8>> {
+    let before = fs::symlink_metadata(path)
+        .context("backup integrity manifest is missing (legacy version is not verified)")?;
+    if before.file_type().is_symlink()
+        || !before.is_file()
+        || before.len() > MAX_BACKUP_MANIFEST_BYTES
+    {
+        bail!("backup integrity manifest is not a bounded regular file")
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut file = options
+        .open(path)
+        .context("open backup integrity manifest")?;
+    let opened = file
+        .metadata()
+        .context("inspect opened backup integrity manifest")?;
+    if !opened.is_file() || opened.len() > MAX_BACKUP_MANIFEST_BYTES || opened.len() != before.len()
+    {
+        bail!("backup integrity manifest changed while opening")
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    (&mut file)
+        .take(MAX_BACKUP_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("read bounded backup integrity manifest")?;
+    if bytes.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
+        bail!("backup integrity manifest exceeds its size limit")
+    }
+    if file
+        .metadata()
+        .context("recheck opened backup integrity manifest")?
+        .len()
+        != opened.len()
+    {
+        bail!("backup integrity manifest changed while being read")
+    }
+    Ok(bytes)
+}
+
+struct BoundedManifestBuffer {
+    bytes: Vec<u8>,
+}
+
+impl Write for BoundedManifestBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(bytes.len()) > MAX_BACKUP_MANIFEST_BYTES as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup integrity manifest exceeds its size limit",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_bounded_backup_manifest(manifest: &BackupManifest) -> Result<Vec<u8>> {
+    let mut output = BoundedManifestBuffer { bytes: Vec::new() };
+    serde_json::to_writer(&mut output, manifest)
+        .context("serialize bounded backup integrity manifest")?;
+    Ok(output.bytes)
 }
 
 fn verify_payload(root: &Path, manifest: &BackupManifest) -> Result<()> {
@@ -1259,13 +1334,16 @@ fn run_local_backup_from_source(
             schema_version: BACKUP_MANIFEST_VERSION,
             files: manifest_files,
         };
+        let manifest_bytes = serialize_bounded_backup_manifest(&manifest)?;
         let manifest_path = staging.join(BACKUP_MANIFEST);
         let manifest_file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&manifest_path)
             .context("create backup integrity manifest")?;
-        serde_json::to_writer(&manifest_file, &manifest)
+        let mut manifest_file = manifest_file;
+        manifest_file
+            .write_all(&manifest_bytes)
             .context("write backup integrity manifest")?;
         manifest_file
             .sync_all()
@@ -1982,6 +2060,48 @@ mod tests {
             enabled: true,
             keep_versions: None,
         }
+    }
+
+    #[test]
+    fn local_backup_manifest_reader_rejects_oversized_files_and_accepts_valid_data() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-bounded-manifest-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let manifest = root.join(BACKUP_MANIFEST);
+        fs::write(&manifest, br#"{"schema_version":1,"files":[]}"#).unwrap();
+        assert_eq!(
+            read_bounded_backup_manifest(&manifest).unwrap(),
+            br#"{"schema_version":1,"files":[]}"#
+        );
+
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&manifest)
+            .unwrap()
+            .set_len(MAX_BACKUP_MANIFEST_BYTES + 1)
+            .unwrap();
+        assert!(read_bounded_backup_manifest(&manifest).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_backup_manifest_reader_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-manifest-link-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let outside = root.join("outside.json");
+        let manifest = root.join(BACKUP_MANIFEST);
+        fs::write(&outside, br#"{"schema_version":1,"files":[]}"#).unwrap();
+        symlink(outside, &manifest).unwrap();
+        assert!(read_bounded_backup_manifest(&manifest).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
