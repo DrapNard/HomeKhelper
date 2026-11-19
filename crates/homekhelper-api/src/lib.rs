@@ -4805,19 +4805,23 @@ fn validate_acl_identity_subject(core: &Core, rule: &AclRule) -> anyhow::Result<
     }
 }
 
-fn reject_missing_acl_identity(core: &Core, rule: &AclRule) -> Result<(), Response> {
+fn reject_missing_acl_identity(core: &Core, rule: &AclRule) -> Option<Response> {
     match validate_acl_identity_subject(core, rule) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(ApiErrorResponse::new(
-            StatusCode::CONFLICT,
-            "ACL user or group subject must refer to an existing local identity",
-        )
-        .into_response()),
-        Err(_) => Err(ApiErrorResponse::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "could not validate ACL identity subject",
-        )
-        .into_response()),
+        Ok(true) => None,
+        Ok(false) => Some(
+            ApiErrorResponse::new(
+                StatusCode::CONFLICT,
+                "ACL user or group subject must refer to an existing local identity",
+            )
+            .into_response(),
+        ),
+        Err(_) => Some(
+            ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not validate ACL identity subject",
+            )
+            .into_response(),
+        ),
     }
 }
 
@@ -4831,7 +4835,7 @@ async fn upsert_acl_rule(
         Err(error) => return error.into_response(),
     };
     let _identity_acl_guard = state.identity_acl_lock.lock().await;
-    if let Err(response) = reject_missing_acl_identity(&state.core, &rule) {
+    if let Some(response) = reject_missing_acl_identity(&state.core, &rule) {
         return response;
     }
     let resource = format!("policy:{}", rule.id);
@@ -4867,7 +4871,7 @@ async fn replace_acl_rule(
         Err(error) => return error.into_response(),
     };
     let _identity_acl_guard = state.identity_acl_lock.lock().await;
-    if let Err(response) = reject_missing_acl_identity(&state.core, &rule) {
+    if let Some(response) = reject_missing_acl_identity(&state.core, &rule) {
         return response;
     }
     let resource = format!("policy:{id}");
