@@ -3670,7 +3670,9 @@ document.querySelector('#create-user-form').onsubmit = async (event) => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   const error = document.querySelector('#create-user-error');
-  const username = form.get('username').trim();
+  // AuthService stores portable account IDs in lowercase; keep the form's retry/readback key in
+  // the same canonical form when a POST commits but its response is lost.
+  const username = form.get('username').trim().toLowerCase();
   const displayName = form.get('display_name').trim();
   const alreadyListed = serverUsers.some((user) => user.username === username);
   error.hidden = true;
@@ -3725,7 +3727,8 @@ document.querySelector('#create-group-form').onsubmit = async (event) => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   const error = document.querySelector('#create-group-error');
-  const name = form.get('name').trim();
+  // Group IDs use the same lowercase canonicalization as AuthService.
+  const name = form.get('name').trim().toLowerCase();
   const displayName = form.get('display_name').trim();
   const alreadyListed = serverGroups.some((group) => group.name === name);
   error.hidden = true;
@@ -7378,6 +7381,7 @@ async function runStackLifecycle(
   trigger.disabled = true;
   const runtimePlugin = runtimePluginId(stack.runtime);
   const changed = new Set();
+  const attempted = new Set();
   try {
     if (!['start', 'stop', 'restart'].includes(action)) {
       throw new Error('Unsupported stack lifecycle action.');
@@ -7435,6 +7439,7 @@ async function runStackLifecycle(
         for (const dependency of workload.dependencies) {
           await waitForDependency(runtimePlugin, dependency.service, dependency.condition);
         }
+        attempted.add(workload.id);
         await invoke(runtimePlugin, 'start', { id: workload.id });
         changed.add(workload.id);
       }
@@ -7443,6 +7448,7 @@ async function runStackLifecycle(
     if (action === 'stop') {
       for (const workload of ordered.slice().reverse()) {
         if (workload.state !== 'running') continue;
+        attempted.add(workload.id);
         await invoke(runtimePlugin, 'stop', { id: workload.id });
         changed.add(workload.id);
       }
@@ -7451,6 +7457,7 @@ async function runStackLifecycle(
     } else {
       for (const workload of ordered.slice().reverse()) {
         if (workload.state !== 'running') continue;
+        attempted.add(workload.id);
         await invoke(runtimePlugin, 'stop', { id: workload.id });
         changed.add(workload.id);
       }
@@ -7458,6 +7465,19 @@ async function runStackLifecycle(
       // dependent so a restart does not race a database/cache that is still recovering.
       for (const workload of ordered) workload.state = 'stopped';
       await startInDependencyOrder();
+    }
+    const finalInventory = await invoke(runtimePlugin, 'list', {});
+    const finalNames = new Set(parseRuntimeContainerNames(finalInventory));
+    for (const workload of ordered) {
+      const expected = action === 'stop' ? 'stopped' : 'running';
+      const actual = finalNames.has(workload.id)
+        ? parseRuntimeContainerState(finalInventory, workload.id)
+        : 'missing';
+      if (actual !== expected) {
+        throw new Error(
+          `${stack.name}: ${workload.id} is ${actual} after ${action}; expected ${expected}. Check the live stack before retrying.`,
+        );
+      }
     }
     toast(
       changed.size
@@ -7468,7 +7488,23 @@ async function runStackLifecycle(
     const progress = changed.size
       ? ` Workloads changed before failure: ${[...changed].join(', ')}. Inspect the live stack state before retrying.`
       : '';
-    toast(`${errorMessage(error, `${stack.name}: could not ${action} all workloads.`)}${progress}`);
+    let observation = '';
+    if (attempted.size) {
+      try {
+        const liveInventory = await invoke(runtimePlugin, 'list', {});
+        const liveNames = new Set(parseRuntimeContainerNames(liveInventory));
+        const liveStates = [...attempted].map(
+          (id) =>
+            `${id}: ${liveNames.has(id) ? parseRuntimeContainerState(liveInventory, id) : 'missing'}`,
+        );
+        observation = ` Live runtime state: ${liveStates.join(', ')}.`;
+      } catch {
+        observation = ' The runtime state could not be re-read; inspect it before retrying.';
+      }
+    }
+    toast(
+      `${errorMessage(error, `${stack.name}: could not ${action} all workloads.`)}${progress}${observation}`,
+    );
   } finally {
     trigger.disabled = false;
   }

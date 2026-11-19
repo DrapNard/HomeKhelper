@@ -199,6 +199,84 @@ async function createUserFlow() {
   );
 }
 
+async function createIdentityReadbackUsesCanonicalIds() {
+  for (const kind of ['user', 'group']) {
+    const users = [];
+    const groups = [];
+    const requests = [];
+    const error = new ElementStub();
+    error.hidden = true;
+    const dialog = {
+      closed: false,
+      close() {
+        this.closed = true;
+      },
+    };
+    const form = {
+      values:
+        kind === 'user'
+          ? {
+              username: 'Casey',
+              display_name: 'Casey Home',
+              password: 'a strong test password',
+              administrator: '',
+            }
+          : { name: 'FaMiLy', display_name: 'Family' },
+    };
+    const endpoint = kind === 'user' ? '/api/v1/users' : '/api/v1/groups';
+    const idField = kind === 'user' ? 'username' : 'name';
+    const records = kind === 'user' ? users : groups;
+    const context = vm.createContext({
+      document: {
+        querySelector(selector) {
+          return {
+            [`#create-${kind}-form`]: form,
+            [`#create-${kind}-error`]: error,
+            [`#create-${kind}-dialog`]: dialog,
+          }[selector];
+        },
+        querySelectorAll: () => [],
+      },
+      FormData: FormDataStub,
+      serverUsers: [],
+      serverGroups: [],
+      json: async (url, options = {}) => {
+        requests.push([url, options]);
+        if (url === endpoint && options.method === 'POST') {
+          const payload = JSON.parse(options.body);
+          records.push({
+            [idField]: payload[idField].toLowerCase(),
+            display_name: payload.display_name,
+          });
+          throw new Error('connection dropped after create committed');
+        }
+        if (url === '/api/v1/users') return users;
+        if (url === '/api/v1/groups') return groups;
+        throw new Error(`Unexpected request: ${url}`);
+      },
+      renderServerUsers() {},
+      renderServerGroups() {},
+      toast() {},
+      errorMessage: (reason) => reason.message,
+    });
+    const boundary =
+      kind === 'user'
+        ? 'document.querySelectorAll(\'[data-action="close-create-group"]\')'
+        : 'document.querySelectorAll(\'[data-action="close-membership"]\')';
+    vm.runInContext(
+      `${asyncFunctionSource('refreshServerDirectory')}\n${assignmentSource(`document.querySelector('#create-${kind}-form').onsubmit`, boundary)}\nthis.submit = document.querySelector('#create-${kind}-form').onsubmit;`,
+      context,
+    );
+    await context.submit({ currentTarget: form, preventDefault() {} });
+
+    const payload = JSON.parse(requests[0][1].body);
+    assert.equal(payload[idField], kind === 'user' ? 'casey' : 'family');
+    assert.equal(dialog.closed, true, `${kind} creation is recognized after a lost response`);
+    assert.equal(error.hidden, true, `${kind} creation does not show a false error`);
+    assert.equal(context[kind === 'user' ? 'serverUsers' : 'serverGroups'].length, 1);
+  }
+}
+
 async function userEditDeleteFlow() {
   const requests = [];
   const confirmations = [];
@@ -1888,6 +1966,7 @@ async function podmanRuntimeToggleConfirmsThePostRestartState() {
 }
 
 await createUserFlow();
+await createIdentityReadbackUsesCanonicalIds();
 await userEditDeleteFlow();
 await groupCreateDeleteFlow();
 await directoryDisplayNameEditFlow();

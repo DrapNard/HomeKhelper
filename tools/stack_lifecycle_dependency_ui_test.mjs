@@ -15,6 +15,8 @@ function lifecycleFixture({
   dependencyIds = ['db'],
   dbDependencies = [],
   dependencyConditions = [],
+  applyMutations = true,
+  throwAfterMutationId = null,
 }) {
   const events = [];
   const messages = [];
@@ -42,7 +44,8 @@ function lifecycleFixture({
       package: { deployment: { depends_on: dbDependencies } },
     },
   ];
-  const inventory = { names: ['web', 'db'], states };
+  const runtimeStates = { ...states };
+  const inventory = () => ({ names: ['web', 'db'], states: { ...runtimeStates } });
   const context = vm.createContext({
     pluginOperation: async () => {
       throw new Error('The injected fixture operation must be used.');
@@ -86,7 +89,14 @@ function lifecycleFixture({
     events.push(`${plugin}/${operation}${input?.id ? `:${input.id}` : ''}`);
     if (plugin === 'apps.core' && operation === 'list_catalog') return catalog;
     if (plugin === 'apps.core' && operation === 'list_stacks') return [stack];
-    if (plugin === 'containers.docker' && operation === 'list') return inventory;
+    if (plugin === 'containers.docker' && operation === 'list') return inventory();
+    if (plugin === 'containers.docker' && ['start', 'stop'].includes(operation)) {
+      if (applyMutations) runtimeStates[input.id] = operation === 'start' ? 'running' : 'stopped';
+      if (input.id === throwAfterMutationId) {
+        throw new Error('Runtime response was lost after applying the operation.');
+      }
+      return null;
+    }
     return null;
   };
   const trigger = { disabled: false };
@@ -113,6 +123,7 @@ assert.deepEqual(
 assert.ok(startFixture.events.includes('ready:db:service_healthy'));
 assert.match(startFixture.messages[0], /start completed for 2 workloads/);
 assert.equal(startFixture.trigger.disabled, false);
+assert.ok(startFixture.events.includes('containers.docker/list'), 'success is verified by reading back runtime state');
 
 const stopFixture = lifecycleFixture({
   action: 'stop',
@@ -170,4 +181,23 @@ assert.equal(
 );
 assert.match(cycleFixture.messages[0], /cycle/);
 
-console.log('Stack lifecycle dependency ordering and preflight checks passed.');
+const noConvergenceFixture = lifecycleFixture({
+  action: 'start',
+  states: { web: 'stopped', db: 'stopped' },
+  applyMutations: false,
+});
+await noConvergenceFixture.run();
+assert.match(noConvergenceFixture.messages[0], /is stopped after start; expected running/);
+assert.match(noConvergenceFixture.messages[0], /Live runtime state: db: stopped/);
+
+const lostResponseFixture = lifecycleFixture({
+  action: 'start',
+  states: { web: 'stopped', db: 'stopped' },
+  throwAfterMutationId: 'web',
+});
+await lostResponseFixture.run();
+assert.match(lostResponseFixture.messages[0], /response was lost/);
+assert.match(lostResponseFixture.messages[0], /Live runtime state: db: running, web: running/);
+assert.equal(lostResponseFixture.trigger.disabled, false);
+
+console.log('Stack lifecycle ordering, readback verification, and failure reporting passed.');
