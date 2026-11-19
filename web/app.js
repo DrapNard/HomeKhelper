@@ -3449,12 +3449,24 @@ function renderAclRules(rules) {
 }
 
 function accessSubjects() {
+  const localGroupNames = new Set(serverGroups.map((group) => group.name));
+  const externalGroupNames = new Set(
+    serverUsers.flatMap((user) => user.groups || []).filter((group) => group.startsWith('oidc:')),
+  );
   return [
     ...serverGroups.map((group) => ({
       label: `Group · ${group.display_name}`,
       kind: 'group',
       value: group.name,
     })),
+    ...[...externalGroupNames]
+      .filter((group) => !localGroupNames.has(group))
+      .sort((left, right) => left.localeCompare(right))
+      .map((group) => ({
+        label: `External group · ${group}`,
+        kind: 'group',
+        value: group,
+      })),
     ...serverUsers.map((user) => ({
       label: `User · ${user.display_name}`,
       kind: 'user',
@@ -13065,7 +13077,10 @@ function renderComposeImportEditor(root) {
   const runtime = document.createElement('select');
   runtime.name = 'runtime';
   runtime.className = 'ui-field-control';
-  for (const value of ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable)) {
+  // Compose reconciliation currently has a complete lifecycle adapter only for Docker and
+  // Podman. Apple Container remains available from the catalog deployment editor, but must not
+  // appear here until stack/network reconciliation is implemented for that runtime.
+  for (const value of ['docker', 'podman'].filter(runtimePluginAvailable)) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent =
@@ -13329,7 +13344,7 @@ function renderComposeImportEditor(root) {
     const unavailable = document.createElement('p');
     unavailable.className = 'ui-alert ui-alert--danger';
     unavailable.textContent =
-      'Install Docker, Podman, or Apple Container before importing deployable Compose metadata.';
+      'Install Docker or Podman before importing deployable Compose workloads.';
     form.append(unavailable);
   }
   form.append(source, runtimeLabel, prefixField, feedback, actions, preview);

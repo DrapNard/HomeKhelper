@@ -5,8 +5,11 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const subjectsStart = source.indexOf('function accessSubjects()');
+const subjectsEnd = source.indexOf('\n}\n', subjectsStart) + 2;
 const start = source.indexOf('function renderQuickAccess(');
 const end = source.indexOf('\n}\n', start) + 2;
+assert.ok(subjectsStart >= 0 && subjectsEnd > subjectsStart, 'ACL subjects are discoverable');
 assert.ok(start >= 0 && end > start, 'ACL quick access renderer exists');
 
 class ElementStub {
@@ -44,20 +47,37 @@ class ElementStub {
   }
 }
 
+const openedRules = [];
 const context = vm.createContext({
   document: {
     createElement: (tagName) => new ElementStub(tagName),
     createTextNode: (text) => ({ textContent: text }),
   },
-  accessSubjects: () => [{ kind: 'group', value: 'family', label: 'Group · Family' }],
+  serverGroups: [{ name: 'family', display_name: 'Family' }],
+  serverUsers: [
+    { username: 'casey', display_name: 'Casey', groups: ['oidc:authentik:family'] },
+    { username: 'sam', display_name: 'Sam', groups: ['oidc:authentik:family'] },
+  ],
   installedApps: [
     { id: 'jellyfin', name: 'Jellyfin' },
     { id: 'immich', name: 'Immich' },
   ],
   installedNetworkProviders: () => [],
-  openRuleDialog() {},
+  openRuleDialog: (rule) => openedRules.push(rule),
 });
-vm.runInContext(`${source.slice(start, end)}\nthis.render = renderQuickAccess`, context);
+vm.runInContext(
+  `${source.slice(subjectsStart, subjectsEnd)}\n${source.slice(start, end)}\nthis.subjects = accessSubjects;\nthis.render = renderQuickAccess`,
+  context,
+);
+
+const subjects = context.subjects();
+assert.equal(
+  subjects.filter((subject) => subject.value === 'oidc:authentik:family').length,
+  1,
+  'verified external groups are deduplicated across users',
+);
+assert.equal(subjects.find((subject) => subject.value === 'oidc:authentik:family').label,
+  'External group · oidc:authentik:family');
 
 const section = context.render();
 const find = (node, predicate) => {
@@ -73,6 +93,7 @@ assert.ok(appCard, 'an Apps quick-access card is available');
 const resource = appCard.children.find((child) => child.tagName === 'select');
 const controls = appCard.children.find((child) => child.className === 'access-card-controls');
 const [allow, deny] = controls.children;
+const subject = section.children.find((node) => node.className === 'access-subject-row').children[1];
 
 assert.equal(resource.getAttribute('aria-label'), 'Choose a Apps resource');
 assert.equal(allow.getAttribute('aria-label'), 'Allow Jellyfin for the selected subject');
@@ -83,4 +104,11 @@ resource.onchange();
 assert.equal(allow.getAttribute('aria-label'), 'Allow Immich for the selected subject');
 assert.equal(deny.getAttribute('aria-label'), 'Deny Immich for the selected subject');
 
-console.log('ACL quick-access accessible names passed.');
+subject.value = 'group:oidc:authentik:family';
+allow.onclick();
+assert.equal(openedRules.length, 1);
+assert.equal(openedRules[0].subjectKind, 'group');
+assert.equal(openedRules[0].subjectValue, 'oidc:authentik:family');
+assert.equal(openedRules[0].resource, 'app:immich');
+
+console.log('ACL quick-access accessible names and OIDC group selection passed.');

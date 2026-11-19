@@ -611,6 +611,15 @@ const composeImportEnd = source.indexOf(
 const composeImport = source.slice(composeImportStart, composeImportEnd);
 assert.ok(composeImport.includes("const preview = document.createElement('section')"));
 assert.ok(
+  composeImport.includes("['docker', 'podman'].filter(runtimePluginAvailable)"),
+  'Compose reconciliation offers only runtimes with a complete stack lifecycle adapter',
+);
+assert.ok(
+  !composeImport.includes("['docker', 'podman', 'apple_container']"),
+  'Apple Container is not offered through Compose until its reconciliation path is complete',
+);
+assert.ok(composeImport.includes('Install Docker or Podman before importing deployable Compose workloads.'));
+assert.ok(
   composeImport.includes('let reconciliationPlan = null;'),
   'Compose import owns a local reconciliation plan instead of assigning an undeclared module binding',
 );
