@@ -3047,8 +3047,7 @@ function renderServerUsers(users) {
       if (!confirmed) return;
       try {
         const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
-        await json(`/api/v1/users/${encodeURIComponent(user.username)}`, { method: 'DELETE' });
-        await refreshServerDirectory();
+        await deleteDirectoryRecordAndConfirm('user', user.username);
         focusAdminRowAction(root, rowIndex);
         toast('User deleted');
       } catch (error) {
@@ -3299,8 +3298,7 @@ function renderServerGroups(groups) {
       if (!confirmed) return;
       try {
         const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
-        await json(`/api/v1/groups/${encodeURIComponent(group.name)}`, { method: 'DELETE' });
-        await refreshServerDirectory();
+        await deleteDirectoryRecordAndConfirm('group', group.name);
         focusAdminRowAction(root, rowIndex);
         toast('Group deleted');
       } catch (error) {
@@ -3354,6 +3352,30 @@ async function refreshServerDirectory() {
   renderServerUsers(users);
   renderServerGroups(groups);
   return { users, groups };
+}
+
+async function deleteDirectoryRecordAndConfirm(kind, identifier) {
+  const collection = kind === 'user' ? 'users' : 'groups';
+  let mutationError = null;
+  try {
+    await json(`/api/v1/${collection}/${encodeURIComponent(identifier)}`, { method: 'DELETE' });
+  } catch (error) {
+    mutationError = error;
+  }
+
+  let directory;
+  try {
+    directory = await refreshServerDirectory();
+  } catch (error) {
+    throw mutationError || error;
+  }
+  const records = directory[collection];
+  const stillExists = records.some((record) =>
+    kind === 'user' ? record.username === identifier : record.name === identifier,
+  );
+  if (stillExists) {
+    throw mutationError || new Error(`The ${kind} still exists on the server.`);
+  }
 }
 
 function subjectLabel(subject) {
@@ -3432,8 +3454,22 @@ function renderAclRules(rules) {
       if (!confirmed) return;
       try {
         const rowIndex = [...root.querySelectorAll('.setting-row')].indexOf(row);
-        await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
-        renderAclRules(await json('/api/v1/policy/rules'));
+        let mutationError = null;
+        try {
+          await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, { method: 'DELETE' });
+        } catch (error) {
+          mutationError = error;
+        }
+        let currentRules;
+        try {
+          currentRules = await json('/api/v1/policy/rules');
+        } catch (error) {
+          throw mutationError || error;
+        }
+        renderAclRules(currentRules);
+        if (currentRules.some((current) => current.id === rule.id)) {
+          throw mutationError || new Error('The access rule still exists on the server.');
+        }
         focusAdminRowAction(root, rowIndex);
         toast('Access rule removed');
       } catch (error) {
@@ -3831,13 +3867,44 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
           ).checked,
       )
       .map((group) => group.name);
-    await json(`/api/v1/users/${encodeURIComponent(dialog.dataset.username)}/groups`, {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ groups }),
-    });
+    let mutationError = null;
+    try {
+      await json(`/api/v1/users/${encodeURIComponent(dialog.dataset.username)}/groups`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ groups }),
+      });
+    } catch (reason) {
+      mutationError = reason;
+    }
+    let directory;
+    try {
+      directory = await refreshServerDirectory();
+    } catch (reason) {
+      throw mutationError || reason;
+    }
+    if (mutationError) {
+      const currentUser = directory.users.find((user) => user.username === dialog.dataset.username);
+      const expected = [...groups].sort();
+      const actual = [...(currentUser?.groups || [])].sort();
+      if (currentUser && JSON.stringify(actual) === JSON.stringify(expected)) {
+        dialog.close();
+        toast('Group membership saved');
+        return;
+      }
+      if (currentUser) {
+        dialog.close();
+        openMembershipEditor(currentUser);
+        error.textContent = `${errorMessage(mutationError, 'Group membership could not be saved.')} Current memberships have been reloaded; review the selections and retry.`;
+        error.hidden = false;
+        focusAdminError(error);
+        return;
+      }
+      dialog.close();
+      toast('The user no longer exists; group membership was not changed.');
+      return;
+    }
     dialog.close();
-    await refreshServerDirectory();
     toast('Group membership saved');
   } catch (reason) {
     error.textContent = errorMessage(reason, 'Group membership could not be saved.');

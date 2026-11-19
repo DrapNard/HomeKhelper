@@ -3,7 +3,9 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use homekhelper_module_reverse_proxy::{ExposureMode, Publication, load_publications, validate};
+use homekhelper_module_reverse_proxy::{
+    ExposureMode, Publication, load_publications_for_provider, validate,
+};
 use homekhelper_plugin_api::{
     OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation, PluginTier,
     UiContribution,
@@ -17,6 +19,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PROVIDER_ID: &str = "vpn.reverse-proxy.traefik";
 
 #[async_trait]
 pub trait TraefikApplier: Send + Sync {
@@ -104,7 +107,7 @@ impl TraefikPlugin {
             .map_err(|_| anyhow!("Traefik state lock poisoned"))?
             .clone()
             .ok_or_else(|| anyhow!("Traefik plugin is not initialized"))?;
-        load_publications(&state)
+        load_publications_for_provider(&state, PROVIDER_ID, None)
     }
 }
 #[async_trait]
@@ -229,7 +232,8 @@ mod tests {
         })
         .await
         .unwrap();
-        core.invoke("upsert",serde_json::json!({"id":"vpn","app_id":"app","hostname":"app.example.test","bind_address":"100.64.0.2","upstream_port":8080,"mode":"vpn_only"})).await.unwrap();
+        core.invoke("upsert",serde_json::json!({"id":"vpn","app_id":"app","provider_id":"vpn.reverse-proxy.traefik","hostname":"app.example.test","bind_address":"100.64.0.2","upstream_port":8080,"mode":"vpn_only"})).await.unwrap();
+        core.invoke("upsert", serde_json::json!({"id":"other-proxy","app_id":"other","provider_id":"vpn.reverse-proxy.caddy","hostname":"other.example.test","bind_address":"100.64.0.3","upstream_port":8081,"mode":"vpn_only"})).await.unwrap();
         let record = Arc::new(Record::default());
         let plugin = TraefikPlugin::new(record.clone());
         plugin
@@ -240,7 +244,22 @@ mod tests {
             .await
             .unwrap();
         plugin.invoke("apply", serde_json::json!({})).await.unwrap();
-        assert_eq!(record.0.lock().unwrap()[0].id, "vpn");
+        assert_eq!(
+            record
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|publication| publication.id.as_str())
+                .collect::<Vec<_>>(),
+            ["vpn"]
+        );
+
+        core.invoke("remove", serde_json::json!({"id":"vpn"}))
+            .await
+            .unwrap();
+        plugin.invoke("apply", serde_json::json!({})).await.unwrap();
+        assert!(record.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -253,7 +272,7 @@ mod tests {
         })
         .await
         .unwrap();
-        core.invoke("upsert", serde_json::json!({"id":"vpn","app_id":"app","hostname":"app.example.test","bind_address":"100.64.0.2","upstream_port":8080,"mode":"vpn_only"})).await.unwrap();
+        core.invoke("upsert", serde_json::json!({"id":"vpn","app_id":"app","provider_id":"vpn.reverse-proxy.traefik","hostname":"app.example.test","bind_address":"100.64.0.2","upstream_port":8080,"mode":"vpn_only"})).await.unwrap();
         let record = Arc::new(Record::default());
         let plugin = TraefikPlugin::new(record.clone());
         plugin

@@ -129,6 +129,25 @@ pub fn load_publications(state: &StateStore) -> Result<Vec<Publication>> {
     Ok(publications)
 }
 
+/// Read a provider's complete desired route snapshot. A provider must not receive another
+/// provider's routes: both adapters may be installed at once and will otherwise claim the same
+/// hostname or remove routes from each other's generated configuration. Publications predating
+/// provider selection can be assigned to one explicit legacy fallback (Caddy currently owns that
+/// compatibility path); callers pass `None` to reject the fallback.
+pub fn load_publications_for_provider(
+    state: &StateStore,
+    provider_id: &str,
+    legacy_provider_id: Option<&str>,
+) -> Result<Vec<Publication>> {
+    Ok(load_publications(state)?
+        .into_iter()
+        .filter(|publication| match publication.provider_id.as_deref() {
+            Some(owner) => owner == provider_id,
+            None => legacy_provider_id == Some(provider_id),
+        })
+        .collect())
+}
+
 #[async_trait]
 impl Plugin for ReverseProxyPlugin {
     fn metadata(&self) -> PluginMetadata {
@@ -282,6 +301,60 @@ mod tests {
         assert!(validate(&publication).is_ok());
         publication.provider_id = Some("../unsafe".into());
         assert!(validate(&publication).is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_snapshot_excludes_other_providers_and_has_one_legacy_fallback() {
+        let state = StateStore::open(":memory:").unwrap();
+        let core = ReverseProxyPlugin::default();
+        core.init(PluginContext {
+            events: EventBus::default(),
+            state: state.clone(),
+        })
+        .await
+        .unwrap();
+        for (id, provider_id) in [
+            ("legacy", None),
+            ("caddy-route", Some("vpn.reverse-proxy.caddy")),
+            ("traefik-route", Some("vpn.reverse-proxy.traefik")),
+        ] {
+            let mut input = serde_json::json!({
+                "id": id,
+                "app_id": "app",
+                "hostname": format!("{id}.example.test"),
+                "bind_address": "100.64.0.2",
+                "upstream_port": 8080,
+                "mode": "vpn_only"
+            });
+            if let Some(provider_id) = provider_id {
+                input["provider_id"] = serde_json::json!(provider_id);
+            }
+            core.invoke("upsert", input).await.unwrap();
+        }
+
+        let caddy = load_publications_for_provider(
+            &state,
+            "vpn.reverse-proxy.caddy",
+            Some("vpn.reverse-proxy.caddy"),
+        )
+        .unwrap();
+        let traefik =
+            load_publications_for_provider(&state, "vpn.reverse-proxy.traefik", None).unwrap();
+
+        assert_eq!(
+            caddy
+                .iter()
+                .map(|route| route.id.as_str())
+                .collect::<Vec<_>>(),
+            ["caddy-route", "legacy"]
+        );
+        assert_eq!(
+            traefik
+                .iter()
+                .map(|route| route.id.as_str())
+                .collect::<Vec<_>>(),
+            ["traefik-route"]
+        );
     }
 
     #[tokio::test]

@@ -14,6 +14,8 @@ verify_linux_install_inventory() {
         usr/bin/homekhelperd usr/bin/homekhelper-privileged usr/bin/homekhelper-webdav
         usr/bin/homekhelper-generation-resolver usr/bin/homekhelper-buildd
         usr/bin/homectl usr/bin/corec
+        usr/lib/homekhelper/recover-debian-install.sh
+        usr/lib/homekhelper/installer-health.sh
         etc/systemd/system/homekhelperd.service
         etc/systemd/system/mnt-homekhelper-storage.mount
         etc/systemd/system/homekhelper-privileged.service
@@ -53,6 +55,12 @@ verify_linux_install_inventory() {
             etc/systemd/system/homekhelper-openvpn@.service|\
             etc/systemd/system/homekhelper-openvpn-client@.service|\
             etc/systemd/system/homekhelper-luks-boot@.service)
+                expected_mode=644
+                ;;
+            usr/lib/homekhelper/recover-debian-install.sh)
+                expected_mode=755
+                ;;
+            usr/lib/homekhelper/installer-health.sh)
                 expected_mode=644
                 ;;
             etc/systemd/system/homekhelper-wasm-component-worker.service)

@@ -1727,6 +1727,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn samba_rotation_keeps_previous_secret_while_another_account_references_it() {
+        let state = StateStore::open(":memory:").unwrap();
+        let secrets = Arc::new(TestSecrets(
+            Mutex::new(BTreeMap::new()),
+            AtomicBool::new(false),
+        ));
+        secrets
+            .put("shares.samba", "shared-old", b"old-pass")
+            .await
+            .unwrap();
+        secrets
+            .put("shares.samba", "family-new", b"new-pass")
+            .await
+            .unwrap();
+        let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+        accounts
+            .active
+            .lock()
+            .unwrap()
+            .insert("family".into(), "old-pass".into());
+        for (username, password_secret_key) in [("family", "shared-old"), ("other", "shared-old")] {
+            state
+                .put(
+                    SAMBA_ACCOUNTS_NAMESPACE,
+                    username,
+                    &serde_json::to_string(&SambaAccountPlan {
+                        username: username.into(),
+                        password_secret_key: password_secret_key.into(),
+                        enabled: true,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            secrets.clone(),
+            accounts,
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        let result = plugin
+            .invoke(
+                "rotate_samba_account",
+                serde_json::json!({
+                    "username": "family",
+                    "password_secret_key": "family-new"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["old_secret_cleanup_pending"], false);
+        assert!(
+            secrets
+                .get("shares.samba", "shared-old")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let other: SambaAccountPlan = serde_json::from_str(
+            &state
+                .get(SAMBA_ACCOUNTS_NAMESPACE, "other")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(other.password_secret_key, "shared-old");
+    }
+
+    #[tokio::test]
     async fn samba_enable_state_failure_keeps_desired_state_and_helper_state_aligned() {
         let state = StateStore::open(":memory:").unwrap();
         let accounts = Arc::new(CapturingSambaAccountLifecycle::default());

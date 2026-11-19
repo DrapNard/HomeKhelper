@@ -47,6 +47,10 @@ inventory_source_assignment=$(grep -F 'inventory_source=$(mktemp ' "$installer_s
     || { printf '%s\n' 'candidate inventory staging file must stay outside the rollback journal' >&2; exit 1; }
 ! grep -Fq 'inventory_source="$rollback_directory/' "$installer_script" \
     || { printf '%s\n' 'candidate inventory staging file is still inside the rollback journal' >&2; exit 1; }
+grep -Fq 'for helper in recover-debian-install.sh installer-health.sh; do' "$installer_script" \
+    || { printf '%s\n' 'installed artifact inventory omits privileged recovery helpers' >&2; exit 1; }
+grep -Fq "printf '%s  usr/lib/homekhelper/%s\\n' \"\$digest\" \"\$helper\"" "$installer_script" \
+    || { printf '%s\n' 'installed artifact inventory does not digest privileged recovery helpers' >&2; exit 1; }
 
 grep -Fq 'usr/lib/homekhelper/installer-health.sh' "$recovery_helper" \
     || { printf '%s\n' 'recovery does not allowlist the installed health probe' >&2; exit 1; }

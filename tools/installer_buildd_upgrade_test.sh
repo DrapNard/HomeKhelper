@@ -73,14 +73,16 @@ grep -Fxq 'stop homekhelper-buildd@aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.service'
     "$TEST_SYSTEMCTL_LOG"
 
 capture_line=$(grep -nF 'capture_active_buildd_units' "$installer_script" | tail -n1 | cut -d: -f1)
-manifest_line=$(grep -nF 'mv -f -- "$manifest_temporary" "$rollback_directory/manifest"' \
+manifest_line=$(grep -nF 'mv -f -- "$manifest_temporary" "$rollback_staging_directory/manifest"' \
+    "$installer_script" | cut -d: -f1)
+publish_line=$(grep -nF 'mv -T -- "$rollback_staging_directory" "$rollback_directory"' \
     "$installer_script" | cut -d: -f1)
 stop_line=$(grep -nF 'stop_transaction_units homekhelperd.service "${buildd_units[@]}"' \
     "$installer_script" | cut -d: -f1)
 resume_line=$(grep -nF 'resume_buildd_units' "$installer_script" | tail -n1 | cut -d: -f1)
 commit_line=$(grep -nF 'transaction_committed=true' "$installer_script" | tail -n1 | cut -d: -f1)
-(( capture_line < manifest_line && manifest_line < stop_line && stop_line < resume_line \
-    && resume_line < commit_line )) \
+(( capture_line < manifest_line && manifest_line < publish_line && publish_line < stop_line \
+    && stop_line < resume_line && resume_line < commit_line )) \
     || { printf '%s\n' 'buildd instances are not journaled/stopped/resumed in transaction order' >&2; exit 1; }
 
 printf '%s\n' 'active buildd UUID capture, stop and same-instance no-block resume passed.'

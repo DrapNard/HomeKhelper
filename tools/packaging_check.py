@@ -623,6 +623,8 @@ def check_debian_installer() -> None:
         'readonly rollback_staging_directory=$(mktemp -d /var/tmp/.homekhelper-installer-staging.XXXXXXXX)',
         'cp -a -- "$target" "$rollback_staging_directory/$key"',
         'mv -T -- "$rollback_staging_directory" "$rollback_directory"',
+        'printf \'%s  usr/lib/homekhelper/%s\\n\' "$digest" "$helper"',
+        'for helper in recover-debian-install.sh installer-health.sh; do',
         'rm -rf -- "$rollback_directory"',
         'refusing to replace a symbolic-link install destination',
         "HomeKhelper installer rollback restored the previous files and service state.",
@@ -1031,6 +1033,12 @@ def check_verified_debian_release_path() -> None:
     diagnostics = (ROOT / "tools/installed_diagnostics.sh").read_text()
     if "interrupted install snapshot exists" not in diagnostics:
         raise RuntimeError("installed diagnostics must direct operators to pending recovery")
+    for helper in (
+        "usr/lib/homekhelper/recover-debian-install.sh",
+        "usr/lib/homekhelper/installer-health.sh",
+    ):
+        if helper not in diagnostics:
+            raise RuntimeError(f"installed diagnostics must verify the privileged helper: {helper}")
     recovery_test = ROOT / "tools/installer_recovery_test.sh"
     if not recovery_test.is_file():
         raise RuntimeError("temporary-root interrupted installer recovery regression is missing")

@@ -282,6 +282,7 @@ async function userEditDeleteFlow() {
   const confirmations = [];
   const toasts = [];
   let loseNextUserPatchResponse = false;
+  let loseNextUserDeleteResponse = false;
   let currentUser = {
     username: 'casey',
     display_name: 'Casey',
@@ -323,6 +324,10 @@ async function userEditDeleteFlow() {
       }
       if (url === '/api/v1/users/casey' && options.method === 'DELETE') {
         currentUser = null;
+        if (loseNextUserDeleteResponse) {
+          loseNextUserDeleteResponse = false;
+          throw new Error('The response was lost after the server deleted the user.');
+        }
         return {};
       }
       if (url === '/api/v1/users') return currentUser ? [currentUser] : [];
@@ -338,7 +343,7 @@ async function userEditDeleteFlow() {
     errorMessage: (error) => error.message,
   });
   vm.runInContext(
-    `${functionSource('focusAdminRowAction')}\n${functionSource('focusAdminNamedAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${asyncFunctionSource('patchUserAndConfirm')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers`,
+    `${functionSource('focusAdminRowAction')}\n${functionSource('focusAdminNamedAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${asyncFunctionSource('deleteDirectoryRecordAndConfirm')}\n${asyncFunctionSource('patchUserAndConfirm')}\n${functionSource('renderServerUsers')}\nthis.render = renderServerUsers`,
     context,
   );
   context.render([currentUser]);
@@ -381,6 +386,7 @@ async function userEditDeleteFlow() {
   assert.deepEqual(JSON.parse(disableRequest[1].body), { enabled: false });
   controls = root.children[1].children[1].children;
   assert.equal(controls.at(-1).attributes['aria-label'], 'Delete user casey');
+  loseNextUserDeleteResponse = true;
   await controls.at(-1).onclick();
   assert.ok(
     requests.some(([url, options]) => url === '/api/v1/users/casey' && options.method === 'DELETE'),
@@ -390,14 +396,24 @@ async function userEditDeleteFlow() {
     true,
     'focus returns to Create user after deletion',
   );
+  assert.equal(toasts.at(-1), 'User deleted', 'a lost delete response is confirmed by readback');
 }
 
 async function groupMembershipFlow() {
   const requests = [];
+  const toasts = [];
   let refreshedUsers = [];
   let refreshedGroups = [];
+  let groupsForUser = [];
+  let loseMembershipResponse = true;
   const checkbox = { checked: true };
-  const dialog = { dataset: { username: 'casey' }, close() {} };
+  const dialog = {
+    dataset: { username: 'casey' },
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
   const form = {};
   const error = new ElementStub();
   error.hidden = true;
@@ -419,9 +435,17 @@ async function groupMembershipFlow() {
     serverUsers: [{ username: 'casey', groups: [] }],
     json: async (url, options = {}) => {
       requests.push([url, options]);
-      if (url === '/api/v1/users') return [{ username: 'casey', groups: ['family'] }];
+      if (url === '/api/v1/users/casey/groups' && options.method === 'PUT') {
+        groupsForUser = JSON.parse(options.body).groups;
+        if (loseMembershipResponse) {
+          loseMembershipResponse = false;
+          throw new Error('The response was lost after membership was saved.');
+        }
+        return {};
+      }
+      if (url === '/api/v1/users') return [{ username: 'casey', groups: groupsForUser }];
       if (url === '/api/v1/groups') return [{ name: 'family', display_name: 'Family' }];
-      return [{ username: 'casey', groups: ['family'] }];
+      throw new Error(`Unexpected request: ${url}`);
     },
     renderServerUsers(users) {
       refreshedUsers = users;
@@ -429,7 +453,7 @@ async function groupMembershipFlow() {
     renderServerGroups(groups) {
       refreshedGroups = groups;
     },
-    toast() {},
+    toast: (message) => toasts.push(message),
     errorMessage: (reason) => reason.message,
   });
   vm.runInContext(
@@ -444,6 +468,8 @@ async function groupMembershipFlow() {
   assert.deepEqual(context.serverUsers[0].groups, ['family']);
   assert.deepEqual(refreshedUsers[0].groups, ['family']);
   assert.deepEqual(refreshedGroups, [{ name: 'family', display_name: 'Family' }]);
+  assert.equal(dialog.closed, true, 'a committed membership edit closes after readback');
+  assert.deepEqual(toasts, ['Group membership saved']);
 }
 
 async function partialGroupMembershipSaveReloadsCurrentState() {
@@ -599,7 +625,9 @@ async function groupCreateDeleteFlow() {
 
   groups = [{ name: 'family', display_name: 'Family' }];
   const root = new ElementStub();
+  const deletionToasts = [];
   let openedEditor;
+  let loseDeleteResponse = true;
   const removeContext = vm.createContext({
     document: {
       querySelector: (selector) => (selector === '#server-groups' ? root : new ElementStub()),
@@ -612,6 +640,10 @@ async function groupCreateDeleteFlow() {
       requests.push([url, options]);
       if (url === '/api/v1/groups/family' && options.method === 'DELETE') {
         groups = [];
+        if (loseDeleteResponse) {
+          loseDeleteResponse = false;
+          throw new Error('The response was lost after the server deleted the group.');
+        }
         return {};
       }
       if (url === '/api/v1/groups') return groups;
@@ -624,11 +656,11 @@ async function groupCreateDeleteFlow() {
     },
     renderServerUsers() {},
     renderServerGroups() {},
-    toast() {},
+    toast: (message) => deletionToasts.push(message),
     errorMessage: (reason) => reason.message,
   });
   vm.runInContext(
-    `${functionSource('focusAdminRowAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${functionSource('renderServerGroups')}\nthis.render = renderServerGroups`,
+    `${functionSource('focusAdminRowAction')}\n${asyncFunctionSource('refreshServerDirectory')}\n${asyncFunctionSource('deleteDirectoryRecordAndConfirm')}\n${functionSource('renderServerGroups')}\nthis.render = renderServerGroups`,
     removeContext,
   );
   removeContext.render(groups);
@@ -652,6 +684,7 @@ async function groupCreateDeleteFlow() {
     true,
     'focus returns to Create group after deletion',
   );
+  assert.deepEqual(deletionToasts, ['Group deleted']);
 }
 
 async function directoryDisplayNameEditFlow() {
@@ -795,7 +828,9 @@ async function aclRuleRemovalFlow() {
   ];
   const requests = [];
   const confirmations = [];
+  const toasts = [];
   const root = new ElementStub();
+  let loseDeleteResponse = true;
   const context = vm.createContext({
     document: {
       querySelector: () => root,
@@ -808,7 +843,7 @@ async function aclRuleRemovalFlow() {
       },
     },
     renderQuickAccess: () => new ElementStub('section'),
-    toast() {},
+    toast: (message) => toasts.push(message),
     errorMessage: (error) => error.message,
     json: async (url, options = {}) => {
       requests.push([url, options]);
@@ -818,6 +853,10 @@ async function aclRuleRemovalFlow() {
           rules.findIndex((rule) => rule.id === id),
           1,
         );
+        if (loseDeleteResponse) {
+          loseDeleteResponse = false;
+          throw new Error('The response was lost after the server removed the ACL.');
+        }
         return {};
       }
       return rules;
@@ -842,10 +881,16 @@ async function aclRuleRemovalFlow() {
 
   await remove.onclick();
   assert.equal(requests.filter(([, options]) => options.method === 'DELETE').length, 1);
+  assert.equal(
+    requests.filter(([url, options]) => url === '/api/v1/policy/rules' && !options.method).length,
+    1,
+    'the rule list is reread to verify the ACL revocation',
+  );
   assert.equal(rules[0].id, 'guest-files');
   const nextEdit = root.querySelectorAll('.setting-row-actions button')[0];
   assert.equal(nextEdit.getAttribute('aria-label'), 'Edit access rule guest-files');
   assert.equal(nextEdit.focused, true, 'focus moves to the remaining ACL rule after removal');
+  assert.deepEqual(toasts, ['Access rule removed']);
 }
 
 async function aclPriorityDenyFlow() {
@@ -882,7 +927,7 @@ async function aclPriorityDenyFlow() {
     },
     subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
     renderAclRules() {},
-    toast() {},
+    toast: (message) => toasts.push(message),
     errorMessage: (reason) => reason.message,
   });
   vm.runInContext(

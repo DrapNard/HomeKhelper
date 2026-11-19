@@ -16,6 +16,8 @@ for relative in \
     usr/bin/homekhelperd usr/bin/homekhelper-privileged usr/bin/homekhelper-webdav \
     usr/bin/homekhelper-generation-resolver usr/bin/homekhelper-buildd \
     usr/bin/homectl usr/bin/corec \
+    usr/lib/homekhelper/recover-debian-install.sh \
+    usr/lib/homekhelper/installer-health.sh \
     etc/systemd/system/homekhelperd.service \
     etc/systemd/system/mnt-homekhelper-storage.mount \
     etc/systemd/system/homekhelper-privileged.service \
@@ -26,7 +28,11 @@ for relative in \
     etc/systemd/system/homekhelper-openvpn-client@.service \
     etc/systemd/system/homekhelper-luks-boot@.service; do
     printf 'diagnostic fixture: %s\n' "$relative" > "$diagnostics_root/$relative"
-    if [[ $relative == usr/bin/* ]]; then chmod 0755 "$diagnostics_root/$relative"; else chmod 0644 "$diagnostics_root/$relative"; fi
+    if [[ $relative == usr/bin/* || $relative == usr/lib/homekhelper/recover-debian-install.sh ]]; then
+        chmod 0755 "$diagnostics_root/$relative"
+    else
+        chmod 0644 "$diagnostics_root/$relative"
+    fi
     digest=$(sha256sum -- "$diagnostics_root/$relative" | cut -d' ' -f1)
     printf '%s  %s\n' "$digest" "$relative" >> "$inventory"
 done
@@ -114,7 +120,7 @@ HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" \
     > "$temporary_directory/linux.out"
 grep -Fxq 'health: ok' "$temporary_directory/linux.out"
-grep -Fxq 'installed artifacts: verified (16 files)' "$temporary_directory/linux.out"
+grep -Fxq 'installed artifacts: verified (18 files)' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder service: disabled' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder client: disabled' "$temporary_directory/linux.out"
 luks_unit="$diagnostics_root/etc/systemd/system/homekhelper-luks-boot@.service"
@@ -259,6 +265,18 @@ if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     exit 1
 fi
 printf 'diagnostic fixture: usr/bin/homekhelperd\n' > "$diagnostics_root/usr/bin/homekhelperd"
+
+for helper in recover-debian-install.sh installer-health.sh; do
+    helper_path="$diagnostics_root/usr/lib/homekhelper/$helper"
+    cp -- "$helper_path" "$temporary_directory/$helper.backup"
+    printf '%s\n' 'tampered privileged recovery helper' >> "$helper_path"
+    if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+        "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then
+        printf 'diagnostics accepted a changed privileged installation helper: %s\n' "$helper" >&2
+        exit 1
+    fi
+    mv -- "$temporary_directory/$helper.backup" "$helper_path"
+done
 
 if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" TEST_INSTALLED_OWNER_GROUP=1000:1000 \
     PATH="$stubs:$PATH" "$root_directory/tools/installed_diagnostics.sh" > /dev/null 2>&1; then

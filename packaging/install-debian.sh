@@ -442,6 +442,11 @@ inventory_source=$(mktemp "$install_lock_directory/installed-artifacts.XXXXXXXX"
         digest=$(sha256sum -- "${target_sources[$unit_directory/$unit]}" | cut -d' ' -f1)
         printf '%s  etc/systemd/system/%s\n' "$digest" "$unit"
     done
+    for helper in recover-debian-install.sh installer-health.sh; do
+        helper_target="/usr/lib/homekhelper/$helper"
+        digest=$(sha256sum -- "${target_sources[$helper_target]}" | cut -d' ' -f1)
+        printf '%s  usr/lib/homekhelper/%s\n' "$digest" "$helper"
+    done
 } > "$inventory_source"
 chmod 0600 "$inventory_source"
 sync -f "$inventory_source"

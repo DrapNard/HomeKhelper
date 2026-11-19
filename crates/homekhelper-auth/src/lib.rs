@@ -1074,13 +1074,17 @@ impl AuthService {
     }
 
     pub fn authenticate_password(&self, username: &str, password: &str) -> Result<Session> {
-        let user = self.verify_password(username, password)?;
-        self.issue_session(&user)
+        let stored = self.verify_password_record(username, password)?;
+        self.issue_session_with_expected_password_hash(&stored.user, Some(&stored.password_hash))
     }
 
     /// Verify a local password without issuing another browser session. This supplies fresh user
     /// presence for the deliberately dangerous host-filesystem elevation flow.
     pub fn verify_password(&self, username: &str, password: &str) -> Result<UserRecord> {
+        Ok(self.verify_password_record(username, password)?.user)
+    }
+
+    fn verify_password_record(&self, username: &str, password: &str) -> Result<StoredUser> {
         validate_password(password)?;
         let stored = self.load_user_by_username(username)?;
         if !stored.user.enabled {
@@ -1091,7 +1095,7 @@ impl AuthService {
         Argon2::default()
             .verify_password(password.as_bytes(), &hash)
             .map_err(|_| anyhow::anyhow!("invalid username or password"))?;
-        Ok(stored.user)
+        Ok(stored)
     }
 
     /// Issue the normal opaque browser session after an independently verified authentication
@@ -1557,37 +1561,73 @@ impl AuthService {
     }
 
     fn issue_session(&self, user: &UserRecord) -> Result<Session> {
-        self.prune_sessions(now_unix()?)?;
+        self.issue_session_with_expected_password_hash(user, None)
+    }
+
+    fn issue_session_with_expected_password_hash(
+        &self,
+        user: &UserRecord,
+        expected_password_hash: Option<&str>,
+    ) -> Result<Session> {
         let token = random_token()?;
         let mut bytes = [0u8; 32];
         random_fill(&mut bytes)
             .map_err(|error| anyhow::anyhow!("could not generate CSRF token: {error}"))?;
         let csrf_token = hex(&bytes);
-        let expires_at_unix = now_unix()? + SESSION_LIFETIME.as_secs();
+        let now = now_unix()?;
+        let expires_at_unix = now
+            .checked_add(SESSION_LIFETIME.as_secs())
+            .context("session expiry overflow")?;
         let encoded = serde_json::to_string(&StoredSession {
             user_id: user.id,
             expires_at_unix,
             csrf_token: csrf_token.clone(),
         })?;
-        self.state
-            .put(SESSIONS_NAMESPACE, &token_hash(&token)?, &encoded)?;
+        let key = token_hash(&token)?;
+        let current_user = self.state.transaction(|transaction| {
+            let current = Self::load_user_by_id_in_transaction(transaction, user.id)?;
+            if !current.user.enabled {
+                bail!("user is disabled")
+            }
+            if expected_password_hash.is_some_and(|hash| current.password_hash != hash) {
+                bail!("password changed during sign-in; authenticate again")
+            }
+            Self::prune_sessions_in_transaction(transaction, now)?;
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (SESSIONS_NAMESPACE, key, encoded),
+            )?;
+            Ok(current.user)
+        })?;
         Ok(Session {
             token,
             csrf_token,
-            subject: user.subject(),
+            subject: current_user.subject(),
             expires_at_unix,
         })
     }
 
-    /// Remove expired sessions and, only when needed, evict the oldest active sessions before
-    /// issuing a new one. This is deliberately login-driven rather than a permanent timer.
-    fn prune_sessions(&self, now: u64) -> Result<()> {
+    /// Remove expired sessions and evict the oldest active sessions in the same transaction as
+    /// insertion, so concurrent logins cannot exceed the global session bound.
+    fn prune_sessions_in_transaction(transaction: &Transaction<'_>, now: u64) -> Result<()> {
         let mut active = Vec::new();
-        for (key, value) in self.state.list(SESSIONS_NAMESPACE)? {
+        let sessions = {
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+            statement
+                .query_map([SESSIONS_NAMESPACE], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (key, value) in sessions {
             let session: StoredSession =
                 serde_json::from_str(&value).context("stored session is invalid")?;
             if session.expires_at_unix <= now {
-                self.state.delete(SESSIONS_NAMESPACE, &key)?;
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (SESSIONS_NAMESPACE, key),
+                )?;
             } else {
                 active.push((session.expires_at_unix, key));
             }
@@ -1596,7 +1636,10 @@ impl AuthService {
         if evictions > 0 {
             active.sort_unstable();
             for (_, key) in active.into_iter().take(evictions) {
-                self.state.delete(SESSIONS_NAMESPACE, &key)?;
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (SESSIONS_NAMESPACE, key),
+                )?;
             }
         }
         Ok(())
@@ -2323,6 +2366,42 @@ mod tests {
         let sessions = state.list(SESSIONS_NAMESPACE).unwrap();
         assert_eq!(sessions.len(), MAX_ACTIVE_SESSIONS);
         assert!(!sessions.iter().any(|(key, _)| key == "expired"));
+    }
+
+    #[test]
+    fn stale_password_verification_cannot_issue_a_session_after_password_change() {
+        let auth = service();
+        auth.bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let verified = auth
+            .verify_password_record("admin", "correct horse battery staple")
+            .unwrap();
+
+        auth.update_user(
+            "admin",
+            UserUpdate {
+                password: Some("a replacement password value".into()),
+                ..UserUpdate::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            auth.issue_session_with_expected_password_hash(
+                &verified.user,
+                Some(&verified.password_hash)
+            )
+            .is_err()
+        );
+        assert!(auth.state.list(SESSIONS_NAMESPACE).unwrap().is_empty());
+        assert!(
+            auth.authenticate_password("admin", "correct horse battery staple")
+                .is_err()
+        );
+        assert!(
+            auth.authenticate_password("admin", "a replacement password value")
+                .is_ok()
+        );
     }
 
     #[test]

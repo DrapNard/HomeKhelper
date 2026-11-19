@@ -504,6 +504,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     {
         return Err(anyhow!("Compose managed volume name is invalid"));
     }
+    let mut used_volumes = BTreeSet::new();
     let service_ids: BTreeSet<_> = parsed.services.keys().cloned().collect();
     let mut dependency_graph = BTreeMap::new();
     for (service_id, service) in &parsed.services {
@@ -568,6 +569,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
                     "Compose service references an undeclared managed volume"
                 ));
             }
+            used_volumes.insert(volume.name.clone());
             let definition = parsed
                 .volumes
                 .get(&volume.name)
@@ -640,6 +642,14 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             volumes,
             secret_environment,
         });
+    }
+    if declared_volumes
+        .iter()
+        .any(|volume| !used_volumes.contains(volume))
+    {
+        bail!(
+            "Compose declares an unused named volume; its managed storage policy would not be attached to a workload"
+        );
     }
     Ok(ComposeImport {
         services,
@@ -715,12 +725,21 @@ fn parse_compose_port(value: &str, allow_private: bool) -> Result<PublishedPort>
 }
 
 fn parse_compose_managed_volume(value: &str) -> Result<ManagedVolume> {
-    let (mapping, read_only) = value
-        .strip_suffix(":ro")
-        .map_or((value, false), |mapping| (mapping, true));
-    let (name, mount_path) = mapping
-        .split_once(':')
-        .ok_or_else(|| anyhow!("Compose managed volume must use NAME:/container/path[:ro]"))?;
+    let mut fields = value.split(':');
+    let name = fields
+        .next()
+        .ok_or_else(|| anyhow!("Compose managed volume must use NAME:/container/path[:ro|rw]"))?;
+    let mount_path = fields
+        .next()
+        .ok_or_else(|| anyhow!("Compose managed volume must use NAME:/container/path[:ro|rw]"))?;
+    let read_only = match fields.next() {
+        None | Some("rw") => false,
+        Some("ro") => true,
+        Some(_) => bail!("Compose managed volume mode must be ro or rw"),
+    };
+    if fields.next().is_some() {
+        bail!("Compose managed volume has unsupported mount options");
+    }
     if !portable_identifier(name) || !valid_container_path(mount_path) {
         return Err(anyhow!("Compose managed volume is invalid"));
     }
@@ -3286,8 +3305,29 @@ mod tests {
         let import = parse_compose_subset(&managed_volume).unwrap();
         assert_eq!(import.services[0].volumes[0].name, "app-data");
         assert!(import.services[0].volumes[0].read_only);
+        let read_write = managed_volume.replace(":ro", ":rw");
+        assert!(!parse_compose_subset(&read_write).unwrap().services[0].volumes[0].read_only);
+        for unsupported_mode in [":z", ":Z", ":cached", ":ro:Z"] {
+            let unsupported = managed_volume.replace(":ro", unsupported_mode);
+            assert!(
+                parse_compose_subset(&unsupported).is_err(),
+                "unsupported mount mode {unsupported_mode} must not become part of the container path"
+            );
+        }
         let undeclared = managed_volume.replace("volumes:\n  app-data: {}\n", "");
         assert!(parse_compose_subset(&undeclared).is_err());
+        let unused = managed_volume
+            .replace("    volumes: [\"app-data:/var/lib/web:ro\"]\n", "")
+            .replace(
+                "app-data: {}",
+                "app-data:\n    x-homekhelper:\n      btrfs_compression: zstd",
+            );
+        assert!(
+            parse_compose_subset(&unused)
+                .unwrap_err()
+                .to_string()
+                .contains("unused named volume")
+        );
         let colliding_volumes = format!(
             "services:\n  web:\n    image: {image}\n    volumes: [\"config:/var/lib/web\", \"state:/var/lib/web\"]\nvolumes:\n  config: {{}}\n  state: {{}}\n"
         );

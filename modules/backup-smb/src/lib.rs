@@ -1761,7 +1761,7 @@ mod tests {
     async fn app_volume_lease_is_released_only_after_smb_version_publish() {
         let root = root("volume-source");
         let snapshot = root
-            .join("backup-snapshots")
+            .join(".homekhelper-backup-snapshots")
             .join("123e4567-e89b-42d3-a456-426614174000");
         let publication_root = root.join("mounts/nas/homekhelper/documents");
         fs::create_dir_all(&snapshot).unwrap();

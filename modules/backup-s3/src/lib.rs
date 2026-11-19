@@ -616,8 +616,8 @@ impl BackupS3Plugin {
             bail!("S3 restore exceeds the configured transfer limit")
         }
         let acl_resources = restore_authorization_resources(destination, &manifest.files)?;
-        for resource in acl_resources {
-            if !context.can(&resource, "file.write").await? {
+        for resource in &acl_resources {
+            if !context.can(resource, "file.write").await? {
                 bail!("S3 restore is not authorized for its destination and every restored file")
             }
         }
@@ -660,6 +660,9 @@ impl BackupS3Plugin {
                     bail!("S3 restore object failed manifest integrity verification")
                 }
             }
+            revalidate_restore_resources(context, &acl_resources)
+                .await
+                .context("revalidate S3 restore authorization before publication")?;
             let staging_to_publish = staging.clone();
             let target_to_publish = target.clone();
             let parent_to_sync = root.clone();
@@ -682,6 +685,18 @@ impl BackupS3Plugin {
         }
         result
     }
+}
+
+async fn revalidate_restore_resources(
+    context: &InvocationContext,
+    resources: &[String],
+) -> Result<()> {
+    for resource in resources {
+        if !context.revalidate(resource, "file.write").await? {
+            bail!("S3 restore authorization was revoked before publication")
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -2401,6 +2416,42 @@ mod tests {
             sha256: "c".repeat(64),
         };
         assert!(restore_authorization_resources("restored", &[invalid_file]).is_err());
+    }
+
+    #[tokio::test]
+    async fn restore_revalidation_ignores_cached_preflight_allow_after_revocation() {
+        struct DenyAuthorizer;
+
+        #[async_trait]
+        impl homekhelper_plugin_api::InvocationAuthorizer for DenyAuthorizer {
+            async fn can(&self, _resource: &str, _action: &str) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let resources = vec![
+            "file:/restored".to_owned(),
+            "file:/restored/a.txt".to_owned(),
+        ];
+        let context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            Arc::new(DenyAuthorizer),
+        )
+        .with_authorized_decisions(resources.iter().map(|resource| {
+            homekhelper_plugin_api::InvocationAuthorizationDecision {
+                resource: resource.clone(),
+                action: "file.write".into(),
+                allowed: true,
+            }
+        }))
+        .unwrap();
+
+        assert!(context.can(&resources[0], "file.write").await.unwrap());
+        assert!(
+            revalidate_restore_resources(&context, &resources)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

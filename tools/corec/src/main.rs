@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    fs::File,
     future::Future,
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -32,6 +33,8 @@ const TRUSTED_PUBLIC_KEY_FILE: &str = "trusted-generation-public-key";
 const ACTIVATION_JOURNAL_FILE: &str = "activation-recovery.json";
 const ACTIVATION_JOURNAL_VERSION: u32 = 1;
 const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
+const GENERATION_INSTALL_LOCK: &str = ".corec-install.lock";
+const GENERATION_ACTIVATION_LOCK: &str = ".corec-activation.lock";
 
 #[derive(Parser)]
 #[command(name = "corec", about = "HomeKhelper generation builder")]
@@ -2219,6 +2222,88 @@ fn ensure_private_generation_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Serialize mutations to one generation root across separate `corec` processes.
+/// Installation and activation use distinct locks: installation only publishes immutable,
+/// content-addressed generation directories plus the root trust anchor; activation/recovery
+/// mutate the current/previous pointers and transaction journal. An activation can safely race
+/// an install of a different generation (it either sees the completed immutable directory or
+/// reports that it is not installed). The activation lock must remain held through systemd's
+/// restart: its `ExecStartPre` recovery command uses a non-blocking acquisition and skips only
+/// while that live activation owns the journal.
+struct GenerationRootLock {
+    #[cfg(unix)]
+    file: File,
+}
+
+impl GenerationRootLock {
+    fn acquire(root: &Path, lock_name: &str) -> Result<Self> {
+        Self::acquire_inner(root, lock_name, false)?.context("generation root lock was busy")
+    }
+
+    fn try_acquire(root: &Path, lock_name: &str) -> Result<Option<Self>> {
+        Self::acquire_inner(root, lock_name, true)
+    }
+
+    fn acquire_inner(root: &Path, lock_name: &str, nonblocking: bool) -> Result<Option<Self>> {
+        ensure_private_generation_root(root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+            let path = root.join(lock_name);
+            let mut options = fs::OpenOptions::new();
+            options.read(true).write(true).create(true).mode(0o600);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            let file = options
+                .open(&path)
+                .with_context(|| format!("open generation lock {}", path.display()))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                bail!("generation lock must be a regular file")
+            }
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+
+            let mut operation = libc::LOCK_EX;
+            if nonblocking {
+                operation |= libc::LOCK_NB;
+            }
+            loop {
+                // SAFETY: `file` owns a live descriptor. `flock` only changes its advisory lock.
+                if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), operation) } == 0 {
+                    return Ok(Some(Self { file }));
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if nonblocking
+                    && (error.raw_os_error() == Some(libc::EWOULDBLOCK)
+                        || error.raw_os_error() == Some(libc::EAGAIN))
+                {
+                    return Ok(None);
+                }
+                return Err(error).context("lock generation root");
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (root, lock_name, nonblocking);
+            bail!("generation lifecycle locks require a Unix platform")
+        }
+    }
+}
+
+impl Drop for GenerationRootLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `file` still owns the descriptor; unlock errors cannot be recovered in Drop.
+            let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 fn stored_trusted_key(root: &Path) -> Result<VerifyingKey> {
     verifying_key(&trusted_key_path(root))
 }
@@ -2240,6 +2325,7 @@ fn verify_installed_generation(root: &Path, id: Uuid, trusted: &VerifyingKey) ->
 }
 
 fn activate(root: &Path, id: Uuid) -> Result<()> {
+    let _lock = GenerationRootLock::acquire(root, GENERATION_ACTIVATION_LOCK)?;
     ensure_private_generation_root(root)?;
     let trusted = stored_trusted_key(root)?;
     verify_installed_generation(root, id, &trusted)?;
@@ -2401,6 +2487,12 @@ fn recover_systemd_activation(
     managed_parent: &Path,
     snapshot_dir: &Path,
 ) -> Result<bool> {
+    let Some(_lock) = GenerationRootLock::try_acquire(root, GENERATION_ACTIVATION_LOCK)? else {
+        // The activation coordinator holds this lock while restarting systemd. Its service
+        // `ExecStartPre` invokes this recovery command, which must leave the live transaction's
+        // journal intact so the candidate can pass its health gate.
+        return Ok(false);
+    };
     ensure_private_generation_root(root)?;
     let Some(journal) = read_activation_journal(root)? else {
         return Ok(false);
@@ -2488,6 +2580,7 @@ pub fn activate_transactionally<H: ActivationHooks>(
     id: Uuid,
     hooks: &mut H,
 ) -> Result<()> {
+    let _lock = GenerationRootLock::acquire(root, GENERATION_ACTIVATION_LOCK)?;
     ensure_private_generation_root(root)?;
     let trusted = stored_trusted_key(root)?;
     verify_installed_generation(root, id, &trusted)?;
@@ -3872,6 +3965,15 @@ fn resolve_external_plugin_dependencies(
 }
 
 fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
+    let _lock = GenerationRootLock::acquire(root, GENERATION_INSTALL_LOCK)?;
+    install_generation_locked(root, generation, trusted)
+}
+
+fn install_generation_locked(
+    root: &Path,
+    generation: &Path,
+    trusted: &VerifyingKey,
+) -> Result<Uuid> {
     let manifest = verify_generation(generation, trusted)?;
     verify_platform_compatibility(&manifest)?;
     ensure_private_generation_root(root)?;
@@ -6197,6 +6299,109 @@ mod tests {
         fs::remove_dir_all(source).unwrap();
         remove_install_root(&install_root);
         remove_install_root(&second_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_install_process_waits_before_recovering_shared_staging() {
+        const CHILD_ENV: &str = "HOMEKHELPER_COREC_INSTALL_LOCK_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let root = PathBuf::from(std::env::var_os("HOMEKHELPER_INSTALL_LOCK_ROOT").unwrap());
+            let source =
+                PathBuf::from(std::env::var_os("HOMEKHELPER_INSTALL_LOCK_SOURCE").unwrap());
+            assert!(
+                GenerationRootLock::try_acquire(&root, GENERATION_INSTALL_LOCK)
+                    .unwrap()
+                    .is_none(),
+                "child process must observe the first process's advisory lock"
+            );
+            fs::write(root.join("child-observed-lock"), b"blocked").unwrap();
+            install_generation(&root, &source, &key().verifying_key()).unwrap();
+            return;
+        }
+
+        let root = temp_dir("install-lock-process-root");
+        let source = temp_dir("install-lock-process-source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("daemon"), b"signed payload").unwrap();
+        let id = build(&source, &key(), false).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let staging = root.join(format!(".{id}.installing"));
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("first-process.marker"), b"still-owned").unwrap();
+
+        let lock = GenerationRootLock::acquire(&root, GENERATION_INSTALL_LOCK).unwrap();
+        let mut status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::concurrent_install_process_waits_before_recovering_shared_staging",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("HOMEKHELPER_INSTALL_LOCK_ROOT", &root)
+            .env("HOMEKHELPER_INSTALL_LOCK_SOURCE", &source)
+            .spawn()
+            .unwrap();
+
+        // The child only calls install after confirming via a separate file descriptor that
+        // flock is held. While the first process owns the staging directory, its contents must
+        // remain untouched; the old implementation deleted this marker as stale staging.
+        let marker = root.join("child-observed-lock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            marker.exists(),
+            "child process did not reach lock contention"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            status.try_wait().unwrap().is_none(),
+            "child installation must remain blocked while the first process owns the lock"
+        );
+        assert_eq!(
+            fs::read(staging.join("first-process.marker")).unwrap(),
+            b"still-owned"
+        );
+        drop(lock);
+
+        let output = status.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "child installation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!staging.exists());
+        assert!(root.join(id.to_string()).is_dir());
+        fs::remove_dir_all(source).unwrap();
+        remove_install_root(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_recovery_skips_a_live_activation_transaction() {
+        let root = temp_dir("live-activation-lock-root");
+        fs::create_dir_all(&root).unwrap();
+        let target = Uuid::new_v4();
+        write_activation_intent(&root, target, None, None).unwrap();
+        let activation_lock =
+            GenerationRootLock::acquire(&root, GENERATION_ACTIVATION_LOCK).unwrap();
+
+        assert!(
+            !recover_systemd_activation(
+                &root,
+                Path::new("unused-state-subvolume"),
+                Path::new("unused-managed-parent"),
+                Path::new("unused-snapshots"),
+            )
+            .unwrap()
+        );
+        assert!(read_activation_journal(&root).unwrap().is_some());
+
+        drop(activation_lock);
+        remove_install_root(&root);
     }
 
     #[test]

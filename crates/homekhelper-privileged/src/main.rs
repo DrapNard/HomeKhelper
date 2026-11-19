@@ -11110,21 +11110,39 @@ fn resume_managed_volume_copy_receipt(
     }
 
     // The original source is never removed here. Only the helper-created read-only snapshot is
-    // disposable, and its generated token is part of the root-owned receipt.
-    if !receipt.published && configured_managed_volume_roots()?.contains_key(&receipt.source_root) {
+    // disposable, and its generated token is part of the root-owned receipt. Retry this cleanup
+    // even for an already-published receipt: the prior call may have committed the destination
+    // and then failed while deleting the temporary source snapshot.
+    let source_root_registered =
+        configured_managed_volume_roots()?.contains_key(&receipt.source_root);
+    if managed_volume_copy_source_snapshot_cleanup_required(
+        committed_receipt.published,
+        source_root_registered,
+    )? {
         let source_root = managed_volume_root(Some(&receipt.source_root))?;
         let source_snapshot = source_root
             .join(&receipt.container)
             .join(format!("homekhelper-copy-{}", receipt.token));
         delete_managed_subvolume(&source_snapshot)
             .context("remove temporary source snapshot after durable copy receipt")?;
-    } else if !committed_receipt.published {
-        bail!(
-            "pending managed-volume copy source root was removed; preserve the receipt for recovery"
-        )
     }
 
     Ok(receipt.target_subvolume_uuid.clone())
+}
+
+fn managed_volume_copy_source_snapshot_cleanup_required(
+    receipt_published: bool,
+    source_root_registered: bool,
+) -> Result<bool> {
+    if source_root_registered {
+        return Ok(true);
+    }
+    if receipt_published {
+        return Ok(false);
+    }
+    bail!(
+        "pending managed-volume copy source root is unavailable; preserve the receipt for recovery"
+    )
 }
 
 fn mark_managed_volume_copy_published(
@@ -11225,15 +11243,17 @@ fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<
         let actual_uuid = btrfs_subvolume_uuid(&target)?;
         let receipt_ledger = read_managed_volume_copy_receipts()?;
         remove_copy_destination_after_receipt(
-            &receipt_ledger,
-            &rollback.source_root,
-            &rollback.target_root,
-            &rollback.container,
-            &rollback.volume,
-            &source,
-            &target,
-            &rollback.target_subvolume_uuid,
-            &actual_uuid,
+            CopyDestinationRollbackRequest {
+                ledger: &receipt_ledger,
+                source_root: &rollback.source_root,
+                target_root: &rollback.target_root,
+                container: &rollback.container,
+                volume: &rollback.volume,
+                source: &source,
+                target: &target,
+                expected_uuid: &rollback.target_subvolume_uuid,
+                actual_uuid: &actual_uuid,
+            },
             delete_managed_subvolume,
         )
         .context("remove only the destination identified by the copy receipt")?;
@@ -11258,28 +11278,32 @@ fn finish_idempotent_managed_volume_copy_rollback(
     sync_directory(target_root)
 }
 
+struct CopyDestinationRollbackRequest<'a> {
+    ledger: &'a ManagedVolumeCopyReceiptLedger,
+    source_root: &'a str,
+    target_root: &'a str,
+    container: &'a str,
+    volume: &'a str,
+    source: &'a Path,
+    target: &'a Path,
+    expected_uuid: &'a str,
+    actual_uuid: &'a str,
+}
+
 fn remove_copy_destination_after_receipt(
-    ledger: &ManagedVolumeCopyReceiptLedger,
-    source_root: &str,
-    target_root: &str,
-    container: &str,
-    volume: &str,
-    source: &Path,
-    target: &Path,
-    expected_uuid: &str,
-    actual_uuid: &str,
+    request: CopyDestinationRollbackRequest<'_>,
     remove_target: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     require_published_managed_volume_copy_receipt(
-        ledger,
-        source_root,
-        target_root,
-        container,
-        volume,
-        expected_uuid,
+        request.ledger,
+        request.source_root,
+        request.target_root,
+        request.container,
+        request.volume,
+        request.expected_uuid,
     )?;
-    let source_metadata = fs::symlink_metadata(source)?;
-    let target_metadata = fs::symlink_metadata(target)?;
+    let source_metadata = fs::symlink_metadata(request.source)?;
+    let target_metadata = fs::symlink_metadata(request.target)?;
     if source_metadata.file_type().is_symlink()
         || !source_metadata.is_dir()
         || target_metadata.file_type().is_symlink()
@@ -11287,12 +11311,12 @@ fn remove_copy_destination_after_receipt(
     {
         bail!("managed-volume rollback source and destination must be real directories")
     }
-    let source = fs::canonicalize(source)?;
-    let target = fs::canonicalize(target)?;
+    let source = fs::canonicalize(request.source)?;
+    let target = fs::canonicalize(request.target)?;
     if source == target || source.starts_with(&target) || target.starts_with(&source) {
         bail!("managed-volume rollback source and destination are not distinct volumes")
     }
-    if expected_uuid != actual_uuid {
+    if request.expected_uuid != request.actual_uuid {
         bail!("managed volume rollback receipt does not match the current destination")
     }
     remove_target(&target)
@@ -16782,6 +16806,14 @@ mod tests {
     }
 
     #[test]
+    fn managed_volume_copy_retry_retries_source_snapshot_cleanup_when_root_registered() {
+        assert!(managed_volume_copy_source_snapshot_cleanup_required(true, true).unwrap());
+        assert!(managed_volume_copy_source_snapshot_cleanup_required(false, true).unwrap());
+        assert!(!managed_volume_copy_source_snapshot_cleanup_required(true, false).unwrap());
+        assert!(managed_volume_copy_source_snapshot_cleanup_required(false, false).is_err());
+    }
+
+    #[test]
     fn destructive_volume_migration_requires_exact_published_receipt() {
         let mut receipt = ManagedVolumeCopyReceipt {
             source_root: "default".into(),
@@ -17069,15 +17101,17 @@ mod tests {
 
         assert!(
             remove_copy_destination_after_receipt(
-                &empty_ledger,
-                "default",
-                "archive",
-                "app",
-                "config",
-                &source,
-                &target,
-                &receipt.target_subvolume_uuid,
-                "123e4567-e89b-42d3-a456-426614174001",
+                CopyDestinationRollbackRequest {
+                    ledger: &empty_ledger,
+                    source_root: "default",
+                    target_root: "archive",
+                    container: "app",
+                    volume: "config",
+                    source: &source,
+                    target: &target,
+                    expected_uuid: &receipt.target_subvolume_uuid,
+                    actual_uuid: "123e4567-e89b-42d3-a456-426614174001",
+                },
                 |path| fs::remove_dir_all(path).map_err(Into::into),
             )
             .is_err()
@@ -17088,15 +17122,17 @@ mod tests {
         ledger.receipts.insert(key, receipt.clone());
         assert!(
             remove_copy_destination_after_receipt(
-                &ledger,
-                "default",
-                "archive",
-                "app",
-                "config",
-                &source,
-                &target,
-                &receipt.target_subvolume_uuid,
-                "123e4567-e89b-42d3-a456-426614174000",
+                CopyDestinationRollbackRequest {
+                    ledger: &ledger,
+                    source_root: "default",
+                    target_root: "archive",
+                    container: "app",
+                    volume: "config",
+                    source: &source,
+                    target: &target,
+                    expected_uuid: &receipt.target_subvolume_uuid,
+                    actual_uuid: "123e4567-e89b-42d3-a456-426614174000",
+                },
                 |path| fs::remove_dir_all(path).map_err(Into::into),
             )
             .is_err()
@@ -17104,15 +17140,17 @@ mod tests {
         assert!(target.exists());
 
         remove_copy_destination_after_receipt(
-            &ledger,
-            "default",
-            "archive",
-            "app",
-            "config",
-            &source,
-            &target,
-            &receipt.target_subvolume_uuid,
-            &receipt.target_subvolume_uuid,
+            CopyDestinationRollbackRequest {
+                ledger: &ledger,
+                source_root: "default",
+                target_root: "archive",
+                container: "app",
+                volume: "config",
+                source: &source,
+                target: &target,
+                expected_uuid: &receipt.target_subvolume_uuid,
+                actual_uuid: &receipt.target_subvolume_uuid,
+            },
             |path| fs::remove_dir_all(path).map_err(Into::into),
         )
         .unwrap();
