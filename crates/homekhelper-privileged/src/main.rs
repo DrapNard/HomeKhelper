@@ -5923,10 +5923,14 @@ fn with_podman_runtime_config_lock<T>(operation: impl FnOnce() -> Result<T>) -> 
     if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
         bail!("Podman runtime configuration lock is not a private root-owned file")
     }
+    // SAFETY: `lock` owns a successfully opened regular-file descriptor and remains alive for
+    // the entire lock scope; flock only changes this descriptor's advisory lock state.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error()).context("lock Podman runtime configuration");
     }
     let result = operation();
+    // SAFETY: the same live `lock` descriptor acquired LOCK_EX above is used to release that
+    // advisory lock; no pointer or memory access is involved.
     let unlock = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
     if unlock != 0 {
         let error = std::io::Error::last_os_error();
