@@ -6712,15 +6712,27 @@ function renderDockerHubDiscovery(root) {
   const descriptionField = managerTextField('Description', 'description', '', { type: 'text' });
   const descriptionInput = descriptionField.querySelector('input');
   descriptionInput.maxLength = 2048;
-  const availableRuntimes = ['docker', 'podman'].filter((runtime) =>
-    visiblePluginIds?.has(runtimePluginId(runtime)),
-  );
-  const runtimeOptions = (availableRuntimes.length ? availableRuntimes : ['docker', 'podman']).map(
-    (runtime) => [runtime, runtime === 'docker' ? 'Docker' : 'Podman'],
-  );
+  const runtimeOptions = dockerHubRuntimeOptions(visiblePluginIds);
+  const runtimeAvailable = runtimeOptions.length > 0;
   const runtimeField = ui.selectField('Container runtime', 'runtime', runtimeOptions, {
-    value: availableRuntimes[0] || 'docker',
+    value: runtimeOptions[0]?.[0] || '',
   });
+  const runtimeSelect = runtimeField.querySelector('select');
+  runtimeSelect.required = true;
+  if (!runtimeAvailable) {
+    const unavailable = document.createElement('option');
+    unavailable.value = '';
+    unavailable.textContent = 'Install Docker or Podman first';
+    unavailable.selected = true;
+    runtimeSelect.append(unavailable);
+    runtimeSelect.disabled = true;
+  }
+  const runtimeNotice = document.createElement('p');
+  runtimeNotice.className = 'hint';
+  runtimeNotice.textContent = runtimeAvailable
+    ? ''
+    : 'Install and enable Docker or Podman before adding this image to the Applications catalog.';
+  runtimeNotice.hidden = runtimeAvailable;
   const resolve = document.createElement('button');
   resolve.type = 'button';
   resolve.className = 'ui-button ui-button--ghost';
@@ -6747,6 +6759,7 @@ function renderDockerHubDiscovery(root) {
     nameField,
     descriptionField,
     runtimeField,
+    runtimeNotice,
     pinResult,
     selectedFeedback,
     actions,
@@ -6876,7 +6889,7 @@ function renderDockerHubDiscovery(root) {
         'Tag resolved. Review the name and description, then add the pinned definition to the catalog.',
         false,
       );
-      save.disabled = false;
+      save.disabled = !runtimeAvailable;
     } catch (error) {
       if (requestId === resolveRequestId) {
         status(selectedFeedback, errorMessage(error, 'Could not resolve this Docker Hub tag.'));
@@ -6893,6 +6906,11 @@ function renderDockerHubDiscovery(root) {
     }
     const name = nameInput.value.trim();
     const description = descriptionInput.value.trim();
+    const runtime = String(new FormData(selected).get('runtime') || '');
+    if (!runtimeAvailable || !runtime) {
+      status(selectedFeedback, 'Install and enable Docker or Podman before adding this image.');
+      return;
+    }
     if (!name || name.length > 128 || description.length > 2048) return;
     const id = selectedRepository
       .toLowerCase()
@@ -6913,7 +6931,7 @@ function renderDockerHubDiscovery(root) {
         manifest_version: 1,
         id,
         name,
-        runtime: String(new FormData(selected).get('runtime') || 'docker'),
+        runtime,
         description,
         package: { format_version: 1, image: resolvedImage },
       };
@@ -6938,6 +6956,12 @@ function renderDockerHubDiscovery(root) {
   };
   section.append(title, help, form, selected);
   return section;
+}
+
+function dockerHubRuntimeOptions(installedPluginIds) {
+  return ['docker', 'podman']
+    .filter((runtime) => installedPluginIds?.has(runtimePluginId(runtime)))
+    .map((runtime) => [runtime, runtime === 'docker' ? 'Docker' : 'Podman']);
 }
 
 async function renderAppsManager(root) {

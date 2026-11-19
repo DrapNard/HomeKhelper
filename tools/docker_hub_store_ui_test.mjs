@@ -19,8 +19,19 @@ const body = (name) => {
 };
 
 const discovery = body('renderDockerHubDiscovery');
+const runtimeOptionsSource = body('dockerHubRuntimeOptions');
 const deployment = body('renderCatalogDeploymentEditor');
 const apps = body('renderAppsManager');
+const evaluateRuntimeOptions = new Function(
+  'installedPluginIds',
+  'runtimePluginId',
+  `${runtimeOptionsSource}; return dockerHubRuntimeOptions(installedPluginIds);`,
+);
+assert.deepEqual(
+  evaluateRuntimeOptions(new Set(['containers.podman']), (runtime) => `containers.${runtime}`),
+  [['podman', 'Podman']],
+);
+assert.deepEqual(evaluateRuntimeOptions(new Set(), (runtime) => `containers.${runtime}`), []);
 assert.ok(apps.includes("visiblePluginIds?.has('docker-hub.store')"));
 assert.ok(discovery.includes("pluginOperation('docker-hub.store', 'search'"));
 assert.ok(discovery.includes('media server, postgres, nginx…'));
@@ -37,9 +48,12 @@ assert.ok(discovery.includes('tag !== tagInput.value.trim()'));
 assert.ok(discovery.includes("resolvedImage = '';"));
 assert.ok(discovery.includes("pluginOperation('apps.core', 'preflight_catalog'"));
 assert.ok(discovery.includes("pluginOperation('apps.core', 'upsert_catalog'"));
-assert.ok(discovery.includes("['docker', 'podman'].filter((runtime) =>"));
+assert.ok(discovery.includes('dockerHubRuntimeOptions(visiblePluginIds)'));
 assert.ok(discovery.includes("ui.selectField('Container runtime', 'runtime', runtimeOptions"));
-assert.ok(discovery.includes("runtime: String(new FormData(selected).get('runtime') || 'docker')"));
+assert.ok(discovery.includes("runtimeSelect.disabled = true"));
+assert.ok(discovery.includes('if (!runtimeAvailable || !runtime)'));
+assert.ok(discovery.includes('Install and enable Docker or Podman before adding this image'));
+assert.ok(!discovery.includes("availableRuntimes.length ? availableRuntimes : ['docker', 'podman']"));
 assert.ok(discovery.indexOf('preflight_catalog') < discovery.indexOf('upsert_catalog'));
 assert.ok(discovery.includes('/^.+@sha256:[a-fA-F0-9]{64}$/'));
 assert.ok(discovery.includes('window.confirm('));
@@ -59,7 +73,7 @@ assert.ok(provider.includes('redirect(reqwest::redirect::Policy::none())'));
 assert.ok(provider.includes('MAX_RESPONSE'));
 assert.ok(provider.includes('SEARCH_PAGE_SIZE: usize = 25'));
 assert.ok(provider.includes('.append_pair("page_size"'));
-assert.ok(provider.includes('fn search_url(query: &str)'));
+assert.ok(provider.includes('fn search_url(mut url: Url, query: &str)'));
 assert.ok(provider.includes('fn search_url_is_fixed_and_limits_pagination'));
 assert.ok(provider.includes('repo_name'));
 assert.ok(!provider.includes('request(query)'));

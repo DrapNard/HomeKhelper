@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const HUB_SEARCH_API: &str = "https://hub.docker.com/v2/search/repositories/";
+const HUB_TAGS_API: &str = "https://hub.docker.com/v2/repositories/";
 const REGISTRY: &str = "https://registry-1.docker.io";
 const AUTH: &str = "https://auth.docker.io/token";
 const MAX_RESPONSE: usize = 512 * 1024;
@@ -48,20 +49,41 @@ pub trait DockerHubApi: Send + Sync {
 
 pub struct HttpDockerHubApi {
     client: Client,
+    endpoints: DockerHubEndpoints,
+}
+
+#[derive(Clone)]
+struct DockerHubEndpoints {
+    search: Url,
+    tags: Url,
+    registry: Url,
+    auth: Url,
 }
 
 impl HttpDockerHubApi {
     pub fn new() -> Result<Self> {
-        let client = Client::builder()
+        let client = docker_hub_client_builder()
             .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(8))
-            .user_agent("HomeKhelper-DockerHub/1")
             .build()
             .context("build Docker Hub client")?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            endpoints: DockerHubEndpoints {
+                search: Url::parse(HUB_SEARCH_API)?,
+                tags: Url::parse(HUB_TAGS_API)?,
+                registry: Url::parse(REGISTRY)?,
+                auth: Url::parse(AUTH)?,
+            },
+        })
+    }
+
+    #[cfg(test)]
+    fn with_endpoints(endpoints: DockerHubEndpoints) -> Result<Self> {
+        let client = docker_hub_client_builder()
+            .https_only(false)
+            .build()
+            .context("build loopback Docker Hub test client")?;
+        Ok(Self { client, endpoints })
     }
 
     async fn bounded_json(&self, response: reqwest::Response) -> Result<Value> {
@@ -88,6 +110,15 @@ impl HttpDockerHubApi {
         }
         serde_json::from_slice(&bytes).context("parse Docker Hub response")
     }
+}
+
+fn docker_hub_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
+        .user_agent("HomeKhelper-DockerHub/1")
 }
 
 #[derive(Deserialize)]
@@ -128,7 +159,7 @@ struct TagPageResult {
 impl DockerHubApi for HttpDockerHubApi {
     async fn search(&self, query: &str) -> Result<Vec<HubResult>> {
         validate_query(query)?;
-        let url = search_url(query)?;
+        let url = search_url(self.endpoints.search.clone(), query)?;
         let value = self
             .bounded_json(
                 self.client
@@ -166,7 +197,7 @@ impl DockerHubApi for HttpDockerHubApi {
     async fn resolve(&self, repository: &str, tag: &str) -> Result<String> {
         let repository = canonical_repository(repository)?;
         validate_tag(tag)?;
-        let mut auth_url = Url::parse(AUTH)?;
+        let mut auth_url = self.endpoints.auth.clone();
         auth_url
             .query_pairs_mut()
             .append_pair("service", "registry.docker.io")
@@ -184,7 +215,19 @@ impl DockerHubApi for HttpDockerHubApi {
             .or(token.access_token)
             .filter(|value| !value.is_empty() && value.len() <= 8192)
             .ok_or_else(|| anyhow!("Docker Hub did not return an anonymous pull token"))?;
-        let url = Url::parse(&format!("{REGISTRY}/v2/{repository}/manifests/{tag}"))?;
+        let mut url = self.endpoints.registry.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| anyhow!("Docker Hub registry URL cannot accept path segments"))?;
+            segments.pop_if_empty();
+            segments.push("v2");
+            for part in repository.split('/') {
+                segments.push(part);
+            }
+            segments.push("manifests");
+            segments.push(tag);
+        }
         let response = self
             .client
             .head(url)
@@ -212,7 +255,7 @@ impl DockerHubApi for HttpDockerHubApi {
     }
 
     async fn tags(&self, repository: &str) -> Result<Vec<HubTag>> {
-        let url = tags_url(repository)?;
+        let url = tags_url(self.endpoints.tags.clone(), repository)?;
         let value = self
             .bounded_json(
                 self.client
@@ -461,9 +504,8 @@ fn validate_query(query: &str) -> Result<()> {
     Ok(())
 }
 
-fn search_url(query: &str) -> Result<Url> {
+fn search_url(mut url: Url, query: &str) -> Result<Url> {
     validate_query(query)?;
-    let mut url = Url::parse(HUB_SEARCH_API)?;
     url.query_pairs_mut()
         .append_pair("query", query.trim())
         .append_pair("page", &SEARCH_PAGE.to_string())
@@ -471,9 +513,8 @@ fn search_url(query: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn tags_url(repository: &str) -> Result<Url> {
+fn tags_url(mut url: Url, repository: &str) -> Result<Url> {
     let repository = canonical_repository(repository)?;
-    let mut url = Url::parse("https://hub.docker.com/v2/repositories/")?;
     {
         let mut segments = url
             .path_segments_mut()
@@ -553,6 +594,49 @@ fn validate_resolved_image(repository: &str, image: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+
+    fn loopback_endpoints(base: &str) -> DockerHubEndpoints {
+        DockerHubEndpoints {
+            search: Url::parse(&format!("{base}/v2/search/repositories/")).unwrap(),
+            tags: Url::parse(&format!("{base}/v2/repositories/")).unwrap(),
+            registry: Url::parse(base).unwrap(),
+            auth: Url::parse(&format!("{base}/token")).unwrap(),
+        }
+    }
+
+    fn read_request(stream: &TcpStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.is_empty() {
+                break;
+            }
+            let done = line == "\r\n";
+            request.push_str(&line);
+            if done {
+                break;
+            }
+        }
+        request
+    }
+
+    fn respond(mut stream: TcpStream, status: &str, body: &str, headers: &[(&str, &str)]) {
+        write!(stream, "HTTP/1.1 {status}\r\n").unwrap();
+        write!(stream, "Content-Length: {}\r\n", body.len()).unwrap();
+        write!(stream, "Connection: close\r\n").unwrap();
+        for (name, value) in headers {
+            write!(stream, "{name}: {value}\r\n").unwrap();
+        }
+        write!(stream, "\r\n{body}").unwrap();
+        stream.flush().unwrap();
+    }
 
     struct FakeHub(Arc<Mutex<Vec<String>>>);
     #[async_trait]
@@ -626,6 +710,99 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .ends_with(&format!("@sha256:{}", "a".repeat(64)))
+        );
+    }
+
+    #[tokio::test]
+    async fn http_discovery_and_digest_resolution_stay_on_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let request = read_request(&stream);
+                if request.starts_with("GET /v2/search/repositories/?") {
+                    respond(
+                        stream,
+                        "200 OK",
+                        r#"{"results":[{"repo_name":"nginx","short_description":"Official image","star_count":42,"is_official":true}]}"#,
+                        &[("Content-Type", "application/json")],
+                    );
+                } else if request.starts_with("GET /v2/repositories/library/nginx/tags?") {
+                    respond(
+                        stream,
+                        "200 OK",
+                        r#"{"results":[{"name":"stable","last_updated":"2026-11-17T10:00:00Z"}]}"#,
+                        &[("Content-Type", "application/json")],
+                    );
+                } else if request.starts_with("GET /token?") {
+                    respond(
+                        stream,
+                        "200 OK",
+                        r#"{"token":"loopback-test-token"}"#,
+                        &[("Content-Type", "application/json")],
+                    );
+                } else if request.starts_with("HEAD /v2/library/nginx/manifests/stable ") {
+                    respond(
+                        stream,
+                        "200 OK",
+                        "",
+                        &[(
+                            "Docker-Content-Digest",
+                            &format!("sha256:{}", "b".repeat(64)),
+                        )],
+                    );
+                } else {
+                    respond(stream, "404 Not Found", "{}", &[]);
+                }
+                requests.push(request);
+            }
+            requests
+        });
+
+        let plugin = DockerHubStorePlugin::new(
+            HttpDockerHubApi::with_endpoints(loopback_endpoints(&base)).unwrap(),
+        );
+        let search = plugin
+            .invoke("search", serde_json::json!({"query":"nginx"}))
+            .await
+            .unwrap();
+        assert_eq!(search[0]["repository"], "library/nginx");
+        assert_eq!(search[0]["official"], true);
+
+        let tags = plugin
+            .invoke("tags", serde_json::json!({"repository":"library/nginx"}))
+            .await
+            .unwrap();
+        assert_eq!(tags[0]["name"], "stable");
+
+        let resolved = plugin
+            .invoke(
+                "resolve",
+                serde_json::json!({"repository":"library/nginx","tag":"stable"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved["image"],
+            format!("library/nginx@sha256:{}", "b".repeat(64))
+        );
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].starts_with("GET /v2/search/repositories/?query=nginx"));
+        assert!(requests[1].starts_with("GET /v2/repositories/library/nginx/tags?"));
+        assert!(requests[2].starts_with("GET /token?service=registry.docker.io&scope="));
+        assert!(requests[3].starts_with("HEAD /v2/library/nginx/manifests/stable HTTP/1.1"));
+        assert!(
+            requests[3]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer loopback-test-token\r\n")
         );
     }
 
@@ -742,7 +919,7 @@ mod tests {
 
     #[test]
     fn search_url_is_fixed_and_limits_pagination() {
-        let url = search_url("media server").unwrap();
+        let url = search_url(Url::parse(HUB_SEARCH_API).unwrap(), "media server").unwrap();
         assert_eq!(url.scheme(), "https");
         assert_eq!(url.host_str(), Some("hub.docker.com"));
         assert_eq!(url.path(), "/v2/search/repositories/");
@@ -750,12 +927,18 @@ mod tests {
         assert_eq!(query.get("query").map(String::as_str), Some("media server"));
         assert_eq!(query.get("page").map(String::as_str), Some("1"));
         assert_eq!(query.get("page_size").map(String::as_str), Some("25"));
-        assert!(search_url("https://example.invalid").is_err());
+        assert!(
+            search_url(
+                Url::parse(HUB_SEARCH_API).unwrap(),
+                "https://example.invalid"
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn tags_url_uses_fixed_origin_and_bounded_latest_page() {
-        let url = tags_url("nginx").unwrap();
+        let url = tags_url(Url::parse(HUB_TAGS_API).unwrap(), "nginx").unwrap();
         assert_eq!(url.scheme(), "https");
         assert_eq!(url.host_str(), Some("hub.docker.com"));
         assert_eq!(url.path(), "/v2/repositories/library/nginx/tags");
@@ -766,7 +949,7 @@ mod tests {
             query.get("ordering").map(String::as_str),
             Some("last_updated")
         );
-        assert!(tags_url("attacker.example/repo").is_err());
+        assert!(tags_url(Url::parse(HUB_TAGS_API).unwrap(), "attacker.example/repo").is_err());
     }
 
     #[test]

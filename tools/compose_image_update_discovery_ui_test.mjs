@@ -97,7 +97,7 @@ assert.ok(provider.includes('async fn tags(&self, repository: &str)'));
 assert.ok(provider.includes('id: "tags".into()'));
 assert.ok(provider.includes('const TAGS_PAGE_SIZE: usize = 25'));
 assert.ok(provider.includes('.append_pair("page_size", &TAGS_PAGE_SIZE.to_string())'));
-assert.ok(provider.includes('fn tags_url(repository: &str)'));
+assert.ok(provider.includes('fn tags_url(mut url: Url, repository: &str)'));
 assert.ok(provider.includes('validate_tag(&tag.name)?'));
 
 console.log('Compose image update discovery and recovery UI checks passed');

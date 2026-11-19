@@ -9,3 +9,7 @@ Search results are validated as repository names and canonicalized (`nginx` beco
 Discovery returns metadata only. The UI requires the user to select a tag and resolve it to `repository@sha256:<digest>` before saving a catalog definition. Saving uses `app.catalog.view` for discovery and the existing `apps.core` `preflight_catalog` plus `app.catalog.manage` authorization. Deployment remains a separate user action and rechecks `app.manage` before runtime operations; container providers enforce their existing secret access policy when creating a workload.
 
 The API returns at most 25 public repository results per query. Results are metadata only; tag resolution returns an immutable digest before the user can save a catalog definition.
+
+The workspace does not invent a Docker fallback when no container runtime is installed. It disables adding a discovered image and asks an administrator to install and enable Docker or Podman first. A Podman-only host offers Podman as the deployment choice.
+
+The provider's real HTTP implementation is covered by a local loopback fixture for search, tags, anonymous token retrieval, and digest resolution. The fixture-only endpoint injection is private to the module tests; production construction keeps HTTPS-only requests to fixed Docker Hub endpoints. This does not replace a live Docker Hub or container deployment acceptance run.
