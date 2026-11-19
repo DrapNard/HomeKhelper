@@ -32,6 +32,32 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   with managed volumes, storage roots and backup/restore. OpenVSCode remains lower priority; it
   should not delay a dependable app install, edit, update, rollback and data-retention flow.
 
+## Additional single-node Linux fixes — 2026-11-19
+
+- Compose reconciliation now lists only installed Docker/Podman runtimes, since Apple Container
+  does not yet have a complete stack reconciliation adapter. ACL Quick access includes verified
+  OIDC groups already present on local accounts, deduplicated and selectable as external-group
+  subjects.
+- Registered Btrfs roots now fail closed if their visible mount is replaced or if a nested mount
+  appears below the managed container root. Removable-backup version listing and verification use
+  bounded blocking workers, pin the checked destination, and refuse results if the removable
+  mount identity changes during the scan.
+- Cloudflare orphan recovery now reads bounded pagination metadata and searches up to eight pages
+  before creating a record; the loopback test places the owned record after 100 unrelated records.
+  Docker Hub search, tag listing and digest resolution now share a 30-second, 64-entry on-demand
+  cache with no background polling.
+- SecretStore reads now open a private regular file with `O_NOFOLLOW` and check permissions on the
+  opened descriptor. Dangling secret symlinks are rejected for both read and delete.
+- If a generation snapshot fails after the previous daemon was restarted, the activation journal
+  is cleared only after the recovered daemon passes its health check. Builder response-cache hits
+  no longer fail solely because disk headroom later became low; new builds still enforce capacity.
+- Combined targeted Rust tests passed: 121 privileged-helper, 38 SecretStore, 22 removable-backup,
+  17 Cloudflare and 8 Docker Hub tests. Strict Clippy passed for these packages and `corec`; the
+  two recovery tests passed. Compose/admin UI tests, JavaScript syntax, Prettier, workspace Rust
+  formatting and `git diff --check` passed. This tranche has not yet been rebuilt into a fresh
+  signed candidate or run through the full VM matrix. Docker Hub live catalog-to-container
+  deployment remains unverified.
+
 ## Focused Linux hardening — 2026-11-18
 
 - The privileged helper now revalidates each HomeKhelper-managed bind mount against its live
