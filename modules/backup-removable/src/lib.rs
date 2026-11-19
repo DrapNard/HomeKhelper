@@ -50,6 +50,10 @@ const MAX_UEVENT_BYTES: usize = 4096;
 const MAX_UEVENTS_PER_BATCH: usize = 64;
 #[cfg(target_os = "linux")]
 const UEVENT_DEBOUNCE: Duration = Duration::from_millis(200);
+#[cfg(target_os = "linux")]
+const UEVENT_RETRY_BASE: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const UEVENT_RETRY_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct BackupManifest {
@@ -364,33 +368,55 @@ async fn removable_media_hotplug_events(
     events: EventBus,
     available: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let socket = match open_uevent_socket() {
-        Ok(socket) => socket,
-        Err(_) => return,
-    };
-    available.store(true, std::sync::atomic::Ordering::Release);
-
+    let mut retry_attempt = 0_u32;
     loop {
-        let message = match receive_uevent(&socket).await {
-            Ok(message) => message,
-            Err(_) => break,
-        };
-        if !is_block_uevent(&message) {
-            continue;
-        }
-
-        // Coalesce a burst of partition/disk notifications into one path-free refresh event.
-        tokio::time::sleep(UEVENT_DEBOUNCE).await;
-        for _ in 0..MAX_UEVENTS_PER_BATCH {
-            match try_receive_uevent(&socket) {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+        let socket = match open_uevent_socket() {
+            Ok(socket) => {
+                available.store(true, std::sync::atomic::Ordering::Release);
+                socket
             }
-        }
-        publish_media_refresh(&events);
-    }
+            Err(_) => {
+                available.store(false, std::sync::atomic::Ordering::Release);
+                tokio::time::sleep(uevent_retry_delay(retry_attempt)).await;
+                retry_attempt = retry_attempt.saturating_add(1);
+                continue;
+            }
+        };
 
-    available.store(false, std::sync::atomic::Ordering::Release);
+        loop {
+            let message = match receive_uevent(&socket).await {
+                Ok(message) => message,
+                Err(_) => {
+                    available.store(false, std::sync::atomic::Ordering::Release);
+                    tokio::time::sleep(uevent_retry_delay(retry_attempt)).await;
+                    retry_attempt = retry_attempt.saturating_add(1);
+                    break;
+                }
+            };
+            retry_attempt = 0;
+            if !is_block_uevent(&message) {
+                continue;
+            }
+
+            // Coalesce a burst of partition/disk notifications into one path-free refresh event.
+            tokio::time::sleep(UEVENT_DEBOUNCE).await;
+            for _ in 0..MAX_UEVENTS_PER_BATCH {
+                match try_receive_uevent(&socket) {
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            publish_media_refresh(&events);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn uevent_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(6);
+    UEVENT_RETRY_BASE
+        .saturating_mul(1_u32 << shift)
+        .min(UEVENT_RETRY_MAX)
 }
 
 #[cfg(target_os = "linux")]
@@ -2228,6 +2254,11 @@ mod tests {
         assert_eq!(event.source, "backup.removable");
         assert_eq!(event.payload, serde_json::json!({"state":"changed"}));
         assert!(!event.payload.to_string().contains("/devices"));
+        assert_eq!(uevent_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(uevent_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(uevent_retry_delay(5), Duration::from_secs(32));
+        assert_eq!(uevent_retry_delay(6), Duration::from_secs(60));
+        assert_eq!(uevent_retry_delay(u32::MAX), Duration::from_secs(60));
     }
 
     struct FileWritePolicy {
