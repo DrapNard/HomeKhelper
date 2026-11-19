@@ -2332,30 +2332,24 @@ impl BackupSftpPlugin {
         let target = restore_target(&self.source_root, self.files_root.as_deref(), destination)?;
         match context.can(&target.acl_resource, "file.write").await {
             Ok(true) => {}
-            Ok(false) => {
-                cleanup_restore_staging(&target.staging)?;
-                bail!("SFTP restore is not authorized for the destination")
-            }
-            Err(error) => {
-                cleanup_restore_staging(&target.staging)?;
-                return Err(error).context("authorize SFTP restore destination");
-            }
+            Ok(false) => bail!("SFTP restore is not authorized for the destination"),
+            Err(error) => return Err(error).context("authorize SFTP restore destination"),
         }
         for file in &manifest.files {
             let file_resource = format!("{}/{}", target.acl_resource, file.path);
             match context.can(&file_resource, "file.write").await {
                 Ok(true) => {}
                 Ok(false) => {
-                    cleanup_restore_staging(&target.staging)?;
                     bail!("SFTP restore is not authorized for every file in the manifest")
                 }
-                Err(error) => {
-                    cleanup_restore_staging(&target.staging)?;
-                    return Err(error).context("authorize SFTP restore manifest path");
-                }
+                Err(error) => return Err(error).context("authorize SFTP restore manifest path"),
             }
         }
 
+        // Do not create anything in the destination parent until every ACL check has passed.
+        // This keeps denied requests free of filesystem side effects and prevents an
+        // unauthorised caller from consuming space with repeated restore attempts.
+        create_restore_staging(&target.staging)?;
         let result = async {
             adapter
                 .download_payload(SftpPayloadRequest {
@@ -2381,8 +2375,24 @@ impl BackupSftpPlugin {
         }
         .await;
         let cleanup_result = cleanup_restore_staging(&target.staging);
-        result?;
-        cleanup_result?;
+        match (result, cleanup_result) {
+            (Ok(()), Ok(())) => {}
+            (Ok(()), Err(cleanup)) => {
+                return Err(cleanup).with_context(|| {
+                    format!(
+                        "SFTP restore completed, but staging cleanup failed at {}",
+                        target.staging.display()
+                    )
+                });
+            }
+            (Err(operation), Ok(())) => return Err(operation),
+            (Err(operation), Err(cleanup)) => {
+                return Err(operation.context(format!(
+                    "SFTP restore staging cleanup also failed at {}: {cleanup:#}",
+                    target.staging.display()
+                )));
+            }
+        }
         Ok(serde_json::json!({
             "version_id": version_id,
             "destination": destination,
@@ -2523,17 +2533,30 @@ fn restore_target(
         ".homekhelper-sftp-restore-{}.staging",
         uuid::Uuid::new_v4()
     ));
-    fs::create_dir(&staging).context("create SFTP restore staging directory")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
-    }
     Ok(RestoreTarget {
         path: target,
         staging,
         acl_resource: format!("file:/{acl_relative}"),
     })
+}
+
+fn create_restore_staging(staging: &Path) -> Result<()> {
+    fs::create_dir(staging).context("create SFTP restore staging directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(staging, fs::Permissions::from_mode(0o700)) {
+            let cleanup_result = cleanup_restore_staging(staging);
+            return match cleanup_result {
+                Ok(()) => Err(error).context("set private SFTP restore staging permissions"),
+                Err(cleanup) => Err(error).context(format!(
+                    "set private SFTP restore staging permissions; cleanup at {} also failed: {cleanup:#}",
+                    staging.display()
+                )),
+            };
+        }
+    }
+    Ok(())
 }
 
 fn publish_restore_no_replace(source: &Path, destination: &Path) -> Result<()> {
@@ -3223,7 +3246,7 @@ impl Plugin for BackupSftpPlugin {
 mod tests {
     use super::*;
     use homekhelper_events::EventBus;
-    use homekhelper_plugin_api::PluginContext;
+    use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, PluginContext};
     use homekhelper_secrets::SecretBackendKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3268,6 +3291,60 @@ mod tests {
         }
         async fn download_payload(&self, _: SftpPayloadRequest) -> Result<()> {
             bail!("payload download must not run after a failed host-key verification")
+        }
+    }
+
+    struct RestoreAuthorizationProbe {
+        files_root: PathBuf,
+        saw_staging_before_authorization: AtomicBool,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for RestoreAuthorizationProbe {
+        async fn can(&self, _: &str, _: &str) -> Result<bool> {
+            let found_staging = fs::read_dir(&self.files_root)?.any(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".homekhelper-sftp-restore-")
+                })
+            });
+            self.saw_staging_before_authorization
+                .store(found_staging, Ordering::SeqCst);
+            Ok(false)
+        }
+    }
+
+    struct RestoreAuthorizationAdapter {
+        manifest: Vec<u8>,
+        downloads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SftpTransferAdapter for RestoreAuthorizationAdapter {
+        async fn verify_host_key(&self, endpoint: &SftpEndpoint) -> Result<VerifiedSftpHost> {
+            VerifiedSftpHost::from_verified_key(
+                endpoint,
+                format!("{} ssh-ed25519 TESTKEY\n", endpoint.host),
+            )
+        }
+
+        async fn upload(&self, _: SftpTransferRequest) -> Result<SftpTransferReport> {
+            bail!("upload is not used by the restore authorization test")
+        }
+
+        async fn list_versions(&self, _: SftpListRequest) -> Result<Vec<SftpRemoteVersion>> {
+            bail!("version listing is not used by the restore authorization test")
+        }
+
+        async fn fetch_manifest(&self, _: SftpManifestRequest) -> Result<Vec<u8>> {
+            Ok(self.manifest.clone())
+        }
+
+        async fn download_payload(&self, _: SftpPayloadRequest) -> Result<()> {
+            self.downloads.fetch_add(1, Ordering::SeqCst);
+            bail!("payload download must not run for a denied restore")
         }
     }
 
@@ -4641,6 +4718,8 @@ for line in batch.read_text(encoding='utf-8').splitlines():
         let target = restore_target(&data_root, Some(&files_root), "files/new-folder").unwrap();
         assert_eq!(target.path, files_root.join("new-folder"));
         assert_eq!(target.acl_resource, "file:/new-folder");
+        assert!(!target.staging.exists());
+        create_restore_staging(&target.staging).unwrap();
         assert!(target.staging.is_dir());
         cleanup_restore_staging(&target.staging).unwrap();
 
@@ -4652,6 +4731,89 @@ for line in batch.read_text(encoding='utf-8').splitlines():
 
         fs::create_dir(files_root.join("already-exists")).unwrap();
         assert!(restore_target(&data_root, Some(&files_root), "files/already-exists").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn denied_sftp_restore_does_not_create_staging_before_authorization() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-sftp-restore-acl-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_root = root.join("data");
+        let files_root = root.join("files");
+        let source = root.join("source");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&files_root).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("backup.txt"), b"backup data").unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[42; 32]);
+        let version_id = format!("version-1-{}", uuid::Uuid::new_v4());
+        let manifest =
+            build_signed_manifest(&source, "offsite", &version_id, &signing_key).unwrap();
+        let adapter = Arc::new(RestoreAuthorizationAdapter {
+            manifest,
+            downloads: AtomicUsize::new(0),
+        });
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = BackupSftpPlugin::with_secret_store_and_adapter(
+            &data_root,
+            Arc::new(CountingSecrets(AtomicUsize::new(0))),
+            adapter.clone(),
+        )
+        .with_files_root(&files_root);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        state
+            .put(
+                PLANS_NAMESPACE,
+                "offsite",
+                &serde_json::to_string(&plan()).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                SIGNING_PUBLIC_NAMESPACE,
+                "offsite",
+                &URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes()),
+            )
+            .unwrap();
+
+        let authorizer = Arc::new(RestoreAuthorizationProbe {
+            files_root: files_root.clone(),
+            saw_staging_before_authorization: AtomicBool::new(false),
+        });
+        let context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            authorizer.clone(),
+        );
+        let result = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id": "offsite",
+                    "version_id": version_id,
+                    "destination": "files/restored",
+                    "max_bytes": 1024
+                }),
+                context,
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert!(
+            !authorizer
+                .saw_staging_before_authorization
+                .load(Ordering::SeqCst)
+        );
+        assert_eq!(adapter.downloads.load(Ordering::SeqCst), 0);
+        assert!(fs::read_dir(&files_root).unwrap().next().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

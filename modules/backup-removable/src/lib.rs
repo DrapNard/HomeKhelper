@@ -31,7 +31,7 @@ use std::{
 #[cfg(target_os = "linux")]
 use std::{
     io::{self, ErrorKind},
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     sync::Mutex,
     time::Duration,
 };
@@ -1160,19 +1160,188 @@ fn is_version(value: &str) -> bool {
     value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+struct RetentionDirectory {
+    path: PathBuf,
+    #[cfg(target_os = "linux")]
+    file: File,
+    #[cfg(target_os = "linux")]
+    identity: RemovableMountIdentity,
+}
+
+impl RetentionDirectory {
+    fn open(path: &Path, expected_identity: Option<&RemovableMountIdentity>) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .context("open removable retention directory without following symlinks")?;
+            let actual_identity = statx_removable_mount_identity_for_fd(file.as_raw_fd())?;
+            if expected_identity.is_some_and(|expected| expected != &actual_identity) {
+                bail!("removable-media retention directory is on a replaced mount")
+            }
+            let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+            Ok(Self {
+                path,
+                file,
+                identity: actual_identity,
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected_identity;
+            let path = fs::canonicalize(path).context("resolve removable retention directory")?;
+            Ok(Self { path })
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn version_path(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    fn remove_version(&self, name: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let name = CString::new(name).context("retention version contains a NUL byte")?;
+            remove_directory_tree_at(self.file.as_raw_fd(), &name, &self.identity)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fs::remove_dir_all(self.version_path(name))
+            .context("remove expired removable-media backup version")
+    }
+
+    fn sync(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.file
+            .sync_all()
+            .context("synchronize removable-media retention directory")?;
+        #[cfg(not(target_os = "linux"))]
+        sync_directory(&self.path)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn statx_removable_mount_identity_for_fd(fd: RawFd) -> Result<RemovableMountIdentity> {
+    const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x0000_4000;
+    let empty_path = b"\0";
+    // SAFETY: statx writes into a zero-initialized output struct; an empty path with AT_EMPTY_PATH
+    // refers to the already-open directory descriptor and never resolves through a mountpoint.
+    let mut metadata = unsafe { std::mem::MaybeUninit::<libc::statx>::zeroed().assume_init() };
+    // SAFETY: `empty_path` is NUL-terminated and `metadata` is a valid writable statx struct.
+    let result = unsafe {
+        libc::statx(
+            fd,
+            empty_path.as_ptr().cast(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_BASIC_STATS | STATX_MNT_ID_UNIQUE,
+            &mut metadata,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error()).context("read pinned removable mount identity");
+    }
+    if metadata.stx_mask & STATX_MNT_ID_UNIQUE == 0 {
+        bail!("kernel does not provide a unique mount identity for retention")
+    }
+    Ok(RemovableMountIdentity {
+        unique_mount_id: metadata.stx_mnt_id,
+        device_major_minor: format!("{}:{}", metadata.stx_dev_major, metadata.stx_dev_minor),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn remove_directory_tree_at(
+    parent_fd: RawFd,
+    name: &CString,
+    expected_identity: &RemovableMountIdentity,
+) -> Result<()> {
+    // SAFETY: name is a valid NUL-terminated component; flags ensure only a real directory is
+    // opened, never a symlink, and the returned descriptor is owned on success.
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error()).context("open expired backup directory by handle");
+    }
+    // SAFETY: openat returned a fresh descriptor owned by this function.
+    let directory = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let actual_identity = statx_removable_mount_identity_for_fd(directory.as_raw_fd())?;
+    if &actual_identity != expected_identity {
+        bail!("retention refuses to cross into a nested mount")
+    }
+    let path = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+    for entry in fs::read_dir(&path).context("list pinned expired backup directory")? {
+        let entry = entry.context("read pinned expired backup entry")?;
+        let child_name = CString::new(entry.file_name().as_bytes())
+            .context("expired backup entry name contains a NUL byte")?;
+        let child_path = path.join(entry.file_name());
+        let metadata =
+            fs::symlink_metadata(&child_path).context("inspect pinned expired backup entry")?;
+        if metadata.file_type().is_symlink() {
+            bail!("retention refuses symbolic links inside an expired backup")
+        } else if metadata.is_dir() {
+            remove_directory_tree_at(directory.as_raw_fd(), &child_name, expected_identity)?;
+        } else if metadata.is_file() {
+            // SAFETY: `child_name` is one directory entry from this opened directory. Unlinking
+            // relative to its pinned descriptor cannot traverse a replacement mount or symlink.
+            let result = unsafe { libc::unlinkat(directory.as_raw_fd(), child_name.as_ptr(), 0) };
+            if result < 0 {
+                return Err(io::Error::last_os_error()).context("unlink pinned backup file");
+            }
+        } else {
+            bail!("retention refuses unsupported entries inside an expired backup")
+        }
+    }
+
+    // SAFETY: `name` remains a child of the pinned parent descriptor; AT_REMOVEDIR refuses a
+    // non-empty or non-directory entry and cannot follow a symlink.
+    let result = unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+    if result < 0 {
+        return Err(io::Error::last_os_error())
+            .context("remove expired backup directory by handle");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
+    apply_retention_with_mount_check(destination, keep, None, || Ok(()))
+}
+
+fn apply_retention_with_mount_check(
+    destination: &Path,
+    keep: u32,
+    expected_identity: Option<&RemovableMountIdentity>,
+    mut verify_destination: impl FnMut() -> Result<()>,
+) -> Result<u32> {
+    let pinned_destination = RetentionDirectory::open(destination, expected_identity)?;
     let mut versions = Vec::new();
-    for entry in fs::read_dir(destination)? {
+    for entry in fs::read_dir(pinned_destination.path())? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !is_version(&name) {
             continue;
         }
-        let metadata = fs::symlink_metadata(entry.path())?;
+        let version_path = pinned_destination.version_path(&name);
+        let metadata = fs::symlink_metadata(&version_path)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             bail!("removable-media backup version path is not a regular directory")
         }
-        versions.push((name, entry.path()));
+        versions.push((name, version_path));
     }
     versions.sort_by(|left, right| left.0.cmp(&right.0));
     let remove_count = versions.len().saturating_sub(keep as usize);
@@ -1184,9 +1353,21 @@ fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
         verify_backup_version(path).context("refuse retention of an unverified backup version")?;
     }
     for (_, path) in expired {
-        fs::remove_dir_all(path).context("remove expired removable-media backup version")?;
+        // Verification can read a large version tree. Confirm the same removable mount again
+        // immediately before every destructive deletion so a device swap during verification
+        // cannot redirect retention onto whatever is now mounted at the same pathname.
+        verify_destination().context("removable-media mount changed before retention deletion")?;
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .context("retention version name is not valid UTF-8")?;
+        pinned_destination.remove_version(name)?;
     }
-    sync_directory(destination).context("synchronize removable-media retention deletions")?;
+    verify_destination()
+        .context("removable-media mount changed before retention synchronization")?;
+    pinned_destination
+        .sync()
+        .context("synchronize removable-media retention deletions")?;
     Ok(remove_count as u32)
 }
 
@@ -1609,7 +1790,15 @@ fn run_removable_backup_from_source(
             .context(
                 "removable-media destination changed or became unavailable before retention",
             )?;
-            apply_retention(&destination, keep)?
+            apply_retention_with_mount_check(&destination, keep, Some(&mount_identity), || {
+                verify_removable_mount_identity(
+                    &mount_root,
+                    &plan.mount_id,
+                    inspector.as_ref(),
+                    &mount_identity,
+                )
+                .map(|_| ())
+            })?
         }
         None => 0,
     };
@@ -2063,11 +2252,24 @@ mod tests {
 
     struct Mounted;
     impl RemovableMountInspector for Mounted {
-        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
-            Ok(Some(RemovableMountIdentity {
+        fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
+            Ok(Some(test_mount_identity(mount)?))
+        }
+    }
+
+    fn test_mount_identity(mount: &Path) -> Result<RemovableMountIdentity> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(statx_removable_mount_identity(mount)?.1)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mount;
+            Ok(RemovableMountIdentity {
                 unique_mount_id: 77,
                 device_major_minor: "8:1".into(),
-            }))
+            })
         }
     }
     struct Unmounted;
@@ -2079,40 +2281,35 @@ mod tests {
 
     struct HotplugMountInspector(AtomicBool);
     impl RemovableMountInspector for HotplugMountInspector {
-        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
-            Ok(self
-                .0
+        fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
+            self.0
                 .load(Ordering::Acquire)
-                .then_some(RemovableMountIdentity {
-                    unique_mount_id: 77,
-                    device_major_minor: "8:1".into(),
-                }))
+                .then(|| test_mount_identity(mount))
+                .transpose()
         }
     }
 
     struct RemoveAfterMountChecks(AtomicUsize);
     impl RemovableMountInspector for RemoveAfterMountChecks {
-        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
-            Ok(
-                (self.0.fetch_add(1, Ordering::AcqRel) == 0).then_some(RemovableMountIdentity {
-                    unique_mount_id: 77,
-                    device_major_minor: "8:1".into(),
-                }),
-            )
+        fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
+            if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
+                Ok(Some(test_mount_identity(mount)?))
+            } else {
+                Ok(None)
+            }
         }
     }
 
     struct ReplaceWithSameDeviceNumber(AtomicUsize);
     impl RemovableMountInspector for ReplaceWithSameDeviceNumber {
-        fn removable_mount_identity(&self, _: &Path) -> Result<Option<RemovableMountIdentity>> {
-            let unique_mount_id = if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
-                77
-            } else {
-                78
-            };
+        fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
+            let mut identity = test_mount_identity(mount)?;
+            if self.0.fetch_add(1, Ordering::AcqRel) > 0 {
+                identity.unique_mount_id = identity.unique_mount_id.saturating_add(1);
+            }
             Ok(Some(RemovableMountIdentity {
-                unique_mount_id,
-                device_major_minor: "8:1".into(),
+                unique_mount_id: identity.unique_mount_id,
+                device_major_minor: identity.device_major_minor,
             }))
         }
     }
@@ -2406,6 +2603,101 @@ mod tests {
         fs::create_dir(destination.join("00000000000000000001")).unwrap();
         symlink("/tmp", destination.join("00000000000000000002")).unwrap();
         assert!(apply_retention(&destination, 1).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_rechecks_mount_after_version_verification_before_deleting() {
+        let root = root("retention-mount-swap");
+        let destination = root.join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        for number in 1..=3 {
+            let version_root = destination.join(format!("{number:020}"));
+            fs::create_dir(&version_root).unwrap();
+            let payload = format!("backup version {number}").into_bytes();
+            fs::write(version_root.join("payload.txt"), &payload).unwrap();
+            let manifest = BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                files: vec![BackupManifestFile {
+                    path: "payload.txt".into(),
+                    size: payload.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&payload)),
+                }],
+            };
+            fs::write(
+                version_root.join(MANIFEST_NAME),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let mut mount_checks = 0;
+        let error = apply_retention_with_mount_check(&destination, 1, None, || {
+            mount_checks += 1;
+            bail!("simulated removable mount replacement")
+        })
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("mount changed before retention deletion"));
+        assert_eq!(mount_checks, 1);
+        for number in 1..=3 {
+            assert!(destination.join(format!("{number:020}")).is_dir());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_deletes_relative_to_pinned_directory_if_path_is_replaced() {
+        let root = root("retention-pinned-directory");
+        let destination = root.join("destination");
+        let original_volume = root.join("original-volume");
+        fs::create_dir_all(&destination).unwrap();
+        for number in 1..=3 {
+            let version_root = destination.join(format!("{number:020}"));
+            fs::create_dir(&version_root).unwrap();
+            let payload = format!("backup version {number}").into_bytes();
+            fs::write(version_root.join("payload.txt"), &payload).unwrap();
+            let manifest = BackupManifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                files: vec![BackupManifestFile {
+                    path: "payload.txt".into(),
+                    size: payload.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&payload)),
+                }],
+            };
+            fs::write(
+                version_root.join(MANIFEST_NAME),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let mut replaced = false;
+        let removed = apply_retention_with_mount_check(&destination, 1, None, || {
+            if !replaced {
+                // Simulate the mountpoint being replaced after the pathname check but before
+                // unlinkat. The open directory descriptor must keep deletion on the old tree.
+                fs::rename(&destination, &original_volume)?;
+                fs::create_dir(&destination)?;
+                fs::create_dir(destination.join("00000000000000000001"))?;
+                fs::write(
+                    destination.join("00000000000000000001/untouched"),
+                    b"replacement volume",
+                )?;
+                replaced = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(removed, 2);
+        assert!(!original_volume.join("00000000000000000001").exists());
+        assert!(!original_volume.join("00000000000000000002").exists());
+        assert!(original_volume.join("00000000000000000003").is_dir());
+        assert_eq!(
+            fs::read(destination.join("00000000000000000001/untouched")).unwrap(),
+            b"replacement volume"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

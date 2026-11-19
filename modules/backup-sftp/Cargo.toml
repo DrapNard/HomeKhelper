@@ -24,4 +24,5 @@ zeroize.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+homekhelper-auth = { path = "../../crates/homekhelper-auth" }
 homekhelper-events = { path = "../../crates/homekhelper-events" }
