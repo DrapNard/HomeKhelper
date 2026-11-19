@@ -980,6 +980,18 @@ impl Plugin for StoragePlugin {
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
         self.operation_resource(operation, &input)?;
+        if operation == "list_workload_roots" {
+            let roots = match self
+                .call_helper(PrivilegedRequest::ListManagedVolumeRoots)
+                .await?
+            {
+                PrivilegedResponse::ManagedVolumeRoots { roots } => roots,
+                _ => bail!("privileged storage helper returned an unexpected response"),
+            };
+            return Ok(serde_json::to_value(
+                filter_visible_workload_roots(roots, &context).await?,
+            )?);
+        }
         if operation != "list_managed_volume_copies" {
             return self.invoke(operation, input).await;
         }
@@ -1024,6 +1036,10 @@ impl Plugin for StoragePlugin {
                 bail!(
                     "managed-volume receipt inventory requires an invocation authorization context"
                 )
+            }
+            #[cfg(target_os = "linux")]
+            "list_workload_roots" => {
+                bail!("managed workload roots require an invocation authorization context")
             }
             #[cfg(target_os = "linux")]
             "list_backup_snapshot_leases" => {
@@ -1082,16 +1098,6 @@ impl Plugin for StoragePlugin {
                     &path,
                 )?)?)
             }
-            #[cfg(target_os = "linux")]
-            "list_workload_roots" => match self
-                .call_helper(PrivilegedRequest::ListManagedVolumeRoots)
-                .await?
-            {
-                PrivilegedResponse::ManagedVolumeRoots { roots } => {
-                    Ok(serde_json::to_value(roots)?)
-                }
-                _ => bail!("privileged storage helper returned an unexpected response"),
-            },
             #[cfg(target_os = "linux")]
             "register_workload_root" => {
                 let id = input["id"]
@@ -1264,8 +1270,75 @@ impl Plugin for StoragePlugin {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn filter_visible_workload_roots(
+    roots: Vec<ManagedVolumeRoot>,
+    context: &InvocationContext,
+) -> Result<Vec<ManagedVolumeRoot>> {
+    let mut visible = Vec::with_capacity(roots.len());
+    for root in roots {
+        let resource = format!("storage:workload-root:{}", root.id);
+        if context.can(&resource, "storage.view").await? {
+            visible.push(root);
+        }
+    }
+    Ok(visible)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workload_root_inventory_filters_paths_by_root_acl() {
+        use homekhelper_auth::Subject;
+        use homekhelper_plugin_api::{
+            InvocationAuthorizationDecision, InvocationAuthorizer, InvocationContext,
+        };
+        use std::sync::Arc;
+
+        struct DenyAll;
+        #[async_trait::async_trait]
+        impl InvocationAuthorizer for DenyAll {
+            async fn can(&self, _: &str, _: &str) -> anyhow::Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let context = InvocationContext::new(Subject::bootstrap_admin(), Arc::new(DenyAll))
+            .with_authorized_decisions([
+                InvocationAuthorizationDecision {
+                    resource: "storage:workload-root:fast".into(),
+                    action: "storage.view".into(),
+                    allowed: true,
+                },
+                InvocationAuthorizationDecision {
+                    resource: "storage:workload-root:private".into(),
+                    action: "storage.view".into(),
+                    allowed: false,
+                },
+            ])
+            .unwrap();
+        let roots = vec![
+            homekhelper_privileged::ManagedVolumeRoot {
+                id: "fast".into(),
+                mount_path: "/mnt/fast".into(),
+                directory: "/mnt/fast/.homekhelper/containers".into(),
+            },
+            homekhelper_privileged::ManagedVolumeRoot {
+                id: "private".into(),
+                mount_path: "/mnt/private".into(),
+                directory: "/mnt/private/.homekhelper/containers".into(),
+            },
+        ];
+
+        let visible = super::filter_visible_workload_roots(roots, &context)
+            .await
+            .unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "fast");
+        assert_eq!(visible[0].mount_path, std::path::PathBuf::from("/mnt/fast"));
+    }
+
     #[test]
     fn only_reserved_uuid_apfs_mount_paths_are_managed_workload_roots() {
         assert!(super::apfs_managed_mount_path(
