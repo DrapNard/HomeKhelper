@@ -85,7 +85,11 @@ if len(drives) != 2 or actual != expected:
     raise SystemExit("refusing disk operations: QEMU must attach exactly the disposable system and Btrfs QCOW2 images")
 
 image_path = os.path.join(vm_root, "btrfs-test.qcow2")
-image = json.loads(subprocess.check_output(["qemu-img", "info", "--output=json", image_path]))
+image = json.loads(
+    subprocess.check_output(
+        ["qemu-img", "info", "--force-share", "--output=json", image_path]
+    )
+)
 if image.get("format") != "qcow2" or image.get("backing-filename"):
     raise SystemExit("refusing disk operations: Btrfs test disk must be a standalone QCOW2")
 PY
@@ -258,13 +262,18 @@ candidate_sha256=$(cat "$artifacts/candidate-artifact.sha256")
 [[ $candidate_sha256 =~ ^[a-f0-9]{64}$ ]]
 printf '%s\n' 'verified and unpacked immutable release archive without source or signing key'
 
-command -v btrfs >/dev/null
 test "$(lsblk --nodeps --noheadings --output TYPE "$device" | tr -d '[:space:]')" = disk
 test -z "$(lsblk --noheadings --output MOUNTPOINT "$device" | tr -d '[:space:]')"
 test "$(blkid --output value --match-tag TYPE "$device")" = btrfs
 root_source=$(findmnt --noheadings --output SOURCE --target / | tr -d '[:space:]')
 root_disk=$(lsblk --noheadings --output PKNAME "$root_source" | tr -d '[:space:]')
 test "$(basename "$device")" != "$root_disk"
+command -v btrfs >/dev/null || {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update --quiet
+  apt-get install --yes --quiet btrfs-progs
+}
+command -v btrfs >/dev/null
 
 install --directory --mode 0755 "$mount_root"
 chmod 0755 "$mount_root"
