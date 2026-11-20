@@ -136,6 +136,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   failure, active-workload and stale-receipt rollback refusal, stale-receipt retirement refusal,
   successful receipt-bound rollback, and separately confirmed source retirement. Its data and
   compression path passed earlier; the latest receipt-bound gate has not yet been rerun end to end.
+  An exact-candidate rerun was blocked before installation because the disposable clone's original
+  SSH key is missing; no API, Podman or Btrfs mutation ran, and its QCOW backings remained unchanged.
 - **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The updated orphan-
   snapshot cleanup gate passed in a disposable Debian 13 guest on 2026-11-17, including nested-
   subvolume refusal; this does not replace production-host or rescue-media validation.
@@ -173,8 +175,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   image/port update, explicit removal and local HTTPS routing, with runtime/catalog/stack checks.
   The exact-head signed candidate `9b07edc` passed this Debian 13 Podman/Caddy browser path on
   2026-11-20. The broader Chromium suite passed Embed and Apps/ACL assertions but hit a temporary
-  profile cleanup error before its Compose section; Compose passed separately. Docker live parity
-  and the cleanup flake remain open.
+  profile cleanup error before its Compose section; Compose passed separately. The harness now
+  terminates Chromium's isolated process group before profile removal, and a local child-process
+  regression passes. The full guest rerun is blocked because the disposable VM's SSH key is missing.
+  Docker live parity remains open.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and

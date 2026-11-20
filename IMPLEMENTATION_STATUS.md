@@ -17,13 +17,23 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - The broader Chromium suite passed Embed and the Apps/ACL assertions, then failed only while
   deleting a temporary restricted Chromium profile (`OSError: Directory not empty`). It stopped
   before its Compose section, which was run separately and passed as above. This is a browser-test
-  cleanup failure, not a complete pass of the broader suite.
+  cleanup failure, not a complete pass of the broader suite. The harness now starts Chromium in an
+  isolated process group and stops child processes before profile removal; its local child-process
+  cleanup regression passes. A full guest rerun is still pending because the disposable clone's
+  SSH private key is missing; 18 other temporary keys were rejected, and no test was run on that
+  clone.
 - The one-vCPU guest used restricted networking and cached images only; no package or image pull,
   host disk operation, or external network access occurred. The guest was powered off cleanly;
   the new overlay and all three QCOW backings passed `qemu-img check`. No VM remains running.
 
 This validates the current single-node Podman/Compose/Caddy path on the exact pushed source. Docker
 live parity, the broader browser-suite cleanup, and full release qualification remain open.
+
+- An exact-candidate Podman/Btrfs rerun was prepared against a previously formatted disposable
+  Debian QCOW, but the clone's original SSH private key is missing. No install, API call, Podman
+  workload, or Btrfs mutation ran. A fresh COW overlay and its backing chain passed `qemu-img check`;
+  the overlay is retained under `/dev/shm`. QEMU is stopped, but the guest could not receive a
+  graceful poweroff. Do not count this as Btrfs acceptance for the exact candidate.
 
 ## Latest single-node Podman acceptance — 2026-11-20
 

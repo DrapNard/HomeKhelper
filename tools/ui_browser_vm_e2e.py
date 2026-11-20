@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import shutil
 import socket
 import stat
@@ -156,6 +157,35 @@ def self_test_ui_temporary_directories() -> None:
         assert not first.exists()
         assert second.is_dir(), "cleanup removed a sibling temporary directory"
         cleanup_ui_temporary_directory(second, "archive")
+
+        marker = Path(parent) / "child-survived-browser-stop"
+        child_code = (
+            "import pathlib,sys,time; time.sleep(0.4); "
+            "pathlib.Path(sys.argv[1]).write_text('survived', encoding='utf-8')"
+        )
+        parent_code = (
+            "import subprocess,sys,time; "
+            "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); "
+            "print('ready', flush=True); time.sleep(30)"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", parent_code, child_code, str(marker)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            if process.stdout is None or process.stdout.readline().strip() != "ready":
+                raise AssertionError("browser-stop process group did not start")
+            stop_chromium(process)
+        finally:
+            if process.poll() is None:
+                stop_chromium(process)
+            if process.stdout is not None:
+                process.stdout.close()
+        time.sleep(0.5)
+        assert not marker.exists(), "browser child kept writing after profile cleanup began"
         assert not second.exists()
     print("UI temporary directory allocation and bounded cleanup checks passed.")
 
@@ -1251,8 +1281,41 @@ def start_chromium(
             env=environment,
             stdout=subprocess.DEVNULL,
             stderr=stderr_file,
+            start_new_session=True,
         )
     return process, stderr_path
+
+
+def stop_chromium(process: subprocess.Popen) -> None:
+    """Stop Chromium and its helpers before removing the profile they may still write."""
+    process_group = process.pid
+    try:
+        os.killpg(process_group, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+    # Chromium can exit its browser process while utility/renderer children are still flushing
+    # profile files. Wait briefly for the whole isolated group, then force-stop any survivor.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(process_group, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(process_group, signal.SIGKILL)
+    except ProcessLookupError:
+        return
 
 
 def connect_browser(
@@ -1530,12 +1593,7 @@ def verify_restricted_apps_workspace(
     finally:
         if devtools is not None:
             devtools.close()
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        stop_chromium(process)
         cleanup_ui_temporary_directory(profile, "restricted")
 
 
@@ -4530,12 +4588,7 @@ def main() -> None:
     finally:
         if devtools is not None:
             devtools.close()
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        stop_chromium(process)
         cleanup_ui_temporary_directory(profile, "browser")
         cleanup_ui_temporary_directory(archive_download_directory, "archive")
 
