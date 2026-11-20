@@ -20,9 +20,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   lock was held and after it was released. See the exact-candidate evidence in
   [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
 - **Partial:** full release qualification remains. Podman and Docker both passed the signed
-  single-node runtime gates. The immediate priorities are an end-to-end app install from a public
-  registry/catalog, Btrfs generation rollback on the signed candidate, and coordinated migration
-  of multiple app workloads. OpenVSCode and distributed-node work are outside this focus.
+  single-node runtime gates. The public Docker Hub catalog now installs a digest-pinned app with
+  Podman under the tested ACL flow, and Btrfs generation rollback passed on the signed candidate.
+  The next single-node priority is coordinated migration of all volumes in a multi-container app,
+  followed by the remaining release qualification. OpenVSCode and distributed-node work are
+  outside this focus.
 
 ## Phase 1 — identity, policy and secrets
 

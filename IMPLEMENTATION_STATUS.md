@@ -49,8 +49,8 @@ optional LUKS UI path, and full release qualification remain open.
   backing chain. The preparation COW containing the package and local image remains retained as
   immutable test evidence.
 
-This closes live Docker runtime parity for the signed single-node candidate. It does not verify
-catalog searches or image pulls against Docker Hub or another public registry.
+This closes live Docker runtime parity for the signed single-node candidate. The Docker run used a
+guest-local registry; the real public Docker Hub catalog and Podman pull are recorded below.
 
 ## Podman Docker Hub catalog installation — 2026-11-20
 
@@ -71,6 +71,20 @@ catalog searches or image pulls against Docker Hub or another public registry.
   from checkout `3ac6b80` with a signed worktree inventory that included these source changes; they
   are now committed in Git. The VM used one vCPU and guest-only NAT, was shut down cleanly, and its
   QCOW passed `qemu-img check`.
+
+## Signed Btrfs generation rollback — 2026-11-20
+
+- The same verified candidate passed `tools/generation_vm_e2e.sh` on Debian 13 with a dedicated
+  guest-only Btrfs QCOW attached as `/dev/vdb`. The gate verified its pinned archive digest inside
+  the guest before activation.
+- A healthy first generation activated. A second generation with a failing health check rolled
+  back to the first generation and restored its SQLite state. A separate interrupted activation
+  recovered at daemon startup; the previous Btrfs snapshot and journal were then retired.
+- The test harness now uses shared read-only QCOW inspection when QEMU has the disk open, and
+  installs `btrfs-progs` inside the guest only after verifying `/dev/vdb` is an unmounted Btrfs disk
+  distinct from `/`. The gate passed after these adjustments. QEMU shut down cleanly; both QCOW
+  images passed `qemu-img check`, `/dev/vdb` remained Btrfs and was unmounted, and the daemon was
+  healthy after cleanup.
 
 - A first Btrfs rerun could not use a disposable clone whose original SSH key had been lost; it
   performed no guest mutation. The exact-head gate then passed on a fresh COW clone of the
