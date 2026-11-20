@@ -251,7 +251,9 @@ impl DockerHubApi for HttpDockerHubApi {
             .and_then(|value| value.to_str().ok())
             .filter(|digest| valid_digest(digest))
             .ok_or_else(|| anyhow!("Docker Hub response did not contain a valid SHA-256 digest"))?;
-        Ok(format!("{repository}@{digest}"))
+        // Return a fully qualified OCI reference so daemonless runtimes such as Podman
+        // can pull it without relying on host-specific unqualified-name search settings.
+        Ok(format!("docker.io/{repository}@{digest}"))
     }
 
     async fn tags(&self, repository: &str) -> Result<Vec<HubTag>> {
@@ -580,7 +582,7 @@ fn valid_digest(digest: &str) -> bool {
 }
 
 fn validate_resolved_image(repository: &str, image: &str) -> Result<()> {
-    let prefix = format!("{repository}@");
+    let prefix = format!("docker.io/{repository}@");
     let digest = image
         .strip_prefix(&prefix)
         .ok_or_else(|| anyhow!("Docker Hub resolved an image for a different repository"))?;
@@ -662,7 +664,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("resolve:{repository}:{tag}"));
-            Ok(format!("{repository}@sha256:{}", "a".repeat(64)))
+            Ok(format!("docker.io/{repository}@sha256:{}", "a".repeat(64)))
         }
     }
 
@@ -790,7 +792,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             resolved["image"],
-            format!("library/nginx@sha256:{}", "b".repeat(64))
+            format!("docker.io/library/nginx@sha256:{}", "b".repeat(64))
         );
 
         let requests = server.join().unwrap();
@@ -879,7 +881,7 @@ mod tests {
     async fn resolution_rejects_a_different_repository_or_mutable_digest_before_catalog_use() {
         let invalid_images = [
             format!("attacker/image@sha256:{}", "a".repeat(64)),
-            "library/nginx@sha256:not-a-digest".to_owned(),
+            "docker.io/library/nginx@sha256:not-a-digest".to_owned(),
             "library/nginx:latest".to_owned(),
         ];
 

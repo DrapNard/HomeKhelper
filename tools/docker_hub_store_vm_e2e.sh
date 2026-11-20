@@ -10,6 +10,11 @@ readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 readonly admin_password_file="${HOMEKHELPER_DOCKER_HUB_ADMIN_PASSWORD_FILE:-${vm_root}/.integration-admin-password}"
+readonly runtime="${HOMEKHELPER_DOCKER_HUB_RUNTIME:-docker}"
+case "$runtime" in
+  docker|podman) ;;
+  *) printf '%s\n' 'HOMEKHELPER_DOCKER_HUB_RUNTIME must be docker or podman.' >&2; exit 2 ;;
+esac
 
 [[ -r $ssh_key && -r $ssh_known_hosts ]] || {
   printf 'No prepared disposable Debian VM found at %s.\n' "$vm_root" >&2
@@ -28,10 +33,26 @@ readonly admin_password_base64="$(printf '%s' "$admin_password" | base64 | tr -d
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-  "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' bash -s" <<'REMOTE'
+  "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' HOMEKHELPER_E2E_RUNTIME='$runtime' bash -s" <<'REMOTE'
 set -euo pipefail
 
 readonly password="$(printf '%s' "${HOMEKHELPER_E2E_PASSWORD_BASE64:?}" | base64 --decode)"
+readonly runtime="${HOMEKHELPER_E2E_RUNTIME:?}"
+case "$runtime" in
+  docker)
+    readonly runtime_binary=docker
+    readonly runtime_package=docker.io
+    readonly runtime_plugin=containers.docker
+    readonly runtime_override='HOMEKHELPER_DOCKER_RUNTIME=true'
+    ;;
+  podman)
+    readonly runtime_binary=podman
+    readonly runtime_package=podman
+    readonly runtime_plugin=containers.podman
+    readonly runtime_override='HOMEKHELPER_PODMAN_RUNTIME=true'
+    ;;
+  *) printf '%s\n' 'unsupported container runtime' >&2; exit 2 ;;
+esac
 readonly app_id='docker-hub-e2e-nginx'
 readonly viewer='docker-hub-store-viewer'
 readonly host_port=28490
@@ -73,8 +94,10 @@ login_admin() {
 cleanup() {
   if [[ -f $admin_jar ]]; then
     login_admin >/dev/null 2>&1 || true
-    if docker inspect "$app_id" >/dev/null 2>&1; then docker rm --force "$app_id" >/dev/null 2>&1 || true; fi
-    if [[ -n $image_ref ]]; then docker image rm "$image_ref" >/dev/null 2>&1 || true; fi
+    if "$runtime_binary" inspect "$app_id" >/dev/null 2>&1; then
+      "$runtime_binary" rm --force "$app_id" >/dev/null 2>&1 || true
+    fi
+    if [[ -n $image_ref ]]; then "$runtime_binary" image rm "$image_ref" >/dev/null 2>&1 || true; fi
     if [[ -n $admin_csrf ]]; then
       for rule in docker-hub-e2e-plugin-list docker-hub-e2e-store-visible \
         docker-hub-e2e-apps-visible docker-hub-e2e-store-query docker-hub-e2e-catalog-read; do
@@ -93,13 +116,13 @@ trap cleanup EXIT
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update --quiet
-apt-get install --yes --quiet docker.io curl
-systemctl enable --now docker.service
+apt-get install --yes --quiet "$runtime_package" curl
+if [[ $runtime == docker ]]; then systemctl enable --now docker.service; fi
 for attempt in {1..30}; do
-  if docker info >/dev/null 2>&1; then break; fi
+  if "$runtime_binary" info >/dev/null 2>&1; then break; fi
   sleep 1
 done
-docker info >/dev/null
+"$runtime_binary" info >/dev/null
 if ss -Hltn "sport = :$host_port" | grep --quiet .; then
   printf 'Refusing to use guest TCP port %s; it is already occupied.\n' "$host_port" >&2
   exit 1
@@ -110,13 +133,13 @@ if [[ -e $override_file || -L $override_file ]]; then
     printf 'Refusing to replace unexpected Docker runtime override: %s\n' "$override_file" >&2
     exit 1
   }
-  [[ $(<"$override_file") == $'[Service]\nEnvironment=HOMEKHELPER_DOCKER_RUNTIME=true' ]] || {
+  [[ $(<"$override_file") == $'[Service]\nEnvironment='"$runtime_override" ]] || {
     printf 'Refusing to replace unexpected Docker runtime override: %s\n' "$override_file" >&2
     exit 1
   }
 else
   install --directory --mode 0755 "$override_directory"
-  printf '[Service]\nEnvironment=HOMEKHELPER_DOCKER_RUNTIME=true\n' > "$override_file"
+  printf '[Service]\nEnvironment=%s\n' "$runtime_override" > "$override_file"
 fi
 systemctl daemon-reload
 systemctl restart homekhelperd.service
@@ -147,8 +170,8 @@ fi
 login_admin
 
 plugins="$(api_expect "$admin_jar" GET '/api/v1/plugins' '' '' 200)"
-printf '%s' "$plugins" | python3 -c 'import json,sys; ids={p["id"] for p in json.load(sys.stdin)}; required={"docker-hub.store","containers.docker","apps.core"}; missing=required-ids; assert not missing, f"missing installed plugins: {sorted(missing)}"'
-printf '%s\n' 'Docker Hub provider is visible beside the installed Docker and Apps providers.'
+printf '%s' "$plugins" | python3 -c 'import json,sys; ids={p["id"] for p in json.load(sys.stdin)}; required={"docker-hub.store",sys.argv[1],"apps.core"}; missing=required-ids; assert not missing, f"missing installed plugins: {sorted(missing)}"' "$runtime_plugin"
+printf 'Docker Hub provider is visible beside the installed %s and Apps providers.\n' "$runtime_plugin"
 
 user_password="$(openssl rand -hex 24)"
 user_payload="$(python3 -c 'import json,sys; print(json.dumps({"username":"docker-hub-store-viewer","display_name":"Docker Hub store viewer","password":sys.argv[1],"administrator":False}))' "$user_password")"
@@ -188,10 +211,10 @@ printf 'Public Docker Hub discovery returned %s.\n' "$repository"
 resolve_payload="$(python3 -c 'import json,sys; print(json.dumps({"repository":sys.argv[1],"tag":"latest"}))' "$repository")"
 resolved="$(api_expect "$viewer_jar" POST '/api/v1/plugins/docker-hub.store/operations/resolve' \
   "$resolve_payload" "$viewer_csrf" 200)"
-image_ref="$(printf '%s' "$resolved" | python3 -c 'import json,re,sys; image=json.load(sys.stdin)["image"]; assert re.fullmatch(r"library/nginx@sha256:[0-9a-fA-F]{64}",image), image; print(image)')"
+image_ref="$(printf '%s' "$resolved" | python3 -c 'import json,re,sys; image=json.load(sys.stdin)["image"]; assert re.fullmatch(r"docker\.io/library/nginx@sha256:[0-9a-fA-F]{64}",image), image; print(image)')"
 printf 'Registry resolved the tag to %s.\n' "$image_ref"
 
-catalog_payload="$(python3 -c 'import json,sys; print(json.dumps({"manifest_version":1,"id":"docker-hub-e2e-nginx","name":"Docker Hub E2E nginx","runtime":"docker","description":"Disposable Docker Hub store integration workload","package":{"format_version":1,"image":sys.argv[1],"deployment":{"ports":[{"host_port":28490,"container_port":80,"protocol":"tcp"}],"volumes":[],"networks":[],"secret_environment":[],"requested_capabilities":[],"privileged_access":[]}}}))' "$image_ref")"
+catalog_payload="$(python3 -c 'import json,sys; print(json.dumps({"manifest_version":1,"id":"docker-hub-e2e-nginx","name":"Docker Hub E2E nginx","runtime":sys.argv[1],"description":"Disposable Docker Hub store integration workload","package":{"format_version":1,"image":sys.argv[2],"deployment":{"ports":[{"host_port":28490,"container_port":80,"protocol":"tcp"}],"volumes":[],"networks":[],"secret_environment":[],"requested_capabilities":[],"privileged_access":[]}}}))' "$runtime" "$image_ref")"
 api_expect "$viewer_jar" POST '/api/v1/plugins/apps.core/operations/preflight_catalog' \
   "{\"id\":\"$app_id\"}" "$viewer_csrf" 403 >/dev/null
 api_expect "$viewer_jar" POST '/api/v1/plugins/apps.core/operations/upsert_catalog' \
@@ -208,18 +231,18 @@ viewer_catalog="$(api_expect "$viewer_jar" POST '/api/v1/plugins/apps.core/opera
 printf '%s' "$viewer_catalog" | python3 -c 'import json,sys; assert any(a["id"]=="docker-hub-e2e-nginx" for a in json.load(sys.stdin))'
 api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/preflight_workload' \
   "{\"id\":\"$app_id\"}" "$admin_csrf" 200 >/dev/null
-api_expect "$admin_jar" POST '/api/v1/plugins/containers.docker/operations/pull_image' \
+api_expect "$admin_jar" POST "/api/v1/plugins/$runtime_plugin/operations/pull_image" \
   "{\"image\":\"$image_ref\"}" "$admin_csrf" 200 >/dev/null
-api_expect "$admin_jar" POST '/api/v1/plugins/containers.docker/operations/create' \
+api_expect "$admin_jar" POST "/api/v1/plugins/$runtime_plugin/operations/create" \
   "{\"id\":\"$app_id\",\"image\":\"$image_ref\",\"ports\":[{\"host_port\":$host_port,\"container_port\":80,\"protocol\":\"tcp\"}],\"volumes\":[]}" \
   "$admin_csrf" 200 >/dev/null
 api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/upsert' \
   "{\"id\":\"$app_id\",\"name\":\"Docker Hub E2E nginx\",\"url\":\"http://127.0.0.1:$host_port/\",\"embed_url\":null,\"icon\":null,\"enabled\":true}" \
   "$admin_csrf" 200 >/dev/null
-api_expect "$admin_jar" POST '/api/v1/plugins/containers.docker/operations/start' \
+api_expect "$admin_jar" POST "/api/v1/plugins/$runtime_plugin/operations/start" \
   "{\"id\":\"$app_id\"}" "$admin_csrf" 200 >/dev/null
 
-docker inspect --format '{{.State.Running}} {{.Config.Image}}' "$app_id" | \
+"$runtime_binary" inspect --format '{{.State.Running}} {{.Config.Image}}' "$app_id" | \
   grep --fixed-strings -- "$image_ref" | grep --quiet '^true '
 catalog="$(api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/list_catalog' '{}' "$admin_csrf" 200)"
 apps="$(api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/list' '{}' "$admin_csrf" 200)"
@@ -227,15 +250,15 @@ printf '%s' "$catalog" | python3 -c 'import json,sys; entries=json.load(sys.stdi
 printf '%s' "$apps" | python3 -c 'import json,sys; assert any(a["id"]=="docker-hub-e2e-nginx" for a in json.load(sys.stdin))'
 printf '%s\n' 'Digest-pinned catalog entry deployed through Apps; container and launcher are live.'
 
-api_expect "$admin_jar" POST '/api/v1/plugins/containers.docker/operations/stop' \
+api_expect "$admin_jar" POST "/api/v1/plugins/$runtime_plugin/operations/stop" \
   "{\"id\":\"$app_id\"}" "$admin_csrf" 200 >/dev/null
-api_expect "$admin_jar" POST '/api/v1/plugins/containers.docker/operations/remove' \
+api_expect "$admin_jar" POST "/api/v1/plugins/$runtime_plugin/operations/remove" \
   "{\"id\":\"$app_id\"}" "$admin_csrf" 200 >/dev/null
 api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/retire_workload' \
   "{\"id\":\"$app_id\"}" "$admin_csrf" 200 >/dev/null
 api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/remove_catalog' \
   "{\"id\":\"$app_id\"}" "$admin_csrf" 200 >/dev/null
-! docker inspect "$app_id" >/dev/null 2>&1
+! "$runtime_binary" inspect "$app_id" >/dev/null 2>&1
 catalog="$(api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/list_catalog' '{}' "$admin_csrf" 200)"
 apps="$(api_expect "$admin_jar" POST '/api/v1/plugins/apps.core/operations/list' '{}' "$admin_csrf" 200)"
 printf '%s' "$catalog" | python3 -c 'import json,sys; assert all(a["id"]!="docker-hub-e2e-nginx" for a in json.load(sys.stdin))'
