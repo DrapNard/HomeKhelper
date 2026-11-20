@@ -174,11 +174,13 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   retry. The signed-candidate browser gate now covers catalog import, deployment through Caddy,
   image/port update, explicit removal and local HTTPS routing, with runtime/catalog/stack checks.
   The exact-head signed candidate `9b07edc` passed this Debian 13 Podman/Caddy browser path on
-  2026-11-20. The broader Chromium suite passed Embed and Apps/ACL assertions but hit a temporary
+  2026-11-20, and the same exact signed candidate passed the full Podman/Btrfs API/helper guest
+  gate on that date, including shared-volume backup/restore, compression, mount-loss recovery and
+  cleanup. The broader Chromium suite passed Embed and Apps/ACL assertions but hit a temporary
   profile cleanup error before its Compose section; Compose passed separately. The harness now
   terminates Chromium's isolated process group before profile removal, and a local child-process
-  regression passes. The full guest rerun is blocked because the disposable VM's SSH key is missing.
-  Docker live parity remains open.
+  regression passes. A full browser rerun is pending because the disposable UI VM's SSH key is
+  missing. Docker live parity remains open.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and

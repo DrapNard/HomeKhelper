@@ -29,11 +29,22 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 This validates the current single-node Podman/Compose/Caddy path on the exact pushed source. Docker
 live parity, the broader browser-suite cleanup, and full release qualification remain open.
 
-- An exact-candidate Podman/Btrfs rerun was prepared against a previously formatted disposable
-  Debian QCOW, but the clone's original SSH private key is missing. No install, API call, Podman
-  workload, or Btrfs mutation ran. A fresh COW overlay and its backing chain passed `qemu-img check`;
-  the overlay is retained under `/dev/shm`. QEMU is stopped, but the guest could not receive a
-  graceful poweroff. Do not count this as Btrfs acceptance for the exact candidate.
+- A first Btrfs rerun could not use a disposable clone whose original SSH key had been lost; it
+  performed no guest mutation. The exact-head gate then passed on a fresh COW clone of the
+  preserved Debian 13/Podman/Btrfs fixture. `/var/lib` was migrated inside the clone to the
+  existing guest-only Btrfs QCOW (`@varlib` with a managed HomeKhelper child); a 2,510-entry
+  semantic manifest matched before/after, the volume UUID stayed unchanged, and `/var/lib` mounted
+  from that Btrfs disk after reboot. The backing QCOWs were not modified.
+- The same signed `9b07edc` candidate passed `tools/podman_vm_e2e.sh` with Podman 5.4.2/crun and a
+  cached immutable BusyBox image. The gate covered Compose/catalog lifecycle, private and shared
+  volumes with two active consumers, live backup/restore, compression/recompression, refusal and
+  recovery after mount loss, data-hash preservation, exact-volume purge with sibling preservation,
+  idempotent retry and failed-create compensation. Result: `Podman plugin VM integration test
+  passed.` No apt update or image pull ran.
+- Cleanup left no test workload, network or mount; daemon/helper remained healthy and the original
+  Btrfs UUID was unchanged. The guest received a clean poweroff, every COW/backing passed
+  `qemu-img check`, and the temporary overlays remain under `/dev/shm` for review. No host disk or
+  host network setting was touched.
 
 ## Latest single-node Podman acceptance — 2026-11-20
 
