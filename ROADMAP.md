@@ -132,12 +132,13 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   a UUID-bound rollback receipt, retained source data, and separately confirmed source retirement.
   Source-only contracts cover canonical non-nil UUID receipts, rollback ordering after a failed app
   replacement, a lost copy response without guessing a destructive receipt, and the typed retirement
-  request. The disposable guest gate contains data/compression verification, injected receive
-  failure, active-workload and stale-receipt rollback refusal, stale-receipt retirement refusal,
-  successful receipt-bound rollback, and separately confirmed source retirement. Its data and
-  compression path passed earlier; the latest receipt-bound gate has not yet been rerun end to end.
-  An exact-candidate rerun was blocked before installation because the disposable clone's original
-  SSH key is missing; no API, Podman or Btrfs mutation ran, and its QCOW backings remained unchanged.
+  request. The exact signed candidate `9b07edc` passed the full disposable Debian Btrfs migration
+  gate using real Podman 5.4.2: data and metadata preservation, ACL/xattrs, compression, UUID-bound
+  receipt, active-workload and stale-receipt refusal, receipt-bound rollback, separately confirmed
+  source retirement, recovery after helper interruption, and cleanup. No image pull ran; the
+  workload image was imported from a guest-local tar. The same test harness retains Docker as its
+  default and now supports an explicit Podman runtime. Application-level multi-container migration
+  coordination beyond the exercised single workload remains open.
 - **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The updated orphan-
   snapshot cleanup gate passed in a disposable Debian 13 guest on 2026-11-17, including nested-
   subvolume refusal; this does not replace production-host or rescue-media validation.

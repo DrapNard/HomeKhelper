@@ -4,6 +4,11 @@
 set -euo pipefail
 umask 077
 
+readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly runtime_module="$project_root/tools/storage_migration_runtime.py"
+readonly runtime="$(python3 "$runtime_module" resolve "${HOMEKHELPER_STORAGE_MIGRATION_RUNTIME:-}")"
+readonly helper_bin="${HOMEKHELPER_STORAGE_MIGRATION_HELPER_BIN:-$project_root/target/debug/homekhelper-privileged}"
+
 : "${HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E:?set to 1 to run the disposable VM migration test}"
 [[ $HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_RUN_STORAGE_MIGRATION_VM_E2E must be 1' >&2
@@ -15,7 +20,6 @@ readonly run_orphan_recovery_e2e="${HOMEKHELPER_RUN_BACKUP_SNAPSHOT_ORPHAN_VM_E2
     exit 2
 }
 
-readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
 [[ -d $vm_root && ! -L $vm_root ]] || {
     printf 'storage migration requires an existing disposable Debian QCOW2 VM root: %s\n' "$vm_root" >&2
@@ -67,6 +71,10 @@ fi
     printf 'missing disposable VM SSH key or known-hosts file under %s\n' "$vm_root" >&2
     exit 2
 }
+[[ -f $helper_bin && ! -L $helper_bin && -x $helper_bin ]] || {
+    printf 'migration helper must be an executable regular file: %s\n' "$helper_bin" >&2
+    exit 2
+}
 
 ssh_vm() {
     ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
@@ -81,7 +89,9 @@ scp_vm() {
 # Refuse non-VM or non-Debian targets before compiling or copying any helper. All Btrfs format,
 # mount and migration operations below use private QCOW2 files created in the guest stage and
 # verified NBD attachments. The gate has no external-network operations or host block-device path.
-ssh_vm 'set -euo pipefail
+ssh_vm "bash -s -- '$runtime'" <<'PREFLIGHT'
+set -euo pipefail
+runtime=$1
   virtualization=$(systemd-detect-virt --vm)
   [[ $virtualization == qemu || $virtualization == kvm ]]
   . /etc/os-release
@@ -93,29 +103,43 @@ ssh_vm 'set -euo pipefail
   command -v blockdev >/dev/null
   command -v mkfs.btrfs >/dev/null
   command -v btrfs >/dev/null
-  command -v docker >/dev/null
+  command -v "$runtime" >/dev/null
   command -v setfacl >/dev/null
-  [[ -S /var/run/docker.sock ]]
-  env -u DOCKER_CONTEXT DOCKER_HOST=unix:///var/run/docker.sock docker info >/dev/null 2>&1
+  if [[ $runtime == docker ]]; then
+    [[ -S /var/run/docker.sock ]]
+    env -u DOCKER_CONTEXT DOCKER_HOST=unix:///var/run/docker.sock docker info >/dev/null 2>&1
+  else
+    env -u DOCKER_CONTEXT -u DOCKER_HOST -u CONTAINER_HOST podman info >/dev/null 2>&1
+  fi
   [[ $(df -Pk /var/tmp | awk "NR == 2 {print \$4}") -ge 131072 ]]
-  [[ ! -L /var/tmp ]]'
-ssh_vm "! docker container inspect 'copy-e2e-$token' >/dev/null 2>&1 && ! docker image inspect 'homekhelper-storage-copy-e2e:$token' >/dev/null 2>&1"
+  [[ ! -L /var/tmp ]]
+PREFLIGHT
+ssh_vm "! '$runtime' container inspect 'copy-e2e-$token' >/dev/null 2>&1 && ! '$runtime' image inspect 'homekhelper-storage-copy-e2e:$token' >/dev/null 2>&1"
 
-nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build --offline --locked --jobs 1 \
-    --manifest-path "$project_root/Cargo.toml" -p homekhelper-privileged --bin homekhelper-privileged
+if [[ -z ${HOMEKHELPER_STORAGE_MIGRATION_HELPER_BIN:-} ]]; then
+    nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build --offline --locked --jobs 1 \
+        --manifest-path "$project_root/Cargo.toml" -p homekhelper-privileged --bin homekhelper-privileged
+fi
 
 ssh_vm "test ! -e '$remote_root' && install -d -o root -g root -m 0700 '$remote_root'"
-scp_vm "$project_root/target/debug/homekhelper-privileged" "$ssh_target:$remote_root/helper"
-ssh_vm "bash -s -- '$remote_root' '$token' '$run_orphan_recovery_e2e'" <<'REMOTE'
+scp_vm "$helper_bin" "$ssh_target:$remote_root/helper"
+scp_vm "$runtime_module" "$ssh_target:$remote_root/runtime.py"
+ssh_vm "bash -s -- '$remote_root' '$token' '$run_orphan_recovery_e2e' '$runtime'" <<'REMOTE'
 set -euo pipefail
 umask 077
 trap 'status=$?; printf "storage migration guest failed: %s (status %s)\\n" "$BASH_COMMAND" "$status" >&2' ERR
-unset DOCKER_CONTEXT
-export DOCKER_HOST=unix:///var/run/docker.sock
 stage=$1
 token=$2
 run_orphan_recovery_e2e=$3
+runtime=$4
 [[ $token =~ ^[a-f0-9]{12}$ && $stage == "/var/tmp/homekhelper-storage-copy-$token" ]]
+[[ $runtime == docker || $runtime == podman ]]
+if [[ $runtime == docker ]]; then
+  unset DOCKER_CONTEXT
+  export DOCKER_HOST=unix:///var/run/docker.sock
+else
+  unset DOCKER_CONTEXT DOCKER_HOST CONTAINER_HOST
+fi
 if [[ $run_orphan_recovery_e2e == 1 ]]; then
   guest_virtualization=$(systemd-detect-virt --vm)
   [[ $guest_virtualization == qemu || $guest_virtualization == kvm ]]
@@ -123,13 +147,13 @@ if [[ $run_orphan_recovery_e2e == 1 ]]; then
   [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]]
 fi
 readonly helper="$stage/helper"
+readonly runtime_config="$stage/runtime.py"
 readonly work="$stage/data"
 readonly registry=/etc/homekhelper/container-volume-roots.json
 readonly lock=/etc/homekhelper/.container-volume-roots.lock
-readonly operation_lock="/etc/homekhelper/.container-volume-operation-copy-e2e-${token}.lock"
+readonly operation_lock_prefix="/etc/homekhelper/.container-volume-operation-copy-e2e-${token}"
 readonly registry_backup="$stage/registry.backup"
 readonly lock_backup="$stage/lock.backup"
-readonly operation_lock_backup="$stage/operation-lock.backup"
 readonly source_image="$work/source.qcow2"
 readonly target_image="$work/target.qcow2"
 readonly source_mount="$work/source-mount"
@@ -149,7 +173,7 @@ readonly target_failure_data="$target_mount/.homekhelper/containers/$container_i
 readonly backup_snapshot_source="$source_mount/.homekhelper/containers/$container_id/backup-test"
 registry_saved=false
 lock_saved=false
-operation_lock_saved=false
+operation_locks_owned=false
 registry_written=false
 mounted_source=false
 mounted_target=false
@@ -164,6 +188,19 @@ readonly default_volume_root=$default_volume_state/containers
 default_volume_state_created=false
 default_volume_root_created=false
 
+normalize_request_runtime() {
+  local request=$1 normalized
+  normalized="${request}.runtime-normalized"
+  python3 "$runtime_config" rewrite "$runtime" "$request" > "$normalized"
+  mv -fT -- "$normalized" "$request"
+}
+
+apply_helper_request() {
+  local request=$1
+  normalize_request_runtime "$request"
+  "$helper" apply < "$request"
+}
+
 cleanup() {
   status=$?
   preserve_stage=false
@@ -177,8 +214,8 @@ cleanup() {
     fi
     guest_clock_changed=false
   fi
-  docker rm --force "$container_id" >/dev/null 2>&1
-  docker image rm "homekhelper-storage-copy-e2e:$token" >/dev/null 2>&1
+  "$runtime" rm --force "$container_id" >/dev/null 2>&1
+  "$runtime" image rm "homekhelper-storage-copy-e2e:$token" >/dev/null 2>&1
   if [[ $mounted_target == true ]]; then umount "$target_mount" || status=1; fi
   if [[ $mounted_source == true ]]; then umount "$source_mount" || status=1; fi
   if [[ $registry_saved == true ]]; then
@@ -191,10 +228,19 @@ cleanup() {
   elif [[ -e $lock && -f $lock ]]; then
     rm -f -- "$lock"
   fi
-  if [[ $operation_lock_saved == true ]]; then
-    mv -fT -- "$operation_lock_backup" "$operation_lock"
-  elif [[ -e $operation_lock && -f $operation_lock ]]; then
-    rm -f -- "$operation_lock"
+  if [[ $operation_locks_owned == true ]]; then
+    shopt -s nullglob
+    test_operation_locks=("${operation_lock_prefix}"*.lock)
+    shopt -u nullglob
+    for runtime_lock in "${test_operation_locks[@]}"; do
+      if [[ -f $runtime_lock && ! -L $runtime_lock ]]; then
+        rm -f -- "$runtime_lock" || { status=1; preserve_stage=true; }
+      else
+        printf 'refusing to remove unexpected storage-migration lock path: %s\n' "$runtime_lock" >&2
+        status=1
+        preserve_stage=true
+      fi
+    done
   fi
   if [[ $default_volume_root_created == true ]]; then
     if rmdir -- "$default_volume_root"; then
@@ -243,6 +289,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+shopt -s nullglob
+preexisting_operation_locks=("${operation_lock_prefix}"*.lock)
+shopt -u nullglob
+((${#preexisting_operation_locks[@]} == 0)) || {
+  printf 'refusing token collision with pre-existing managed-volume operation lock: %s\n' \
+    "${preexisting_operation_locks[0]}" >&2
+  exit 1
+}
+operation_locks_owned=true
+
 disconnect_owned_nbd() {
   local device=$1 image=$2 block_name sysfs pid command_line
   [[ -b $device ]] || return 1
@@ -267,15 +323,21 @@ id homekhelper >/dev/null
 # root. The helper's orphan inventory always checks that root before considering named roots, so
 # create the same root-owned private directory tree the package installer provides.
 for directory in "$default_volume_state" "$default_volume_root"; do
+  directory_mode=700
+  [[ $directory != "$default_volume_state" ]] || directory_mode=710
   if [[ ! -e $directory && ! -L $directory ]]; then
-    install -d -o root -g root -m 0700 -- "$directory"
+    install -d -o root -g root -m "$directory_mode" -- "$directory"
     if [[ $directory == "$default_volume_root" ]]; then
       default_volume_root_created=true
     else
       default_volume_state_created=true
+      setfacl -m u:homekhelper:--x -- "$directory"
     fi
   fi
-  [[ -d $directory && ! -L $directory && $(stat -c '%u:%g:%a' -- "$directory") == 0:0:700 ]]
+  [[ -d $directory && ! -L $directory && $(stat -c '%u:%g:%a' -- "$directory") == "0:0:$directory_mode" ]]
+  if [[ $directory == "$default_volume_state" ]]; then
+    getfacl -cp -- "$directory" | grep -Fxq 'user:homekhelper:--x'
+  fi
 done
 [[ ! -e $work && ! -L $work ]]
 install -d -o root -g root -m 0700 "$work" "$source_mount" "$target_mount"
@@ -293,12 +355,6 @@ if [[ -e $lock ]]; then
   cp -a -- "$lock" "$lock_backup"
   lock_saved=true
 fi
-if [[ -e $operation_lock ]]; then
-  [[ -f $operation_lock && ! -L $operation_lock ]]
-  cp -a -- "$operation_lock" "$operation_lock_backup"
-  operation_lock_saved=true
-fi
-
 # Both QCOW2 files live inside this uniquely named guest-only stage. Never choose a connected NBD
 # device: the guest kernel must report zero capacity. Kernels that expose an NBD `pid` attribute
 # must report no owner as well; Debian's current cloud kernel omits that optional attribute.
@@ -502,7 +558,7 @@ with open(path, "x", encoding="utf-8") as output:
     json.dump(request, output, separators=(",", ":"))
 PY
 printf '%s\n' 'Applying managed-volume copy request.'
-"$helper" apply < "$stage/request.json" > "$stage/response.json"
+apply_helper_request "$stage/request.json" > "$stage/response.json"
 cat -- "$stage/response.json"
 copy_receipt=$(python3 - "$stage/response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
 import json
@@ -588,8 +644,8 @@ test "$(find "$target_mount/.homekhelper/containers/$container_id" -maxdepth 1 -
 mkdir "$work/runtime-root"
 printf 'local rollback test image %s\n' "$token" > "$work/runtime-root/marker"
 tar --create --file "$work/runtime-image.tar" --directory "$work/runtime-root" .
-docker import "$work/runtime-image.tar" "$runtime_image" >/dev/null
-docker create --name "$container_id" --network none --restart=no "$runtime_image" \
+"$runtime" import "$work/runtime-image.tar" "$runtime_image" >/dev/null
+"$runtime" create --name "$container_id" --network none --restart=no "$runtime_image" \
   /bin/sh -c 'sleep 600' >/dev/null
 if [[ ${copy_receipt: -1} == 0 ]]; then
   wrong_receipt="${copy_receipt%?}1"
@@ -614,13 +670,13 @@ rollback = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump({"rollback_managed_volume_copy": {"rollback": rollback}}, output, separators=(",", ":"))
 PY
-if "$helper" apply < "$stage/rollback-active-request.json" > "$stage/rollback-active-response.json" 2>&1; then
+if apply_helper_request "$stage/rollback-active-request.json" > "$stage/rollback-active-response.json" 2>&1; then
   echo 'managed-volume rollback unexpectedly removed a destination with a matching live workload' >&2
   exit 1
 fi
 test -f "$source_data/config.txt"
 test -f "$target_data/config.txt"
-docker rm "$container_id" >/dev/null
+"$runtime" rm "$container_id" >/dev/null
 python3 - "$stage/rollback-wrong-receipt-request.json" "$container_id" "$source_root_id" "$target_root_id" "$wrong_receipt" <<'PY'
 import json
 import sys
@@ -638,7 +694,7 @@ rollback = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump({"rollback_managed_volume_copy": {"rollback": rollback}}, output, separators=(",", ":"))
 PY
-if "$helper" apply < "$stage/rollback-wrong-receipt-request.json" > "$stage/rollback-wrong-receipt-response.json" 2>&1; then
+if apply_helper_request "$stage/rollback-wrong-receipt-request.json" > "$stage/rollback-wrong-receipt-response.json" 2>&1; then
   echo 'managed-volume rollback unexpectedly accepted a different destination UUID' >&2
   exit 1
 fi
@@ -662,7 +718,7 @@ with open(path, "x", encoding="utf-8") as output:
     json.dump({"rollback_managed_volume_copy": {"rollback": rollback}}, output, separators=(",", ":"))
 PY
 printf '%s\n' 'Applying receipt-bound rollback request.'
-"$helper" apply < "$stage/rollback-request.json" > "$stage/rollback-response.json"
+apply_helper_request "$stage/rollback-request.json" > "$stage/rollback-response.json"
 cat -- "$stage/rollback-response.json"
 python3 - "$stage/rollback-response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
 import json
@@ -711,7 +767,7 @@ copy = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump({"copy_managed_volume": {"copy": copy}}, output, separators=(",", ":"))
 PY
-"$helper" apply < "$stage/replacement-copy-request.json" > "$stage/replacement-copy-response.json"
+apply_helper_request "$stage/replacement-copy-request.json" > "$stage/replacement-copy-response.json"
 replacement_receipt=$(python3 - "$stage/replacement-copy-response.json" "$replacement_container_id" "$source_root_id" "$target_root_id" <<'PY'
 import json
 import sys
@@ -773,7 +829,7 @@ for operation in rollback_managed_volume_copy retire_managed_volume; do
       expected_rejection='retire old managed application volume after receipt-verified migration'
       ;;
   esac
-  if "$helper" apply < "$stage/stale-$operation-request.json" > "$stage/stale-$operation-response.json" 2>&1; then
+  if apply_helper_request "$stage/stale-$operation-request.json" > "$stage/stale-$operation-response.json" 2>&1; then
     printf 'managed-volume %s unexpectedly accepted a receipt for a replaced target\n' "$operation" >&2
     exit 1
   fi
@@ -814,7 +870,7 @@ copy = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump({"copy_managed_volume": {"copy": copy}}, output, separators=(",", ":"))
 PY
-"$helper" apply < "$stage/retirement-copy-request.json" > "$stage/retirement-copy-response.json"
+apply_helper_request "$stage/retirement-copy-request.json" > "$stage/retirement-copy-response.json"
 retirement_receipt=$(python3 - "$stage/retirement-copy-response.json" "$retirement_container_id" "$source_root_id" "$target_root_id" <<'PY'
 import json
 import sys
@@ -856,7 +912,7 @@ retirement = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump({"retire_managed_volume": {"retirement": retirement}}, output, separators=(",", ":"))
 PY
-if "$helper" apply < "$stage/retirement-wrong-receipt-request.json" > "$stage/retirement-wrong-receipt-response.json" 2>&1; then
+if apply_helper_request "$stage/retirement-wrong-receipt-request.json" > "$stage/retirement-wrong-receipt-response.json" 2>&1; then
   echo 'managed-volume retirement unexpectedly accepted a substituted destination UUID' >&2
   exit 1
 fi
@@ -879,7 +935,7 @@ retirement = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump({"retire_managed_volume": {"retirement": retirement}}, output, separators=(",", ":"))
 PY
-"$helper" apply < "$stage/retirement-request.json" > "$stage/retirement-response.json"
+apply_helper_request "$stage/retirement-request.json" > "$stage/retirement-response.json"
 python3 - "$stage/retirement-response.json" "$retirement_container_id" "$source_root_id" "$target_root_id" <<'PY'
 import json
 import sys
@@ -924,7 +980,7 @@ with open(path, "x", encoding="utf-8") as output:
     json.dump(request, output, separators=(",", ":"))
 PY
 printf '%s\n' 'Creating managed backup snapshot lease.'
-"$helper" apply < "$stage/backup-snapshot-request.json" > "$stage/backup-snapshot-response.json"
+apply_helper_request "$stage/backup-snapshot-request.json" > "$stage/backup-snapshot-response.json"
 cat -- "$stage/backup-snapshot-response.json"
 read -r backup_lease_id backup_snapshot_path < <(python3 - "$stage/backup-snapshot-response.json" <<'PY'
 import json
@@ -949,7 +1005,7 @@ path, lease_id = sys.argv[1:]
 with open(path, "x", encoding="utf-8") as output:
     json.dump({"release_managed_backup_snapshot": {"lease_id": lease_id}}, output, separators=(",", ":"))
 PY
-"$helper" apply < "$stage/backup-snapshot-release-request.json" > "$stage/backup-snapshot-release-response.json"
+apply_helper_request "$stage/backup-snapshot-release-request.json" > "$stage/backup-snapshot-release-response.json"
 python3 - "$stage/backup-snapshot-release-response.json" "$backup_lease_id" <<'PY'
 import json
 import sys
@@ -960,7 +1016,7 @@ if response != {"lease_id": sys.argv[2], "already_released": False}:
 PY
 test ! -e "$backup_snapshot_path"
 [[ $(cat "$backup_snapshot_source/payload.txt") == "after snapshot ${token}" ]]
-"$helper" apply < "$stage/backup-snapshot-release-request.json" > "$stage/backup-snapshot-release-retry.json"
+apply_helper_request "$stage/backup-snapshot-release-request.json" > "$stage/backup-snapshot-release-retry.json"
 python3 - "$stage/backup-snapshot-release-retry.json" "$backup_lease_id" <<'PY'
 import json
 import sys
@@ -973,13 +1029,13 @@ PY
 btrfs subvolume create "$target_mount/.homekhelper/containers/$container_id" >/dev/null
 btrfs subvolume create "$target_data" >/dev/null
 printf 'occupied target %s\n' "$token" > "$target_data/marker.txt"
-if "$helper" apply < "$stage/request.json" >/dev/null 2>&1; then
+if apply_helper_request "$stage/request.json" >/dev/null 2>&1; then
   echo 'managed-volume copy unexpectedly replaced an existing destination' >&2
   exit 1
 fi
 test -f "$target_data/marker.txt"
 btrfs subvolume delete "$target_data" >/dev/null
-"$helper" apply < "$stage/request.json" > "$stage/recreated-copy-response.json"
+apply_helper_request "$stage/request.json" > "$stage/recreated-copy-response.json"
 test -f "$target_data/config.txt"
 
 stale_uuid="${token:0:8}-${token:8:4}-4000-8000-000000000001"
@@ -1010,7 +1066,7 @@ request = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump(request, output, separators=(",", ":"))
 PY
-if "$helper" apply < "$stage/recovery-request.json" > "$stage/malformed-recovery-response.json" 2>&1; then
+if apply_helper_request "$stage/recovery-request.json" > "$stage/malformed-recovery-response.json" 2>&1; then
   echo 'managed-volume recovery unexpectedly accepted a symlink staging entry' >&2
   exit 1
 fi
@@ -1019,7 +1075,7 @@ test -d "$source_mount/.homekhelper/containers/$container_id/$stale_name"
 test -d "$target_mount/.homekhelper/containers/$container_id/$stale_name"
 test -L "$target_mount/.homekhelper/containers/$container_id/$malformed_name"
 rm -- "$target_mount/.homekhelper/containers/$container_id/$malformed_name"
-"$helper" apply < "$stage/recovery-request.json" > "$stage/recovery-response.json"
+apply_helper_request "$stage/recovery-request.json" > "$stage/recovery-response.json"
 python3 - "$stage/recovery-response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
 import json
 import sys
@@ -1056,6 +1112,7 @@ with open(sys.argv[1], "xb") as payload:
         payload.write(block)
         remaining -= len(block)
 PY
+normalize_request_runtime "$stage/interrupted-request.json"
 setsid "$helper" apply < "$stage/interrupted-request.json" > "$stage/interrupted-response.json" 2>&1 &
 interrupted_pid=$!
 interrupted_stage=''
@@ -1102,7 +1159,7 @@ request = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump(request, output, separators=(",", ":"))
 PY
-"$helper" apply < "$stage/interrupted-recovery-request.json" > "$stage/interrupted-recovery-response.json"
+apply_helper_request "$stage/interrupted-recovery-request.json" > "$stage/interrupted-recovery-response.json"
 python3 - "$stage/interrupted-recovery-response.json" "$container_id" "$source_root_id" "$target_root_id" <<'PY'
 import json
 import sys
@@ -1138,7 +1195,7 @@ with open(path, "x", encoding="utf-8") as output:
     json.dump("list_untracked_managed_backup_snapshots", output, separators=(",", ":"))
 PY
   printf '%s\n' 'Checking path-free untracked backup snapshot inventory.'
-  "$helper" apply < "$stage/orphan-inventory.json" > "$stage/orphan-inventory-response.json"
+  apply_helper_request "$stage/orphan-inventory.json" > "$stage/orphan-inventory-response.json"
   python3 - "$stage/orphan-inventory-response.json" "$source_mount" "$source_root_id" "$orphan_lease_id" <<'PY'
 import json
 import sys
@@ -1180,13 +1237,13 @@ PY
   printf 'nested orphan must remain untouched\n' > "$orphan_snapshot_path/nested-fixture/keep"
   btrfs property set "$orphan_snapshot_path" ro true
   test "$(btrfs property get "$orphan_snapshot_path" ro | cut -d= -f2)" = true
-  if "$helper" apply < "$stage/orphan-inventory.json" \
+  if apply_helper_request "$stage/orphan-inventory.json" \
     > "$stage/orphan-nested-inventory-response.json" 2>&1; then
     echo 'untracked backup snapshot inventory unexpectedly accepted a nested subvolume' >&2
     exit 1
   fi
   grep -Fq 'nested subvolumes' "$stage/orphan-nested-inventory-response.json"
-  if "$helper" apply < "$stage/orphan-cleanup-request.json" \
+  if apply_helper_request "$stage/orphan-cleanup-request.json" \
     > "$stage/orphan-nested-cleanup-response.json" 2>&1; then
     echo 'untracked backup snapshot cleanup unexpectedly accepted a nested subvolume' >&2
     exit 1
@@ -1203,7 +1260,7 @@ PY
   test ! -e "$orphan_snapshot_path/nested-fixture"
   test "$(btrfs property get "$orphan_snapshot_path" ro | cut -d= -f2)" = true
 
-  if "$helper" apply < "$stage/orphan-cleanup-request.json" \
+  if apply_helper_request "$stage/orphan-cleanup-request.json" \
     > "$stage/orphan-young-cleanup-response.json" 2>&1; then
     echo 'untracked backup snapshot cleanup unexpectedly accepted a young snapshot' >&2
     exit 1
@@ -1221,7 +1278,7 @@ PY
   date --set="@$((guest_original_epoch + 25 * 60 * 60))" >/dev/null
   [[ $(date +%s) -ge $((guest_original_epoch + 24 * 60 * 60)) ]]
   printf '%s\n' 'Cleaning the same orphan after advancing only the disposable guest clock.'
-  "$helper" apply < "$stage/orphan-cleanup-request.json" > "$stage/orphan-aged-cleanup-response.json"
+  apply_helper_request "$stage/orphan-cleanup-request.json" > "$stage/orphan-aged-cleanup-response.json"
   python3 - "$stage/orphan-aged-cleanup-response.json" "$source_root_id" "$orphan_lease_id" <<'PY'
 import json
 import sys
@@ -1233,7 +1290,7 @@ if response != {"managed_backup_snapshot_cleaned": {
     raise SystemExit(f"orphan cleanup did not confirm exact UUID/root {root_id}: {response!r}")
 PY
   test ! -e "$orphan_snapshot_path"
-  "$helper" apply < "$stage/orphan-inventory.json" > "$stage/orphan-inventory-after-cleanup.json"
+  apply_helper_request "$stage/orphan-inventory.json" > "$stage/orphan-inventory-after-cleanup.json"
   python3 - "$stage/orphan-inventory-after-cleanup.json" "$orphan_lease_id" <<'PY'
 import json
 import sys
@@ -1271,7 +1328,7 @@ request = {
 with open(path, "x", encoding="utf-8") as output:
     json.dump(request, output, separators=(",", ":"))
 PY
-"$helper" apply < "$stage/purge-request.json" > "$stage/purge-response.json"
+apply_helper_request "$stage/purge-request.json" > "$stage/purge-response.json"
 test ! -e "$purge_selected"
 test -f "$purge_sibling/marker.txt"
 
@@ -1281,7 +1338,7 @@ test -f "$target_data/config.txt"
 # A read-only destination forces the receive command to fail after the source snapshot exists.
 # The helper must remove temporary source state and leave both original data and destination intact.
 mount -o remount,ro "$target_mount"
-if "$helper" apply < "$stage/failure-request.json" > "$stage/failure-response.json" 2>&1; then
+if apply_helper_request "$stage/failure-request.json" > "$stage/failure-response.json" 2>&1; then
   echo 'managed-volume copy unexpectedly succeeded with a read-only destination' >&2
   exit 1
 fi

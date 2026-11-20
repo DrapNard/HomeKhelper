@@ -27,8 +27,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   host disk operation, or external network access occurred. The guest was powered off cleanly;
   the new overlay and all three QCOW backings passed `qemu-img check`. No VM remains running.
 
-This validates the current single-node Podman/Compose/Caddy path on the exact pushed source. Docker
-live parity, the broader browser-suite cleanup, and full release qualification remain open.
+This validates the current single-node Podman/Compose/Caddy, Btrfs-volume, and general browser paths
+on the exact signed daemon candidate. Docker live parity, multi-container migration coordination,
+the optional LUKS UI path, and full release qualification remain open.
 
 - A first Btrfs rerun could not use a disposable clone whose original SSH key had been lost; it
   performed no guest mutation. The exact-head gate then passed on a fresh COW clone of the
@@ -51,6 +52,15 @@ live parity, the broader browser-suite cleanup, and full release qualification r
   harness, a one-vCPU Debian 13 Btrfs clone, and QEMU restricted networking. The guest image had
   Chromium installed earlier from Debian's official `deb.debian.org` repositories; no apt or OCI
   pull ran during the UI test. The suite's final result was `Browser UI VM integration test passed.`
+
+- The cross-root storage migration harness now supports Docker by default and explicit Podman
+  selection. On the exact candidate, the Podman gate passed against two guest-only Btrfs roots:
+  migration preserved content, metadata, ACLs and xattrs; compression was verified; active
+  workloads and stale receipts were refused; receipt-bound rollback, source retirement, helper
+  interruption recovery, and failed-receive cleanup passed. The image was built and imported from
+  a guest-local tar, with no pulls or external network. Cleanup left no test lock, lease, mount,
+  container, image or stage; the guest volume UUID remained unchanged and every QCOW chain passed
+  `qemu-img check`.
 
 ## Latest single-node Podman acceptance — 2026-11-20
 
