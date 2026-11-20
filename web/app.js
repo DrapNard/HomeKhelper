@@ -7887,6 +7887,10 @@ function composeDependencyDefinitions(deployment) {
   });
 }
 
+function composeShouldWaitForDependencies(item) {
+  return item.action === 'create' || item.runtimeState !== 'stopped';
+}
+
 function parseRuntimeInspection(result, workloadId) {
   const output = typeof result?.output === 'string' ? result.output : '';
   let record;
@@ -11606,6 +11610,17 @@ function planComposeWorkloadChanges(
     }
     for (const { service: dependencyId, condition } of dependencies) {
       const dependency = actions.find((candidate) => candidate.id === dependencyId);
+      const consumerWillBeRunning = item.action === 'create' || item.runtimeState === 'running';
+      if (
+        dependency &&
+        ['update', 'catalog', 'unchanged'].includes(dependency.action) &&
+        dependency.runtimeState === 'stopped' &&
+        consumerWillBeRunning
+      ) {
+        throw new Error(
+          `${item.id} depends on ${dependencyId}, which will remain stopped; start the dependency or stop the consumer before applying this Compose plan.`,
+        );
+      }
       // New/replaced dependencies are started in topological order during reconciliation. A
       // catalog-only or unchanged dependency is not started as a side effect, so fail before
       // mutating anything when its current runtime state cannot satisfy service_started.
@@ -12212,6 +12227,13 @@ async function verifyComposeReconciliationApplied(
   const containerNames = new Set(parseRuntimeContainerNames(inventory));
   const networkNames = new Set(parseRuntimeNetworkNamesStrict(networkInventory));
   const removalCandidates = Array.isArray(plan.removalCandidates) ? plan.removalCandidates : [];
+  const successfulCompletionDependencies = new Set(
+    plan.actions.flatMap((action) =>
+      composeDependencyDefinitions(action.next.package?.deployment)
+        .filter((dependency) => dependency.condition === 'service_completed_successfully')
+        .map((dependency) => dependency.service),
+    ),
+  );
   for (const item of plan.actions) {
     const currentCatalog = catalog.find((entry) => entry?.id === item.id);
     if (JSON.stringify(currentCatalog) !== JSON.stringify(item.next)) {
@@ -12242,7 +12264,20 @@ async function verifyComposeReconciliationApplied(
         : item.action === 'create'
           ? 'running'
           : item.runtimeState;
-    if (expectedState && parseRuntimeContainerState(inventory, item.id) !== expectedState) {
+    const heldStoppedForMigration =
+      options.allowStoppedMigrationMembers &&
+      (item.sharedMigrationMember || item.coordinatedPrivateMigration);
+    if (successfulCompletionDependencies.has(item.id) && !heldStoppedForMigration) {
+      const inspection = parseRuntimeInspection(
+        await invoke(runtimePlugin, 'inspect', { id: item.id }),
+        item.id,
+      );
+      if (inspection.state !== 'exited' || inspection.exit_code !== 0) {
+        throw new Error(
+          `Compose post-check found ${item.id} without successful one-shot completion (state ${inspection.state}, exit code ${inspection.exit_code}).`,
+        );
+      }
+    } else if (expectedState && parseRuntimeContainerState(inventory, item.id) !== expectedState) {
       throw new Error(`Compose post-check found ${item.id} in an unexpected lifecycle state.`);
     }
     for (const network of item.next.package?.deployment?.networks || []) {
@@ -12540,9 +12575,13 @@ async function stageComposePrivateVolumeMigrations(
       const result = await pluginOperation('storage.core', 'copy_managed_volume', copyInput);
       transaction.receipts.push(managedVolumeCopyRollbackInput(copyInput, result));
     } catch (error) {
+      let receiptLookupError = null;
       const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
         container: copyInput.container,
-      }).catch(() => []);
+      }).catch((lookupError) => {
+        receiptLookupError = lookupError;
+        return [];
+      });
       const receipt = Array.isArray(receipts)
         ? receipts.find(
             (candidate) =>
@@ -12558,6 +12597,11 @@ async function stageComposePrivateVolumeMigrations(
             container: copyInput.container,
           }),
         );
+      } else {
+        const ambiguity = `Managed-volume copy ${copyInput.container}/${copyInput.volume} has an ambiguous result; no matching receipt was confirmed${receiptLookupError ? ` because receipt lookup failed: ${errorMessage(receiptLookupError, 'storage receipt lookup failed')}` : ''}. Keep the source intact and inspect storage.core copy receipts before retrying.`;
+        transaction.ambiguousCopies ||= [];
+        transaction.ambiguousCopies.push({ ...copyInput, ambiguity });
+        throw new Error(`${errorMessage(error, 'Managed-volume copy failed.')}. ${ambiguity}`);
       }
       throw error;
     }
@@ -12566,6 +12610,9 @@ async function stageComposePrivateVolumeMigrations(
 
 async function rollbackComposePrivateVolumeMigrations(transaction, runtimePlugin) {
   const errors = [];
+  for (const copy of transaction.ambiguousCopies || []) {
+    errors.push(copy.ambiguity);
+  }
   const recoveryTargets = new Map();
   for (const copy of transaction.copyAttempted) {
     recoveryTargets.set(`${copy.container}\0${copy.source_root}\0${copy.target_root}`, copy);
@@ -12785,7 +12832,9 @@ async function reconcileComposeWorkloads(
         continue;
       }
       if (item.action === 'create' || item.action === 'update') {
-        for (const dependency of composeDependencyDefinitions(item.next.package?.deployment)) {
+        for (const dependency of composeShouldWaitForDependencies(item)
+          ? composeDependencyDefinitions(item.next.package?.deployment)
+          : []) {
           const dependencyAction = plan.actions.find(
             (candidate) => candidate.id === dependency.service,
           );
@@ -12893,7 +12942,9 @@ async function reconcileComposeWorkloads(
       ...privateVolumeTransaction.backups.keys(),
     ]);
     for (const item of plan.actions) {
-      for (const dependency of composeDependencyDefinitions(item.next.package?.deployment)) {
+      for (const dependency of composeShouldWaitForDependencies(item)
+        ? composeDependencyDefinitions(item.next.package?.deployment)
+        : []) {
         if (!stagedConsumerIds.has(dependency.service)) continue;
         await waitForComposeDependency(runtimePlugin, dependency.service, dependency.condition);
       }

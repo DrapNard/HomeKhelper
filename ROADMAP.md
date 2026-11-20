@@ -22,9 +22,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 - **Partial:** full release qualification remains. Podman and Docker both passed the signed
   single-node runtime gates. The public Docker Hub catalog now installs a digest-pinned app with
   Podman under the tested ACL flow, and Btrfs generation rollback passed on the signed candidate.
-  The next single-node priority is coordinated migration of all volumes in a multi-container app,
-  followed by the remaining release qualification. OpenVSCode and distributed-node work are
-  outside this focus.
+  Compose now coordinates private and shared volume migrations across a whole stack in source and
+  targeted rollback fixtures. The next single-node priority is to validate that new path in a fresh
+  signed Podman/Btrfs guest, then close remaining release-qualification gaps. OpenVSCode and
+  distributed-node work are outside this focus.
 
 ## Phase 1 — identity, policy and secrets
 
@@ -147,7 +148,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   source retirement, recovery after helper interruption, and cleanup. No image pull ran; the
   workload image was imported from a guest-local tar. The same test harness retains Docker as its
   default and now supports an explicit Podman runtime. Application-level multi-container migration
-  coordination beyond the exercised single workload remains open.
+  coordination is implemented and has targeted source-level rollback fixtures; a real installed
+  Podman/Btrfs stack migration run remains open.
 - **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The updated orphan-
   snapshot cleanup gate passed in a disposable Debian 13 guest on 2026-11-17, including nested-
   subvolume refusal; this does not replace production-host or rescue-media validation.
@@ -190,7 +192,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   candidate; Embed, Apps/ACL and managed files complete and fixtures are removed. The browser
   harness closes and reaps Chromium before profile cleanup and preserves primary failures. The
   optional LUKS UI check was skipped because `storage.luks` was not installed; Compose/Caddy was
-  validated separately. Docker live parity remains open.
+  validated separately. Docker live parity passed on the same exact signed candidate; the new
+  multi-container migration source is not yet in an installed candidate.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and

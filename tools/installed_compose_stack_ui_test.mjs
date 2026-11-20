@@ -294,9 +294,15 @@ const networkStart = source.indexOf('function parseRuntimeNetworkNamesStrict(');
 const networkEnd = source.indexOf('\nfunction planStackDecommission(', networkStart);
 const matchesStart = source.indexOf('function stackMatches(');
 const matchesEnd = source.indexOf('\nfunction ', matchesStart + 1);
+const dependenciesStart = source.indexOf('function composeDependencyDefinitions(');
+const dependenciesEnd = source.indexOf('\nfunction parseRuntimeInspection(', dependenciesStart);
+const readinessStart = dependenciesEnd + 1;
+const readinessEnd = source.indexOf('\nasync function waitForComposeDependency(', readinessStart);
 assert.ok(recordsStart >= 0 && recordsEnd > recordsStart);
 assert.ok(networkStart >= 0 && networkEnd > networkStart);
 assert.ok(matchesStart >= 0 && matchesEnd > matchesStart);
+assert.ok(dependenciesStart >= 0 && dependenciesEnd > dependenciesStart);
+assert.ok(readinessStart > dependenciesEnd && readinessEnd > readinessStart);
 const postCheckStart = source.indexOf('async function verifyComposeReconciliationApplied(');
 const postCheckEnd = source.indexOf(
   '\nasync function renderInstalledStackComposeEditor(',
@@ -319,10 +325,43 @@ vm.runInContext(
     '\n' +
     source.slice(matchesStart, matchesEnd) +
     '\n' +
+    source.slice(dependenciesStart, dependenciesEnd) +
+    '\n' +
+    source.slice(dependenciesEnd + 1, readinessEnd) +
+    '\n' +
     source.slice(proxySnapshotStart, proxySnapshotEnd) +
     '\n' +
     source.slice(postCheckStart, postCheckEnd),
   runtimeContext,
+);
+const dependencyWaitPolicyStart = source.indexOf('function composeShouldWaitForDependencies(');
+const dependencyWaitPolicyEnd = source.indexOf('\nfunction ', dependencyWaitPolicyStart + 1);
+assert.ok(dependencyWaitPolicyStart >= 0 && dependencyWaitPolicyEnd > dependencyWaitPolicyStart);
+vm.runInContext(source.slice(dependencyWaitPolicyStart, dependencyWaitPolicyEnd), runtimeContext);
+assert.equal(
+  runtimeContext.composeShouldWaitForDependencies({ action: 'update', runtimeState: 'stopped' }),
+  false,
+  'a stopped workload does not wait for its dependencies during reconciliation',
+);
+assert.equal(
+  runtimeContext.composeShouldWaitForDependencies({ action: 'update', runtimeState: 'running' }),
+  true,
+  'a running workload still waits for its dependencies',
+);
+assert.equal(
+  runtimeContext.composeShouldWaitForDependencies({ action: 'unchanged', runtimeState: 'stopped' }),
+  false,
+  'a stopped unchanged workload is not awaited as though reconciliation will start it',
+);
+assert.equal(
+  runtimeContext.composeShouldWaitForDependencies({ action: 'catalog', runtimeState: 'stopped' }),
+  false,
+  'a stopped catalog-only workload is not awaited as though reconciliation will start it',
+);
+assert.equal(
+  runtimeContext.composeShouldWaitForDependencies({ action: 'create', runtimeState: null }),
+  true,
+  'a new workload still waits for its dependencies',
 );
 
 const workloadStatusStart = source.indexOf('function stackWorkloadRuntimeStatus(');
@@ -399,6 +438,99 @@ const inventories = {
 };
 const invoke = async (plugin, operation) => inventories[`${plugin}/${operation}`];
 await runtimeContext.verifyComposeReconciliationApplied(plan, invoke);
+const oneShotEntries = [
+  {
+    id: 'jobs-migrate',
+    runtime: 'docker',
+    package: {
+      image: `example.invalid/migrate@sha256:${'c'.repeat(64)}`,
+      deployment: { depends_on: [], dependency_conditions: [] },
+    },
+  },
+  {
+    id: 'jobs-worker',
+    runtime: 'docker',
+    package: {
+      image: `example.invalid/worker@sha256:${'d'.repeat(64)}`,
+      deployment: {
+        depends_on: ['jobs-migrate'],
+        dependency_conditions: [
+          { service: 'jobs-migrate', condition: 'service_completed_successfully' },
+        ],
+      },
+    },
+  },
+];
+const oneShotStack = {
+  manifest_version: 1,
+  id: 'jobs',
+  name: 'Jobs',
+  runtime: 'docker',
+  network: 'jobs-net',
+  app_ids: oneShotEntries.map((entry) => entry.id),
+  enabled: true,
+};
+const oneShotPlan = {
+  runtime: 'docker',
+  actions: oneShotEntries.map((entry) => ({ id: entry.id, action: 'create', next: entry })),
+  nextStack: oneShotStack,
+};
+const oneShotInvoke = (migrationState, exitCode) => async (plugin, operation) => {
+  if (plugin === 'apps.core' && operation === 'list_catalog') return oneShotEntries;
+  if (plugin === 'apps.core' && operation === 'list') {
+    return oneShotEntries.map((entry) => ({ id: entry.id }));
+  }
+  if (plugin === 'apps.core' && operation === 'list_stacks') return [oneShotStack];
+  if (plugin === 'containers.docker' && operation === 'list') {
+    return {
+      output: JSON.stringify([
+        { Names: ['jobs-migrate'], State: migrationState },
+        { Names: ['jobs-worker'], State: 'running' },
+      ]),
+    };
+  }
+  if (plugin === 'containers.docker' && operation === 'list_networks') {
+    return { output: '[]' };
+  }
+  if (plugin === 'containers.docker' && operation === 'inspect') {
+    return {
+      output: JSON.stringify({
+        state: migrationState,
+        exit_code: exitCode,
+        has_healthcheck: false,
+        health_status: null,
+      }),
+    };
+  }
+  throw new Error(`Unexpected one-shot post-check operation ${plugin}/${operation}`);
+};
+await runtimeContext.verifyComposeReconciliationApplied(oneShotPlan, oneShotInvoke('exited', 0));
+await assert.rejects(
+  runtimeContext.verifyComposeReconciliationApplied(oneShotPlan, oneShotInvoke('exited', 17)),
+  /without successful one-shot completion.*exit code 17/,
+  'a failed exited dependency is rejected even though the runtime lists it as stopped',
+);
+const ordinaryExitedPlan = {
+  ...oneShotPlan,
+  actions: [
+    {
+      ...oneShotPlan.actions[0],
+      next: {
+        ...oneShotEntries[0],
+        package: {
+          ...oneShotEntries[0].package,
+          deployment: { depends_on: [], dependency_conditions: [] },
+        },
+      },
+    },
+  ],
+  nextStack: { ...oneShotStack, app_ids: ['jobs-migrate'] },
+};
+await assert.rejects(
+  runtimeContext.verifyComposeReconciliationApplied(ordinaryExitedPlan, oneShotInvoke('exited', 0)),
+  /unexpected lifecycle state/,
+  'an ordinary created service is still required to be running even when it exited with code zero',
+);
 const reorderedRoutePublication = {
   mode: 'vpn_only',
   upstream_port: 8080,
@@ -705,6 +837,11 @@ const composeReconcileEnd = source.indexOf(
 );
 const composeReconcile = source.slice(composeReconcileStart, composeReconcileEnd);
 assert.ok(composeReconcile.includes('await compensateComposeStackWrite(plan, pluginOperation)'));
+assert.equal(
+  (composeReconcile.match(/composeShouldWaitForDependencies\(item\)/g) || []).length,
+  2,
+  'both pre-update and post-commit dependency waits respect stopped workload state',
+);
 const composeImportStart = source.indexOf('function renderComposeImportEditor(');
 const composeImportEnd = source.indexOf(
   '\nfunction renderCatalogImportEditor(',
@@ -1085,6 +1222,60 @@ assert.deepEqual(
   ['media-db', 'media-web'],
   'Compose action order follows service dependencies instead of YAML alphabetical order',
 );
+const stoppedDependencyEntry = {
+  manifest_version: 1,
+  id: 'media-db',
+  name: 'media-db',
+  runtime: 'docker',
+  package: {
+    image: `example.invalid/media-db@sha256:${'e'.repeat(64)}`,
+    deployment: { networks: [sharedComposeNetwork], volumes: [] },
+  },
+};
+const changedStoppedDependency = {
+  ...stoppedDependencyEntry,
+  package: {
+    ...stoppedDependencyEntry.package,
+    image: `example.invalid/media-db@sha256:${'f'.repeat(64)}`,
+  },
+};
+const activeConsumerOfStoppedUpdate = {
+  manifest_version: 1,
+  id: 'media-web',
+  name: 'media-web',
+  runtime: 'docker',
+  package: {
+    image: `example.invalid/media-web@sha256:${'a'.repeat(64)}`,
+    deployment: {
+      networks: [sharedComposeNetwork],
+      volumes: [],
+      depends_on: ['media-db'],
+    },
+  },
+};
+assert.throws(
+  () =>
+    runtimeContext.planComposeWorkloadChanges(
+      [changedStoppedDependency, activeConsumerOfStoppedUpdate],
+      'docker',
+      [stoppedDependencyEntry],
+      [{ id: 'media-db' }],
+      {
+        output: JSON.stringify([
+          {
+            Names: ['media-db'],
+            ID: 'a'.repeat(64),
+            State: 'stopped',
+          },
+        ]),
+      },
+      [],
+      'media',
+      { output: JSON.stringify([{ Name: 'media-default' }]) },
+    ),
+  /media-web depends on media-db, which will remain stopped/,
+  'a new running consumer is rejected before mutation when its updated dependency is stopped',
+);
 assert.throws(
   () =>
     runtimeContext.planComposeWorkloadChanges(
@@ -1104,7 +1295,7 @@ assert.throws(
       'media',
       { output: JSON.stringify([{ Name: 'media-default' }]) },
     ),
-  /service_started.*start that workload/,
+  /depends on media-db, which will remain stopped/,
   'Compose refuses to start a dependent when an unchanged dependency is stopped',
 );
 assert.deepEqual(
@@ -1271,6 +1462,7 @@ const previousComposeStack = {
 const nextComposeStack = { ...previousComposeStack, name: 'Updated media' };
 const composeRollbackContext = vm.createContext({
   runtimePluginId: () => 'containers.docker',
+  composeShouldWaitForDependencies: () => true,
   managedVolumeRootMigrations: () => [],
   preflightComposeReconciliation: async () => ({
     existingNetworks: [],
@@ -1354,6 +1546,7 @@ assert.deepEqual(
 const createStackRollbackEvents = [];
 const createStackRollbackContext = vm.createContext({
   runtimePluginId: () => 'containers.docker',
+  composeShouldWaitForDependencies: () => true,
   managedVolumeRootMigrations: () => [],
   preflightComposeReconciliation: async () => ({
     existingNetworks: [],
@@ -1698,6 +1891,8 @@ const privateMigrationDestinations = new Set();
 const privateMigrationReceipts = new Map();
 let privateCopyCount = 0;
 let privatePreflightFailure = null;
+let simulateLostPrivateCopyResponse = false;
+let hidePrivateMigrationReceipts = false;
 const privateMigrationContext = vm.createContext({
   crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(Math.random()).slice(2, 14)}` },
   errorMessage: (error, fallback) => error?.message || fallback,
@@ -1772,10 +1967,13 @@ const privateMigrationContext = vm.createContext({
         target_subvolume_uuid: '00000000-0000-4000-8000-000000000001',
       };
       privateMigrationReceipts.set(result.volume, result);
+      if (simulateLostPrivateCopyResponse) {
+        throw new Error('injected response loss after destination publication');
+      }
       return result;
     }
     if (plugin === 'storage.core' && operation === 'list_managed_volume_copies') {
-      return [...privateMigrationReceipts.values()];
+      return hidePrivateMigrationReceipts ? [] : [...privateMigrationReceipts.values()];
     }
     if (plugin === 'storage.core' && operation === 'recover_managed_volume_copies') return {};
     if (plugin === 'storage.core' && operation === 'rollback_managed_volume_copy') {
@@ -1868,7 +2066,10 @@ const privateRollbackErrors = await privateMigrationContext.rollbackComposePriva
   privateMigrationTransaction,
   'containers.podman',
 );
-assert.deepEqual(Array.from(privateRollbackErrors), [], 'second-copy failure rollback completes');
+assert.ok(
+  Array.from(privateRollbackErrors).some((error) => /ambiguous result/.test(error)),
+  'a second-copy error without a matching receipt is surfaced as an ambiguous rollback state',
+);
 assert.deepEqual(
   [...privateMigrationRuntime.entries()].sort(([left], [right]) => left.localeCompare(right)),
   [
@@ -1917,6 +2118,51 @@ assert.equal(
   0,
   'successful staging is receipt-rolled-back in the stopped-workload fixture',
 );
+privateMigrationRuntime.get('media-db').state = 'running';
+simulateLostPrivateCopyResponse = true;
+hidePrivateMigrationReceipts = true;
+const ambiguousCopyTransaction = { backups: new Map(), copyAttempted: [], receipts: [] };
+await assert.rejects(
+  privateMigrationContext.stageComposePrivateVolumeMigrations(
+    {
+      runtime: 'podman',
+      actions: [
+        {
+          id: 'media-db',
+          action: 'update',
+          expectedRuntimeId: 'runtime-db-old',
+          runtimeState: 'running',
+        },
+      ],
+    },
+    [{ id: 'media-db', name: 'db-data', source_root: 'source-b', target_root: 'target-b' }],
+    'containers.podman',
+    ambiguousCopyTransaction,
+    () => {},
+  ),
+  /ambiguous result; no matching receipt was confirmed.*inspect storage\.core copy receipts/,
+  'a lost copy response without a confirmed receipt is reported as ambiguous',
+);
+const ambiguousRollbackErrors =
+  await privateMigrationContext.rollbackComposePrivateVolumeMigrations(
+    ambiguousCopyTransaction,
+    'containers.podman',
+  );
+assert.ok(
+  Array.from(ambiguousRollbackErrors).some((error) =>
+    /ambiguous result.*inspect storage\.core copy receipts/.test(error),
+  ),
+  'rollback reports that the destination cannot be safely removed without its UUID receipt',
+);
+assert.equal(
+  privateMigrationDestinations.size,
+  1,
+  'ambiguous published data is retained instead of deleting an unverified destination',
+);
+privateMigrationDestinations.clear();
+privateMigrationReceipts.clear();
+simulateLostPrivateCopyResponse = false;
+hidePrivateMigrationReceipts = false;
 
 console.log(
   'Installed Compose edit, confirmation, preflight, post-check, and recovery inspection tests passed.',
