@@ -14,6 +14,9 @@ use std::{
 const APPS_NAMESPACE: &str = "apps";
 const CATALOG_NAMESPACE: &str = "apps.catalog";
 const STACKS_NAMESPACE: &str = "apps.stacks";
+const COMPOSE_MIGRATIONS_NAMESPACE: &str = "apps.compose_migrations";
+const COMPOSE_MIGRATION_VERSION: u32 = 1;
+const MAX_COMPOSE_MIGRATION_RECORD_BYTES: usize = 512 * 1024;
 pub const APP_MANIFEST_VERSION: u32 = 1;
 pub const APP_PACKAGE_FORMAT_VERSION: u32 = 1;
 pub const APP_STACK_MANIFEST_VERSION: u32 = 1;
@@ -24,6 +27,209 @@ const MAX_DEPLOYMENT_SECRETS: usize = 32;
 const MAX_DEPLOYMENT_DEPENDENCIES: usize = 64;
 const MAX_REQUESTED_CAPABILITIES: usize = 32;
 const MAX_PRIVILEGED_ACCESS_REQUESTS: usize = 8;
+
+fn compose_migration_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+fn compose_migration_transition_allowed(
+    current: ComposeMigrationPhase,
+    next: ComposeMigrationPhase,
+) -> bool {
+    matches!(
+        (current, next),
+        (
+            ComposeMigrationPhase::Preparing,
+            ComposeMigrationPhase::Preparing
+        ) | (
+            ComposeMigrationPhase::Preparing,
+            ComposeMigrationPhase::Staging
+        ) | (
+            ComposeMigrationPhase::Preparing,
+            ComposeMigrationPhase::RolledBack
+        ) | (
+            ComposeMigrationPhase::Preparing,
+            ComposeMigrationPhase::NeedsAttention
+        ) | (
+            ComposeMigrationPhase::Staging,
+            ComposeMigrationPhase::Staging
+        ) | (
+            ComposeMigrationPhase::Staging,
+            ComposeMigrationPhase::Applying
+        ) | (
+            ComposeMigrationPhase::Staging,
+            ComposeMigrationPhase::RolledBack
+        ) | (
+            ComposeMigrationPhase::Staging,
+            ComposeMigrationPhase::NeedsAttention
+        ) | (
+            ComposeMigrationPhase::Applying,
+            ComposeMigrationPhase::Applying
+        ) | (
+            ComposeMigrationPhase::Applying,
+            ComposeMigrationPhase::Committed
+        ) | (
+            ComposeMigrationPhase::Applying,
+            ComposeMigrationPhase::RolledBack
+        ) | (
+            ComposeMigrationPhase::Applying,
+            ComposeMigrationPhase::NeedsAttention
+        ) | (
+            ComposeMigrationPhase::NeedsAttention,
+            ComposeMigrationPhase::NeedsAttention
+        ) | (
+            ComposeMigrationPhase::NeedsAttention,
+            ComposeMigrationPhase::RolledBack
+        )
+    )
+}
+
+fn serialize_compose_migration(journal: &ComposeMigrationJournal) -> Result<String> {
+    let serialized = serde_json::to_string(journal)?;
+    if serialized.len() > MAX_COMPOSE_MIGRATION_RECORD_BYTES {
+        bail!("Compose migration recovery journal exceeds its size limit")
+    }
+    Ok(serialized)
+}
+
+fn validate_compose_migration_recovery(recovery: &ComposeMigrationRecovery) -> Result<()> {
+    const MAX_BACKUPS: usize = 128;
+    const MAX_COPIES: usize = 256;
+    const MAX_CONSUMERS: usize = 256;
+    if recovery.private_backups.len() > MAX_BACKUPS
+        || recovery.private_copy_attempts.len() > MAX_COPIES
+        || recovery.private_copy_receipts.len() > MAX_COPIES
+        || recovery.shared_copy_attempts.len() > MAX_COPIES
+        || recovery.shared_copy_receipts.len() > MAX_COPIES
+        || recovery.stopped_consumers.len() > MAX_CONSUMERS
+    {
+        bail!("Compose migration recovery journal exceeds its item limit")
+    }
+    for backup in &recovery.private_backups {
+        if !portable_identifier(&backup.id)
+            || !portable_identifier(&backup.backup_id)
+            || backup.runtime_id.is_empty()
+            || backup.runtime_id.len() > 256
+            || backup.runtime_id.chars().any(char::is_control)
+        {
+            bail!("Compose migration contains an invalid runtime backup identity")
+        }
+    }
+    for consumer in &recovery.stopped_consumers {
+        if !portable_identifier(&consumer.id)
+            || consumer.runtime_id.is_empty()
+            || consumer.runtime_id.len() > 256
+            || consumer.runtime_id.chars().any(char::is_control)
+        {
+            bail!("Compose migration contains an invalid stopped-consumer identity")
+        }
+    }
+    for copy in recovery
+        .private_copy_attempts
+        .iter()
+        .chain(&recovery.shared_copy_attempts)
+    {
+        if !matches!(copy.runtime.as_str(), "docker" | "podman")
+            || !portable_identifier(&copy.container)
+            || !portable_identifier(&copy.volume)
+            || copy.source_root.is_empty()
+            || copy.source_root.len() > 128
+            || copy.target_root.is_empty()
+            || copy.target_root.len() > 128
+            || copy.confirmation.len() > 512
+            || copy
+                .shared_scope
+                .as_ref()
+                .is_some_and(|scope| !portable_identifier(scope))
+            || copy
+                .stopped_container
+                .as_ref()
+                .is_some_and(|id| !portable_identifier(id))
+        {
+            bail!("Compose migration contains an invalid managed-volume copy intent")
+        }
+    }
+    if recovery
+        .private_copy_receipts
+        .iter()
+        .chain(&recovery.shared_copy_receipts)
+        .any(|receipt| !receipt.is_object())
+    {
+        bail!("Compose migration contains an invalid storage receipt")
+    }
+    Ok(())
+}
+
+fn validate_append_only_compose_items<T: PartialEq>(
+    previous: &[T],
+    next: &[T],
+    label: &str,
+) -> Result<()> {
+    if next.len() < previous.len() || next.get(..previous.len()) != Some(previous) {
+        bail!("Compose migration checkpoint cannot remove or reorder saved {label}")
+    }
+    Ok(())
+}
+
+fn validate_monotone_compose_recovery(
+    previous: &ComposeMigrationRecovery,
+    next: &ComposeMigrationRecovery,
+) -> Result<()> {
+    let backup_by_id: BTreeMap<_, _> = next
+        .private_backups
+        .iter()
+        .map(|backup| (backup.id.as_str(), backup))
+        .collect();
+    for old in &previous.private_backups {
+        let Some(new) = backup_by_id.get(old.id.as_str()) else {
+            bail!("Compose migration checkpoint cannot remove a saved runtime backup")
+        };
+        if old.backup_id != new.backup_id
+            || old.runtime_id != new.runtime_id
+            || old.was_running != new.was_running
+            || (old.stopped && !new.stopped)
+            || (old.renamed && !new.renamed)
+        {
+            bail!("Compose migration checkpoint cannot change a saved runtime identity")
+        }
+    }
+    validate_append_only_compose_items(
+        &previous.private_copy_attempts,
+        &next.private_copy_attempts,
+        "private copy intents",
+    )?;
+    validate_append_only_compose_items(
+        &previous.private_copy_receipts,
+        &next.private_copy_receipts,
+        "private copy receipts",
+    )?;
+    validate_append_only_compose_items(
+        &previous.shared_copy_attempts,
+        &next.shared_copy_attempts,
+        "shared copy intents",
+    )?;
+    validate_append_only_compose_items(
+        &previous.shared_copy_receipts,
+        &next.shared_copy_receipts,
+        "shared copy receipts",
+    )?;
+    let stopped_by_id: BTreeMap<_, _> = next
+        .stopped_consumers
+        .iter()
+        .map(|consumer| (consumer.id.as_str(), consumer))
+        .collect();
+    for old in &previous.stopped_consumers {
+        if stopped_by_id.get(old.id.as_str()).copied() != Some(old) {
+            bail!(
+                "Compose migration checkpoint cannot remove or change a stopped-consumer identity"
+            )
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct App {
@@ -48,6 +254,94 @@ pub struct AppStack {
     pub network: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+}
+
+/// Durable progress for a browser-orchestrated Compose volume migration. This is deliberately a
+/// recovery journal, not a second Compose orchestration engine: it stores write-ahead identities
+/// and storage receipts so a subsequent UI session can safely compensate staging work.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationJournal {
+    version: u32,
+    id: uuid::Uuid,
+    stack_id: String,
+    runtime: String,
+    phase: ComposeMigrationPhase,
+    revision: u64,
+    created_at: u64,
+    updated_at: u64,
+    recovery: ComposeMigrationRecovery,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ComposeMigrationPhase {
+    Preparing,
+    Staging,
+    Applying,
+    Committed,
+    RolledBack,
+    NeedsAttention,
+}
+
+impl ComposeMigrationPhase {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Committed | Self::RolledBack)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationRecovery {
+    #[serde(default)]
+    private_backups: Vec<ComposeMigrationBackup>,
+    #[serde(default)]
+    private_copy_attempts: Vec<ComposeMigrationCopy>,
+    #[serde(default)]
+    private_copy_receipts: Vec<serde_json::Value>,
+    #[serde(default)]
+    shared_copy_attempts: Vec<ComposeMigrationCopy>,
+    #[serde(default)]
+    shared_copy_receipts: Vec<serde_json::Value>,
+    #[serde(default)]
+    stopped_consumers: Vec<ComposeMigrationStoppedConsumer>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationBackup {
+    id: String,
+    backup_id: String,
+    runtime_id: String,
+    was_running: bool,
+    #[serde(default)]
+    stopped: bool,
+    #[serde(default)]
+    renamed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationStoppedConsumer {
+    id: String,
+    runtime_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationCopy {
+    runtime: String,
+    container: String,
+    volume: String,
+    source_root: String,
+    target_root: String,
+    confirmation: String,
+    #[serde(default)]
+    shared_scope: Option<String>,
+    #[serde(default)]
+    stopped_container: Option<String>,
+    #[serde(default)]
+    compression: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -900,6 +1194,149 @@ impl AppsPlugin {
             .clone()
             .ok_or_else(|| anyhow!("plugin not initialized"))
     }
+
+    fn begin_compose_migration(&self, input: serde_json::Value) -> Result<serde_json::Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            stack_id: String,
+            runtime: String,
+        }
+        let request: Request = serde_json::from_value(input)?;
+        if !portable_identifier(&request.stack_id)
+            || !matches!(request.runtime.as_str(), "docker" | "podman")
+        {
+            bail!("Compose migration requires a valid stack and Docker or Podman runtime")
+        }
+        if let Some(existing) = self
+            .stacks()?
+            .into_iter()
+            .find(|stack| stack.id == request.stack_id)
+            && format!("{:?}", existing.runtime).to_lowercase() != request.runtime
+        {
+            bail!("Compose migration runtime does not match its persisted stack")
+        }
+        let now = compose_migration_now();
+        let journal = ComposeMigrationJournal {
+            version: COMPOSE_MIGRATION_VERSION,
+            id: uuid::Uuid::new_v4(),
+            stack_id: request.stack_id,
+            runtime: request.runtime,
+            phase: ComposeMigrationPhase::Preparing,
+            revision: 0,
+            created_at: now,
+            updated_at: now,
+            recovery: ComposeMigrationRecovery::default(),
+        };
+        let serialized = serialize_compose_migration(&journal)?;
+        self.store()?.transaction(|transaction| {
+            // Bound journal growth without deleting recoverable work. Only completed records
+            // older than 30 days are eligible; needs_attention is retained until an operator
+            // explicitly resolves it.
+            let completed = {
+                let mut statement =
+                    transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
+                statement
+                    .query_map([COMPOSE_MIGRATIONS_NAMESPACE], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (key, value) in completed {
+                let old: ComposeMigrationJournal = serde_json::from_str(&value)?;
+                if matches!(
+                    old.phase,
+                    ComposeMigrationPhase::Committed | ComposeMigrationPhase::RolledBack
+                ) && now.saturating_sub(old.updated_at) > 30 * 24 * 60 * 60
+                {
+                    transaction.execute(
+                        "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                        (COMPOSE_MIGRATIONS_NAMESPACE, key),
+                    )?;
+                }
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (
+                    COMPOSE_MIGRATIONS_NAMESPACE,
+                    journal.id.to_string(),
+                    serialized,
+                ),
+            )?;
+            Ok(())
+        })?;
+        Ok(serde_json::to_value(journal)?)
+    }
+
+    fn checkpoint_compose_migration(&self, input: serde_json::Value) -> Result<serde_json::Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            id: uuid::Uuid,
+            expected_revision: u64,
+            phase: ComposeMigrationPhase,
+            recovery: ComposeMigrationRecovery,
+        }
+        let request: Request = serde_json::from_value(input)?;
+        validate_compose_migration_recovery(&request.recovery)?;
+        let store = self.store()?;
+        let journal = store.transaction(|transaction| {
+            let key = request.id.to_string();
+            let current: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (COMPOSE_MIGRATIONS_NAMESPACE, &key),
+                    |row| row.get(0),
+                )
+                .map_err(|error| anyhow!("Compose migration journal is unavailable: {error}"))?;
+            let mut journal: ComposeMigrationJournal = serde_json::from_str(&current)?;
+            if journal.revision != request.expected_revision {
+                bail!(
+                    "Compose migration journal changed concurrently (expected revision {}, current {})",
+                    request.expected_revision,
+                    journal.revision
+                )
+            }
+            if journal.phase.is_terminal() || !compose_migration_transition_allowed(journal.phase, request.phase) {
+                bail!("Compose migration journal phase transition is invalid")
+            }
+            validate_monotone_compose_recovery(&journal.recovery, &request.recovery)?;
+            journal.phase = request.phase;
+            journal.revision = journal
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Compose migration journal revision overflow"))?;
+            journal.updated_at = compose_migration_now();
+            journal.recovery = request.recovery;
+            let serialized = serialize_compose_migration(&journal)?;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (COMPOSE_MIGRATIONS_NAMESPACE, key, serialized),
+            )?;
+            Ok(journal)
+        })?;
+        Ok(serde_json::to_value(journal)?)
+    }
+
+    fn list_compose_migrations(&self) -> Result<Vec<ComposeMigrationJournal>> {
+        let mut records = self
+            .store()?
+            .list(COMPOSE_MIGRATIONS_NAMESPACE)?
+            .into_iter()
+            .map(|(_, value)| {
+                serde_json::from_str::<ComposeMigrationJournal>(&value).map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        records.retain(|record| {
+            !matches!(
+                record.phase,
+                ComposeMigrationPhase::Committed | ComposeMigrationPhase::RolledBack
+            )
+        });
+        records.sort_by_key(|record| record.created_at);
+        Ok(records)
+    }
+
     fn list(&self) -> Result<Vec<App>> {
         let mut apps: Vec<App> = self
             .store()?
@@ -1883,6 +2320,30 @@ impl Plugin for AppsPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "list_compose_migrations".into(),
+                title: "List interrupted Compose volume migrations".into(),
+                description: "List durable, non-terminal Compose migration journals for stacks the caller may manage. A staging journal can be compensated by the UI; applying journals require review because app and proxy operations remain browser-orchestrated.".into(),
+                kind: OperationKind::Query,
+                capability: "app.stack.manage".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "begin_compose_migration".into(),
+                title: "Begin durable Compose migration journal".into(),
+                description: "Persist a write-ahead recovery journal before a Compose volume migration mutates workloads or storage.".into(),
+                kind: OperationKind::Command,
+                capability: "app.stack.manage".into(),
+                input_example: serde_json::json!({"stack_id":"media","runtime":"podman"}),
+            },
+            PluginOperation {
+                id: "checkpoint_compose_migration".into(),
+                title: "Checkpoint Compose migration journal".into(),
+                description: "Compare-and-swap the durable phase and compensation data before or after each external mutation.".into(),
+                kind: OperationKind::Command,
+                capability: "app.stack.manage".into(),
+                input_example: serde_json::json!({"id":"00000000-0000-4000-8000-000000000000","expected_revision":0,"phase":"staging","recovery":{}}),
+            },
+            PluginOperation {
                 id: "preflight_stack".into(),
                 title: "Check stack reconciliation access".into(),
                 description: "Authorize a stack metadata update without changing its memberships.".into(),
@@ -1974,7 +2435,9 @@ impl Plugin for AppsPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "list_catalog" | "list_stacks" => Ok("plugin:apps.core".into()),
+            "list" | "list_catalog" | "list_stacks" | "list_compose_migrations" => {
+                Ok("plugin:apps.core".into())
+            }
             "list_managed" => Ok("plugin:apps.core".into()),
             "resolve_open" => {
                 let id = input
@@ -1994,6 +2457,28 @@ impl Plugin for AppsPlugin {
                 Ok(format!("app:{id}"))
             }
             "import_catalog" => Ok("plugin:apps.core".into()),
+            "begin_compose_migration" => {
+                let id = input
+                    .get("stack_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|id| portable_identifier(id))
+                    .ok_or_else(|| anyhow!("stack id is required"))?;
+                Ok(format!("app:{id}"))
+            }
+            "checkpoint_compose_migration" => {
+                let id: uuid::Uuid = serde_json::from_value(
+                    input
+                        .get("id")
+                        .cloned()
+                        .ok_or_else(|| anyhow!("migration id is required"))?,
+                )?;
+                let journal = self
+                    .store()?
+                    .get(COMPOSE_MIGRATIONS_NAMESPACE, &id.to_string())?
+                    .ok_or_else(|| anyhow!("Compose migration journal is unavailable"))?;
+                let journal: ComposeMigrationJournal = serde_json::from_str(&journal)?;
+                Ok(format!("app:{}", journal.stack_id))
+            }
             "upsert" | "remove" | "retire_workload" | "upsert_catalog" | "remove_catalog"
             | "upsert_stack" | "remove_stack" => {
                 let id = input
@@ -2012,6 +2497,21 @@ impl Plugin for AppsPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "list_compose_migrations" {
+            if input != serde_json::json!({}) {
+                bail!("list_compose_migrations does not accept input")
+            }
+            let mut visible = Vec::new();
+            for journal in self.list_compose_migrations()? {
+                if context
+                    .can(&format!("app:{}", journal.stack_id), "app.stack.manage")
+                    .await?
+                {
+                    visible.push(journal);
+                }
+            }
+            return Ok(serde_json::to_value(visible)?);
+        }
         if operation == "list_managed" {
             if input != serde_json::json!({}) {
                 bail!("list_managed does not accept input")
@@ -2075,6 +2575,11 @@ impl Plugin for AppsPlugin {
             "list_managed" => {
                 bail!("list_managed requires an authorized invocation context")
             }
+            "list_compose_migrations" => {
+                bail!("list_compose_migrations requires an authorized invocation context")
+            }
+            "begin_compose_migration" => self.begin_compose_migration(input),
+            "checkpoint_compose_migration" => self.checkpoint_compose_migration(input),
             "preflight_workload" | "preflight_catalog" | "preflight_stack" => {
                 let id = input
                     .get("id")
@@ -2218,6 +2723,163 @@ impl Plugin for AppsPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_migration_journal_rejects_stale_and_non_monotone_checkpoints() {
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        let begun = plugin
+            .begin_compose_migration(serde_json::json!({"stack_id":"media","runtime":"podman"}))
+            .unwrap();
+        let id = begun["id"].as_str().unwrap();
+        let recovery = serde_json::json!({
+            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","was_running":true}],
+            "private_copy_attempts":[{"runtime":"podman","container":"media-web","volume":"config","source_root":"default","target_root":"fast","confirmation":"COPY MANAGED VOLUME media-web/config FROM default TO fast"}],
+            "private_copy_receipts":[],
+            "shared_copy_attempts":[],
+            "shared_copy_receipts":[],
+            "stopped_consumers":[{"id":"media-db","runtime_id":"runtime-db"}]
+        });
+        let updated = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":0,"phase":"staging","recovery":recovery
+            }))
+            .unwrap();
+        assert_eq!(updated["revision"], 1);
+        assert!(
+            plugin
+                .store()
+                .unwrap()
+                .get(COMPOSE_MIGRATIONS_NAMESPACE, id)
+                .unwrap()
+                .is_some()
+        );
+
+        let stale = plugin.checkpoint_compose_migration(serde_json::json!({
+            "id":id,"expected_revision":0,"phase":"staging","recovery":recovery
+        }));
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("changed concurrently")
+        );
+
+        let mut dropped = recovery.clone();
+        dropped["private_backups"] = serde_json::json!([]);
+        let dropped = plugin.checkpoint_compose_migration(serde_json::json!({
+            "id":id,"expected_revision":1,"phase":"staging","recovery":dropped
+        }));
+        assert!(dropped.unwrap_err().to_string().contains("cannot remove"));
+
+        let mut changed_identity = recovery.clone();
+        changed_identity["private_backups"][0]["runtime_id"] = serde_json::json!("other-runtime");
+        let changed_identity = plugin.checkpoint_compose_migration(serde_json::json!({
+            "id":id,"expected_revision":1,"phase":"staging","recovery":changed_identity
+        }));
+        assert!(
+            changed_identity
+                .unwrap_err()
+                .to_string()
+                .contains("identity")
+        );
+
+        let applying = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":1,"phase":"applying","recovery":recovery
+            }))
+            .unwrap();
+        assert_eq!(applying["phase"], "applying");
+        let regression = plugin.checkpoint_compose_migration(serde_json::json!({
+            "id":id,"expected_revision":2,"phase":"staging","recovery":recovery
+        }));
+        assert!(
+            regression
+                .unwrap_err()
+                .to_string()
+                .contains("phase transition")
+        );
+    }
+
+    #[test]
+    fn compose_migration_attention_is_retained_until_rollback_is_confirmed() {
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        let begun = plugin
+            .begin_compose_migration(serde_json::json!({"stack_id":"media","runtime":"docker"}))
+            .unwrap();
+        let id = begun["id"].as_str().unwrap();
+        let attention = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":0,"phase":"needs_attention","recovery":{}
+            }))
+            .unwrap();
+        assert_eq!(attention["phase"], "needs_attention");
+        assert_eq!(plugin.list_compose_migrations().unwrap().len(), 1);
+        plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":1,"phase":"rolled_back","recovery":{}
+            }))
+            .unwrap();
+        assert!(plugin.list_compose_migrations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn compose_migration_retention_only_prunes_old_terminal_records() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let old_completed = ComposeMigrationJournal {
+            version: COMPOSE_MIGRATION_VERSION,
+            id: uuid::Uuid::new_v4(),
+            stack_id: "media".into(),
+            runtime: "docker".into(),
+            phase: ComposeMigrationPhase::Committed,
+            revision: 3,
+            created_at: 1,
+            updated_at: 1,
+            recovery: ComposeMigrationRecovery::default(),
+        };
+        let old_attention = ComposeMigrationJournal {
+            id: uuid::Uuid::new_v4(),
+            phase: ComposeMigrationPhase::NeedsAttention,
+            ..old_completed.clone()
+        };
+        store
+            .put(
+                COMPOSE_MIGRATIONS_NAMESPACE,
+                &old_completed.id.to_string(),
+                &serialize_compose_migration(&old_completed).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                COMPOSE_MIGRATIONS_NAMESPACE,
+                &old_attention.id.to_string(),
+                &serialize_compose_migration(&old_attention).unwrap(),
+            )
+            .unwrap();
+
+        plugin
+            .begin_compose_migration(serde_json::json!({"stack_id":"media","runtime":"docker"}))
+            .unwrap();
+
+        assert!(
+            store
+                .get(COMPOSE_MIGRATIONS_NAMESPACE, &old_completed.id.to_string())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get(COMPOSE_MIGRATIONS_NAMESPACE, &old_attention.id.to_string())
+                .unwrap()
+                .is_some()
+        );
+    }
     use homekhelper_auth::Subject;
     use homekhelper_plugin_api::InvocationAuthorizer;
     use std::sync::Arc;

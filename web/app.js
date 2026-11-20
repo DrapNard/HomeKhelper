@@ -6969,6 +6969,178 @@ function dockerHubRuntimeOptions(installedPluginIds) {
     .map((runtime) => [runtime, runtime === 'docker' ? 'Docker' : 'Podman']);
 }
 
+async function recoverComposeMigrationJournal(journal) {
+  await confirmAdministratorElevation();
+  const runtimePlugin = runtimePluginId(journal.runtime);
+  const lookupReceipts = async (copy) => {
+    const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
+      container: copy.container,
+    });
+    if (!Array.isArray(receipts)) throw new Error('Storage returned an invalid copy-receipt list.');
+    return receipts
+      .filter(
+        (receipt) =>
+          receipt.volume === copy.volume &&
+          receipt.source_root === copy.source_root &&
+          receipt.target_root === copy.target_root &&
+          (copy.shared_scope || null) === (receipt.shared_scope || null),
+      )
+      .map((receipt) =>
+        managedVolumeCopyRollbackInput(copy, {
+          ...receipt,
+          container: copy.container,
+        }),
+      );
+  };
+  const privateAttempts = journal.recovery?.private_copy_attempts || [];
+  const recoveredPrivateReceipts = [
+    ...(journal.recovery?.private_copy_receipts || []),
+    ...(await Promise.all(privateAttempts.map(lookupReceipts))).flat(),
+  ];
+  const privateTransaction = {
+    backups: new Map(
+      (journal.recovery?.private_backups || []).map((backup) => [
+        backup.id,
+        {
+          backupId: backup.backup_id,
+          runtimeId: backup.runtime_id,
+          wasRunning: backup.was_running,
+          stopped: backup.stopped,
+          renamed: backup.renamed,
+        },
+      ]),
+    ),
+    copyAttempted: (journal.recovery?.private_copy_attempts || []).map((copy) => ({ ...copy })),
+    receipts: [
+      ...new Map(
+        recoveredPrivateReceipts.map((receipt) => [receipt.target_subvolume_uuid, receipt]),
+      ).values(),
+    ],
+  };
+  const errors = [];
+  errors.push(...(await rollbackComposePrivateVolumeMigrations(privateTransaction, runtimePlugin)));
+  const sharedAttempts = journal.recovery?.shared_copy_attempts || [];
+  const recoveredShared = new Set();
+  const sharedReceipts = [
+    ...(journal.recovery?.shared_copy_receipts || []),
+    ...(await Promise.all(sharedAttempts.map(lookupReceipts))).flat(),
+  ];
+  for (const copy of [...sharedAttempts].reverse()) {
+    const key = `${copy.container}\0${copy.source_root}\0${copy.target_root}`;
+    if (recoveredShared.has(key)) continue;
+    recoveredShared.add(key);
+    try {
+      await pluginOperation('storage.core', 'recover_managed_volume_copies', {
+        runtime: copy.runtime,
+        container: copy.container,
+        source_root: copy.source_root,
+        target_root: copy.target_root,
+        confirmation: `RECOVER MANAGED VOLUME COPIES ${copy.container} FROM ${copy.source_root} TO ${copy.target_root}`,
+      });
+    } catch (error) {
+      errors.push(
+        `${copy.container}/${copy.volume} staging: ${errorMessage(error, 'copy staging cleanup failed')}`,
+      );
+    }
+  }
+  for (const receipt of [
+    ...new Map(sharedReceipts.map((receipt) => [receipt.target_subvolume_uuid, receipt])).values(),
+  ].reverse()) {
+    try {
+      await pluginOperation('storage.core', 'rollback_managed_volume_copy', receipt);
+    } catch (error) {
+      errors.push(
+        `${receipt.shared_scope}/${receipt.volume}: ${errorMessage(error, 'copy rollback failed')}`,
+      );
+    }
+  }
+  for (const consumer of [...(journal.recovery?.stopped_consumers || [])].reverse()) {
+    try {
+      const inventory = await pluginOperation(runtimePlugin, 'list', {});
+      const identity = runtimeContainerIdentityForWorkload(inventory, consumer.id);
+      if (identity?.expected_runtime_id !== consumer.runtime_id) {
+        errors.push(`${consumer.id}: runtime identity changed; left untouched`);
+        continue;
+      }
+      if (parseRuntimeContainerState(inventory, consumer.id) === 'stopped') {
+        await pluginOperation(runtimePlugin, 'start', {
+          id: consumer.id,
+          expected_runtime_id: consumer.runtime_id,
+          expected_runtime_state: 'stopped',
+        });
+      }
+    } catch (error) {
+      errors.push(`${consumer.id}: ${errorMessage(error, 'workload restart failed')}`);
+    }
+  }
+  const phase = errors.length ? 'needs_attention' : 'rolled_back';
+  const result = await pluginOperation('apps.core', 'checkpoint_compose_migration', {
+    id: journal.id,
+    expected_revision: journal.revision,
+    phase,
+    recovery: journal.recovery,
+  });
+  if (errors.length) {
+    throw new Error(`Recovery remains incomplete (${result.phase}): ${errors.join('; ')}`);
+  }
+  return result;
+}
+
+async function renderComposeMigrationRecovery(shell) {
+  let journals;
+  try {
+    journals = await pluginOperation('apps.core', 'list_compose_migrations', {});
+  } catch (error) {
+    if (error.status === 403) return;
+    throw error;
+  }
+  if (!Array.isArray(journals) || !journals.length) return;
+  const section = document.createElement('section');
+  section.className = 'ui-alert ui-alert--warning';
+  section.setAttribute('aria-label', 'Interrupted Compose migrations');
+  const title = document.createElement('strong');
+  title.textContent = 'Compose migration recovery';
+  section.append(title);
+  for (const journal of journals) {
+    const row = document.createElement('div');
+    row.className = 'compose-migration-recovery-row';
+    const summary = document.createElement('p');
+    const copyCount =
+      (journal.recovery?.private_copy_attempts?.length || 0) +
+      (journal.recovery?.shared_copy_attempts?.length || 0);
+    summary.textContent = `${journal.stack_id} · ${journal.runtime} · ${journal.phase.replaceAll('_', ' ')} · ${copyCount} volume copy attempt(s)`;
+    row.append(summary);
+    if (['preparing', 'staging', 'needs_attention'].includes(journal.phase)) {
+      const recover = document.createElement('button');
+      recover.type = 'button';
+      recover.className = 'ui-button ui-button--secondary';
+      recover.textContent = 'Recover staged migration';
+      recover.onclick = async () => {
+        recover.disabled = true;
+        try {
+          await recoverComposeMigrationJournal(journal);
+          await renderAppsManager(shell);
+        } catch (error) {
+          recover.disabled = false;
+          const failure = document.createElement('p');
+          failure.className = 'ui-alert ui-alert--warning';
+          failure.textContent = errorMessage(error, 'Compose migration recovery failed.');
+          row.append(failure);
+        }
+      };
+      row.append(recover);
+    } else {
+      const detail = document.createElement('p');
+      detail.className = 'workspace-intro';
+      detail.textContent =
+        'Application changes had started before interruption. Check workload identities, app definitions, volume roots, and proxy routes before resuming manually; automatic storage-only compensation is disabled for this phase.';
+      row.append(detail);
+    }
+    section.append(row);
+  }
+  shell.append(section);
+}
+
 async function renderAppsManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
@@ -7008,6 +7180,7 @@ async function renderAppsManager(root) {
   intro.textContent =
     'Application launchers are personal entry points to services you are allowed to use. Removing a launcher does not delete an app workload.';
   shell.append(heading, intro);
+  await renderComposeMigrationRecovery(shell);
   if (visiblePluginIds?.has('docker-hub.store')) {
     shell.append(renderDockerHubDiscovery(root));
   }
@@ -12479,6 +12652,7 @@ async function stageComposePrivateVolumeMigrations(
   transaction,
   onMigrationProgress,
   alreadyStopped = new Map(),
+  onJournalCheckpoint = async () => {},
 ) {
   if (!migrations.length) return;
   const inventory = await pluginOperation(runtimePlugin, 'list', {});
@@ -12543,14 +12717,17 @@ async function stageComposePrivateVolumeMigrations(
   // Quiesce the entire set before renaming any identity or copying any data.
   for (const [id, backup] of transaction.backups) {
     if (!backup.wasRunning || alreadyStopped.has(id)) continue;
+    await onJournalCheckpoint('staging');
     await pluginOperation(runtimePlugin, 'stop', {
       id,
       expected_runtime_id: backup.runtimeId,
       expected_runtime_state: 'running',
     });
     backup.stopped = true;
+    await onJournalCheckpoint('staging');
   }
   for (const [id, backup] of transaction.backups) {
+    await onJournalCheckpoint('staging');
     await pluginOperation(runtimePlugin, 'rename', {
       id,
       new_id: backup.backupId,
@@ -12558,6 +12735,7 @@ async function stageComposePrivateVolumeMigrations(
       expected_runtime_state: 'stopped',
     });
     backup.renamed = true;
+    await onJournalCheckpoint('staging');
   }
   for (const [index, copy] of copies.entries()) {
     const backup = transaction.backups.get(copy.container);
@@ -12571,9 +12749,11 @@ async function stageComposePrivateVolumeMigrations(
       `Copying ${copy.container}/${copy.volume} (${index + 1}/${copies.length}) while every affected Compose workload is stopped…`,
     );
     transaction.copyAttempted.push(copyInput);
+    await onJournalCheckpoint('staging');
     try {
       const result = await pluginOperation('storage.core', 'copy_managed_volume', copyInput);
       transaction.receipts.push(managedVolumeCopyRollbackInput(copyInput, result));
+      await onJournalCheckpoint('staging');
     } catch (error) {
       let receiptLookupError = null;
       const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
@@ -12737,6 +12917,7 @@ async function reconcileComposeWorkloads(
   const applied = [];
   const migratedSharedKeys = new Set();
   const sharedCopyReceipts = [];
+  const sharedCopyAttempts = [];
   const privateVolumeTransaction = {
     backups: new Map(),
     copyAttempted: [],
@@ -12746,8 +12927,73 @@ async function reconcileComposeWorkloads(
   // each stopped consumer and update it whenever a replacement gets created; name-only starts
   // could otherwise wake a same-name container installed by another actor during the move.
   const stoppedSharedConsumers = new Map();
+  // Journal the original identity immutably. Runtime rollback bookkeeping above may switch to a
+  // replacement identity after apply begins, but staging recovery must retain the pre-migration ID.
+  const journalStoppedConsumers = new Map();
   let stackWriteAttempted = false;
   const nextStack = composeStackAfterSelectedRemovals(plan.nextStack, selectedRemovals);
+  let durableJournal = null;
+  const checkpointMigration = async (phase = 'staging') => {
+    if (!durableJournal) return;
+    const recovery = {
+      private_backups: [...privateVolumeTransaction.backups].map(([id, backup]) => ({
+        id,
+        backup_id: backup.backupId,
+        runtime_id: backup.runtimeId,
+        was_running: backup.wasRunning,
+      })),
+      private_copy_attempts: privateVolumeTransaction.copyAttempted.map((copy) => ({
+        runtime: copy.runtime,
+        container: copy.container,
+        volume: copy.volume,
+        source_root: copy.source_root,
+        target_root: copy.target_root,
+        confirmation: copy.confirmation,
+        compression: copy.compression || null,
+        shared_scope: copy.shared_scope || null,
+        stopped_container: copy.stopped_container || null,
+      })),
+      private_copy_receipts: privateVolumeTransaction.receipts,
+      shared_copy_attempts: sharedCopyAttempts,
+      shared_copy_receipts: sharedCopyReceipts,
+      stopped_consumers: [...journalStoppedConsumers].map(([id, runtime_id]) => ({
+        id,
+        runtime_id,
+      })),
+    };
+    const expectedRevision = durableJournal.revision;
+    try {
+      durableJournal = await pluginOperation('apps.core', 'checkpoint_compose_migration', {
+        id: durableJournal.id,
+        expected_revision: expectedRevision,
+        phase,
+        recovery,
+      });
+    } catch (error) {
+      // A response can be lost after SQLite commits. Confirm the identical revision before
+      // retrying or allowing another external mutation.
+      const journals = await pluginOperation('apps.core', 'list_compose_migrations', {}).catch(
+        () => null,
+      );
+      const committed = Array.isArray(journals)
+        ? journals.find(
+            (journal) =>
+              journal.id === durableJournal.id &&
+              journal.revision === expectedRevision + 1 &&
+              journal.phase === phase &&
+              JSON.stringify(journal.recovery) === JSON.stringify(recovery),
+          )
+        : null;
+      if (!committed) throw error;
+      durableJournal = committed;
+    }
+  };
+  if (migrations.length || sharedMigrations.length) {
+    durableJournal = await pluginOperation('apps.core', 'begin_compose_migration', {
+      stack_id: nextStack?.id || plan.prefix,
+      runtime: plan.runtime,
+    });
+  }
   try {
     const knownNetworks = new Set(existingNetworks);
     for (const migration of sharedMigrations) {
@@ -12760,6 +13006,8 @@ async function reconcileComposeWorkloads(
           );
         }
         stoppedSharedConsumers.set(consumer.id, consumerAction.expectedRuntimeId);
+        journalStoppedConsumers.set(consumer.id, consumerAction.expectedRuntimeId);
+        await checkpointMigration('staging');
         await pluginOperation(runtimePlugin, 'stop', {
           id: consumer.id,
           expected_runtime_id: consumerAction.expectedRuntimeId,
@@ -12771,10 +13019,22 @@ async function reconcileComposeWorkloads(
       onMigrationProgress(
         `Copying shared stack volume ${copy.shared_scope}/${copy.volume} (${index + 1}/${sharedCopies.length})…`,
       );
+      sharedCopyAttempts.push({
+        runtime: copy.runtime,
+        container: copy.container,
+        volume: copy.volume,
+        source_root: copy.source_root,
+        target_root: copy.target_root,
+        confirmation: copy.confirmation,
+        compression: copy.compression || null,
+        shared_scope: copy.shared_scope,
+      });
+      await checkpointMigration('staging');
       try {
         const result = await pluginOperation('storage.core', 'copy_managed_volume', copy);
         sharedCopyReceipts.push(managedVolumeCopyRollbackInput(copy, result));
         migratedSharedKeys.add(`${copy.shared_scope}\0${copy.volume}`);
+        await checkpointMigration('staging');
       } catch (error) {
         const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
           container: copy.container,
@@ -12807,6 +13067,7 @@ async function reconcileComposeWorkloads(
         privateVolumeTransaction,
         onMigrationProgress,
         stoppedSharedConsumers,
+        checkpointMigration,
       );
     }
     for (const id of missingNetworks) {
@@ -12823,6 +13084,7 @@ async function reconcileComposeWorkloads(
       }
     }
     for (const item of plan.actions) {
+      await checkpointMigration('applying');
       if (item.action === 'unchanged') {
         if (proxyConfigurations.get(item.id)?.enabled) {
           await applyComposeProxyPlan(item.proxyCreatePlan, item.proxyExposurePlan);
@@ -12979,6 +13241,7 @@ async function reconcileComposeWorkloads(
         );
       }
     }
+    await checkpointMigration('committed');
     return {
       created: plan.actions.filter((item) => item.action === 'create').length,
       updated: plan.actions.filter((item) => item.action === 'update').length,
@@ -13153,10 +13416,19 @@ async function reconcileComposeWorkloads(
       }
     }
     if (rollbackErrors.length) {
+      // Once application/proxy changes began, the storage-only recovery action is no longer
+      // sufficient. Leave the phase at applying so the UI requires a full operator review.
+      const recoveryPhase = durableJournal?.phase === 'applying' ? 'applying' : 'needs_attention';
+      await checkpointMigration(recoveryPhase).catch((journalError) => {
+        rollbackErrors.push(
+          `migration journal: ${errorMessage(journalError, 'could not persist recovery status')}`,
+        );
+      });
       throw new Error(
         `${errorMessage(error, 'Compose reconciliation failed.')} Rollback was incomplete: ${rollbackErrors.join('; ')}. Inspect the listed workloads and networks before retrying.`,
       );
     }
+    await checkpointMigration('rolled_back');
     throw error;
   }
 }

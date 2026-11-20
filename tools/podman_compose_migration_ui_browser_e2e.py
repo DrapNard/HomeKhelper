@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Exercise a real two-service Podman Compose/Btrfs migration in a disposable VM.
+
+This acceptance case uses only guest-local loop images, a pinned image already present in the
+guest, and a browser session against the installed HomeKhelper UI. It deliberately does not
+build the daemon or modify VM backing disks.
+"""
+
+from __future__ import annotations
+
+import json
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import storage_migration_ui_browser_e2e as migration  # noqa: E402
+import ui_browser_vm_e2e as browser  # noqa: E402
+
+
+GATE = os.environ.get("HOMEKHELPER_RUN_PODMAN_COMPOSE_MIGRATION_UI_VM_E2E")
+TOKEN = secrets.token_hex(5)
+STACK_ID = f"podmig-{TOKEN}"
+STACK_NAME = f"Podman migration {TOKEN}"
+APP_IDS = [f"{STACK_ID}-web", f"{STACK_ID}-worker"]
+APP_NAMES = [f"Podman migration web {TOKEN}", f"Podman migration worker {TOKEN}"]
+ROOT_IDS = [f"pm-src-{TOKEN}", f"pm-dst-{TOKEN}"]
+VOLUMES = ["web-data", "worker-data"]
+CONTAINER_PATHS = ["/data", "/data"]
+MARKERS = [b"podman web migration fixture\n", b"podman worker migration fixture\n"]
+IMAGE_TAG = os.environ.get("HOMEKHELPER_PODMAN_MIGRATION_IMAGE", "nginx:1.27.3-alpine")
+BASE_URL = migration.BASE_URL
+TEST_STAGE = Path(f"/var/tmp/homekhelper-podman-compose-migration-{TOKEN}")
+
+
+def command(args: list[str]) -> str:
+    return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE, timeout=180).stdout
+
+
+STATE_PATHS = [
+    Path("/etc/homekhelper/container-volume-roots.json"),
+    Path("/etc/homekhelper/.container-volume-roots.lock"),
+    Path("/etc/homekhelper/storage-mounts.json"),
+    Path("/etc/homekhelper/.storage-mounts.lock"),
+]
+
+
+def backup_state(stage: Path) -> dict[Path, dict | None]:
+    state = {}
+    for index, path in enumerate(STATE_PATHS):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise RuntimeError(f"refusing non-regular HomeKhelper state file: {path}")
+        if path.exists():
+            backup = stage / f"state-{index}.backup"
+            shutil.copy2(path, backup)
+            metadata = path.stat()
+            state[path] = {"backup": backup, "uid": metadata.st_uid, "gid": metadata.st_gid,
+                           "mode": metadata.st_mode & 0o7777,
+                           "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        else:
+            state[path] = None
+    return state
+
+
+def restore_state(state: dict[Path, dict | None]) -> None:
+    for path, saved in state.items():
+        if saved is None:
+            if path.exists():
+                if path.is_symlink() or not path.is_file():
+                    raise RuntimeError(f"unexpected HomeKhelper state object after test: {path}")
+                if path.stat().st_size and not path.name.endswith(".lock"):
+                    try:
+                        content = json.loads(path.read_text(encoding="utf-8"))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        content = None
+                    empty_registry = isinstance(content, dict) and all(
+                        not value for key, value in content.items() if key in {"roots", "mounts"}
+                    ) and bool({"roots", "mounts"} & content.keys())
+                    if not empty_registry and content != {}:
+                        raise RuntimeError(f"new HomeKhelper state file is not empty; preserving it: {path}")
+                path.unlink()
+            continue
+        shutil.copy2(saved["backup"], path)
+        os.chown(path, saved["uid"], saved["gid"])
+        os.chmod(path, saved["mode"])
+        if hashlib.sha256(path.read_bytes()).hexdigest() != saved["sha256"]:
+            raise RuntimeError(f"HomeKhelper state file did not restore byte-for-byte: {path}")
+
+
+def runtime_inventory(api: migration.Api) -> dict[str, dict]:
+    result = api.operation("containers.podman", "list", {})
+    output = result.get("output", "") if isinstance(result, dict) else ""
+    rows = []
+    try:
+        decoded = json.loads(output)
+    except json.JSONDecodeError:
+        decoded = None
+    if isinstance(decoded, list):
+        rows = [item for item in decoded if isinstance(item, dict)]
+    else:
+        for line in output.splitlines():
+            try:
+                item = json.loads(line)
+                rows.extend(item if isinstance(item, list) else [item] if isinstance(item, dict) else [])
+            except json.JSONDecodeError:
+                continue
+    found = {}
+    for app_id in APP_IDS:
+        row = next((item for item in rows if app_id in str(
+            item.get("Names", item.get("names", item.get("Name", item.get("name", ""))))
+        )), None)
+        if row is not None:
+            found[app_id] = row
+    return found
+
+
+def identity(row: dict) -> str:
+    return str(row.get("ID") or row.get("Id") or row.get("id") or "")
+
+
+def running(row: dict) -> bool:
+    return str(row.get("State") or row.get("state") or "").lower().startswith(("up", "running"))
+
+
+def catalog_entries(api: migration.Api) -> dict[str, dict]:
+    entries = api.operation("apps.core", "list_catalog", {})
+    return {entry["id"]: entry for entry in entries if entry.get("id") in APP_IDS}
+
+
+def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_failure: bool) -> dict:
+    profile = Path(f"/tmp/homekhelper-podman-migration-{TOKEN}")
+    reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    reservation.bind(("127.0.0.1", 0))
+    port = reservation.getsockname()[1]
+    reservation.close()
+    process, stderr = browser.start_chromium(profile, port, BASE_URL)
+    devtools = None
+    try:
+        devtools = browser.connect_browser(process, port, BASE_URL, stderr, "Compose migration browser did not start")
+        devtools.command("Page.enable")
+        browser.navigate_browser(devtools, process, stderr, BASE_URL)
+        login = json.loads(browser.evaluate(devtools, f"""(async()=>{{
+          const r=await fetch('/api/v1/auth/login',{{method:'POST',headers:{{'content-type':'application/json'}},
+            body:JSON.stringify({{username:{json.dumps(migration.USERNAME)},password:{json.dumps(migration.PASSWORD)}}})}});
+          return JSON.stringify({{status:r.status,body:await r.json()}});
+        }})()"""))
+        if login["status"] != 200 or not login["body"].get("csrf_token"):
+            raise RuntimeError("browser could not establish an authenticated HomeKhelper session")
+        browser.evaluate(devtools, f"sessionStorage.setItem('homekhelper.csrf',{json.dumps(login['body']['csrf_token'])})")
+        browser.navigate_browser(devtools, process, stderr, BASE_URL)
+        expression = f"""(async()=>{{
+          const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+          const csrf=sessionStorage.getItem('homekhelper.csrf');
+          const request=(url,options={{}})=>fetch(url,{{...options,credentials:'same-origin',headers:{{'x-csrf-token':csrf,...(options.headers||{{}})}}}});
+          const nav=[...document.querySelectorAll('#nav button')].find(b=>b.getAttribute('aria-label')==='Apps');
+          if(!nav) throw Error('Apps workspace is unavailable'); nav.click(); await delay(500);
+          const card=[...document.querySelectorAll('#plugin-page .app-manager-card')].find(c=>c.textContent.includes({json.dumps(STACK_NAME)}));
+          const edit=[...(card?.querySelectorAll('button')||[])].find(b=>b.textContent.trim()==='Edit Compose');
+          if(!edit) throw Error('installed Podman stack editor is not visible'); edit.click(); await delay(250);
+          const form=document.querySelector('#plugin-page form.manager-form');
+          const textarea=form?.querySelector('[name="compose-document"]');
+          if(!textarea) throw Error('installed Compose document editor did not render');
+          const composeDocument=JSON.parse(textarea.value);
+          for(const volume of Object.values(composeDocument.volumes||{{}})) volume['x-homekhelper'].storage_root={json.dumps(target_root)};
+          textarea.value=JSON.stringify(composeDocument,null,2); textarea.dispatchEvent(new Event('input',{{bubbles:true}}));
+          const clickText=(root,text)=>{{const b=[...root.querySelectorAll('button')].find(x=>x.textContent.trim()===text);if(!b)throw Error(`button ${{text}} unavailable`);b.click();}};
+          clickText(form,'Preview changes');
+          let preview=null; for(let i=0;i<120;i++){{await delay(100);preview=form.querySelector('section.manager-form:not([hidden])');if(preview?.querySelector('[name="confirm-compose-update"]'))break;}}
+          if(!preview?.querySelector('[name="confirm-compose-update"]')) throw Error('Compose preview did not complete');
+          const check=preview.querySelector('[name="confirm-compose-update"]'); check.checked=true; check.dispatchEvent(new Event('change',{{bubbles:true}}));
+          const applyText=preview.querySelector('[name="apply-confirmation"]'); if(!applyText) throw Error('stack apply confirmation missing');
+          applyText.value=`APPLY COMPOSE STACK {STACK_ID}`;
+          const volumeText=preview.querySelector('[name="volume-confirmation"]');
+          if(!volumeText) throw Error('managed volume confirmation missing'); volumeText.value=`APPLY STACK VOLUMES {STACK_ID}`;
+          const priorFetch=window.fetch.bind(window); let copyCount=0;
+          if({str(inject_second_copy_failure).lower()}) window.fetch=async(input,options={{}})=>{{
+            const url=typeof input==='string'?input:input.url;
+            if(url.includes('/api/v1/plugins/storage.core/operations/copy_managed_volume')){{copyCount++;if(copyCount===2)return new Response(JSON.stringify({{error:'test injected failure before provider request'}}),{{status:500,headers:{{'content-type':'application/json'}}}});}}
+            return priorFetch(input,options);
+          }};
+          clickText(form,'Apply stack changes');
+          for(let i=0;i<360;i++){{
+            await delay(250);
+            const dialog=document.querySelector('#host-access-dialog');
+            if(dialog?.open&&!dialog.dataset.e2eSubmitted){{dialog.dataset.e2eSubmitted='true';const auth=document.querySelector('#host-access-form');auth.elements.password.value={json.dumps(migration.PASSWORD)};auth.elements.acknowledged.checked=true;auth.requestSubmit();}}
+            const error=form.querySelector('.ui-alert--danger:not([hidden])');
+            if(error){{ if({str(inject_second_copy_failure).lower()}&&copyCount===2)return JSON.stringify({{error:error.textContent,copyCount}}); if(!{str(inject_second_copy_failure).lower()}) throw Error(`migration UI error: ${{error.textContent}}`); }}
+            if(!{str(inject_second_copy_failure).lower()}){{
+              const [catalogResponse,runtimeResponse]=await Promise.all([
+                request('/api/v1/plugins/apps.core/operations/list_catalog',{{method:'POST',headers:{{'content-type':'application/json'}},body:'{{}}'}}),
+                request('/api/v1/plugins/containers.podman/operations/list',{{method:'POST',headers:{{'content-type':'application/json'}},body:'{{}}'}})]);
+              const entries=await catalogResponse.json(), runtimeOutput=String((await runtimeResponse.json()).output||'');let rows=[];
+              try{{const decoded=JSON.parse(runtimeOutput);rows=Array.isArray(decoded)?decoded:[];}}catch{{rows=runtimeOutput.split('\\n').filter(Boolean).map(x=>{{try{{return JSON.parse(x)}}catch{{return null}}}}).flat().filter(Boolean);}}
+              const ready={json.dumps(APP_IDS)}.every(id=>{{const e=entries.find(x=>x.id===id),v=e?.package?.deployment?.volumes?.[0];const w=rows.find(x=>String(x.Names||x.names||x.Name||x.name||'').includes(id));return v?.storage_root==={json.dumps(target_root)}&&w&&/^(up|running)/i.test(String(w.State||w.state||''))&&String(w.ID||w.Id||w.id)!=={json.dumps('')}}});
+              if(ready)return JSON.stringify({{copyCount,ready:true}});
+            }}
+          }}
+          throw Error('Compose migration did not reach its expected result');
+        }})()"""
+        return json.loads(browser.evaluate(devtools, expression, timeout=240))
+    finally:
+        if devtools is not None:
+            devtools.close()
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+def main() -> None:
+    if GATE != "1":
+        raise RuntimeError("set HOMEKHELPER_RUN_PODMAN_COMPOSE_MIGRATION_UI_VM_E2E=1 inside the disposable VM")
+    if os.geteuid() != 0:
+        raise RuntimeError("this integration must run as root inside the disposable Debian guest")
+    if TEST_STAGE.exists() or TEST_STAGE.is_symlink():
+        raise RuntimeError(f"generated test path already exists: {TEST_STAGE}")
+    TEST_STAGE.mkdir(mode=0o700)
+    api = migration.Api(BASE_URL, migration.USERNAME, migration.PASSWORD)
+    loops: list[str] = []
+    mounts: list[tuple[str, Path]] = []
+    registered: list[str] = []
+    state_backup = None
+    metadata_saved = False
+    created_ids: list[str] = []
+    image_ref = ""
+    try:
+        if command(["systemd-detect-virt", "--vm"]).strip() not in {"qemu", "kvm"}:
+            raise RuntimeError("refusing outside the disposable QEMU/KVM guest")
+        if command(["podman", "--version"]).strip() == "":
+            raise RuntimeError("Podman is unavailable in the test guest")
+        if not command(["podman", "image", "inspect", "--format", "{{.Digest}}", IMAGE_TAG]).strip():
+            raise RuntimeError(f"pinned Podman image is not already present: {IMAGE_TAG}; this harness does not pull")
+        inspected = json.loads(command(["podman", "image", "inspect", "--format", "{{json .RepoDigests}}", IMAGE_TAG]))
+        image_ref = next((item for item in inspected if "@sha256:" in item), "")
+        if not image_ref:
+            raise RuntimeError("the preloaded image has no immutable digest")
+        state_backup = backup_state(TEST_STAGE)
+        source_loop, source_mount = migration.make_btrfs_root(TEST_STAGE / "source.img", ROOT_IDS[0], api)
+        loops.append(source_loop); mounts.append((ROOT_IDS[0], source_mount))
+        target_loop, target_mount = migration.make_btrfs_root(TEST_STAGE / "target.img", ROOT_IDS[1], api)
+        loops.append(target_loop); mounts.append((ROOT_IDS[1], target_mount))
+        for root_id, mount in mounts:
+            api.operation("storage.core", "register_workload_root", {"id": root_id, "mount_path": str(mount)})
+            registered.append(root_id)
+        roots = api.operation("storage.core", "list_workload_roots", {})
+        root_dirs = {item["id"]: Path(item["directory"]) for item in roots}
+        api.operation("containers.podman", "ensure_network", {"id": f"{STACK_ID}-default"})
+        metadata_saved = True
+        for index, app_id in enumerate(APP_IDS):
+            volume = {"name": VOLUMES[index], "mount_path": CONTAINER_PATHS[index],
+                      "storage_root": ROOT_IDS[0], "btrfs_compression": "zstd"}
+            entry = {"manifest_version": 1, "id": app_id, "name": APP_NAMES[index], "runtime": "podman",
+                     "description": "Disposable two-service Podman Compose migration acceptance fixture",
+                     "package": {"format_version": 1, "image": image_ref, "deployment": {
+                         "volumes": [volume], "networks": [{"name": f"{STACK_ID}-default", "exposure": "internal"}]}}}
+            api.operation("apps.core", "upsert_catalog", entry)
+            api.operation("apps.core", "upsert", {"id": app_id, "name": APP_NAMES[index],
+                "url": f"https://{app_id}.invalid/", "embed_url": None, "icon": None, "enabled": True})
+            api.operation("containers.podman", "create", {"id": app_id, "image": image_ref,
+                "volumes": [volume], "network": f"{STACK_ID}-default"})
+            created_ids.append(app_id)
+            api.operation("containers.podman", "start", {"id": app_id})
+            data = root_dirs[ROOT_IDS[0]] / app_id / VOLUMES[index]
+            data.mkdir(parents=True, exist_ok=True)
+            marker = data / "marker.txt"
+            marker.write_bytes(MARKERS[index])
+            os.setxattr(marker, "user.homekhelper-e2e", f"podman-{index}".encode())
+        stack = {"manifest_version": 1, "id": STACK_ID, "name": STACK_NAME, "runtime": "podman",
+                 "app_ids": APP_IDS, "network": f"{STACK_ID}-default", "enabled": True}
+        api.operation("apps.core", "upsert_stack", stack)
+        before = runtime_inventory(api)
+        if set(before) != set(APP_IDS) or any(not running(before[item]) for item in APP_IDS):
+            raise RuntimeError(f"both initial Podman services must run: {before}")
+        original_ids = {item: identity(before[item]) for item in APP_IDS}
+        if any(not value for value in original_ids.values()):
+            raise RuntimeError("Podman did not return stable runtime identities")
+
+        failed = browser_migrate(api, ROOT_IDS[1], True)
+        after_failure = runtime_inventory(api)
+        catalog_after_failure = catalog_entries(api)
+        if set(after_failure) != set(APP_IDS) or any(identity(after_failure[item]) != original_ids[item]
+                or not running(after_failure[item]) for item in APP_IDS):
+            raise RuntimeError(f"second-copy failure did not restore the complete running source stack: {after_failure}")
+        if any(catalog_after_failure[item]["package"]["deployment"]["volumes"][0]["storage_root"] != ROOT_IDS[0]
+                for item in APP_IDS):
+            raise RuntimeError("failed stack migration changed the catalog root")
+        if any((root_dirs[ROOT_IDS[1]] / app_id / VOLUMES[i]).exists() for i, app_id in enumerate(APP_IDS)):
+            raise RuntimeError("failed stack migration left a destination volume behind")
+
+        succeeded = browser_migrate(api, ROOT_IDS[1], False)
+        after_success = runtime_inventory(api)
+        if set(after_success) != set(APP_IDS) or any(not running(after_success[item])
+                or identity(after_success[item]) == original_ids[item] for item in APP_IDS):
+            raise RuntimeError(f"successful migration did not replace and start both Podman services: {after_success}")
+        for index, app_id in enumerate(APP_IDS):
+            source = root_dirs[ROOT_IDS[0]] / app_id / VOLUMES[index]
+            target = root_dirs[ROOT_IDS[1]] / app_id / VOLUMES[index]
+            if (source / "marker.txt").read_bytes() != MARKERS[index] or (target / "marker.txt").read_bytes() != MARKERS[index]:
+                raise RuntimeError(f"source/destination marker mismatch for {app_id}")
+            if os.getxattr(source / "marker.txt", "user.homekhelper-e2e") != os.getxattr(target / "marker.txt", "user.homekhelper-e2e"):
+                raise RuntimeError(f"Btrfs copy did not preserve the marker xattr for {app_id}")
+            record = json.loads(command(["podman", "inspect", app_id]))[0]
+            index = APP_IDS.index(app_id)
+            binding = next((item for item in record.get("Mounts", []) if item.get("Destination") == CONTAINER_PATHS[index]), None)
+            if not binding or Path(binding["Source"]).resolve() != target.resolve():
+                raise RuntimeError(f"Podman workload {app_id} is not using its new managed volume")
+            compression = command(["btrfs", "property", "get", str(target), "compression"])
+            if "compression=zstd" not in compression:
+                raise RuntimeError(f"Btrfs compression was not applied to {app_id}: {compression}")
+        print(json.dumps({"failed_migration_rollback": failed, "successful_migration": succeeded,
+            "original_runtime_ids": original_ids, "replacement_runtime_ids": {key: identity(value) for key, value in after_success.items()},
+            "source_retained": True, "podman_network": f"{STACK_ID}-default", "image": image_ref}, indent=2))
+    finally:
+        errors = []
+        for app_id in reversed(created_ids):
+            try:
+                inventory = runtime_inventory(api)
+                if app_id in inventory:
+                    if running(inventory[app_id]): api.operation("containers.podman", "stop", {"id": app_id})
+                    api.operation("containers.podman", "remove", {"id": app_id})
+            except Exception as error: errors.append(f"remove {app_id}: {error}")
+        if metadata_saved:
+            try: api.operation("apps.core", "remove_stack", {"id": STACK_ID})
+            except Exception as error: errors.append(f"remove stack: {error}")
+            for app_id in APP_IDS:
+                try:
+                    index = APP_IDS.index(app_id)
+                    for root_id in ROOT_IDS:
+                        entry = {
+                            "manifest_version": 1,
+                            "id": app_id,
+                            "name": APP_NAMES[index],
+                            "runtime": "podman",
+                            "description": "Disposable two-service Podman Compose migration acceptance fixture",
+                            "package": {"format_version": 1, "image": image_ref, "deployment": {
+                                "volumes": [{"name": VOLUMES[index], "mount_path": CONTAINER_PATHS[index],
+                                             "storage_root": root_id, "btrfs_compression": "zstd"}],
+                                "networks": [{"name": f"{STACK_ID}-default", "exposure": "internal"}],
+                            }},
+                        }
+                        api.operation("apps.core", "upsert_catalog", entry)
+                        api.operation("containers.podman", "purge_managed_volumes", {
+                            "id": app_id,
+                            "volumes": entry["package"]["deployment"]["volumes"],
+                            "confirmation": f"PURGE MANAGED VOLUMES {app_id}",
+                        })
+                except Exception as error: errors.append(f"remove app metadata {app_id}: {error}")
+                try:
+                    api.operation("apps.core", "remove", {"id": app_id})
+                    api.operation("apps.core", "remove_catalog", {"id": app_id})
+                except Exception as error: errors.append(f"remove app metadata {app_id}: {error}")
+            try:
+                api.operation("containers.podman", "remove_network", {"id": f"{STACK_ID}-default"})
+            except Exception as error:
+                errors.append(f"remove test Podman network: {error}")
+        for root_id in reversed(registered):
+            try: api.operation("storage.core", "unregister_workload_root", {"id": root_id})
+            except Exception as error: errors.append(f"unregister {root_id}: {error}")
+        for root_id, mount in reversed(mounts):
+            try: api.operation("storage.mount", "unmount", {"id": root_id}); mount.rmdir()
+            except Exception as error: errors.append(f"unmount {root_id}: {error}")
+        for loop in reversed(loops):
+            try: command(["losetup", "--detach", loop])
+            except Exception as error: errors.append(f"detach {loop}: {error}")
+        try:
+            if state_backup is not None:
+                restore_state(state_backup)
+        except Exception as error: errors.append(f"restore HomeKhelper storage metadata: {error}")
+        if errors:
+            raise RuntimeError("cleanup incomplete; preserve guest evidence at " + str(TEST_STAGE) + ": " + "; ".join(errors))
+        import shutil
+        shutil.rmtree(TEST_STAGE)
+
+
+if __name__ == "__main__":
+    main()

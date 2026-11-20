@@ -5,6 +5,36 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const reconciliationStart = source.indexOf('async function reconcileComposeWorkloads(');
+const reconciliationEnd = source.indexOf('\nasync function removeComposeProxyPublications(', reconciliationStart);
+assert.ok(reconciliationStart >= 0 && reconciliationEnd > reconciliationStart, 'Compose reconciliation exists');
+const reconciliationSource = source.slice(reconciliationStart, reconciliationEnd);
+const beginJournal = reconciliationSource.indexOf("'begin_compose_migration'");
+const firstMutation = reconciliationSource.indexOf("pluginOperation(runtimePlugin, 'stop'");
+assert.ok(beginJournal >= 0 && firstMutation > beginJournal, 'migration journal begins before runtime mutation');
+assert.ok(
+  reconciliationSource.includes("await checkpointMigration('staging');\n        await pluginOperation(runtimePlugin, 'stop'"),
+  'shared consumer identity is journaled before stop',
+);
+assert.ok(
+  reconciliationSource.includes("await checkpointMigration('committed');"),
+  'verified migration is marked committed',
+);
+const recoveryStart = source.indexOf('async function recoverComposeMigrationJournal(');
+const recoveryEnd = source.indexOf('\nasync function renderComposeMigrationRecovery(', recoveryStart);
+assert.ok(recoveryStart >= 0 && recoveryEnd > recoveryStart, 'Compose recovery UI action exists');
+const recoverySource = source.slice(recoveryStart, recoveryEnd);
+assert.ok(
+  recoverySource.indexOf("'list_managed_volume_copies'") < recoverySource.indexOf('rollbackComposePrivateVolumeMigrations'),
+  'recovery resolves lost responses to exact durable storage receipts before rollback',
+);
+assert.ok(recoverySource.includes("'rollback_managed_volume_copy'"), 'shared copies use receipt-bound rollback');
+const recoveryUiStart = recoveryEnd;
+const recoveryUiEnd = source.indexOf('\nasync function renderAppsManager(', recoveryUiStart);
+const recoveryUiSource = source.slice(recoveryUiStart, recoveryUiEnd);
+assert.ok(recoveryUiSource.includes("['preparing', 'staging', 'needs_attention']"), 'only pre-apply states offer compensation');
+assert.ok(recoveryUiSource.includes('automatic storage-only compensation is disabled for this phase'), 'applying state remains review-only');
+assert.ok(source.includes('await renderComposeMigrationRecovery(shell);'), 'Apps manager displays interrupted migrations');
 const context = vm.createContext({});
 const documentStart = source.indexOf('function buildInstalledStackComposeDocument(');
 const documentEnd = source.indexOf('\n// Stack metadata is intentionally separate', documentStart);
