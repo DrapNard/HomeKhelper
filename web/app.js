@@ -10308,10 +10308,11 @@ async function updateCatalogWorkloadWithRollback(
     );
   }
   const migratedSharedKeys = new Set(options.migratedSharedKeys || []);
-  const volumeMigrations = requestedMigrations.filter(
-    (migration) =>
-      !migration.shared_scope ||
-      !migratedSharedKeys.has(`${migration.shared_scope}\0${migration.name}`),
+  const preMigratedVolumeNames = new Set(options.preMigratedVolumeNames || []);
+  const volumeMigrations = requestedMigrations.filter((migration) =>
+    migration.shared_scope
+      ? !migratedSharedKeys.has(`${migration.shared_scope}\0${migration.name}`)
+      : !preMigratedVolumeNames.has(migration.name),
   );
   const volumeCopies = [];
   const volumeCompressionChanges = [];
@@ -10386,6 +10387,11 @@ async function updateCatalogWorkloadWithRollback(
     );
     const containerInventory = await pluginOperation(runtimePlugin, 'list', {});
     originalContainerExisted = parseRuntimeContainerNames(containerInventory).includes(entry.id);
+    if (options.expectedRuntimeAbsent && originalContainerExisted) {
+      throw new Error(
+        `Runtime workload ${entry.id} reappeared during the coordinated storage migration; refusing to replace it.`,
+      );
+    }
     const originalIdentity =
       originalContainerExisted && resolveRuntimeIdentity
         ? resolveRuntimeIdentity(containerInventory, entry.id)
@@ -10527,7 +10533,8 @@ async function updateCatalogWorkloadWithRollback(
       nextEntry.package.image,
       wasRunning,
       {
-        captureRuntimeIdentity: Boolean(options.expectedRuntimeId),
+        captureRuntimeIdentity:
+          Boolean(options.expectedRuntimeId) || Boolean(options.captureRuntimeIdentity),
         onRuntimeIdentity: (identity) => {
           replacementRuntimeId = identity.expected_runtime_id;
           options.onReplacementRuntimeId?.(replacementRuntimeId);
@@ -12187,6 +12194,7 @@ async function verifyComposeReconciliationApplied(
   plan,
   invoke = pluginOperation,
   selectedRemovals = new Set(),
+  options = {},
 ) {
   const runtimePlugin = runtimePluginId(plan.runtime);
   const [catalog, apps, stacks, inventory, networkInventory] = await Promise.all([
@@ -12227,7 +12235,13 @@ async function verifyComposeReconciliationApplied(
     ) {
       throw new Error(`Compose post-check found a replaced runtime workload for ${item.id}.`);
     }
-    const expectedState = item.action === 'create' ? 'running' : item.runtimeState;
+    const expectedState =
+      options.allowStoppedMigrationMembers &&
+      (item.sharedMigrationMember || item.coordinatedPrivateMigration)
+        ? 'stopped'
+        : item.action === 'create'
+          ? 'running'
+          : item.runtimeState;
     if (expectedState && parseRuntimeContainerState(inventory, item.id) !== expectedState) {
       throw new Error(`Compose post-check found ${item.id} in an unexpected lifecycle state.`);
     }
@@ -12423,6 +12437,201 @@ async function compensateComposeStackWrite(plan, operation = pluginOperation) {
   }
 }
 
+async function stageComposePrivateVolumeMigrations(
+  plan,
+  migrations,
+  runtimePlugin,
+  transaction,
+  onMigrationProgress,
+  alreadyStopped = new Map(),
+) {
+  if (!migrations.length) return;
+  const inventory = await pluginOperation(runtimePlugin, 'list', {});
+  const runtimeNames = parseRuntimeContainerNames(inventory);
+  const items = new Map(plan.actions.map((item) => [item.id, item]));
+  const copies = migrations.map((migration) => {
+    const item = items.get(migration.id);
+    if (!item || item.action !== 'update' || !migration.name) {
+      throw new Error(`Private volume migration for ${migration.id} is not attached to an update.`);
+    }
+    return {
+      runtime: plan.runtime,
+      container: migration.id,
+      volume: migration.name,
+      source_root: migration.source_root,
+      target_root: migration.target_root,
+      compression: migration.compression || undefined,
+      confirmation: `COPY MANAGED VOLUME ${migration.id}/${migration.name} FROM ${migration.source_root} TO ${migration.target_root}`,
+      item,
+    };
+  });
+  for (const copy of copies) {
+    const item = copy.item;
+    if (!runtimeNames.includes(item.id)) {
+      throw new Error(
+        `Private Compose volume ${item.id}/${copy.volume} cannot migrate without its runtime workload.`,
+      );
+    }
+    if (!item.expectedRuntimeId || !item.runtimeState) {
+      throw new Error(`Runtime identity for ${item.id} is unavailable; refusing stack migration.`);
+    }
+    if (
+      runtimeContainerIdentityForWorkload(inventory, item.id)?.expected_runtime_id !==
+      item.expectedRuntimeId
+    ) {
+      throw new Error(`Runtime identity for ${item.id} changed before storage migration.`);
+    }
+    await pluginOperation('storage.core', 'preflight_managed_volume_copy', {
+      runtime: copy.runtime,
+      container: copy.container,
+      volume: copy.volume,
+      source_root: copy.source_root,
+      target_root: copy.target_root,
+      compression: copy.compression,
+      confirmation: copy.confirmation,
+    });
+    item.coordinatedPrivateMigration = true;
+  }
+  for (const copy of copies) {
+    const item = copy.item;
+    if (!transaction.backups.has(item.id)) {
+      transaction.backups.set(item.id, {
+        item,
+        backupId: `hk-rb-${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`,
+        runtimeId: item.expectedRuntimeId,
+        wasRunning: item.runtimeState === 'running',
+        renamed: false,
+      });
+    }
+  }
+
+  // Quiesce the entire set before renaming any identity or copying any data.
+  for (const [id, backup] of transaction.backups) {
+    if (!backup.wasRunning || alreadyStopped.has(id)) continue;
+    await pluginOperation(runtimePlugin, 'stop', {
+      id,
+      expected_runtime_id: backup.runtimeId,
+      expected_runtime_state: 'running',
+    });
+    backup.stopped = true;
+  }
+  for (const [id, backup] of transaction.backups) {
+    await pluginOperation(runtimePlugin, 'rename', {
+      id,
+      new_id: backup.backupId,
+      expected_runtime_id: backup.runtimeId,
+      expected_runtime_state: 'stopped',
+    });
+    backup.renamed = true;
+  }
+  for (const [index, copy] of copies.entries()) {
+    const backup = transaction.backups.get(copy.container);
+    const copyInput = {
+      ...copy,
+      stopped_container: backup.backupId,
+      confirmation: `${copy.confirmation} WITH STOPPED CONTAINER ${backup.backupId}`,
+    };
+    delete copyInput.item;
+    onMigrationProgress(
+      `Copying ${copy.container}/${copy.volume} (${index + 1}/${copies.length}) while every affected Compose workload is stopped…`,
+    );
+    transaction.copyAttempted.push(copyInput);
+    try {
+      const result = await pluginOperation('storage.core', 'copy_managed_volume', copyInput);
+      transaction.receipts.push(managedVolumeCopyRollbackInput(copyInput, result));
+    } catch (error) {
+      const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
+        container: copyInput.container,
+      }).catch(() => []);
+      const receipt = Array.isArray(receipts)
+        ? receipts.find(
+            (candidate) =>
+              candidate.volume === copyInput.volume &&
+              candidate.source_root === copyInput.source_root &&
+              candidate.target_root === copyInput.target_root,
+          )
+        : null;
+      if (receipt) {
+        transaction.receipts.push(
+          managedVolumeCopyRollbackInput(copyInput, {
+            ...receipt,
+            container: copyInput.container,
+          }),
+        );
+      }
+      throw error;
+    }
+  }
+}
+
+async function rollbackComposePrivateVolumeMigrations(transaction, runtimePlugin) {
+  const errors = [];
+  const recoveryTargets = new Map();
+  for (const copy of transaction.copyAttempted) {
+    recoveryTargets.set(`${copy.container}\0${copy.source_root}\0${copy.target_root}`, copy);
+  }
+  for (const copy of [...recoveryTargets.values()].reverse()) {
+    try {
+      await pluginOperation('storage.core', 'recover_managed_volume_copies', {
+        runtime: copy.runtime,
+        container: copy.container,
+        source_root: copy.source_root,
+        target_root: copy.target_root,
+        confirmation: `RECOVER MANAGED VOLUME COPIES ${copy.container} FROM ${copy.source_root} TO ${copy.target_root}`,
+      });
+    } catch (error) {
+      errors.push(
+        `${copy.container}/${copy.volume} staging: ${errorMessage(error, 'copy staging cleanup failed')}`,
+      );
+    }
+  }
+  for (const receipt of [...transaction.receipts].reverse()) {
+    try {
+      await pluginOperation('storage.core', 'rollback_managed_volume_copy', receipt);
+    } catch (error) {
+      errors.push(
+        `private volume ${receipt.container}/${receipt.volume}: ${errorMessage(error, 'copy rollback failed')}`,
+      );
+    }
+  }
+  for (const [id, backup] of [...transaction.backups].reverse()) {
+    try {
+      const inventory = await pluginOperation(runtimePlugin, 'list', {});
+      const names = parseRuntimeContainerNames(inventory);
+      if (names.includes(backup.backupId)) {
+        const identity = runtimeContainerIdentityForWorkload(inventory, backup.backupId);
+        if (identity?.expected_runtime_id !== backup.runtimeId) {
+          throw new Error(`Rollback identity for ${id} changed; leaving it untouched.`);
+        }
+        await pluginOperation(runtimePlugin, 'rename', {
+          id: backup.backupId,
+          new_id: id,
+          expected_runtime_id: backup.runtimeId,
+          expected_runtime_state: 'stopped',
+        });
+        backup.renamed = false;
+      }
+      if (backup.wasRunning) {
+        const restored = await pluginOperation(runtimePlugin, 'list', {});
+        const restoredIdentity = runtimeContainerIdentityForWorkload(restored, id);
+        if (restoredIdentity?.expected_runtime_id !== backup.runtimeId) {
+          throw new Error(`Restored workload identity for ${id} could not be verified.`);
+        }
+        if (parseRuntimeContainerState(restored, id) === 'stopped') {
+          await pluginOperation(runtimePlugin, 'start', {
+            id,
+            expected_runtime_id: backup.runtimeId,
+            expected_runtime_state: 'stopped',
+          });
+        }
+      }
+    } catch (error) {
+      errors.push(`${id} original workload: ${errorMessage(error, 'restore failed')}`);
+    }
+  }
+  return errors;
+}
+
 async function reconcileComposeWorkloads(
   plan,
   launcherUrls,
@@ -12455,8 +12664,8 @@ async function reconcileComposeWorkloads(
           .map((migration) => ({ ...migration, id: item.id }))
       : [],
   );
-  if (sharedMigrations.length && !visiblePluginIds?.has('storage.core')) {
-    throw new Error('Install and enable storage.core before moving a shared Compose volume.');
+  if ((migrations.length || sharedMigrations.length) && !visiblePluginIds?.has('storage.core')) {
+    throw new Error('Install and enable storage.core before moving a Compose volume.');
   }
   const sharedCopies = sharedMigrations.map((migration) => ({
     runtime: plan.runtime,
@@ -12481,6 +12690,11 @@ async function reconcileComposeWorkloads(
   const applied = [];
   const migratedSharedKeys = new Set();
   const sharedCopyReceipts = [];
+  const privateVolumeTransaction = {
+    backups: new Map(),
+    copyAttempted: [],
+    receipts: [],
+  };
   // Shared volume moves stop all readers as one stack transaction. Keep the full runtime ID for
   // each stopped consumer and update it whenever a replacement gets created; name-only starts
   // could otherwise wake a same-name container installed by another actor during the move.
@@ -12538,6 +12752,16 @@ async function reconcileComposeWorkloads(
         throw error;
       }
     }
+    if (migrations.length) {
+      await stageComposePrivateVolumeMigrations(
+        plan,
+        migrations,
+        runtimePlugin,
+        privateVolumeTransaction,
+        onMigrationProgress,
+        stoppedSharedConsumers,
+      );
+    }
     for (const id of missingNetworks) {
       try {
         await pluginOperation(runtimePlugin, 'ensure_network', { id });
@@ -12562,6 +12786,15 @@ async function reconcileComposeWorkloads(
       }
       if (item.action === 'create' || item.action === 'update') {
         for (const dependency of composeDependencyDefinitions(item.next.package?.deployment)) {
+          const dependencyAction = plan.actions.find(
+            (candidate) => candidate.id === dependency.service,
+          );
+          if (
+            dependencyAction?.coordinatedPrivateMigration ||
+            dependencyAction?.sharedMigrationMember
+          ) {
+            continue;
+          }
           await waitForComposeDependency(runtimePlugin, dependency.service, dependency.condition);
         }
       }
@@ -12574,11 +12807,20 @@ async function reconcileComposeWorkloads(
           {
             stackSharedMigration: true,
             migratedSharedKeys,
-            expectedRuntimeId: item.expectedRuntimeId,
+            expectedRuntimeId: item.coordinatedPrivateMigration ? null : item.expectedRuntimeId,
+            expectedRuntimeAbsent: item.coordinatedPrivateMigration,
+            captureRuntimeIdentity: item.coordinatedPrivateMigration,
+            preMigratedVolumeNames: migrations
+              .filter((migration) => migration.id === item.id)
+              .map((migration) => migration.name),
             // The stack transaction already quiesced every shared-volume consumer. This
             // replacement remains stopped until the entire stack is coherent and the parent
             // transaction starts the current runtime IDs together.
-            expectedRuntimeState: item.sharedMigrationMember ? 'stopped' : item.runtimeState,
+            expectedRuntimeState: item.coordinatedPrivateMigration
+              ? null
+              : item.sharedMigrationMember
+                ? 'stopped'
+                : item.runtimeState,
             onReplacementRuntimeId: (runtimeId) => {
               item.appliedRuntimeId = runtimeId;
               if (item.sharedMigrationMember && stoppedSharedConsumers.has(item.id)) {
@@ -12631,13 +12873,6 @@ async function reconcileComposeWorkloads(
       await retireComposeWorkload(candidate, runtimePlugin);
       applied.push({ action: 'remove', ...candidate });
     }
-    for (const [id, expectedRuntimeId] of stoppedSharedConsumers) {
-      await pluginOperation(runtimePlugin, 'start', {
-        id,
-        expected_runtime_id: expectedRuntimeId,
-        expected_runtime_state: 'stopped',
-      });
-    }
     await verifyComposeLauncherUpdates(plan);
     if (nextStack && JSON.stringify(plan.previousStack) !== JSON.stringify(nextStack)) {
       stackWriteAttempted = true;
@@ -12650,7 +12885,49 @@ async function reconcileComposeWorkloads(
         }
       }
     }
+    await verifyComposeReconciliationApplied(plan, pluginOperation, selectedRemovals, {
+      allowStoppedMigrationMembers: true,
+    });
+    const stagedConsumerIds = new Set([
+      ...stoppedSharedConsumers.keys(),
+      ...privateVolumeTransaction.backups.keys(),
+    ]);
+    for (const item of plan.actions) {
+      for (const dependency of composeDependencyDefinitions(item.next.package?.deployment)) {
+        if (!stagedConsumerIds.has(dependency.service)) continue;
+        await waitForComposeDependency(runtimePlugin, dependency.service, dependency.condition);
+      }
+      const backup = privateVolumeTransaction.backups.get(item.id);
+      const expectedRuntimeId =
+        stoppedSharedConsumers.get(item.id) || (backup?.wasRunning ? item.appliedRuntimeId : null);
+      if (!expectedRuntimeId) continue;
+      if (backup && expectedRuntimeId !== item.appliedRuntimeId) {
+        throw new Error(`Replacement runtime identity for ${item.id} could not be verified.`);
+      }
+      await pluginOperation(runtimePlugin, 'start', {
+        id: item.id,
+        expected_runtime_id: expectedRuntimeId,
+        expected_runtime_state: 'stopped',
+      });
+      if (backup) backup.replacementStarted = true;
+    }
     await verifyComposeReconciliationApplied(plan, pluginOperation, selectedRemovals);
+    // The stack, catalog, launchers, and replacement workloads are now verified as one
+    // committed state. Old runtime identities are disposable cleanup; source subvolumes remain.
+    for (const [id, backup] of privateVolumeTransaction.backups) {
+      try {
+        await pluginOperation(runtimePlugin, 'remove', {
+          id: backup.backupId,
+          expected_runtime_id: backup.runtimeId,
+          expected_runtime_state: 'stopped',
+        });
+        backup.renamed = false;
+      } catch (cleanupError) {
+        onMigrationProgress(
+          `The stack is active, but stopped rollback workload ${backup.backupId} needs cleanup: ${errorMessage(cleanupError, 'runtime cleanup failed')}.`,
+        );
+      }
+    }
     return {
       created: plan.actions.filter((item) => item.action === 'create').length,
       updated: plan.actions.filter((item) => item.action === 'update').length,
@@ -12666,6 +12943,26 @@ async function reconcileComposeWorkloads(
     };
   } catch (error) {
     const rollbackErrors = [];
+    for (const [id, expectedRuntimeId] of stoppedSharedConsumers) {
+      const item = plan.actions.find((candidate) => candidate.id === id);
+      if (item?.appliedRuntimeId !== expectedRuntimeId) continue;
+      try {
+        const inventory = await pluginOperation(runtimePlugin, 'list', {});
+        const identity = runtimeContainerIdentityForWorkload(inventory, id);
+        if (identity?.expected_runtime_id !== expectedRuntimeId) continue;
+        if (parseRuntimeContainerState(inventory, id) === 'running') {
+          await pluginOperation(runtimePlugin, 'stop', {
+            id,
+            expected_runtime_id: expectedRuntimeId,
+            expected_runtime_state: 'running',
+          });
+        }
+      } catch (rollbackError) {
+        rollbackErrors.push(
+          `${id} replacement stop: ${errorMessage(rollbackError, 'could not quiesce replacement before rollback')}`,
+        );
+      }
+    }
     if (stackWriteAttempted) {
       try {
         await compensateComposeStackWrite(plan, pluginOperation);
@@ -12705,23 +13002,50 @@ async function reconcileComposeWorkloads(
       }
       try {
         if (item.action === 'update') {
-          await updateCatalogWorkloadWithRollback(
-            item.next,
-            item.previous,
-            runtimePlugin,
-            () => {},
-            {
-              stackSharedMigration: true,
-              migratedSharedKeys,
-              expectedRuntimeId: item.appliedRuntimeId,
-              expectedRuntimeState: item.sharedMigrationMember ? 'stopped' : item.runtimeState,
-              onReplacementRuntimeId: (runtimeId) => {
-                if (item.sharedMigrationMember && stoppedSharedConsumers.has(item.id)) {
-                  stoppedSharedConsumers.set(item.id, runtimeId);
-                }
+          if (item.coordinatedPrivateMigration) {
+            const inventory = await pluginOperation(runtimePlugin, 'list', {});
+            const identity = runtimeContainerIdentityForWorkload(inventory, item.id);
+            const currentId = identity?.expected_runtime_id;
+            if (currentId && currentId !== item.appliedRuntimeId) {
+              throw new Error(
+                `Replacement runtime identity for ${item.id} changed during rollback.`,
+              );
+            }
+            if (currentId) {
+              const currentState = parseRuntimeContainerState(inventory, item.id);
+              if (currentState === 'running') {
+                await pluginOperation(runtimePlugin, 'stop', {
+                  id: item.id,
+                  expected_runtime_id: currentId,
+                  expected_runtime_state: 'running',
+                });
+              }
+              await pluginOperation(runtimePlugin, 'remove', {
+                id: item.id,
+                expected_runtime_id: currentId,
+                expected_runtime_state: 'stopped',
+              });
+            }
+            await upsertComposeCatalogAndConfirm(item.previous);
+          } else {
+            await updateCatalogWorkloadWithRollback(
+              item.next,
+              item.previous,
+              runtimePlugin,
+              () => {},
+              {
+                stackSharedMigration: true,
+                migratedSharedKeys,
+                expectedRuntimeId: item.appliedRuntimeId,
+                expectedRuntimeState: item.sharedMigrationMember ? 'stopped' : item.runtimeState,
+                onReplacementRuntimeId: (runtimeId) => {
+                  if (item.sharedMigrationMember && stoppedSharedConsumers.has(item.id)) {
+                    stoppedSharedConsumers.set(item.id, runtimeId);
+                  }
+                },
               },
-            },
-          );
+            );
+          }
         } else if (item.action === 'catalog') {
           await upsertComposeCatalogAndConfirm(item.previous);
         } else if (item.action === 'create') {
@@ -12741,6 +13065,12 @@ async function reconcileComposeWorkloads(
           `${item.id} launcher: ${errorMessage(rollbackError, 'restore failed')}`,
         );
       }
+    }
+    rollbackErrors.push(
+      ...(await rollbackComposePrivateVolumeMigrations(privateVolumeTransaction, runtimePlugin)),
+    );
+    for (const id of privateVolumeTransaction.backups.keys()) {
+      stoppedSharedConsumers.delete(id);
     }
     for (const receipt of [...sharedCopyReceipts].reverse()) {
       try {

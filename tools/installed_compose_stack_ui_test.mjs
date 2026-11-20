@@ -1295,6 +1295,7 @@ const composeRollbackContext = vm.createContext({
   verifyComposeReconciliationApplied: async () => {},
   restoreComposeLauncherUpdate: async () => {},
   compensateComposeStackWrite: async () => {},
+  rollbackComposePrivateVolumeMigrations: async () => [],
   stackMatches: (left, right) => JSON.stringify(left) === JSON.stringify(right),
   pluginOperation: async (plugin, operation) => {
     composeRollbackEvents.push(`${plugin}/${operation}`);
@@ -1372,6 +1373,7 @@ const createStackRollbackContext = vm.createContext({
   rollbackComposeCreateWorkload: async () => createStackRollbackEvents.push('rollback-workload'),
   restoreComposeLauncherUpdate: async () => {},
   compensateComposeStackWrite: async () => createStackRollbackEvents.push('compensate-stack'),
+  rollbackComposePrivateVolumeMigrations: async () => [],
   pluginOperation: async (plugin, operation) => {
     createStackRollbackEvents.push(`${plugin}/${operation}`);
     return {};
@@ -1663,6 +1665,257 @@ readinessResponses.push('not-json');
 await assert.rejects(
   readinessContext.waitForComposeDependency('containers.docker', 'media-db', 'service_started'),
   /malformed JSON/,
+);
+
+const privateMigrationStart = source.indexOf('async function stageComposePrivateVolumeMigrations(');
+const privateMigrationEnd = source.indexOf(
+  '\nasync function reconcileComposeWorkloads(',
+  privateMigrationStart,
+);
+assert.ok(
+  privateMigrationStart >= 0 && privateMigrationEnd > privateMigrationStart,
+  'coordinated private-volume migration helpers exist',
+);
+const mixedReconcileSource = source.slice(
+  source.indexOf('async function reconcileComposeWorkloads('),
+  source.indexOf('\nasync function removeComposeProxyPublications('),
+);
+assert.ok(
+  mixedReconcileSource.indexOf('for (const [index, copy] of sharedCopies.entries())') <
+    mixedReconcileSource.indexOf('await stageComposePrivateVolumeMigrations('),
+  'shared readers are stopped and shared volumes copied before private workloads are renamed',
+);
+assert.ok(
+  mixedReconcileSource.includes('backup?.wasRunning ? item.appliedRuntimeId : null'),
+  'initially stopped private workloads stay stopped after the coordinated migration',
+);
+const privateMigrationEvents = [];
+const privateMigrationRuntime = new Map([
+  ['media-web', { id: 'runtime-web-old', state: 'running' }],
+  ['media-db', { id: 'runtime-db-old', state: 'running' }],
+]);
+const privateMigrationDestinations = new Set();
+const privateMigrationReceipts = new Map();
+let privateCopyCount = 0;
+let privatePreflightFailure = null;
+const privateMigrationContext = vm.createContext({
+  crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(Math.random()).slice(2, 14)}` },
+  errorMessage: (error, fallback) => error?.message || fallback,
+  parseRuntimeContainerNames: () => [...privateMigrationRuntime.keys()],
+  parseRuntimeContainerState: (_inventory, id) => privateMigrationRuntime.get(id)?.state || null,
+  runtimeContainerIdentityForWorkload: (_inventory, id) => {
+    const record = privateMigrationRuntime.get(id);
+    return record ? { expected_runtime_id: record.id } : null;
+  },
+  pluginOperation: async (plugin, operation, input) => {
+    privateMigrationEvents.push({ plugin, operation, input });
+    if (plugin === 'containers.podman' && operation === 'list') {
+      return {
+        output: JSON.stringify(
+          [...privateMigrationRuntime.entries()].map(([name, record]) => ({
+            Names: [name],
+            ID: record.id,
+            State: record.state,
+          })),
+        ),
+      };
+    }
+    if (plugin === 'containers.podman' && operation === 'stop') {
+      const record = privateMigrationRuntime.get(input.id);
+      assert.equal(record?.id, input.expected_runtime_id);
+      assert.equal(record?.state, 'running');
+      record.state = 'stopped';
+      return {};
+    }
+    if (plugin === 'containers.podman' && operation === 'rename') {
+      const record = privateMigrationRuntime.get(input.id);
+      assert.equal(record?.id, input.expected_runtime_id);
+      assert.equal(record?.state, 'stopped');
+      privateMigrationRuntime.delete(input.id);
+      privateMigrationRuntime.set(input.new_id, record);
+      return {};
+    }
+    if (plugin === 'containers.podman' && operation === 'start') {
+      const record = privateMigrationRuntime.get(input.id);
+      assert.equal(record?.id, input.expected_runtime_id);
+      assert.equal(record?.state, 'stopped');
+      record.state = 'running';
+      return {};
+    }
+    if (plugin === 'storage.core' && operation === 'preflight_managed_volume_copy') {
+      if (input.container === privatePreflightFailure) {
+        throw new Error('injected late private-volume preflight failure');
+      }
+      return {};
+    }
+    if (plugin === 'storage.core' && operation === 'copy_managed_volume') {
+      assert.ok(
+        [...privateMigrationRuntime.values()].every((record) => record.state === 'stopped'),
+        'all affected Podman workloads are stopped before the first private volume copy',
+      );
+      assert.ok(
+        input.stopped_container,
+        'private-volume copy is bound to its stopped backup identity',
+      );
+      assert.ok(
+        !privateMigrationRuntime.has(input.container),
+        'public workload identity is free during copy',
+      );
+      privateCopyCount += 1;
+      if (privateCopyCount === 2) throw new Error('injected second private-volume copy failure');
+      privateMigrationDestinations.add(`${input.container}/${input.volume}`);
+      const result = {
+        container: input.container,
+        volume: input.volume,
+        source_root: input.source_root,
+        target_root: input.target_root,
+        target_subvolume_uuid: '00000000-0000-4000-8000-000000000001',
+      };
+      privateMigrationReceipts.set(result.volume, result);
+      return result;
+    }
+    if (plugin === 'storage.core' && operation === 'list_managed_volume_copies') {
+      return [...privateMigrationReceipts.values()];
+    }
+    if (plugin === 'storage.core' && operation === 'recover_managed_volume_copies') return {};
+    if (plugin === 'storage.core' && operation === 'rollback_managed_volume_copy') {
+      privateMigrationDestinations.delete(`${input.container}/${input.volume}`);
+      privateMigrationReceipts.delete(input.volume);
+      return {};
+    }
+    throw new Error(`Unexpected private migration operation ${plugin}/${operation}`);
+  },
+});
+const privateMigrationHelpers = source.slice(privateMigrationStart, privateMigrationEnd);
+const rollbackInputStart = source.indexOf('function managedVolumeCopyRollbackInput(');
+const rollbackInputEnd = source.indexOf('\nfunction renderComposeProxyFields(', rollbackInputStart);
+assert.ok(rollbackInputStart >= 0 && rollbackInputEnd > rollbackInputStart);
+vm.runInContext(
+  source.slice(rollbackInputStart, rollbackInputEnd) + privateMigrationHelpers,
+  privateMigrationContext,
+);
+const privateMigrationItems = ['media-web', 'media-db'].map((id) => ({
+  id,
+  action: 'update',
+  expectedRuntimeId: id === 'media-web' ? 'runtime-web-old' : 'runtime-db-old',
+  runtimeState: 'running',
+}));
+const privateMigrationTransaction = { backups: new Map(), copyAttempted: [], receipts: [] };
+// media-web is also a reader in a shared-volume migration; the shared transaction has already
+// stopped it before the private migration staging phase begins.
+privateMigrationRuntime.get('media-web').state = 'stopped';
+const sharedStoppedConsumers = new Map([['media-web', 'runtime-web-old']]);
+privatePreflightFailure = 'media-db';
+await assert.rejects(
+  privateMigrationContext.stageComposePrivateVolumeMigrations(
+    { runtime: 'podman', actions: privateMigrationItems },
+    [
+      { id: 'media-web', name: 'web-data', source_root: 'source-a', target_root: 'target-a' },
+      { id: 'media-db', name: 'db-data', source_root: 'source-b', target_root: 'target-b' },
+    ],
+    'containers.podman',
+    privateMigrationTransaction,
+    () => {},
+    sharedStoppedConsumers,
+  ),
+  /injected late private-volume preflight failure/,
+);
+assert.equal(
+  privateMigrationTransaction.backups.size,
+  0,
+  'a failed late preflight creates no rollback entries or runtime mutations',
+);
+assert.deepEqual(
+  [...privateMigrationRuntime.keys()].sort(),
+  ['media-db', 'media-web'],
+  'preflight failure leaves all original runtime names intact',
+);
+privatePreflightFailure = null;
+await assert.rejects(
+  privateMigrationContext.stageComposePrivateVolumeMigrations(
+    {
+      runtime: 'podman',
+      actions: privateMigrationItems,
+    },
+    [
+      { id: 'media-web', name: 'web-data', source_root: 'source-a', target_root: 'target-a' },
+      { id: 'media-db', name: 'db-data', source_root: 'source-b', target_root: 'target-b' },
+    ],
+    'containers.podman',
+    privateMigrationTransaction,
+    () => {},
+    sharedStoppedConsumers,
+  ),
+  /injected second private-volume copy failure/,
+);
+const firstPrivateCopyIndex = privateMigrationEvents.findIndex(
+  (event) => event.operation === 'copy_managed_volume',
+);
+const lastPrivateStopIndex = privateMigrationEvents.reduce(
+  (last, event, index) => (event.operation === 'stop' ? index : last),
+  -1,
+);
+assert.ok(
+  lastPrivateStopIndex < firstPrivateCopyIndex,
+  'all private Compose workloads stop before any volume is copied',
+);
+assert.equal(
+  privateMigrationDestinations.size,
+  1,
+  'only the first destination exists before rollback',
+);
+const privateRollbackErrors = await privateMigrationContext.rollbackComposePrivateVolumeMigrations(
+  privateMigrationTransaction,
+  'containers.podman',
+);
+assert.deepEqual(Array.from(privateRollbackErrors), [], 'second-copy failure rollback completes');
+assert.deepEqual(
+  [...privateMigrationRuntime.entries()].sort(([left], [right]) => left.localeCompare(right)),
+  [
+    ['media-db', { id: 'runtime-db-old', state: 'running' }],
+    ['media-web', { id: 'runtime-web-old', state: 'running' }],
+  ],
+  'both original Podman workloads return under their original identities and states',
+);
+assert.equal(privateMigrationDestinations.size, 0, 'first copied destination is rolled back');
+assert.ok(
+  [...privateMigrationRuntime.keys()].every((id) => id.startsWith('media-')),
+  'no temporary rollback workload identity remains after recovery',
+);
+privateMigrationRuntime.delete('media-web');
+privateMigrationRuntime.get('media-db').state = 'stopped';
+const stoppedWorkloadTransaction = { backups: new Map(), copyAttempted: [], receipts: [] };
+await privateMigrationContext.stageComposePrivateVolumeMigrations(
+  {
+    runtime: 'podman',
+    actions: [
+      {
+        id: 'media-db',
+        action: 'update',
+        expectedRuntimeId: 'runtime-db-old',
+        runtimeState: 'stopped',
+      },
+    ],
+  },
+  [{ id: 'media-db', name: 'db-data', source_root: 'source-b', target_root: 'target-b' }],
+  'containers.podman',
+  stoppedWorkloadTransaction,
+  () => {},
+);
+const stoppedRollbackErrors = await privateMigrationContext.rollbackComposePrivateVolumeMigrations(
+  stoppedWorkloadTransaction,
+  'containers.podman',
+);
+assert.deepEqual(Array.from(stoppedRollbackErrors), []);
+assert.equal(
+  privateMigrationRuntime.get('media-db')?.state,
+  'stopped',
+  'a workload stopped before migration stays stopped after rollback',
+);
+assert.equal(
+  privateMigrationDestinations.size,
+  0,
+  'successful staging is receipt-rolled-back in the stopped-workload fixture',
 );
 
 console.log(
