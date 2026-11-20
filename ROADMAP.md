@@ -15,7 +15,14 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   web shell. Disabled optional providers are absent from the registry.
 - **Done:** disposable Debian 13 baseline covers installation, browser UI, ACLs, SMB/NFS,
   WebDAV, Caddy, VPN DNS and WireGuard planning. It never formats a disk by default.
-- **Partial:** production packaging, upgrades, recovery UX and supported-host testing remain.
+- **Done for the current single-node candidate:** signed installation, daemon health, and boot-time
+  installer recovery passed on Debian 13; the recovery service was verified both while an install
+  lock was held and after it was released. See the exact-candidate evidence in
+  [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+- **Partial:** full release qualification remains. Podman and Docker both passed the signed
+  single-node runtime gates. The immediate priorities are an end-to-end app install from a public
+  registry/catalog, Btrfs generation rollback on the signed candidate, and coordinated migration
+  of multiple app workloads. OpenVSCode and distributed-node work are outside this focus.
 
 ## Phase 1 — identity, policy and secrets
 

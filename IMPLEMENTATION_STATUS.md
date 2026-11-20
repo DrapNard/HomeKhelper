@@ -28,8 +28,29 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   the new overlay and all three QCOW backings passed `qemu-img check`. No VM remains running.
 
 This validates the current single-node Podman/Compose/Caddy, Btrfs-volume, and general browser paths
-on the exact signed daemon candidate. Docker live parity, multi-container migration coordination,
-the optional LUKS UI path, and full release qualification remain open.
+on the exact signed daemon candidate. Docker live parity also passed on that same candidate, as
+recorded below. Public-registry catalog resolution, multi-container migration coordination, the
+optional LUKS UI path, and full release qualification remain open.
+
+## Exact-candidate single-node Docker acceptance — 2026-11-20
+
+- The exact signed `9b07edc` candidate was independently verified before installation: archive
+  SHA-256 `231b710c39d1b673d0aece9ffda16101d1d88c31b6778e7349c29295280d1d13`, daemon hash
+  `218624dc…9d6cb2c`, and privileged-helper hash `f7df34b4…fb5ae2c` matched the signed manifest.
+- `tools/docker_vm_e2e.sh` passed in a disposable Debian 13 VM with one vCPU and restricted
+  networking. Coverage included Docker activation, create/start/stop/restart, Compose and CLI
+  deployment, networks, rejection of an invalid digest, private/shared Btrfs volumes, backup and
+  restore, refusal after mount loss, compression/recompression, and exact-volume cleanup.
+- The test image was transferred from the existing Podman cache into a temporary Debian registry
+  bound only to guest loopback. The test VM made no public registry pull. Docker ended with no test
+  containers, volumes, images, networks, or managed subvolumes; the temporary registry was stopped
+  and disabled. The Btrfs UUID was unchanged.
+- QEMU shut down cleanly and `qemu-img check` passed for the test overlays and their complete
+  backing chain. The preparation COW containing the package and local image remains retained as
+  immutable test evidence.
+
+This closes live Docker runtime parity for the signed single-node candidate. It does not verify
+catalog searches or image pulls against Docker Hub or another public registry.
 
 - A first Btrfs rerun could not use a disposable clone whose original SSH key had been lost; it
   performed no guest mutation. The exact-head gate then passed on a fresh COW clone of the
@@ -101,9 +122,9 @@ fixes. It does not qualify the full V1, live registry access, Docker parity, or 
 - Verification on this source: privileged helper library 103/103 and binary 142/142; targeted
   Docker/Podman runtime-template regression 1/1; nested-root regression 1/1; Compose/admin UI
   fixtures, Prettier, workspace formatting and `git diff --check` passed. All Cargo work used one
-  logical CPU. No VM, disk or macOS test was run for these follow-up edits. A fresh signed-candidate
-  Podman browser/Caddy run is the next integration gate; OpenVSCode is excluded from that priority
-  pass.
+  logical CPU. No VM, disk or macOS test was run for these follow-up edits. At that point, a fresh
+  signed-candidate Podman browser/Caddy run was still pending; it passed later on exact candidate
+  `9b07edc`, as recorded at the top of this file. OpenVSCode was excluded from that priority pass.
 
 ## Single-node vertical follow-up — 2026-11-20
 
