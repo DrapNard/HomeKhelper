@@ -39,6 +39,17 @@ readonly container_name='homekhelper-docker-e2e'
 readonly port_container_name='homekhelper-docker-port-e2e'
 readonly volume_container_name='homekhelper-docker-volume-e2e'
 readonly rollback_volume_container_name='homekhelper-docker-volume-rollback-e2e'
+readonly shared_volume_scope="homekhelper-docker-shared-e2e-$$"
+readonly shared_volume_name='shared-data'
+readonly shared_volume_consumer_one="homekhelper-docker-shared-consumer-one-e2e-$$"
+readonly shared_volume_consumer_two="homekhelper-docker-shared-consumer-two-e2e-$$"
+readonly shared_backup_job_id="docker-shared-volume-backup-e2e-$$"
+readonly shared_backup_destination="$shared_backup_job_id"
+readonly restricted_username="docker-backup-acl-e2e-$$"
+readonly restricted_restore_rule="docker-backup-restore-e2e-$$"
+readonly allowed_storage_rule="docker-volume-allow-e2e-$$"
+readonly denied_storage_rule="docker-volume-deny-e2e-$$"
+readonly backup_data_root='/var/lib/homekhelper/data'
 readonly network_name='homekhelper-network-e2e'
 readonly secondary_network_name='homekhelper-network-e2e-secondary'
 readonly stack_network_name='homekhelper-stack-network-e2e'
@@ -57,6 +68,7 @@ readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test 
 readonly btrfs_vm_device=$(printf '%s' "${HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64:-}" | base64 --decode)
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
 readonly cookie_jar=$(mktemp)
+readonly restricted_cookie_jar=$(mktemp)
 csrf=''
 api_token=''
 workload_storage_root_registered=false
@@ -65,6 +77,7 @@ workload_storage_root_state_verified=false
 workload_storage_mount_owned=false
 managed_volume_mount_owned=false
 managed_volume_mount_temporarily_removed=false
+shared_backup_job_created=false
 
 cleanup() {
   if [ "$managed_volume_mount_temporarily_removed" = true ]; then
@@ -119,6 +132,18 @@ cleanup() {
   docker rm --force "$port_container_name" >/dev/null 2>&1 || true
   docker rm --force "$volume_container_name" >/dev/null 2>&1 || true
   docker rm --force "$rollback_volume_container_name" >/dev/null 2>&1 || true
+  for id in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+    if [ -n "$csrf" ]; then
+      curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+        --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+        --data "{\"id\":\"$id\"}" \
+        http://127.0.0.1:9080/api/v1/plugins/containers.docker/operations/remove || true
+    fi
+    systemctl stop "homekhelper-container-$id.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "homekhelper-container-$id.service" >/dev/null 2>&1 || true
+  done
+  docker rm --force "$shared_volume_consumer_one" >/dev/null 2>&1 || true
+  docker rm --force "$shared_volume_consumer_two" >/dev/null 2>&1 || true
   docker rm --force "$cli_container_name" >/dev/null 2>&1 || true
   btrfs subvolume delete "$managed_volume_root/$volume_container_name/app-data" >/dev/null 2>&1 || true
   btrfs subvolume delete "$managed_volume_root/$volume_container_name/retained-data" >/dev/null 2>&1 || true
@@ -133,7 +158,24 @@ cleanup() {
     curl --silent --output /dev/null --request DELETE --header "authorization: Bearer $api_token" \
       http://127.0.0.1:9080/api/v1/auth/tokens/current || true
   fi
-  rm -f -- "$override_file" "$cookie_jar"
+  if [ "$shared_backup_job_created" = true ] && [ -n "$csrf" ]; then
+    for rule in "$restricted_restore_rule" "$allowed_storage_rule" "$denied_storage_rule"; do
+      curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+        --header "x-csrf-token: $csrf" --request DELETE \
+        "http://127.0.0.1:9080/api/v1/policy/rules/$rule" || true
+    done
+    curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --request DELETE \
+      "http://127.0.0.1:9080/api/v1/users/$restricted_username" || true
+    curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+      --data "{\"id\":\"$shared_backup_job_id\"}" \
+      http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/remove || true
+    rm -rf -- "$backup_data_root/backups/$shared_backup_destination"
+  fi
+  btrfs subvolume delete "$managed_volume_root/.homekhelper-shared/$shared_volume_scope/$shared_volume_name" >/dev/null 2>&1 || true
+  rmdir "$managed_volume_root/.homekhelper-shared/$shared_volume_scope" >/dev/null 2>&1 || true
+  rm -f -- "$override_file" "$cookie_jar" "$restricted_cookie_jar"
   if [ "$managed_volume_mount_owned" = true ] \
       && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
     umount "$managed_volume_root" || true
@@ -216,7 +258,7 @@ plugins_before=$(curl --fail --silent --show-error --cookie "$cookie_jar" http:/
 ! printf '%s' "$plugins_before" | grep --fixed-strings --quiet 'containers.docker'
 
 install --directory --mode 0755 "$override_directory"
-printf '[Service]\nEnvironment=HOMEKHELPER_DOCKER_RUNTIME=true\n' > "$override_file"
+printf '[Service]\nEnvironment=HOMEKHELPER_DOCKER_RUNTIME=true\nEnvironment=HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS=true\n' > "$override_file"
 systemctl daemon-reload
 systemctl restart homekhelperd.service
 systemctl is-active --quiet homekhelperd.service
@@ -290,6 +332,22 @@ invoke_storage() {
     return 1
   fi
   printf '%s' "$response"
+}
+
+backup_invoke() {
+  local response status body
+  response=$(curl --silent --show-error --cookie "$cookie_jar" \
+    --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+    --data "$2" --write-out $'\n%{http_code}' \
+    "http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/$1")
+  status=${response##*$'\n'}
+  body=${response%$'\n'*}
+  if [[ $status != 2* ]]; then
+    printf 'Docker backup operation %s failed with HTTP %s: %s\n' \
+      "$1" "$status" "$body" >&2
+    return 1
+  fi
+  printf '%s' "$body"
 }
 
 # The storage provider exposes mount-root management only when the restricted helper is present.
@@ -581,6 +639,207 @@ if invoke create "{\"id\":\"$rollback_volume_container_name\",\"image\":\"$image
   exit 1
 fi
 ! test -e "/var/lib/homekhelper-privileged/containers/$rollback_volume_container_name/app-data"
+
+step 'backup and restore one shared Docker volume for two running consumers'
+shared_volume_path="$managed_volume_root/.homekhelper-shared/$shared_volume_scope/$shared_volume_name"
+test ! -e "$shared_volume_path" && test ! -L "$shared_volume_path"
+test ! -e "$backup_data_root/backups/$shared_backup_destination"
+test ! -L "$backup_data_root/backups/$shared_backup_destination"
+if backup_invoke list '{}' | python3 -c \
+  'import json,sys; raise SystemExit(0 if any(job.get("id") == sys.argv[1] for job in json.load(sys.stdin)) else 1)' \
+  "$shared_backup_job_id"; then
+  printf 'Docker E2E backup job id is already in use: %s\n' "$shared_backup_job_id" >&2
+  exit 1
+fi
+shared_volume_spec="[{\"name\":\"$shared_volume_name\",\"mount_path\":\"/var/lib/shared\",\"shared_scope\":\"$shared_volume_scope\"}]"
+for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+  invoke create "{\"id\":\"$shared_consumer\",\"image\":\"$image_digest\",\"command\":[\"sh\",\"-c\",\"trap 'exit 0' TERM; while true; do sleep 1; done\"],\"volumes\":$shared_volume_spec}" >/dev/null
+done
+btrfs subvolume show "$shared_volume_path" >/dev/null
+invoke start "{\"id\":\"$shared_volume_consumer_one\"}" >/dev/null
+invoke start "{\"id\":\"$shared_volume_consumer_two\"}" >/dev/null
+for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+  test "$(docker inspect --format '{{.State.Running}}' "$shared_consumer")" = true
+  docker inspect --format '{{json .Mounts}}' "$shared_consumer" \
+    | grep --fixed-strings --quiet "$shared_volume_path"
+done
+docker exec "$shared_volume_consumer_one" sh -c \
+  'printf %s docker-shared-original > /var/lib/shared/restore-marker'
+test "$(docker exec "$shared_volume_consumer_two" cat /var/lib/shared/restore-marker)" = \
+  docker-shared-original
+
+shared_backup_job_created=true
+backup_invoke upsert "{\"id\":\"$shared_backup_job_id\",\"name\":\"Docker shared-volume restore E2E\",\"source\":\"shared-volumes/default/$shared_volume_scope/$shared_volume_name\",\"destination\":\"$shared_backup_destination\",\"enabled\":true,\"keep_versions\":2}" >/dev/null
+shared_backup_result=$(backup_invoke run "{\"id\":\"$shared_backup_job_id\"}")
+shared_backup_version=$(printf '%s' "$shared_backup_result" | python3 -c \
+  'import json,sys; print(json.load(sys.stdin)["version"])')
+[[ $shared_backup_version =~ ^[0-9]{20}$ ]]
+test "$(cat "$backup_data_root/backups/$shared_backup_destination/$shared_backup_version/restore-marker")" = \
+  docker-shared-original
+for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+  test "$(docker inspect --format '{{.State.Running}}' "$shared_consumer")" = true
+done
+
+docker exec "$shared_volume_consumer_one" sh -c \
+  'printf %s docker-shared-modified > /var/lib/shared/restore-marker'
+test "$(docker exec "$shared_volume_consumer_two" cat /var/lib/shared/restore-marker)" = \
+  docker-shared-modified
+shared_restore_confirmation="RESTORE BACKUP $shared_backup_job_id VERSION $shared_backup_version TO VOLUME-SHARED:default/$shared_volume_scope/$shared_volume_name"
+shared_restore_payload=$(HOMEKHELPER_E2E_JOB="$shared_backup_job_id" \
+  HOMEKHELPER_E2E_VERSION="$shared_backup_version" \
+  HOMEKHELPER_E2E_SCOPE="$shared_volume_scope" \
+  HOMEKHELPER_E2E_VOLUME="$shared_volume_name" \
+  HOMEKHELPER_E2E_CONFIRMATION="$shared_restore_confirmation" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'id': os.environ['HOMEKHELPER_E2E_JOB'],
+    'version': os.environ['HOMEKHELPER_E2E_VERSION'],
+    'destination': 'volume-shared:default/' + os.environ['HOMEKHELPER_E2E_SCOPE'] + '/' + os.environ['HOMEKHELPER_E2E_VOLUME'],
+    'runtime': 'docker',
+    'confirmation': os.environ['HOMEKHELPER_E2E_CONFIRMATION'],
+}))
+PY
+)
+
+# An invalid destructive confirmation must be rejected without touching data or consumers.
+bad_shared_restore_payload=$(printf '%s' "$shared_restore_payload" | python3 -c \
+  'import json,sys; data=json.load(sys.stdin); data["confirmation"]="wrong confirmation phrase"; print(json.dumps(data))')
+bad_shared_restore_status=$(curl --silent --show-error --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+  --data "$bad_shared_restore_payload" --write-out $'\n%{http_code}' \
+  http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/restore)
+bad_shared_restore_status=${bad_shared_restore_status##*$'\n'}
+test "$bad_shared_restore_status" -ge 400
+test "$(cat "$shared_volume_path/restore-marker")" = docker-shared-modified
+for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+  test "$(docker inspect --format '{{.State.Running}}' "$shared_consumer")" = true
+done
+
+# Explicit storage.manage deny wins for a user granted backup.restore on this backup job. This
+# verifies the central ACL gate on the real Docker volume destination before admin restore.
+restricted_password=$(openssl rand -hex 24)
+restricted_user_payload=$(HOMEKHELPER_E2E_USERNAME="$restricted_username" \
+  HOMEKHELPER_E2E_RESTRICTED_PASSWORD="$restricted_password" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'username': os.environ['HOMEKHELPER_E2E_USERNAME'],
+    'display_name': 'Docker shared restore ACL E2E',
+    'password': os.environ['HOMEKHELPER_E2E_RESTRICTED_PASSWORD'],
+    'administrator': False,
+}))
+PY
+)
+restricted_user_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+  --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+  --header 'content-type: application/json' --data "$restricted_user_payload" \
+  http://127.0.0.1:9080/api/v1/users)
+test "$restricted_user_status" = 201
+for rule in "$restricted_restore_rule" "$allowed_storage_rule" "$denied_storage_rule"; do
+  if [ "$rule" = "$restricted_restore_rule" ]; then
+    rule_resource="backup:$shared_backup_job_id"
+    rule_action='backup.restore'
+    rule_effect='allow'
+  elif [ "$rule" = "$allowed_storage_rule" ]; then
+    rule_resource="storage:workload-volume/$shared_volume_scope/$shared_volume_name"
+    rule_action='storage.manage'
+    rule_effect='allow'
+  else
+    rule_resource="storage:workload-volume/$shared_volume_scope/$shared_volume_name"
+    rule_action='storage.manage'
+    rule_effect='deny'
+  fi
+  rule_payload=$(HOMEKHELPER_E2E_RULE_ID="$rule" \
+    HOMEKHELPER_E2E_USERNAME="$restricted_username" \
+    HOMEKHELPER_E2E_RESOURCE="$rule_resource" \
+    HOMEKHELPER_E2E_ACTION="$rule_action" \
+    HOMEKHELPER_E2E_EFFECT="$rule_effect" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'id': os.environ['HOMEKHELPER_E2E_RULE_ID'],
+    'priority': 100,
+    'subject': {'user': os.environ['HOMEKHELPER_E2E_USERNAME']},
+    'resource': os.environ['HOMEKHELPER_E2E_RESOURCE'],
+    'action': os.environ['HOMEKHELPER_E2E_ACTION'],
+    'effect': os.environ['HOMEKHELPER_E2E_EFFECT'],
+}))
+PY
+  )
+  rule_status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+    --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' --data "$rule_payload" \
+    http://127.0.0.1:9080/api/v1/policy/rules)
+  test "$rule_status" = 200
+done
+restricted_login_payload=$(HOMEKHELPER_E2E_USERNAME="$restricted_username" \
+  HOMEKHELPER_E2E_RESTRICTED_PASSWORD="$restricted_password" python3 - <<'PY'
+import json
+import os
+
+print(json.dumps({
+    'username': os.environ['HOMEKHELPER_E2E_USERNAME'],
+    'password': os.environ['HOMEKHELPER_E2E_RESTRICTED_PASSWORD'],
+}))
+PY
+)
+restricted_login=$(curl --fail --silent --show-error --cookie-jar "$restricted_cookie_jar" \
+  --header 'content-type: application/json' --data "$restricted_login_payload" \
+  http://127.0.0.1:9080/api/v1/auth/login)
+restricted_csrf=$(printf '%s' "$restricted_login" | python3 -c \
+  'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
+restricted_restore_response=$(curl --silent --show-error --cookie "$restricted_cookie_jar" \
+  --header "x-csrf-token: $restricted_csrf" --header 'content-type: application/json' \
+  --data "$shared_restore_payload" --write-out $'\n%{http_code}' \
+  http://127.0.0.1:9080/api/v1/plugins/backup.core/operations/restore)
+restricted_restore_status=${restricted_restore_response##*$'\n'}
+restricted_restore_body=${restricted_restore_response%$'\n'*}
+test "$restricted_restore_status" = 400
+printf '%s' "$restricted_restore_body" | grep --fixed-strings --quiet 'storage.manage denied'
+test "$(cat "$shared_volume_path/restore-marker")" = docker-shared-modified
+for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+  test "$(docker inspect --format '{{.State.Running}}' "$shared_consumer")" = true
+done
+curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --request DELETE \
+  "http://127.0.0.1:9080/api/v1/policy/rules/$restricted_restore_rule"
+curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --request DELETE \
+  "http://127.0.0.1:9080/api/v1/policy/rules/$allowed_storage_rule"
+curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --request DELETE \
+  "http://127.0.0.1:9080/api/v1/policy/rules/$denied_storage_rule"
+curl --silent --show-error --output /dev/null --cookie "$cookie_jar" \
+  --header "x-csrf-token: $csrf" --request DELETE \
+  "http://127.0.0.1:9080/api/v1/users/$restricted_username"
+
+shared_restore_result=$(backup_invoke restore "$shared_restore_payload")
+shared_restore_id=$(printf '%s' "$shared_restore_result" | python3 -c \
+  'import json,sys; result=json.load(sys.stdin); assert result["published"] is True; print(result["restore_id"])')
+test -n "$shared_restore_id"
+test "$(cat "$shared_volume_path/restore-marker")" = docker-shared-original
+for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+  test "$(docker exec "$shared_consumer" cat /var/lib/shared/restore-marker)" = \
+    docker-shared-original
+  test "$(docker inspect --format '{{.State.Running}}' "$shared_consumer")" = true
+done
+if [ -d "$managed_volume_root/.homekhelper-backup-snapshots" ]; then
+  test ! -e "$managed_volume_root/.homekhelper-backup-snapshots/restore-$shared_restore_id"
+  test ! -e "$managed_volume_root/.homekhelper-backup-snapshots/restore-$shared_restore_id.previous"
+fi
+backup_invoke finalize_volume_restore \
+  "{\"id\":\"$shared_backup_job_id\",\"destination\":\"volume-shared:default/$shared_volume_scope/$shared_volume_name\",\"runtime\":\"docker\",\"restore_id\":\"$shared_restore_id\"}" >/dev/null
+backup_invoke resume_volume_restore \
+  "{\"destination\":\"volume-shared:default/$shared_volume_scope/$shared_volume_name\",\"runtime\":\"docker\",\"restore_id\":\"$shared_restore_id\"}" >/dev/null
+recoveries=$(backup_invoke list_volume_restore_recoveries '{}')
+! printf '%s' "$recoveries" | grep --fixed-strings --quiet "$shared_restore_id"
+for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
+  test "$(docker inspect --format '{{.State.Running}}' "$shared_consumer")" = true
+done
 
 # The plugin rejects argument-shaped input before it crosses the privileged Unix socket.
 unsafe_status=$(curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$cookie_jar" \

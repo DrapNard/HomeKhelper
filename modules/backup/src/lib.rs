@@ -2392,7 +2392,7 @@ mod tests {
     impl InvocationAuthorizer for VolumeRestorePolicy {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
             anyhow::ensure!(
-                resource == "storage:workload-volume/media-server/config"
+                resource == "storage:workload-volume/media-stack/config"
                     && action == "storage.manage",
                 "unexpected app-volume restore ACL check"
             );
@@ -2777,8 +2777,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_volume_restore_aborts_staging_when_acl_is_revoked_before_commit() -> Result<()>
-    {
+    async fn shared_docker_volume_restore_aborts_staging_when_acl_is_revoked_before_commit()
+    -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "homekhelper-volume-restore-acl-{}",
             Uuid::new_v4().simple()
@@ -2809,7 +2809,7 @@ mod tests {
             .await?;
 
         let confirmation = format!(
-            "RESTORE BACKUP documents VERSION {version} TO VOLUME:fast-btrfs/media-server/config"
+            "RESTORE BACKUP documents VERSION {version} TO VOLUME-SHARED:fast-btrfs/media-stack/config"
         );
         let context = InvocationContext::new(
             Subject::bootstrap_admin(),
@@ -2823,8 +2823,8 @@ mod tests {
                 serde_json::json!({
                     "id":"documents",
                     "version":version,
-                    "destination":"volume:fast-btrfs/media-server/config",
-                    "runtime":"podman",
+                    "destination":"volume-shared:fast-btrfs/media-stack/config",
+                    "runtime":"docker",
                     "confirmation":confirmation,
                 }),
                 context,
@@ -2832,7 +2832,7 @@ mod tests {
             .await;
         assert!(result.is_err());
         let calls = manager.calls.lock().unwrap().clone();
-        assert_eq!(calls, ["prepare:media-server/config", "abort"]);
+        assert_eq!(calls, ["prepare:media-stack/config", "abort"]);
         assert!(!calls.iter().any(|call| call == "commit"));
         assert!(!stage.exists());
         fs::remove_dir_all(root)?;
