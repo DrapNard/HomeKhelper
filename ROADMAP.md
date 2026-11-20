@@ -171,7 +171,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   apply exposes read-only runtime/catalog/stack inspection and requires a fresh preview before
   retry. The signed-candidate browser gate now covers catalog import, deployment through Caddy,
   image/port update, explicit removal and local HTTPS routing, with runtime/catalog/stack checks.
-  That VM gate has not yet run on this checkout.
+  The exact-head signed candidate `9b07edc` passed this Debian 13 Podman/Caddy browser path on
+  2026-11-20. The broader Chromium suite passed Embed and Apps/ACL assertions but hit a temporary
+  profile cleanup error before its Compose section; Compose passed separately. Docker live parity
+  and the cleanup flake remain open.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and

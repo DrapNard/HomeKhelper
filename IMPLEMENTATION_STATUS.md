@@ -2,6 +2,29 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Exact-head single-node Podman/Compose acceptance — 2026-11-20
+
+- Signed candidate for exact commit `9b07edcb2305497c714e4ed7d6458bd1f8322b22` passed
+  signature, manifest and payload-digest verification. Candidate archive SHA-256:
+  `231b710c39d1b673d0aece9ffda16101d1d88c31b6778e7349c29295280d1d13`.
+- Installed in a fresh disposable Debian 13 clone with Podman and Caddy. The installed daemon
+  hash matched the signed manifest; daemon health, generation resolver and both startup recovery
+  checks passed. `homekhelper-installer-recovery.service` completed successfully both when it
+  deferred during an active install lock and when rerun after the transaction ended.
+- Chromium verified Compose catalog import, Podman deployment, image and port update, a live
+  application response through Caddy HTTPS, and workload removal. The API/runtime/catalog/stack
+  cleanup check returned `clean: true`; no test container or proxy route remained.
+- The broader Chromium suite passed Embed and the Apps/ACL assertions, then failed only while
+  deleting a temporary restricted Chromium profile (`OSError: Directory not empty`). It stopped
+  before its Compose section, which was run separately and passed as above. This is a browser-test
+  cleanup failure, not a complete pass of the broader suite.
+- The one-vCPU guest used restricted networking and cached images only; no package or image pull,
+  host disk operation, or external network access occurred. The guest was powered off cleanly;
+  the new overlay and all three QCOW backings passed `qemu-img check`. No VM remains running.
+
+This validates the current single-node Podman/Compose/Caddy path on the exact pushed source. Docker
+live parity, the broader browser-suite cleanup, and full release qualification remain open.
+
 ## Latest single-node Podman acceptance — 2026-11-20
 
 - The signed candidate for commit `c46329b410bd497b26876e2420a1aeb7dbf6b1e7` was installed on a
@@ -65,9 +88,10 @@ fixes. It does not qualify the full V1, live registry access, Docker parity, or 
 - A root-owned systemd recovery oneshot now restores interrupted installer files before HomeKhelper
   units start. The boot path does not restart its own systemd dependency chain, defers safely while
   a live installer owns the lock, is idempotent, and fails closed on a corrupt journal. Recovery,
-  packaging and release-package scripts passed; full installed-VM recovery remains unverified.
-- These Apps/backup changes and the recovery service are newer than the signed `186ff53` candidate.
-  A new exact-candidate install gate is still required before release sign-off.
+  packaging and release-package scripts passed. The exact-head Debian candidate later confirmed
+  successful service execution while locked and after the lock was released.
+- These Apps/backup changes and the recovery service were newer than signed `186ff53`; the exact-head
+  `9b07edc` candidate and recovery evidence are recorded above.
 
 ## Single-node Podman/Compose hardening — 2026-11-19
 
