@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -130,7 +131,15 @@ def cleanup_ui_temporary_directory(path: Path, kind: str) -> None:
         or path.resolve(strict=True).parent != root
     ):
         raise RuntimeError(f"refusing to clean a non-private UI temporary directory: {path}")
-    shutil.rmtree(path)
+    for attempt in range(8):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EBUSY) or attempt == 7:
+                raise
+            # Chromium can finish flushing profile/crash data just after its process group exits.
+            time.sleep(0.1 * (attempt + 1))
 
 
 def self_test_ui_temporary_directories() -> None:
@@ -1318,6 +1327,48 @@ def stop_chromium(process: subprocess.Popen) -> None:
         return
 
 
+def cleanup_chromium_session(
+    devtools: DevTools | None,
+    process: subprocess.Popen,
+    profiles: list[tuple[Path, str]],
+    *,
+    primary_error_active: bool,
+) -> None:
+    """Close the browser cleanly, reap its process group, then remove private profiles."""
+    cleanup_errors: list[Exception] = []
+    if devtools is not None:
+        try:
+            devtools.command("Browser.close")
+        except Exception as error:
+            # Chromium may close its WebSocket before returning the command result.
+            cleanup_errors.append(error)
+        try:
+            devtools.close()
+        except Exception as error:
+            cleanup_errors.append(error)
+    try:
+        stop_chromium(process)
+    except Exception as error:
+        cleanup_errors.append(error)
+    for profile, kind in profiles:
+        try:
+            cleanup_ui_temporary_directory(profile, kind)
+        except Exception as error:
+            cleanup_errors.append(error)
+
+    if not cleanup_errors:
+        return
+    summary = "; ".join(str(error) for error in cleanup_errors)
+    if primary_error_active:
+        print(
+            f"Chromium cleanup also failed after the primary browser-test error: {summary}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    raise cleanup_errors[0]
+
+
 def connect_browser(
     process: subprocess.Popen,
     debug_port: int,
@@ -1591,10 +1642,12 @@ def verify_restricted_apps_workspace(
             raise RuntimeError(f"restricted Apps workspace flow failed: {result}")
         return result
     finally:
-        if devtools is not None:
-            devtools.close()
-        stop_chromium(process)
-        cleanup_ui_temporary_directory(profile, "restricted")
+        cleanup_chromium_session(
+            devtools,
+            process,
+            [(profile, "restricted")],
+            primary_error_active=sys.exc_info()[0] is not None,
+        )
 
 
 def main() -> None:
@@ -4586,11 +4639,12 @@ def main() -> None:
                             )
         print("Browser UI VM integration test passed.")
     finally:
-        if devtools is not None:
-            devtools.close()
-        stop_chromium(process)
-        cleanup_ui_temporary_directory(profile, "browser")
-        cleanup_ui_temporary_directory(archive_download_directory, "archive")
+        cleanup_chromium_session(
+            devtools,
+            process,
+            [(profile, "browser"), (archive_download_directory, "archive")],
+            primary_error_active=sys.exc_info()[0] is not None,
+        )
 
 
 if __name__ == "__main__":

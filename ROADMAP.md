@@ -176,11 +176,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   The exact-head signed candidate `9b07edc` passed this Debian 13 Podman/Caddy browser path on
   2026-11-20, and the same exact signed candidate passed the full Podman/Btrfs API/helper guest
   gate on that date, including shared-volume backup/restore, compression, mount-loss recovery and
-  cleanup. The broader Chromium suite passed Embed and Apps/ACL assertions but hit a temporary
-  profile cleanup error before its Compose section; Compose passed separately. The harness now
-  terminates Chromium's isolated process group before profile removal, and a local child-process
-  regression passes. A full browser rerun is pending because the disposable UI VM's SSH key is
-  missing. Docker live parity remains open.
+  cleanup. The broader Chromium UI suite now passes on a Debian 13 Btrfs clone with the same
+  candidate; Embed, Apps/ACL and managed files complete and fixtures are removed. The browser
+  harness closes and reaps Chromium before profile cleanup and preserves primary failures. The
+  optional LUKS UI check was skipped because `storage.luks` was not installed; Compose/Caddy was
+  validated separately. Docker live parity remains open.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and

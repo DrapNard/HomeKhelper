@@ -16,12 +16,13 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   cleanup check returned `clean: true`; no test container or proxy route remained.
 - The broader Chromium suite passed Embed and the Apps/ACL assertions, then failed only while
   deleting a temporary restricted Chromium profile (`OSError: Directory not empty`). It stopped
-  before its Compose section, which was run separately and passed as above. This is a browser-test
-  cleanup failure, not a complete pass of the broader suite. The harness now starts Chromium in an
-  isolated process group and stops child processes before profile removal; its local child-process
-  cleanup regression passes. A full guest rerun is still pending because the disposable clone's
-  SSH private key is missing; 18 other temporary keys were rejected, and no test was run on that
-  clone.
+  before its Compose section, which was run separately and passed as above. The harness now closes
+  the browser, stops its isolated process group, retries transient profile-removal races, and
+  preserves the primary test exception if cleanup also fails. Its local child-process regression
+  and a three-run real Chromium cleanup smoke passed. The full UI suite was then rerun on a fresh
+  COW clone with Chromium from official Debian repositories and network restricted; it completed
+  with `Browser UI VM integration test passed.` Apps/ACL and managed-file fixtures were absent
+  after cleanup. The optional LUKS UI check was skipped because `storage.luks` was not installed.
 - The one-vCPU guest used restricted networking and cached images only; no package or image pull,
   host disk operation, or external network access occurred. The guest was powered off cleanly;
   the new overlay and all three QCOW backings passed `qemu-img check`. No VM remains running.
@@ -45,6 +46,11 @@ live parity, the broader browser-suite cleanup, and full release qualification r
   Btrfs UUID was unchanged. The guest received a clean poweroff, every COW/backing passed
   `qemu-img check`, and the temporary overlays remain under `/dev/shm` for review. No host disk or
   host network setting was touched.
+
+- Chromium UI verification used the same signed daemon candidate, the corrected browser test
+  harness, a one-vCPU Debian 13 Btrfs clone, and QEMU restricted networking. The guest image had
+  Chromium installed earlier from Debian's official `deb.debian.org` repositories; no apt or OCI
+  pull ran during the UI test. The suite's final result was `Browser UI VM integration test passed.`
 
 ## Latest single-node Podman acceptance — 2026-11-20
 
