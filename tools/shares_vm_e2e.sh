@@ -91,8 +91,12 @@ pdbedit_original=''
 smbpasswd_real=''
 smbpasswd_original=''
 cleanup() {
+  if [ "\$run_samba_browser_e2e" = 1 ] && [ -d "\$shares/\$smb_id" ]; then
+    chmod 0700 "\$shares/\$smb_id" || true
+  fi
   if [ "\$run_samba_browser_e2e" = 1 ] && [ "\$smb_ui_user_created" = true ]; then
     if [ -n "\$csrf" ]; then
+      curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove || true
       curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_ui_user\",\"confirmation\":\"remove-samba-account:\$smb_ui_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account || true
       curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_ui_missing_user\",\"confirmation\":\"remove-samba-account:\$smb_ui_missing_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account || true
     fi
@@ -397,7 +401,6 @@ smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$smb_auth_file" -c 'ls'
 smb_password="\$smb_rotated_password"
 printf '%s\n' 'Samba password rotation invalidated the prior password; disable and re-enable changed real SMB authentication.'
 printf '%s\n' 'SMB provider passed.'
-curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove
 # Make passdb inspection fail once in this disposable guest. Removal must fail closed and keep
 # both the desired account plan and its SecretStore reference so an operator can retry.
 pdbedit_real=\$(readlink -f "\$(command -v pdbedit)")
@@ -435,6 +438,9 @@ test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.cred"
 test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
 printf '%s\n' 'Samba account removal preserved the Unix user and retained shared credentials until the final reference was removed.'
 if [ "\$run_samba_browser_e2e" = 1 ]; then
+  # Permit the second disposable account to read the test directory while the Python browser
+  # controller verifies its login, rotation and enabled state using smbclient.
+  chmod 0755 "\$shares/\$smb_id"
   command -v /usr/bin/chromium >/dev/null || {
     printf '%s\n' 'Opt-in Samba browser E2E requires Chromium already installed in the disposable guest; no packages are installed by this scenario.' >&2
     exit 1
@@ -457,6 +463,8 @@ if [ "\$run_samba_browser_e2e" = 1 ]; then
     HOMEKHELPER_SAMBA_UI_MISSING_USERNAME="\$smb_ui_missing_user" \
     HOMEKHELPER_SAMBA_UI_SECRET_KEY="\$smb_ui_secret_key" \
     HOMEKHELPER_SAMBA_UI_ROTATED_SECRET_KEY="\$smb_ui_rotated_secret_key" \
+    HOMEKHELPER_SAMBA_UI_PASSWORD="\$smb_ui_password" \
+    HOMEKHELPER_SAMBA_UI_ROTATED_PASSWORD="\$smb_ui_rotated_password" \
     PYTHONPATH="\$remote_browser_dir" /usr/bin/python3 "\$remote_browser_dir/samba_account_browser_e2e.py"
   ! pdbedit -L | grep --fixed-strings --quiet "\$smb_ui_user:"
   ! pdbedit -L | grep --fixed-strings --quiet "\$smb_ui_missing_user:"
@@ -465,8 +473,12 @@ if [ "\$run_samba_browser_e2e" = 1 ]; then
   browser_account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
   ! printf '%s' "\$browser_account_list" | grep --fixed-strings --quiet "\$smb_ui_user"
   ! printf '%s' "\$browser_account_list" | grep --fixed-strings --quiet "\$smb_ui_missing_user"
-  printf '%s\n' 'Chromium UI provisioned and rotated a Samba account, rejected a missing local identity while retaining its plan, then removed both plans without creating the missing Unix/passdb identity.'
+  printf '%s\n' 'Chromium UI provisioned, rotated, disabled and re-enabled a Samba account; every state was checked using live SMB authentication. Missing identities were rejected and both plans were removed.'
 fi
+if [ "\$run_samba_browser_e2e" = 1 ]; then
+  chmod 0700 "\$shares/\$smb_id"
+fi
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove
 unset admin_password
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 exportfs -v | grep --fixed-strings --quiet "\$shares/\$nfs_id"

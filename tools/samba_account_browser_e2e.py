@@ -10,6 +10,8 @@ import secrets
 import shutil
 import socket
 import subprocess
+import tempfile
+import time
 
 from ui_browser_vm_e2e import (
     BASE_URL,
@@ -29,6 +31,8 @@ def main() -> None:
     rotated_key = os.environ.get(
         "HOMEKHELPER_SAMBA_UI_ROTATED_SECRET_KEY", "hk-ui-e2e-password-next"
     )
+    initial_password = os.environ["HOMEKHELPER_SAMBA_UI_PASSWORD"]
+    rotated_password = os.environ["HOMEKHELPER_SAMBA_UI_ROTATED_PASSWORD"]
     missing_account = os.environ.get(
         "HOMEKHELPER_SAMBA_UI_MISSING_USERNAME", "hk-ui-e2e-missing"
     )
@@ -52,10 +56,7 @@ def main() -> None:
         devtools.command("Page.enable")
         navigate_browser(devtools, process, browser_stderr, BASE_URL)
 
-        result = json.loads(
-            evaluate(
-                devtools,
-                f"""(async () => {{
+        browser_script = f"""(async () => {{ try {{
                     const waitFor = async (predicate, label) => {{
                       const deadline = Date.now() + 10000;
                       while (Date.now() < deadline) {{
@@ -99,6 +100,24 @@ def main() -> None:
                       () => document.querySelector('#toast')?.textContent.trim() === 'Samba account password applied',
                       'successful SecretStore-backed Samba provisioning',
                     );
+
+                    const sharesResponse = await fetch('/api/v1/plugins/shares.core/operations/list', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: '{{}}',
+                    }});
+                    const shares = sharesResponse.ok ? await sharesResponse.json() : [];
+                    const smbShare = shares.find(share => share.id === 'integration-smb-e2e');
+                    if (sharesResponse.status !== 200 || !smbShare) throw new Error('live Samba E2E share is missing');
+                    smbShare.allowed_users = [...new Set([...(smbShare.allowed_users || []), {json.dumps(account)}])];
+                    const authorizeResponse = await fetch('/api/v1/plugins/shares.core/operations/upsert', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: JSON.stringify(smbShare),
+                    }});
+                    if (authorizeResponse.status !== 200) throw new Error('could not authorize UI-created Samba account on the live share');
+                    window.__homekhelperSambaStage = 'provisioned';
+                    await new Promise(resolve => {{ window.__homekhelperSambaContinue = resolve; }});
 
                     const missingForm = await waitFor(
                       () => [...document.querySelectorAll('#plugin-page form')]
@@ -154,6 +173,8 @@ def main() -> None:
                       }},
                       'updated SecretStore reference',
                     );
+                    window.__homekhelperSambaStage = 'rotated';
+                    await new Promise(resolve => {{ window.__homekhelperSambaContinue = resolve; }});
 
                     const disableConfirmation = `Disable ${{{json.dumps(account)}}}'s Samba login? Their local account and files will remain.`;
                     const removeConfirmation = `Remove ${{{json.dumps(account)}}} from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.`;
@@ -178,6 +199,8 @@ def main() -> None:
                     if (disabledList.status !== 200 || !disabledPlans.some(plan => plan.username === {json.dumps(account)} && plan.enabled === false)) {{
                       throw new Error('disabled account state was not persisted');
                     }}
+                    window.__homekhelperSambaStage = 'disabled';
+                    await new Promise(resolve => {{ window.__homekhelperSambaContinue = resolve; }});
                     const enable = [...card.querySelectorAll('button')]
                       .find(button => button.textContent.trim() === 'Enable login');
                     enable.click();
@@ -198,6 +221,16 @@ def main() -> None:
                     if (enabledList.status !== 200 || !enabledPlans.some(plan => plan.username === {json.dumps(account)} && plan.enabled === true)) {{
                       throw new Error('enabled account state was not persisted');
                     }}
+                    window.__homekhelperSambaStage = 'enabled';
+                    await new Promise(resolve => {{ window.__homekhelperSambaContinue = resolve; }});
+
+                    smbShare.allowed_users = (smbShare.allowed_users || []).filter(user => user !== {json.dumps(account)});
+                    const deauthorizeResponse = await fetch('/api/v1/plugins/shares.core/operations/upsert', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: JSON.stringify(smbShare),
+                    }});
+                    if (deauthorizeResponse.status !== 200) throw new Error('could not remove UI-created Samba account from the live share');
                     const remove = [...card.querySelectorAll('button')]
                       .find(button => button.textContent.trim() === 'Remove Samba login');
                     if (!remove) throw new Error('Samba account removal action is missing');
@@ -209,7 +242,7 @@ def main() -> None:
                       body: '{{}}',
                     }});
                     const plans = listed.ok ? await listed.json() : [];
-                    return JSON.stringify({{
+                    window.__homekhelperSambaResult = JSON.stringify({{
                       login: login.status,
                       createVisible: true,
                       provisionedViaUi: true,
@@ -220,10 +253,99 @@ def main() -> None:
                       removalConfirmationMatched: confirmations.includes(removeConfirmation),
                       removedFromApi: listed.status === 200 && !plans.some(plan => plan.username === {json.dumps(account)}),
                     }});
-                }})()""",
-                timeout=30,
-            )
+                    return window.__homekhelperSambaResult;
+                }} catch (error) {{
+                    window.__homekhelperSambaError = String(error?.stack || error);
+                    throw error;
+                }} }})()"""
+        # Launch the browser flow without awaiting its Promise so the Python controller can test
+        # the actual SMB protocol at each point where the UI changes passdb state.
+        launch_result = devtools.command(
+            "Runtime.evaluate",
+            expression=browser_script,
+            awaitPromise=False,
+            returnByValue=False,
         )
+        if "exceptionDetails" in launch_result:
+            raise RuntimeError("Samba account browser flow could not start")
+
+        def smb_login(candidate_password: str, *, succeeds: bool, label: str) -> None:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as auth_file:
+                os.chmod(auth_file.name, 0o600)
+                auth_file.write(
+                    f"username = {account}\npassword = {candidate_password}\ndomain = WORKGROUP\n"
+                )
+                auth_file.flush()
+                result = subprocess.run(
+                    [
+                        "/usr/bin/smbclient",
+                        "//127.0.0.1/Integration SMB E2E",
+                        "-m",
+                        "SMB3",
+                        "-A",
+                        auth_file.name,
+                        "-c",
+                        "ls",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=10,
+                )
+            if (result.returncode == 0) != succeeds:
+                expectation = "accepted" if succeeds else "rejected"
+                raise RuntimeError(f"live SMB {label} credential was not {expectation}")
+
+        def wait_for_stage(stage: str) -> None:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                error = json.loads(
+                    evaluate(devtools, "JSON.stringify(window.__homekhelperSambaError || '')")
+                )
+                if error:
+                    raise RuntimeError(f"browser flow failed before {stage}: {error}")
+                current = json.loads(
+                    evaluate(devtools, "JSON.stringify(window.__homekhelperSambaStage || '')")
+                )
+                if current == stage:
+                    return
+                time.sleep(0.05)
+            raise RuntimeError(f"browser flow did not reach the {stage} stage")
+
+        def continue_browser() -> None:
+            evaluate(devtools, "window.__homekhelperSambaContinue?.(); 'continued'")
+
+        wait_for_stage("provisioned")
+        smb_login(initial_password, succeeds=True, label="initial")
+        continue_browser()
+        wait_for_stage("rotated")
+        smb_login(initial_password, succeeds=False, label="old after rotation")
+        smb_login(rotated_password, succeeds=True, label="rotated")
+        continue_browser()
+        wait_for_stage("disabled")
+        smb_login(rotated_password, succeeds=False, label="disabled")
+        continue_browser()
+        wait_for_stage("enabled")
+        smb_login(rotated_password, succeeds=True, label="re-enabled")
+        continue_browser()
+        deadline = time.monotonic() + 15
+        result_value = None
+        while time.monotonic() < deadline:
+            error = json.loads(
+                evaluate(devtools, "JSON.stringify(window.__homekhelperSambaError || '')")
+            )
+            if error:
+                raise RuntimeError(f"browser flow failed during final cleanup: {error}")
+            serialized = json.loads(
+                evaluate(devtools, "JSON.stringify(window.__homekhelperSambaResult || '')")
+            )
+            if serialized:
+                result_value = serialized
+                break
+            time.sleep(0.05)
+        if result_value is None:
+            raise RuntimeError("browser flow did not finish after live SMB checks")
+        result = json.loads(result_value)
         expected = {
             "login": 200,
             "createVisible": True,
@@ -237,7 +359,10 @@ def main() -> None:
         }
         if result != expected:
             raise RuntimeError(f"Samba account browser flow failed: {result}")
-        print("Samba account browser create, reference rotation, enable/disable and removal passed.")
+        print(
+            "Samba account browser create, live SMB authentication, rotation, enable/disable "
+            "and removal passed."
+        )
     finally:
         if devtools is not None:
             devtools.close()
