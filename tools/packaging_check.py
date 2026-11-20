@@ -1001,7 +1001,17 @@ def check_verified_debian_release_path() -> None:
     ) < wrapper.index('"$verify_helper"'):
         raise RuntimeError("release inputs must be size-checked and bounded before verification")
     input_validator = (ROOT / "packaging/release-inputs.sh").read_text()
-    for expected in ("4294967296", "65536", "4096", "! -L $path", 'head -c "$((maximum + 1))"'):
+    for expected in (
+        "4294967296",
+        "65536",
+        "4096",
+        "! -L $path",
+        "os.O_NOFOLLOW | os.O_NONBLOCK",
+        "os.fstat(source_fd)",
+        "limit + 1 - copied",
+        "os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW",
+        "if destination_created:",
+    ):
         if expected not in input_validator:
             raise RuntimeError(f"verified release input bounds are missing: {expected}")
     verify_position = verifier.index('"$attester" verify')

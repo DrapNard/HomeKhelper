@@ -31,23 +31,64 @@ homekhelper_validate_release_inputs() {
 homekhelper_copy_release_input() {
     (($# == 4)) || { printf '%s\n' 'expected source, destination, label and byte limit' >&2; return 2; }
     local source=$1 destination=$2 label=$3 maximum=$4
-    homekhelper_validate_release_input "$source" "$label" "$maximum" || return
+    [[ $maximum =~ ^[0-9]+$ && $maximum != 0* ]] \
+        || { printf 'HomeKhelper release installer: invalid internal limit for %s\n' "$label" >&2; return 1; }
     [[ ! -e $destination && ! -L $destination ]] \
         || { printf 'HomeKhelper release installer: refusing to replace staged %s\n' "$label" >&2; return 1; }
-    # Read at most one byte above the limit. This keeps a concurrently replaced input from
-    # consuming unbounded privileged temporary storage between stat and open.
-    if ! head -c "$((maximum + 1))" -- "$source" > "$destination"; then
-        rm -f -- "$destination"
-        return 1
-    fi
-    if ! homekhelper_validate_release_input "$destination" "$label" "$maximum"; then
-        rm -f -- "$destination"
-        return 1
-    fi
-    if ! chmod 0600 -- "$destination"; then
-        rm -f -- "$destination"
-        return 1
-    fi
+    # Open and pin the source descriptor with O_NOFOLLOW, then check that descriptor with fstat.
+    # A separate test followed by `head path` has a TOCTOU race: the caller can replace the
+    # pathname with a FIFO or symlink after validation, making a privileged installer block or
+    # read a different file. This copy reads at most one byte over the bound.
+    python3 - "$source" "$destination" "$maximum" <<'PY'
+import os
+import stat
+import sys
+
+source, destination, limit_text = sys.argv[1:]
+limit = int(limit_text)
+source_fd = None
+destination_fd = None
+destination_created = False
+try:
+    source_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    source_stat = os.fstat(source_fd)
+    if not stat.S_ISREG(source_stat.st_mode) or source_stat.st_size > limit:
+        raise ValueError("invalid source")
+    destination_fd = os.open(
+        destination,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    destination_created = True
+    copied = 0
+    while copied <= limit:
+        block = os.read(source_fd, min(1024 * 1024, limit + 1 - copied))
+        if not block:
+            break
+        copied += len(block)
+        if copied > limit:
+            raise ValueError("source grew beyond limit")
+        view = memoryview(block)
+        while view:
+            written = os.write(destination_fd, view)
+            view = view[written:]
+    os.fsync(destination_fd)
+except Exception:
+    if destination_fd is not None:
+        os.close(destination_fd)
+        destination_fd = None
+    if destination_created:
+        try:
+            os.unlink(destination)
+        except FileNotFoundError:
+            pass
+    raise SystemExit(1)
+finally:
+    if source_fd is not None:
+        os.close(source_fd)
+    if destination_fd is not None:
+        os.close(destination_fd)
+PY
 }
 
 homekhelper_copy_release_inputs() {
