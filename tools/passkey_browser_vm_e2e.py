@@ -390,10 +390,14 @@ def main() -> None:
                     const recoveredPassword = {json.dumps(RECOVERED_PASSWORD)};
                     recoveryForm.elements.new_password.value = recoveredPassword;
                     recoveryForm.elements.password_confirmation.value = recoveredPassword;
-                    await recoveryForm.onsubmit({{
-                      preventDefault() {{}},
-                      currentTarget: recoveryForm,
-                    }});
+                    if (!recoveryForm.checkValidity()) {{
+                      throw new Error('browser recovery form failed native validation before submit');
+                    }}
+                    recoveryForm.requestSubmit();
+                    for (let attempt = 0; attempt < 200 && recoveryDialog.open &&
+                         !document.querySelector('#browser-recovery-error').textContent; attempt++) {{
+                      await new Promise(resolve => setTimeout(resolve, 25));
+                    }}
                     if (recoveryDialog.open || !document.querySelector('#login-dialog').open) {{
                       const recoveryError = document.querySelector('#browser-recovery-error').textContent;
                       throw new Error(`browser recovery failed to return to sign-in: ${{recoveryError}}`);
@@ -401,10 +405,17 @@ def main() -> None:
                     const loginForm = document.querySelector('#login-form');
                     loginForm.elements.username.value = 'passkey-test';
                     loginForm.elements.password.value = recoveredPassword;
-                    await loginForm.onsubmit({{
-                      preventDefault() {{}},
-                      currentTarget: loginForm,
-                    }});
+                    if (!loginForm.checkValidity()) {{
+                      throw new Error('replacement-password login form failed native validation');
+                    }}
+                    loginForm.requestSubmit();
+                    const loginDialog = document.querySelector('#login-dialog');
+                    for (let attempt = 0; attempt < 200 && loginDialog.open; attempt++) {{
+                      await new Promise(resolve => setTimeout(resolve, 25));
+                    }}
+                    if (loginDialog.open) {{
+                      throw new Error(`sign-in after browser recovery failed: ${{document.querySelector('#login-error').textContent}}`);
+                    }}
                     const recoveredSession = await fetch('/api/v1/auth/session');
                     if (recoveredSession.status !== 200) {{
                       throw new Error(`sign-in after browser recovery ${{recoveredSession.status}}`);

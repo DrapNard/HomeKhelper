@@ -555,7 +555,7 @@ mod tests {
 
     use crate::ui::{BadgeTone, Component, ComponentTreeError, StackDirection, TextTone};
 
-    use super::{build_component_tree, wit};
+    use super::{build_component_tree, input_number, wit};
 
     #[test]
     fn builder_flattens_children_and_assigns_only_valid_indices() {
@@ -612,6 +612,41 @@ mod tests {
             }
             _ => panic!("expected button node"),
         }
+    }
+
+    #[test]
+    fn component_operation_numbers_preserve_javascript_safe_integer_boundaries() {
+        const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+        for value in [MAX_SAFE_INTEGER, -MAX_SAFE_INTEGER] {
+            let json_number = serde_json::Number::from(value);
+            assert_eq!(input_number(&json_number), Ok(value as f64));
+        }
+
+        for value in [MAX_SAFE_INTEGER + 1, -MAX_SAFE_INTEGER - 1] {
+            let json_number = serde_json::Number::from(value);
+            assert_eq!(
+                input_number(&json_number),
+                Err(ComponentTreeError::InvalidTree)
+            );
+        }
+
+        let fractional = serde_json::Number::from_f64(1.25).expect("finite JSON number");
+        assert_eq!(input_number(&fractional), Ok(1.25));
+    }
+
+    #[test]
+    fn component_operation_array_numbers_use_the_same_precision_guard() {
+        let component = Component::Button {
+            label: String::from("Run"),
+            operation: String::from("demo.run"),
+            input: serde_json::json!({"values": [1, 9_007_199_254_740_992u64]}),
+        };
+
+        assert!(matches!(
+            build_component_tree(&component),
+            Err(ComponentTreeError::InvalidTree)
+        ));
     }
 
     #[test]

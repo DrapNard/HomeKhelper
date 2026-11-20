@@ -2260,7 +2260,7 @@ assert.ok(sharedStackFlow.includes("'copy_managed_volume'"));
 assert.ok(sharedStackFlow.includes("'rollback_managed_volume_copy'"));
 assert.ok(sharedStackFlow.includes("'stop', {\n          id: consumer.id,"));
 assert.ok(sharedStackFlow.includes('expected_runtime_id: consumerAction.expectedRuntimeId'));
-assert.ok(sharedStackFlow.includes("'start', {\n        id,"));
+assert.ok(sharedStackFlow.includes("'start', {\n        id: item.id,"));
 assert.ok(sharedStackFlow.includes("expected_runtime_state: 'stopped'"));
 assert.ok(
   sharedStackFlow.indexOf("'stop', {\n          id: consumer.id,") <
