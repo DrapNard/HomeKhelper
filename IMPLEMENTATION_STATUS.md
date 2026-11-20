@@ -52,6 +52,26 @@ optional LUKS UI path, and full release qualification remain open.
 This closes live Docker runtime parity for the signed single-node candidate. It does not verify
 catalog searches or image pulls against Docker Hub or another public registry.
 
+## Podman Docker Hub catalog installation — 2026-11-20
+
+- The real `docker-hub.store` path passed on Debian 13 with Podman 5.4.2: public repository
+  discovery, immutable digest resolution, ACL checks, Apps catalog insertion, image pull, workload
+  creation/start, and cleanup. The tested image was
+  `docker.io/library/nginx@sha256:84f7876d21d154885f99554d7ae325d8c2213f9169726ea7ab60642f2573a787`.
+- An ungranted user could neither see the store nor search it. After visibility/search grants, that
+  user could search and resolve but still received `403` when saving or deploying. The administrator
+  then installed the image, and cleanup removed the container, image, catalog row and launcher.
+- The run found and fixed two real issues: the resolver now returns a fully qualified
+  `docker.io/<repository>@sha256:<digest>` reference that Podman accepts without local search
+  configuration, and installed diagnostics now allow the recovery systemd unit shipped by the
+  installer. The Docker Hub module's 10 tests pass; signed Debian install/upgrade, diagnostics,
+  tamper rejection, rollback and interrupted-install recovery also pass.
+- Signed candidate archive SHA-256:
+  `db73e58b4d25948edb3a723e51c11943de2b44853d32052160bca5655ee8d358`. The candidate was built
+  from checkout `3ac6b80` with a signed worktree inventory that included these source changes; they
+  are now committed in Git. The VM used one vCPU and guest-only NAT, was shut down cleanly, and its
+  QCOW passed `qemu-img check`.
+
 - A first Btrfs rerun could not use a disposable clone whose original SSH key had been lost; it
   performed no guest mutation. The exact-head gate then passed on a fresh COW clone of the
   preserved Debian 13/Podman/Btrfs fixture. `/var/lib` was migrated inside the clone to the
