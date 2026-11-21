@@ -208,7 +208,11 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
           const wasApplyDisabled=applyButton?.disabled??true;
           clickText(form,'Apply stack changes');
           if(wasApplyDisabled) return JSON.stringify({{copyCount,receiptLookupCount,lostCommittedCopy,wasApplyDisabled,formText:form.innerText}});
-          for(let i=0;i<360;i++){{
+          let editorStillRunning=true,lastMigrationStatus='',lastToast='',migrationReady=false;
+          // Two real Btrfs send/receive copies on a one-vCPU guest can take longer than the
+          // previous 90-second polling window. Keep the browser alive until the UI returns to
+          // the Apps manager, but fail explicitly if server state converges without UI completion.
+          for(let i=0;i<720;i++){{
             await delay(250);
             const dialog=document.querySelector('#host-access-dialog');
             if(dialog?.open&&!dialog.dataset.e2eSubmitted){{dialog.dataset.e2eSubmitted='true';const auth=document.querySelector('#host-access-form');auth.elements.password.value={json.dumps(migration.PASSWORD)};auth.elements.acknowledged.checked=true;auth.requestSubmit();}}
@@ -221,14 +225,18 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
               const entries=await catalogResponse.json(), runtimeOutput=String((await runtimeResponse.json()).output||'');let rows=[];
               try{{const decoded=JSON.parse(runtimeOutput);rows=Array.isArray(decoded)?decoded:[];}}catch{{rows=runtimeOutput.split('\\n').filter(Boolean).map(x=>{{try{{return JSON.parse(x)}}catch{{return null}}}}).flat().filter(Boolean);}}
               const ready={json.dumps(APP_IDS)}.every(id=>{{const e=entries.find(x=>x.id===id),v=e?.package?.deployment?.volumes?.[0];const w=rows.find(x=>String(x.Names||x.names||x.Name||x.name||'').includes(id));return v?.storage_root==={json.dumps(target_root)}&&w&&/^(up|running)/i.test(String(w.State||w.state||''))&&String(w.ID||w.Id||w.id)!=={json.dumps('')}}});
-              const editorStillRunning=Boolean(document.querySelector('#plugin-page .manager-editor form.manager-form'));
-              if(ready&&!editorStillRunning)return JSON.stringify({{copyCount,ready:true}});
+              editorStillRunning=Boolean(document.querySelector('#plugin-page .manager-editor form.manager-form'));
+              lastMigrationStatus=preview.querySelector('[role="status"]')?.innerText||'';
+              lastToast=document.querySelector('#toast')?.innerText||'';
+              if(ready&&!editorStillRunning){{migrationReady=true;return JSON.stringify({{copyCount,ready:true,editorStillRunning,migrationStatus:lastMigrationStatus,toast:lastToast}});}}
             }}
           }}
           const resourceTrace=performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/v1/')).slice(-30).map(x=>({{path:new URL(x.name).pathname,duration:Math.round(x.duration),responseStart:Math.round(x.responseStart),responseEnd:Math.round(x.responseEnd),transferSize:x.transferSize}}));
-          return JSON.stringify({{copyCount,receiptLookupCount,lostCommittedCopy,wasApplyDisabled,applyDisabled:applyButton?.disabled,confirmed:preview.querySelector('[name="confirm-compose-update"]')?.checked,applyConfirmation:preview.querySelector('[name="apply-confirmation"]')?.value,volumeConfirmation:preview.querySelector('[name="volume-confirmation"]')?.value,migrationStatus:preview.querySelector('[role="status"]')?.innerText,alerts:[...form.querySelectorAll('.ui-alert--danger:not([hidden])')].map(x=>x.innerText),hostAccessDialogOpen:document.querySelector('#host-access-dialog')?.open||false,resourceTrace}});
+          const diagnostic={{copyCount,receiptLookupCount,lostCommittedCopy,wasApplyDisabled,applyDisabled:applyButton?.disabled,editorStillRunning,migrationReady,migrationStatus:lastMigrationStatus,toast:lastToast,confirmed:preview.querySelector('[name="confirm-compose-update"]')?.checked,applyConfirmation:preview.querySelector('[name="apply-confirmation"]')?.value,volumeConfirmation:preview.querySelector('[name="volume-confirmation"]')?.value,alerts:[...form.querySelectorAll('.ui-alert--danger:not([hidden])')].map(x=>x.innerText),hostAccessDialogOpen:document.querySelector('#host-access-dialog')?.open||false,resourceTrace}};
+          return JSON.stringify(diagnostic);
         }})()"""
         result = json.loads(browser.evaluate(devtools, expression, timeout=240))
+        require_compose_migration_ui_completion(result, inject_second_copy_failure)
         result["networkEvents"] = [
             {
                 "event": event.get("event"),
@@ -278,6 +286,16 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
             process.kill()
             process.wait()
         shutil.rmtree(profile, ignore_errors=True)
+
+
+def require_compose_migration_ui_completion(result: dict, inject_second_copy_failure: bool) -> None:
+    """Do not let backend convergence disguise an editor that never returned to Apps."""
+    if inject_second_copy_failure or result.get("ready") is True:
+        return
+    raise RuntimeError(
+        "Compose migration backend may have converged, but the UI did not report completion "
+        "within its 180-second wait: " + json.dumps(result, sort_keys=True)
+    )
 
 
 def main() -> None:
