@@ -5,6 +5,7 @@ use homekhelper_plugin_api::{
     PluginTier, UiContribution,
 };
 use homekhelper_state::StateStore;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -49,6 +50,9 @@ fn compose_migration_transition_allowed(
             ComposeMigrationPhase::Staging
         ) | (
             ComposeMigrationPhase::Preparing,
+            ComposeMigrationPhase::Applying
+        ) | (
+            ComposeMigrationPhase::Preparing,
             ComposeMigrationPhase::RolledBack
         ) | (
             ComposeMigrationPhase::Preparing,
@@ -78,6 +82,9 @@ fn compose_migration_transition_allowed(
             ComposeMigrationPhase::Applying,
             ComposeMigrationPhase::NeedsAttention
         ) | (
+            ComposeMigrationPhase::Applying,
+            ComposeMigrationPhase::Superseded
+        ) | (
             ComposeMigrationPhase::NeedsAttention,
             ComposeMigrationPhase::NeedsAttention
         ) | (
@@ -93,6 +100,53 @@ fn serialize_compose_migration(journal: &ComposeMigrationJournal) -> Result<Stri
         bail!("Compose migration recovery journal exceeds its size limit")
     }
     Ok(serialized)
+}
+
+fn validate_compose_migration_resume(
+    resume: &ComposeMigrationResume,
+    stack_id: &str,
+    runtime: &str,
+) -> Result<()> {
+    if resume.entries.is_empty()
+        || resume.entries.len() > MAX_CATALOG_IMPORT_ENTRIES
+        || !resume.removal_confirmation.is_empty()
+            && resume.removal_confirmation != format!("REMOVE COMPOSE WORKLOADS {stack_id}")
+    {
+        bail!("saved Compose resume intent has an invalid workload set")
+    }
+    let mut ids = BTreeSet::new();
+    for entry in &resume.entries {
+        AppsPlugin::validate_catalog(entry)?;
+        if entry.runtime != runtime
+            || !entry.id.starts_with(&format!("{stack_id}-"))
+            || !ids.insert(entry.id.as_str())
+        {
+            bail!("saved Compose entries do not match their stack and runtime")
+        }
+    }
+    if resume.launcher_urls.len() > 256 || resume.display_names.len() > 256 {
+        bail!("saved Compose resume intent exceeds its item limit")
+    }
+    for (id, url) in &resume.launcher_urls {
+        if !portable_identifier(id) || url.len() > 2048 {
+            bail!("saved Compose launcher URL is invalid")
+        }
+        validate_url(url)?;
+    }
+    for (id, name) in &resume.display_names {
+        if !ids.contains(id.as_str()) || name.trim().is_empty() || name.len() > 128 {
+            bail!("saved Compose application display name is invalid")
+        }
+    }
+    let mut removals = BTreeSet::new();
+    if resume.selected_removals.iter().any(|id| {
+        !portable_identifier(id)
+            || !id.starts_with(&format!("{stack_id}-"))
+            || !removals.insert(id.as_str())
+    }) {
+        bail!("saved Compose removal selection is invalid")
+    }
+    Ok(())
 }
 
 fn validate_compose_migration_recovery(recovery: &ComposeMigrationRecovery) -> Result<()> {
@@ -271,6 +325,20 @@ struct ComposeMigrationJournal {
     created_at: u64,
     updated_at: u64,
     recovery: ComposeMigrationRecovery,
+    #[serde(default)]
+    parent_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    resume: Option<ComposeMigrationResume>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationResume {
+    entries: Vec<AppCatalogEntry>,
+    launcher_urls: BTreeMap<String, String>,
+    display_names: BTreeMap<String, String>,
+    selected_removals: Vec<String>,
+    removal_confirmation: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -282,11 +350,12 @@ enum ComposeMigrationPhase {
     Committed,
     RolledBack,
     NeedsAttention,
+    Superseded,
 }
 
 impl ComposeMigrationPhase {
     fn is_terminal(self) -> bool {
-        matches!(self, Self::Committed | Self::RolledBack)
+        matches!(self, Self::Committed | Self::RolledBack | Self::Superseded)
     }
 }
 
@@ -1201,6 +1270,20 @@ impl AppsPlugin {
         struct Request {
             stack_id: String,
             runtime: String,
+            #[serde(default)]
+            resume_of: Option<uuid::Uuid>,
+            #[serde(default)]
+            document: Option<String>,
+            #[serde(default)]
+            launcher_urls: BTreeMap<String, String>,
+            #[serde(default)]
+            display_names: BTreeMap<String, String>,
+            #[serde(default)]
+            selected_removals: Vec<String>,
+            #[serde(default)]
+            removal_confirmation: String,
+            #[serde(default)]
+            has_proxy_configurations: bool,
         }
         let request: Request = serde_json::from_value(input)?;
         if !portable_identifier(&request.stack_id)
@@ -1216,6 +1299,57 @@ impl AppsPlugin {
         {
             bail!("Compose migration runtime does not match its persisted stack")
         }
+        let resume = if let Some(parent_id) = request.resume_of {
+            if request.document.is_some()
+                || !request.launcher_urls.is_empty()
+                || !request.display_names.is_empty()
+                || !request.selected_removals.is_empty()
+                || !request.removal_confirmation.is_empty()
+                || request.has_proxy_configurations
+            {
+                bail!("a Compose retry must reuse its server-stored target intent")
+            }
+            let parent_value = self
+                .store()?
+                .get(COMPOSE_MIGRATIONS_NAMESPACE, &parent_id.to_string())?
+                .ok_or_else(|| anyhow!("Compose transaction being resumed is unavailable"))?;
+            let parent: ComposeMigrationJournal = serde_json::from_str(&parent_value)?;
+            if parent.phase != ComposeMigrationPhase::Applying
+                || parent.stack_id != request.stack_id
+                || parent.runtime != request.runtime
+            {
+                bail!("Compose transaction is no longer eligible for explicit resume")
+            }
+            Some(parent.resume.ok_or_else(|| {
+                anyhow!("Compose transaction has no safe replayable target; review it manually")
+            })?)
+        } else if let Some(document) = request.document.as_deref() {
+            if document.is_empty() || document.len() > 256 * 1024 {
+                bail!("Compose resume input must be between 1 byte and 256 KiB")
+            }
+            if request.has_proxy_configurations {
+                None
+            } else {
+                let mut entries =
+                    compose_catalog_entries(&request.runtime, &request.stack_id, document)?;
+                for entry in &mut entries {
+                    if let Some(name) = request.display_names.get(&entry.id) {
+                        entry.name = name.clone();
+                    }
+                }
+                let resume = ComposeMigrationResume {
+                    entries,
+                    launcher_urls: request.launcher_urls.clone(),
+                    display_names: request.display_names.clone(),
+                    selected_removals: request.selected_removals.clone(),
+                    removal_confirmation: request.removal_confirmation.clone(),
+                };
+                validate_compose_migration_resume(&resume, &request.stack_id, &request.runtime)?;
+                Some(resume)
+            }
+        } else {
+            None
+        };
         let now = compose_migration_now();
         let journal = ComposeMigrationJournal {
             version: COMPOSE_MIGRATION_VERSION,
@@ -1227,6 +1361,8 @@ impl AppsPlugin {
             created_at: now,
             updated_at: now,
             recovery: ComposeMigrationRecovery::default(),
+            parent_id: request.resume_of,
+            resume,
         };
         let serialized = serialize_compose_migration(&journal)?;
         self.store()?.transaction(|transaction| {
@@ -1242,11 +1378,40 @@ impl AppsPlugin {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let active: Vec<ComposeMigrationJournal> = completed
+                .iter()
+                .map(|(_, value)| serde_json::from_str(value).map_err(Into::into))
+                .collect::<Result<_>>()?;
+            if let Some(parent_id) = journal.parent_id {
+                let parent = active
+                    .iter()
+                    .find(|record| record.id == parent_id)
+                    .ok_or_else(|| anyhow!("Compose transaction being resumed is unavailable"))?;
+                if parent.phase != ComposeMigrationPhase::Applying
+                    || parent.stack_id != journal.stack_id
+                    || parent.runtime != journal.runtime
+                    || parent.resume != journal.resume
+                {
+                    bail!("Compose transaction is no longer eligible for explicit resume")
+                }
+                if active.iter().any(|record| {
+                    record.parent_id == Some(parent_id) && !record.phase.is_terminal()
+                }) {
+                    bail!("Compose transaction already has an active resume attempt")
+                }
+            } else if active
+                .iter()
+                .any(|record| record.stack_id == journal.stack_id && !record.phase.is_terminal())
+            {
+                bail!("this stack already has an unfinished Compose transaction")
+            }
             for (key, value) in completed {
                 let old: ComposeMigrationJournal = serde_json::from_str(&value)?;
                 if matches!(
                     old.phase,
-                    ComposeMigrationPhase::Committed | ComposeMigrationPhase::RolledBack
+                    ComposeMigrationPhase::Committed
+                        | ComposeMigrationPhase::RolledBack
+                        | ComposeMigrationPhase::Superseded
                 ) && now.saturating_sub(old.updated_at) > 30 * 24 * 60 * 60
                 {
                     transaction.execute(
@@ -1313,6 +1478,45 @@ impl AppsPlugin {
                 "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
                 (COMPOSE_MIGRATIONS_NAMESPACE, key, serialized),
             )?;
+            if request.phase == ComposeMigrationPhase::Committed
+                && let Some(mut parent_id) = journal.parent_id
+            {
+                // A completed retry supersedes every interrupted ancestor atomically.
+                loop {
+                    let parent_key = parent_id.to_string();
+                    let parent_value: Option<String> = transaction
+                        .query_row(
+                            "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                            (COMPOSE_MIGRATIONS_NAMESPACE, &parent_key),
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let Some(parent_value) = parent_value else {
+                        break;
+                    };
+                    let mut parent: ComposeMigrationJournal =
+                        serde_json::from_str(&parent_value)?;
+                    if parent.phase != ComposeMigrationPhase::Applying {
+                        break;
+                    }
+                    let next_parent = parent.parent_id;
+                    parent.phase = ComposeMigrationPhase::Superseded;
+                    parent.revision = parent.revision.saturating_add(1);
+                    parent.updated_at = compose_migration_now();
+                    transaction.execute(
+                        "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                        (
+                            COMPOSE_MIGRATIONS_NAMESPACE,
+                            parent_key,
+                            serialize_compose_migration(&parent)?,
+                        ),
+                    )?;
+                    let Some(next_parent) = next_parent else {
+                        break;
+                    };
+                    parent_id = next_parent;
+                }
+            }
             Ok(journal)
         })?;
         Ok(serde_json::to_value(journal)?)
@@ -1327,12 +1531,13 @@ impl AppsPlugin {
                 serde_json::from_str::<ComposeMigrationJournal>(&value).map_err(Into::into)
             })
             .collect::<Result<Vec<_>>>()?;
-        records.retain(|record| {
-            !matches!(
-                record.phase,
-                ComposeMigrationPhase::Committed | ComposeMigrationPhase::RolledBack
-            )
-        });
+        records.retain(|record| !record.phase.is_terminal());
+        let active_children: BTreeSet<_> = records
+            .iter()
+            .filter(|record| !record.phase.is_terminal())
+            .filter_map(|record| record.parent_id)
+            .collect();
+        records.retain(|record| !active_children.contains(&record.id));
         records.sort_by_key(|record| record.created_at);
         Ok(records)
     }
@@ -2803,6 +3008,95 @@ mod tests {
     }
 
     #[test]
+    fn compose_migration_resume_persists_only_canonical_intent_and_requires_safe_targets() {
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        let document = format!(
+            "# COMMENT_SECRET_DO_NOT_PERSIST\nservices:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+            "a".repeat(64)
+        );
+        let begun = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"media",
+                "runtime":"docker",
+                "document":document,
+                "has_proxy_configurations":false
+            }))
+            .unwrap();
+        let id = begun["id"].as_str().unwrap();
+        let stored = plugin
+            .store()
+            .unwrap()
+            .get(COMPOSE_MIGRATIONS_NAMESPACE, id)
+            .unwrap()
+            .unwrap();
+        assert!(!stored.contains("COMMENT_SECRET_DO_NOT_PERSIST"));
+        assert!(!stored.contains("\"document\""));
+        assert_eq!(begun["resume"]["entries"][0]["id"], "media-web");
+
+        let proxy_parent = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"media-proxy",
+                "runtime":"docker",
+                "document":format!(
+                    "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+                    "b".repeat(64)
+                ),
+                "has_proxy_configurations":true
+            }))
+            .unwrap();
+        let proxy_id = proxy_parent["id"].as_str().unwrap();
+        plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":proxy_id,
+                "expected_revision":0,
+                "phase":"applying",
+                "recovery":{}
+            }))
+            .unwrap();
+        let retry = plugin.begin_compose_migration(serde_json::json!({
+            "stack_id":"media-proxy",
+            "runtime":"docker",
+            "resume_of":proxy_id
+        }));
+        assert!(
+            retry
+                .unwrap_err()
+                .to_string()
+                .contains("no safe replayable target")
+        );
+
+        let entries = compose_catalog_entries(
+            "docker",
+            "media",
+            &format!(
+                "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+                "c".repeat(64)
+            ),
+        )
+        .unwrap();
+        let invalid_removal = ComposeMigrationResume {
+            entries,
+            launcher_urls: BTreeMap::new(),
+            display_names: BTreeMap::new(),
+            selected_removals: vec!["unrelated-app".into()],
+            removal_confirmation: "".into(),
+        };
+        assert!(validate_compose_migration_resume(&invalid_removal, "media", "docker").is_err());
+
+        let fabricated = plugin.begin_compose_migration(serde_json::json!({
+            "stack_id":"media-other",
+            "runtime":"docker",
+            "plan":{"actions":[]}
+        }));
+        assert!(
+            fabricated.is_err(),
+            "client-supplied plans must be rejected"
+        );
+    }
+
+    #[test]
     fn compose_migration_attention_is_retained_until_rollback_is_confirmed() {
         let plugin = AppsPlugin {
             state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
@@ -2842,9 +3136,12 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             recovery: ComposeMigrationRecovery::default(),
+            parent_id: None,
+            resume: None,
         };
         let old_attention = ComposeMigrationJournal {
             id: uuid::Uuid::new_v4(),
+            stack_id: "other-media".into(),
             phase: ComposeMigrationPhase::NeedsAttention,
             ..old_completed.clone()
         };
