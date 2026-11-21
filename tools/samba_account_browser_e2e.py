@@ -224,6 +224,29 @@ def main() -> None:
                     window.__homekhelperSambaStage = 'enabled';
                     await new Promise(resolve => {{ window.__homekhelperSambaContinue = resolve; }});
 
+                    const removeWhileAuthorized = [...card.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Remove Samba login');
+                    if (!removeWhileAuthorized) throw new Error('Samba account removal action is missing');
+                    removeWhileAuthorized.click();
+                    const referencedRemovalError = await waitFor(
+                      () => {{
+                        const message = document.querySelector('#toast')?.textContent.trim() || '';
+                        return message.toLowerCase().includes('still authorized') ? message : null;
+                      }},
+                      'refusal to remove an account still allowed by a share',
+                    );
+                    const referencedPlansResponse = await fetch('/api/v1/plugins/shares.core/operations/list_samba_accounts', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json', 'x-csrf-token': session.csrf_token}},
+                      body: '{{}}',
+                    }});
+                    const referencedPlans = referencedPlansResponse.ok ? await referencedPlansResponse.json() : [];
+                    if (referencedPlansResponse.status !== 200 || !referencedPlans.some(plan => plan.username === {json.dumps(account)})) {{
+                      throw new Error('refused removal discarded the Samba account plan');
+                    }}
+                    window.__homekhelperSambaStage = 'removalBlocked';
+                    await new Promise(resolve => {{ window.__homekhelperSambaContinue = resolve; }});
+
                     smbShare.allowed_users = (smbShare.allowed_users || []).filter(user => user !== {json.dumps(account)});
                     const deauthorizeResponse = await fetch('/api/v1/plugins/shares.core/operations/upsert', {{
                       method: 'POST',
@@ -250,6 +273,7 @@ def main() -> None:
                       failedPlanPreservedThenRemoved: !plans.some(plan => plan.username === {json.dumps(missing_account)}),
                       rotatedReferenceVisible: true,
                       enableDisableConfirmed: confirmations.includes(disableConfirmation),
+                      referencedRemovalBlockedViaUi: referencedRemovalError.toLowerCase().includes('still authorized'),
                       removalConfirmationMatched: confirmations.includes(removeConfirmation),
                       removedFromApi: listed.status === 200 && !plans.some(plan => plan.username === {json.dumps(account)}),
                     }});
@@ -328,6 +352,9 @@ def main() -> None:
         wait_for_stage("enabled")
         smb_login(rotated_password, succeeds=True, label="re-enabled")
         continue_browser()
+        wait_for_stage("removalBlocked")
+        smb_login(rotated_password, succeeds=True, label="still authorized after refused removal")
+        continue_browser()
         deadline = time.monotonic() + 15
         result_value = None
         while time.monotonic() < deadline:
@@ -354,6 +381,7 @@ def main() -> None:
             "failedPlanPreservedThenRemoved": True,
             "rotatedReferenceVisible": True,
             "enableDisableConfirmed": True,
+            "referencedRemovalBlockedViaUi": True,
             "removalConfirmationMatched": True,
             "removedFromApi": True,
         }

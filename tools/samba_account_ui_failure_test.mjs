@@ -47,6 +47,7 @@ const messages = [];
 const requests = [];
 const confirmations = [];
 let accountPlans = [{ username: 'family', password_secret_key: 'family-samba', enabled: true }];
+let guestAllowedByShare = false;
 const failures = new Map([
   ['provision_samba_account', 1],
   ['upsert_samba_account', 1],
@@ -137,6 +138,9 @@ const context = vm.createContext({
         );
         return { rotated: input.username };
       case 'remove_samba_account':
+        if (input.username === 'guest' && guestAllowedByShare) {
+          throw new Error('Samba account is still authorized for one or more SMB shares');
+        }
         accountPlans = accountPlans.filter((plan) => plan.username !== input.username);
         return { removed: input.username };
       default:
@@ -262,11 +266,25 @@ const remove = descendants(refreshedGuest.parent).find(
 await remove.onclick();
 assert.equal(remove.disabled, false, 'failed removal remains retryable');
 assert.ok(messages.includes('simulated remove_samba_account failure'));
+guestAllowedByShare = true;
+await remove.onclick();
+assert.equal(
+  remove.disabled,
+  false,
+  'a share-authorized account stays available after refused removal',
+);
+assert.ok(
+  messages.includes('Samba account is still authorized for one or more SMB shares'),
+  'the UI explains that the account must be removed from shares before deleting its Samba login',
+);
+assert.ok(byText('guest'), 'refused removal keeps the Samba account visible');
+guestAllowedByShare = false;
 await remove.onclick();
 assert.ok(messages.includes('Samba login removed'));
 assert.deepEqual(confirmations, [
   "Disable family's Samba login? Their local account and files will remain.",
   "Disable family's Samba login? Their local account and files will remain.",
+  'Remove guest from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.',
   'Remove guest from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.',
   'Remove guest from Samba? This keeps the local user and files. Its SecretStore key is removed only when no other Samba account plan uses it.',
 ]);
@@ -275,6 +293,11 @@ assert.deepEqual(
     JSON.stringify(requests.filter((request) => request.operation === 'remove_samba_account')),
   ),
   [
+    {
+      plugin: 'shares.core',
+      operation: 'remove_samba_account',
+      input: { username: 'guest', confirmation: 'remove-samba-account:guest' },
+    },
     {
       plugin: 'shares.core',
       operation: 'remove_samba_account',
