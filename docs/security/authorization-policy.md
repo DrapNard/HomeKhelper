@@ -227,6 +227,21 @@ network.headscale.acl.read
 network.headscale.acl.write
 ```
 
+## Identity administration
+
+Managing ordinary local accounts and groups is separate from granting administrative authority.
+`users.manage` does not by itself allow an operator to create an administrator, promote an account,
+or change or remove an administrator account. Those operations also require
+`users.roles.manage` on `users`. Both the account-management permission and this protected
+permission are checked by the API for state-changing requests.
+
+Membership changes are also checked for indirect privilege grants. Adding a user to a group whose
+local allow rules grant account, group, or policy administration requires
+`groups.privileged-membership.manage` on that group. This applies to both single membership changes
+and whole-user membership replacement. Removing membership from such a group remains available to
+an operator authorized to manage that group. Administrator-role subjects continue to be authorized
+through the normal central policy evaluation.
+
 ## Resource tags
 
 HomeKhelper resources may expose authorization tags.

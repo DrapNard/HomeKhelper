@@ -468,6 +468,7 @@ const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
 #[derive(Default)]
 struct LoginThrottle {
     entries: Mutex<HashMap<String, LoginThrottleEntry>>,
+    overflow_blocked_until: Mutex<Option<Instant>>,
 }
 
 struct LoginThrottleEntry {
@@ -827,6 +828,16 @@ impl LoginThrottle {
 
     fn allows(&self, username: &str) -> bool {
         let now = Instant::now();
+        {
+            let mut overflow = self
+                .overflow_blocked_until
+                .lock()
+                .expect("login throttle overflow lock poisoned");
+            if overflow.is_some_and(|until| until > now) {
+                return false;
+            }
+            *overflow = None;
+        }
         let mut entries = self.entries.lock().expect("login throttle lock poisoned");
         entries.retain(|_, entry| entry.blocked_until.is_none_or(|until| until > now));
         entries
@@ -838,18 +849,34 @@ impl LoginThrottle {
     fn record_failure(&self, username: &str) {
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("login throttle lock poisoned");
-        if entries.len() >= MAX_LOGIN_THROTTLE_ENTRIES
-            && !entries.contains_key(&Self::key(username))
-            && let Some(key) = entries.keys().next().cloned()
-        {
-            entries.remove(&key);
+        entries.retain(|_, entry| entry.blocked_until.is_none_or(|until| until > now));
+        let key = Self::key(username);
+        if entries.len() >= MAX_LOGIN_THROTTLE_ENTRIES && !entries.contains_key(&key) {
+            // Never evict an active account lockout to make room for a sprayed identifier. If
+            // every bounded slot is locked, fail closed briefly instead of silently dropping a
+            // throttle record and allowing unlimited attempts for an untracked account.
+            let evictable = entries
+                .iter()
+                .filter(|(_, entry)| entry.blocked_until.is_none_or(|until| until <= now))
+                .map(|(key, _)| key)
+                .min()
+                .cloned();
+            if let Some(evictable) = evictable {
+                entries.remove(&evictable);
+            } else {
+                drop(entries);
+                *self
+                    .overflow_blocked_until
+                    .lock()
+                    .expect("login throttle overflow lock poisoned") =
+                    Some(now + LOGIN_THROTTLE_DELAY);
+                return;
+            }
         }
-        let entry = entries
-            .entry(Self::key(username))
-            .or_insert(LoginThrottleEntry {
-                failures: 0,
-                blocked_until: None,
-            });
+        let entry = entries.entry(key).or_insert(LoginThrottleEntry {
+            failures: 0,
+            blocked_until: None,
+        });
         entry.failures = entry.failures.saturating_add(1);
         if entry.failures >= LOGIN_FAILURE_LIMIT {
             entry.failures = 0;
@@ -4335,6 +4362,32 @@ fn acl_rules_for_subject(core: &Core, subject: &AclSubject) -> anyhow::Result<Ve
         .collect())
 }
 
+fn group_grants_identity_administration(core: &Core, group: &str) -> anyhow::Result<bool> {
+    let privileged_requests = [
+        ("users", "users.manage"),
+        ("users", "users.roles.manage"),
+        ("user:identity-check", "users.manage"),
+        ("groups", "groups.manage"),
+        ("group:identity-check", "groups.manage"),
+        ("policy", "policy.manage"),
+    ];
+    Ok(core.policy.rules()?.into_iter().any(|rule| {
+        rule.effect == homekhelper_core::AclEffect::Allow
+            && rule.subject == AclSubject::Group(group.to_owned())
+            && privileged_requests.iter().any(|(resource, action)| {
+                acl_pattern_matches(&rule.resource, resource)
+                    && acl_pattern_matches(&rule.action, action)
+            })
+    }))
+}
+
+fn acl_pattern_matches(pattern: &str, value: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => value.starts_with(prefix) && value.ends_with(suffix),
+        None => pattern == value,
+    }
+}
+
 fn remove_acl_rules_for_subject(core: &Core, subject: &AclSubject) -> anyhow::Result<Vec<String>> {
     let rule_ids = acl_rules_for_subject(core, subject)?
         .into_iter()
@@ -4353,11 +4406,18 @@ async fn create_user(
     headers: HeaderMap,
     Json(request): Json<CreateUserRequest>,
 ) -> Response {
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     let subject = match authorize_mutating(&state, &headers, "users", "users.manage").await {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
-    let _identity_acl_guard = state.identity_acl_lock.lock().await;
+    if request.administrator {
+        if let Err(error) =
+            authorize_mutating(&state, &headers, "users", "users.roles.manage").await
+        {
+            return error.into_response();
+        }
+    }
     let username = request.username.trim().to_ascii_lowercase();
     let existing_user = match state.core.auth.list_users() {
         Ok(users) => users.iter().any(|user| user.username == username),
@@ -4417,6 +4477,7 @@ async fn update_user(
     Path(username): Path<String>,
     Json(request): Json<UpdateUserRequest>,
 ) -> Response {
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     let subject = match authorize_mutating(
         &state,
         &headers,
@@ -4428,6 +4489,27 @@ async fn update_user(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let canonical_username = username.trim().to_ascii_lowercase();
+    let target_is_administrator = match state.core.auth.list_users() {
+        Ok(users) => users
+            .iter()
+            .find(|user| user.username == canonical_username)
+            .is_some_and(|user| user.roles.contains("administrator")),
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not inspect user privileges",
+            )
+            .into_response();
+        }
+    };
+    if target_is_administrator || request.administrator.is_some() {
+        if let Err(error) =
+            authorize_mutating(&state, &headers, "users", "users.roles.manage").await
+        {
+            return error.into_response();
+        }
+    }
     match state.core.auth.update_user(
         &username,
         UserUpdate {
@@ -4466,6 +4548,7 @@ async fn delete_user(
     Path(username): Path<String>,
 ) -> Response {
     let canonical_username = username.trim().to_ascii_lowercase();
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     let subject = match authorize_mutating(
         &state,
         &headers,
@@ -4477,7 +4560,26 @@ async fn delete_user(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
-    let _identity_acl_guard = state.identity_acl_lock.lock().await;
+    let target_is_administrator = match state.core.auth.list_users() {
+        Ok(users) => users
+            .iter()
+            .find(|user| user.username == canonical_username)
+            .is_some_and(|user| user.roles.contains("administrator")),
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not inspect user privileges",
+            )
+            .into_response();
+        }
+    };
+    if target_is_administrator {
+        if let Err(error) =
+            authorize_mutating(&state, &headers, "users", "users.roles.manage").await
+        {
+            return error.into_response();
+        }
+    }
     match state.core.auth.delete_user(&username) {
         Ok(()) => {
             let acl_cleanup =
@@ -4700,6 +4802,7 @@ async fn set_membership(
     Path(group): Path<String>,
     Json(request): Json<MembershipRequest>,
 ) -> Response {
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     let subject = match authorize_mutating(
         &state,
         &headers,
@@ -4711,6 +4814,31 @@ async fn set_membership(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let group_name = group.trim().to_ascii_lowercase();
+    if request.member {
+        match group_grants_identity_administration(&state.core, &group_name) {
+            Ok(true) => {
+                if let Err(error) = authorize_mutating(
+                    &state,
+                    &headers,
+                    &format!("group:{group_name}"),
+                    "groups.privileged-membership.manage",
+                )
+                .await
+                {
+                    return error.into_response();
+                }
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not inspect group privileges",
+                )
+                .into_response();
+            }
+        }
+    }
     match state
         .core
         .auth
@@ -4746,10 +4874,54 @@ async fn set_user_groups(
     Path(username): Path<String>,
     Json(request): Json<GroupsRequest>,
 ) -> Response {
+    let _identity_acl_guard = state.identity_acl_lock.lock().await;
     let subject = match authorize_mutating(&state, &headers, "groups", "groups.manage").await {
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
+    let canonical_username = username.trim().to_ascii_lowercase();
+    let current_groups = match state.core.auth.list_users() {
+        Ok(users) => users
+            .into_iter()
+            .find(|user| user.username == canonical_username)
+            .map(|user| user.groups)
+            .unwrap_or_default(),
+        Err(_) => {
+            return ApiErrorResponse::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not inspect user memberships",
+            )
+            .into_response();
+        }
+    };
+    for group in &request.groups {
+        let group_name = group.trim().to_ascii_lowercase();
+        if current_groups.contains(&group_name) {
+            continue;
+        }
+        match group_grants_identity_administration(&state.core, &group_name) {
+            Ok(true) => {
+                if let Err(error) = authorize_mutating(
+                    &state,
+                    &headers,
+                    &format!("group:{group_name}"),
+                    "groups.privileged-membership.manage",
+                )
+                .await
+                {
+                    return error.into_response();
+                }
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not inspect group privileges",
+                )
+                .into_response();
+            }
+        }
+    }
     match state.core.auth.set_user_groups(&username, request.groups) {
         Ok(user) => match record_operation_outcome(
             &state,
@@ -9137,6 +9309,198 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegated_user_management_cannot_grant_or_take_over_administrator_accounts() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "administrator password is long")
+            .unwrap();
+        core.auth
+            .create_user(
+                "operator",
+                "User operator",
+                "operator password is long enough",
+                false,
+            )
+            .unwrap();
+        core.auth
+            .create_user(
+                "backup-admin",
+                "Backup administrator",
+                "backup password is long enough",
+                true,
+            )
+            .unwrap();
+        core.auth
+            .create_group("role-admins", "Role administrators")
+            .unwrap();
+        for (id, resource) in [
+            ("operator-users-manage", "users"),
+            ("operator-user-records-manage", "user:*"),
+            ("operator-groups-manage", "groups"),
+        ] {
+            core.policy
+                .upsert_rule(&AclRule {
+                    id: id.into(),
+                    priority: 100,
+                    subject: AclSubject::User("operator".into()),
+                    resource: resource.into(),
+                    action: if id == "operator-groups-manage" {
+                        "groups.manage".into()
+                    } else {
+                        "users.manage".into()
+                    },
+                    effect: homekhelper_core::AclEffect::Allow,
+                })
+                .unwrap();
+        }
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "role-admins-can-manage-account-roles".into(),
+                priority: 100,
+                subject: AclSubject::Group("role-admins".into()),
+                resource: "users".into(),
+                action: "users.roles.manage".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let operator = core
+            .auth
+            .authenticate_password("operator", "operator password is long enough")
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", operator.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&operator.csrf_token).unwrap(),
+        );
+        let state = State(ApiState::new(core.clone(), false, true));
+
+        let admin_creation = create_user(
+            state.clone(),
+            headers.clone(),
+            Json(CreateUserRequest {
+                username: "sneaky-admin".into(),
+                display_name: "Sneaky Administrator".into(),
+                password: "sneaky administrator password".into(),
+                administrator: true,
+            }),
+        )
+        .await;
+        assert_eq!(admin_creation.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .list_users()
+                .unwrap()
+                .iter()
+                .all(|user| user.username != "sneaky-admin")
+        );
+
+        let self_promotion = update_user(
+            state.clone(),
+            headers.clone(),
+            Path("operator".into()),
+            Json(UpdateUserRequest {
+                display_name: None,
+                enabled: None,
+                password: None,
+                administrator: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(self_promotion.status(), StatusCode::FORBIDDEN);
+
+        let admin_password_reset = update_user(
+            state.clone(),
+            headers.clone(),
+            Path("backup-admin".into()),
+            Json(UpdateUserRequest {
+                display_name: None,
+                enabled: None,
+                password: Some("attacker reset password".into()),
+                administrator: None,
+            }),
+        )
+        .await;
+        assert_eq!(admin_password_reset.status(), StatusCode::FORBIDDEN);
+
+        let admin_deletion =
+            delete_user(state.clone(), headers.clone(), Path("backup-admin".into())).await;
+        assert_eq!(admin_deletion.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .authenticate_password("backup-admin", "backup password is long enough")
+                .is_ok()
+        );
+
+        let membership = set_membership(
+            state.clone(),
+            headers.clone(),
+            Path("role-admins".into()),
+            Json(MembershipRequest {
+                username: "operator".into(),
+                member: true,
+            }),
+        )
+        .await;
+        assert_eq!(membership.status(), StatusCode::FORBIDDEN);
+        let membership_replace = set_user_groups(
+            state.clone(),
+            headers.clone(),
+            Path("operator".into()),
+            Json(GroupsRequest {
+                groups: BTreeSet::from(["role-admins".into()]),
+            }),
+        )
+        .await;
+        assert_eq!(membership_replace.status(), StatusCode::FORBIDDEN);
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "operator-privileged-membership-management".into(),
+                priority: 100,
+                subject: AclSubject::User("operator".into()),
+                resource: "group:role-admins".into(),
+                action: "groups.privileged-membership.manage".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let authorized_membership = set_user_groups(
+            state.clone(),
+            headers.clone(),
+            Path("operator".into()),
+            Json(GroupsRequest {
+                groups: BTreeSet::from(["role-admins".into()]),
+            }),
+        )
+        .await;
+        assert_eq!(authorized_membership.status(), StatusCode::OK);
+        let delegated_promotion = update_user(
+            state,
+            headers,
+            Path("operator".into()),
+            Json(UpdateUserRequest {
+                display_name: None,
+                enabled: None,
+                password: None,
+                administrator: Some(true),
+            }),
+        )
+        .await;
+        assert_eq!(delegated_promotion.status(), StatusCode::OK);
+        assert!(
+            core.auth
+                .list_users()
+                .unwrap()
+                .iter()
+                .find(|user| user.username == "operator")
+                .is_some_and(|user| user.roles.contains("administrator"))
+        );
+    }
+
+    #[tokio::test]
     async fn deleting_user_and_group_clears_acl_before_identifier_can_be_reused() {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
         core.auth
@@ -13241,6 +13605,68 @@ mod tests {
                 .len()
                 <= MAX_LOGIN_THROTTLE_ENTRIES
         );
+    }
+
+    #[test]
+    fn login_throttle_capacity_preserves_active_account_lockouts() {
+        let throttle = LoginThrottle::default();
+        let now = Instant::now();
+        {
+            let mut entries = throttle.entries.lock().unwrap();
+            entries.insert(
+                LoginThrottle::key("admin"),
+                LoginThrottleEntry {
+                    failures: 0,
+                    blocked_until: Some(now + Duration::from_secs(60)),
+                },
+            );
+            for index in 0..(MAX_LOGIN_THROTTLE_ENTRIES - 1) {
+                entries.insert(
+                    format!("unblocked-{index:04}"),
+                    LoginThrottleEntry {
+                        failures: 1,
+                        blocked_until: None,
+                    },
+                );
+            }
+        }
+
+        throttle.record_failure("sprayed-unknown-user");
+
+        assert!(!throttle.allows("admin"));
+        let entries = throttle.entries.lock().unwrap();
+        assert!(entries.contains_key("admin"));
+        assert!(entries.contains_key("sprayed-unknown-user"));
+        assert_eq!(entries.len(), MAX_LOGIN_THROTTLE_ENTRIES);
+    }
+
+    #[test]
+    fn login_throttle_fails_closed_when_every_slot_is_locked() {
+        let throttle = LoginThrottle::default();
+        let blocked_until = Instant::now() + Duration::from_secs(60);
+        {
+            let mut entries = throttle.entries.lock().unwrap();
+            for index in 0..MAX_LOGIN_THROTTLE_ENTRIES {
+                entries.insert(
+                    format!("locked-{index:04}"),
+                    LoginThrottleEntry {
+                        failures: 0,
+                        blocked_until: Some(blocked_until),
+                    },
+                );
+            }
+        }
+
+        throttle.record_failure("untracked-user");
+
+        assert!(!throttle.allows("untracked-user"));
+        assert!(!throttle.allows("locked-0000"));
+        let overflow_until = throttle.overflow_blocked_until.lock().unwrap().unwrap();
+        assert!(overflow_until > Instant::now());
+
+        *throttle.overflow_blocked_until.lock().unwrap() =
+            Some(Instant::now() - Duration::from_secs(1));
+        assert!(throttle.allows("untracked-user"));
     }
 
     #[tokio::test]
