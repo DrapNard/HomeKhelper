@@ -14396,6 +14396,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
   let pendingDefinitionChanges = 0;
   let requiresNetworkConfirmation = false;
   let requiresVolumeConfirmation = false;
+  let migrationStatus = null;
   const cancel = document.createElement('button');
   cancel.type = 'button';
   cancel.className = 'ui-button ui-button--ghost';
@@ -14414,6 +14415,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
     pendingLauncherInputs = new Map();
     pendingRemovalInputs = [];
     pendingDefinitionChanges = 0;
+    migrationStatus = null;
     preview.replaceChildren();
     preview.hidden = true;
     apply.disabled = true;
@@ -14428,6 +14430,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
     recoveryPanel.hidden = true;
     recoveryResult.replaceChildren();
     reconciliationPlan = null;
+    migrationStatus = null;
     preview.replaceChildren();
     preview.hidden = true;
     previewButton.disabled = true;
@@ -14641,7 +14644,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         migration.textContent = `Managed data will be copied for ${migrations.join(', ')}. The app may be briefly unavailable. Source data is retained; no volume is purged.`;
         preview.append(migration);
       }
-      const migrationStatus = document.createElement('p');
+      migrationStatus = document.createElement('p');
       migrationStatus.className = 'hint';
       migrationStatus.setAttribute('role', 'status');
       migrationStatus.setAttribute('aria-live', 'polite');
@@ -14735,7 +14738,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
     previewButton.disabled = true;
     composeInput.disabled = true;
     feedback.hidden = true;
-    migrationStatus.hidden = true;
+    if (migrationStatus) migrationStatus.hidden = true;
     try {
       const launcherUrls = new Map();
       for (const [id, input] of pendingLauncherInputs) {
@@ -14751,6 +14754,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         removalConfirmation?.value.trim() || '',
         proxyConfigurations,
         (message) => {
+          if (!migrationStatus) return;
           migrationStatus.textContent = message;
           migrationStatus.hidden = false;
         },

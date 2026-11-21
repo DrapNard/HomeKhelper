@@ -44,6 +44,27 @@ assert.ok(
   reconciliationSource.includes("await checkpointMigration('committed');"),
   'verified migration is marked committed',
 );
+const installedEditorStart = source.indexOf(
+  'async function renderInstalledStackComposeEditor(',
+);
+const installedEditorEnd = source.indexOf('\nfunction renderComposeImportEditor(', installedEditorStart);
+assert.ok(
+  installedEditorStart >= 0 && installedEditorEnd > installedEditorStart,
+  'installed stack editor exists',
+);
+const installedEditorSource = source.slice(installedEditorStart, installedEditorEnd);
+const applyHandlerStart = installedEditorSource.indexOf('apply.onclick = async () => {');
+assert.ok(applyHandlerStart > 0, 'installed stack apply handler exists');
+assert.ok(
+  installedEditorSource.indexOf('let migrationStatus = null;') < applyHandlerStart &&
+    installedEditorSource.indexOf('migrationStatus = document.createElement(\'p\');') <
+      applyHandlerStart,
+  'migration progress is owned by the editor closure and exists when Apply runs',
+);
+assert.ok(
+  installedEditorSource.slice(applyHandlerStart).includes('if (!migrationStatus) return;'),
+  'migration progress updates tolerate an invalidated preview',
+);
 const recoveryStart = source.indexOf('async function recoverComposeMigrationJournal(');
 const recoveryEnd = source.indexOf(
   '\nasync function renderComposeMigrationRecovery(',
