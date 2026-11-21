@@ -40,6 +40,30 @@ ssh_vm() {
         -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "${HOMEKHELPER_VM_SSH_PORT:-2222}" \
         "$ssh_target" "$@"
 }
+
+prepare_podman_runtime() {
+    ssh_vm "set -eu
+override_directory=/etc/systemd/system/homekhelperd.service.d
+override_file=\$override_directory/20-homekhelper-podman-migration-e2e.conf
+install --directory --mode 0755 \"\$override_directory\"
+printf '[Service]\\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\\nEnvironment=HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS=true\\n' > \"\$override_file\"
+chmod 0644 \"\$override_file\"
+systemctl daemon-reload
+systemctl restart homekhelperd.service
+systemctl is-active --quiet homekhelperd.service
+for attempt in 1 2 3 4 5; do
+    curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null && break
+    sleep 1
+done
+curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
+if ! podman image inspect --format '{{.Digest}}' nginx:1.27.3-alpine >/dev/null 2>&1; then
+    docker image inspect nginx:1.27.3-alpine >/dev/null
+    docker image save nginx:1.27.3-alpine | podman load
+fi
+podman image inspect --format '{{.Digest}}' nginx:1.27.3-alpine >/dev/null
+"
+}
+
 scp_vm() {
     scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "${HOMEKHELPER_VM_SSH_PORT:-2222}" "$@"
@@ -169,6 +193,7 @@ PY
 }
 
 printf 'Running Podman multi-service migration against signed candidate %s. The image must already be present in the guest.\n' "$candidate_commit"
+prepare_podman_runtime
 ensure_integration_admin
 remote_started=true
 printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
