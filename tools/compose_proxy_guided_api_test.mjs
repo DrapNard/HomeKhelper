@@ -13,6 +13,10 @@ const composeHelpers = source.slice(
   source.indexOf('async function updateCatalogWorkloadWithRollback('),
   source.indexOf('function renderComposeImportEditor('),
 );
+const runtimeIdentityHelpers = source.slice(
+  source.indexOf('function parseRuntimeJsonRecords('),
+  source.indexOf('async function removeRuntimeWorkloadWithCompensation('),
+);
 const managerField = source.slice(
   source.indexOf('function managerTextField('),
   source.indexOf('function shareEditor('),
@@ -70,7 +74,10 @@ const context = vm.createContext({
     });
   },
 });
-vm.runInContext(`${publishedPorts}\n${composeHelpers}\n${managerField}`, context);
+vm.runInContext(
+  `${publishedPorts}\n${composeHelpers}\n${managerField}\n${runtimeIdentityHelpers}`,
+  context,
+);
 
 function chooseThroughGuidedEditor(appId, providerId, exposure) {
   const item = {
@@ -151,16 +158,22 @@ function createFailureFixture(providerId, publications) {
       else if (name === 'list') return [...apps];
       else if (name === 'list_catalog') return [...catalog];
       else if (name === 'remove') apps = apps.filter((app) => app.id !== input.id);
-      else if (name === 'remove_catalog') catalog = catalog.filter((entry) => entry.id !== input.id);
+      else if (name === 'remove_catalog')
+        catalog = catalog.filter((entry) => entry.id !== input.id);
       return {};
     }
     if (plugin === 'containers.docker') {
       if (name === 'list') {
         return {
-          output: JSON.stringify(containerPresent ? [{ Names: [appId], State: 'running' }] : []),
+          output: JSON.stringify(
+            containerPresent ? [{ ID: 'b'.repeat(64), Names: [appId], State: 'running' }] : [],
+          ),
         };
       }
-      if (name === 'create') containerPresent = true;
+      if (name === 'create') {
+        containerPresent = true;
+        return { output: 'b'.repeat(64) };
+      }
       if (name === 'remove') containerPresent = false;
       return {};
     }
@@ -245,7 +258,7 @@ for (const providerId of providers) {
         guided.publications,
         guided.item.proxyExposurePlan,
       ),
-      new RegExp(`injected ${providerId.replaceAll('.', '\\.') } apply failure`),
+      new RegExp(`injected ${providerId.replaceAll('.', '\\.')} apply failure`),
       `${providerId} ${exposure} failure should trigger workload and route rollback`,
     );
     assert.deepEqual(
@@ -284,4 +297,6 @@ assert.throws(
   'a stale selected port is rejected instead of publishing the wrong service port',
 );
 
-console.log('Compose proxy guided/API fixture: Caddy and Traefik VPN, external HTTPS, both, and rollback passed.');
+console.log(
+  'Compose proxy guided/API fixture: Caddy and Traefik VPN, external HTTPS, both, and rollback passed.',
+);
