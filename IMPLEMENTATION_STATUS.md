@@ -2,6 +2,29 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Linux follow-up — 2026-11-21
+
+- The installed Compose editor's Apply path no longer references preview-local state. This fixed a
+  browser runtime exception that prevented an installed stack update from reaching Podman. The
+  regression fixture now covers the installed-stack workflow. A signed Debian candidate at
+  `d4ea9b4` passed the real two-service Podman/Btrfs migration scenario: an injected lost response
+  after both volume copies committed was resolved from the durable receipt and rolled back to the
+  original runtime IDs; a subsequent migration replaced both services and verified destination
+  data, metadata, compression and retained source data. The browser harness now waits for migration
+  cleanup before declaring success. The candidate predates the later SMB backup/share and ACL UI
+  hardening in commits `8d80c55` and `1125952`.
+- Samba shares now reject allowed users without a matching persisted account plan. The admin UI
+  keeps an ACL editor open and reports the server error when an HTTP failure follows policy
+  persistence, rather than claiming success. The Samba account-plan regression, ACL Chromium
+  fixture, Compose UI fixtures, JavaScript syntax, formatting and diff checks pass.
+- Linux SMB backup destinations and version directories are pinned to opened directory handles.
+  This prevents a swapped mountpoint from redirecting backup, restore, verification or retention
+  operations to the local mount underlay. All 14 `backup-smb` tests pass, including path replacement
+  and pinned-version checks. A real CIFS-mount rerun for these latest bytes remains outstanding.
+- Host checks were serialized to one CPU. No physical-disk, macOS or external-network test ran.
+  A fresh signed candidate and installation check of the current `1125952` source remains required
+  before treating these changes as release evidence.
+
 ## Exact-head single-node Podman/Compose acceptance — 2026-11-20
 
 - Signed candidate for exact commit `9b07edcb2305497c714e4ed7d6458bd1f8322b22` passed
