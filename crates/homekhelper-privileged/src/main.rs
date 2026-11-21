@@ -19724,7 +19724,10 @@ mod tests {
         fs::create_dir(&shared_root).unwrap();
         let replacement = fs::symlink_metadata(&shared_root).unwrap();
         let replacement_identity = (replacement.dev(), replacement.ino());
-        let stale_identity = (identity.0, identity.1.wrapping_add(1));
+        let stale_identity = (
+            replacement_identity.0,
+            replacement_identity.1.wrapping_add(1),
+        );
         let error =
             remove_created_empty_shared_volume_root(&shared_root, &root, stale_identity, owner_uid)
                 .unwrap_err();
