@@ -396,49 +396,190 @@ fn verify_cifs_mount_identity(
     }
 }
 
-fn destination_directory(mount: &Path, relative: &str) -> Result<PathBuf> {
+/// An open directory handle whose Linux `/proc/self/fd` path remains bound to the opened mount
+/// even if its original mountpoint is detached or covered by another filesystem.
+struct PinnedDirectory {
+    file: fs::File,
+    #[cfg(not(target_os = "linux"))]
+    fallback_path: PathBuf,
+}
+
+impl PinnedDirectory {
+    fn open(path: &Path) -> Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        let file = options.open(path).with_context(|| {
+            format!("open directory {} without following links", path.display())
+        })?;
+        if !file.metadata()?.is_dir() {
+            bail!("pinned path is not a directory")
+        }
+        Ok(Self {
+            file,
+            #[cfg(not(target_os = "linux"))]
+            fallback_path: path.to_path_buf(),
+        })
+    }
+
+    fn path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            // Keep a final `.` so lstat-style checks observe the opened directory rather than
+            // the `/proc/self/fd/N` magic link itself.
+            PathBuf::from(format!("/proc/self/fd/{}/.", self.file.as_raw_fd()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.fallback_path.clone()
+        }
+    }
+
+    fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            file: self
+                .file
+                .try_clone()
+                .context("duplicate pinned SMB directory")?,
+            #[cfg(not(target_os = "linux"))]
+            fallback_path: self.fallback_path.clone(),
+        })
+    }
+
+    fn open_child(&self, name: &std::ffi::OsStr, create: bool) -> Result<Option<Self>> {
+        if name.is_empty() || name == "." || name == ".." || name.to_string_lossy().contains('/') {
+            bail!("pinned directory child name is invalid")
+        }
+        #[cfg(unix)]
+        {
+            use std::{
+                ffi::CString,
+                os::fd::{AsRawFd, FromRawFd},
+                os::unix::ffi::OsStrExt,
+            };
+
+            #[cfg(not(target_os = "linux"))]
+            let child_label = name.to_string_lossy().into_owned();
+            let name = CString::new(name.as_bytes()).context("directory child contains NUL")?;
+            // SAFETY: the parent descriptor is held open by `self`; `name` is a NUL-terminated
+            // single path component, and the flags prevent symlink or non-directory traversal.
+            let open_child = || unsafe {
+                libc::openat(
+                    self.file.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            let mut child_fd = open_child();
+            if child_fd < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound
+            {
+                if !create {
+                    return Ok(None);
+                }
+                // SAFETY: the parent descriptor is held open by `self`, `name` is a single
+                // NUL-terminated component, and mkdirat cannot traverse beyond that component.
+                let created = unsafe { libc::mkdirat(self.file.as_raw_fd(), name.as_ptr(), 0o777) };
+                if created != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(error)
+                            .context("create SMB destination directory relative to pinned mount");
+                    }
+                }
+                child_fd = open_child();
+            }
+            if child_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("open SMB directory relative to pinned mount");
+            }
+            // SAFETY: openat returned a new owned descriptor or a negative error value above.
+            let file = unsafe { fs::File::from_raw_fd(child_fd) };
+            if !file.metadata()?.is_dir() {
+                bail!("SMB destination component is not a directory")
+            }
+            Ok(Some(Self {
+                file,
+                #[cfg(not(target_os = "linux"))]
+                fallback_path: self.fallback_path.join(child_label),
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.fallback_path.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    bail!("SMB destination component is not a real directory")
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => {
+                    return Ok(None);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&path).context("create SMB destination directory")?;
+                }
+                Err(error) => return Err(error).context("inspect SMB destination component"),
+            }
+            Ok(Some(Self::open(&path)?))
+        }
+    }
+}
+
+fn pin_cifs_mount(
+    mount: &Path,
+    identity: &str,
+    inspector: &dyn SmbMountInspector,
+) -> Result<PinnedDirectory> {
+    verify_cifs_mount_identity(mount, identity, inspector)?;
+    let pinned = PinnedDirectory::open(mount)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = pinned.file.metadata()?;
+        let named = fs::symlink_metadata(mount)?;
+        if named.file_type().is_symlink()
+            || !named.is_dir()
+            || opened.dev() != named.dev()
+            || opened.ino() != named.ino()
+        {
+            bail!("SMB mountpoint changed while its directory handle was opened")
+        }
+    }
+    verify_cifs_mount_identity(mount, identity, inspector)?;
+    Ok(pinned)
+}
+
+fn destination_directory(mount: &PinnedDirectory, relative: &str) -> Result<PinnedDirectory> {
     validate_relative_path(relative, "SMB backup destination")?;
-    let mount = fs::canonicalize(mount).context("resolve SMB mount")?;
-    let mut destination = mount.clone();
+    let mut destination = mount.try_clone()?;
     for component in Path::new(relative).components() {
         let Component::Normal(component) = component else {
             bail!("SMB backup destination must be a portable relative path")
         };
-        destination.push(component);
-        if destination.exists() {
-            let metadata = fs::symlink_metadata(&destination)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                bail!("SMB backup destination must be a non-symlink directory")
-            }
-            let canonical = fs::canonicalize(&destination)?;
-            if !canonical.starts_with(&mount) {
-                bail!("SMB backup destination escapes configured mount")
-            }
-        } else {
-            // The immediate parent has already been inspected/canonicalized in the previous
-            // iteration, so creation cannot traverse an unchecked destination component.
-            fs::create_dir(&destination).context("create SMB backup destination")?;
-        }
+        destination = destination
+            .open_child(component, true)?
+            .context("SMB backup destination could not be created")?;
     }
-    fs::canonicalize(destination).context("resolve SMB backup destination")
+    Ok(destination)
 }
 
 /// Resolve a destination for a read-only operation without creating remote directories.
-fn existing_destination_directory(mount: &Path, relative: &str) -> Result<Option<PathBuf>> {
+fn existing_destination_directory(
+    mount: &PinnedDirectory,
+    relative: &str,
+) -> Result<Option<PinnedDirectory>> {
     validate_relative_path(relative, "SMB backup destination")?;
-    let mount = fs::canonicalize(mount).context("resolve SMB mount")?;
-    let destination = mount.join(relative);
-    let metadata = match fs::symlink_metadata(&destination) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("inspect SMB backup destination"),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("SMB backup destination must be a non-symlink directory")
-    }
-    let destination = fs::canonicalize(destination).context("resolve SMB backup destination")?;
-    if !destination.starts_with(&mount) {
-        bail!("SMB backup destination escapes configured mount")
+    let mut destination = mount.try_clone()?;
+    for component in Path::new(relative).components() {
+        let Component::Normal(component) = component else {
+            bail!("SMB backup destination must be a portable relative path")
+        };
+        let Some(child) = destination.open_child(component, false)? else {
+            return Ok(None);
+        };
+        destination = child;
     }
     Ok(Some(destination))
 }
@@ -700,7 +841,10 @@ fn verify_smb_backup_version(version_root: &Path) -> Result<SmbBackupManifest> {
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
         bail!("SMB backup version is not a real directory")
     }
-    let root = fs::canonicalize(version_root).context("resolve SMB backup version")?;
+    // Keep the caller's descriptor-backed path for every subsequent read. Canonicalizing a
+    // `/proc/self/fd/N` path would turn it back into a pathname through the mountpoint and undo
+    // the mount pin.
+    let root = version_root.to_path_buf();
     let manifest_path = root.join(SMB_BACKUP_MANIFEST);
     let manifest_metadata =
         fs::symlink_metadata(&manifest_path).context("inspect SMB backup integrity manifest")?;
@@ -940,33 +1084,28 @@ fn version_directory(
     if !is_version(version) {
         bail!("SMB backup version id is invalid")
     }
-    let (mount, mount_identity) = cifs_mount(mount_root, &plan.mount_id, inspector)?;
-    let mount_check = || verify_cifs_mount_identity(&mount, &mount_identity, inspector);
+    let (mount_path, mount_identity) = cifs_mount(mount_root, &plan.mount_id, inspector)?;
+    let mount_check = || verify_cifs_mount_identity(&mount_path, &mount_identity, inspector);
     mount_check()?;
+    let mount = pin_cifs_mount(&mount_path, &mount_identity, inspector)?;
     let Some(destination) = existing_destination_directory(&mount, &plan.destination)? else {
         bail!("SMB backup destination does not exist")
     };
-    let path = destination.join(version);
-    let metadata = fs::symlink_metadata(&path).context("inspect SMB backup version")?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("SMB backup version is not a real directory")
-    }
-    let path = fs::canonicalize(path).context("resolve SMB backup version")?;
-    if !path.starts_with(&destination) {
-        bail!("SMB backup version escapes its destination")
-    }
+    let path = destination
+        .open_child(std::ffi::OsStr::new(version), false)?
+        .context("SMB backup version does not exist")?;
     mount_check()?;
     Ok(ResolvedSmbVersion {
-        mount,
+        mount_path,
         mount_identity,
         path,
     })
 }
 
 struct ResolvedSmbVersion {
-    mount: PathBuf,
+    mount_path: PathBuf,
     mount_identity: String,
-    path: PathBuf,
+    path: PinnedDirectory,
 }
 
 fn restore_smb_backup(
@@ -982,16 +1121,17 @@ fn restore_smb_backup(
         .context("SMB restore destination must be below files/")?;
     validate_relative_path(relative, "SMB restore destination")?;
     let resolved_version = version_directory(mount_root, inspector, plan, version)?;
+    let version_path = resolved_version.path.path();
     let mount_check = || {
         verify_cifs_mount_identity(
-            &resolved_version.mount,
+            &resolved_version.mount_path,
             &resolved_version.mount_identity,
             inspector,
         )
     };
     mount_check()?;
-    let manifest = verify_smb_backup_version(&resolved_version.path)
-        .context("verify SMB backup before restore")?;
+    let manifest =
+        verify_smb_backup_version(&version_path).context("verify SMB backup before restore")?;
     mount_check()?;
     let target = resolve_restore_target(files_root, relative)?;
     let parent = target
@@ -1012,7 +1152,7 @@ fn restore_smb_backup(
     }
     let staged = (|| {
         let (files, bytes) = copy_tree(
-            &resolved_version.path,
+            &version_path,
             &staging,
             Path::new(""),
             &mut Vec::new(),
@@ -1081,33 +1221,38 @@ fn is_version(value: &str) -> bool {
 
 #[cfg(test)]
 fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
-    apply_retention_with_mount_check(destination, keep, &|| Ok(()))
+    let destination = PinnedDirectory::open(destination)?;
+    apply_retention_with_mount_check(&destination, keep, &|| Ok(()))
 }
 
 fn apply_retention_with_mount_check(
-    destination: &Path,
+    destination: &PinnedDirectory,
     keep: u32,
     mount_check: &dyn Fn() -> Result<()>,
 ) -> Result<u32> {
     mount_check()?;
+    let destination_path = destination.path();
     let mut versions = Vec::new();
-    for entry in fs::read_dir(destination)? {
+    for entry in fs::read_dir(&destination_path)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !is_version(&name) {
             continue;
         }
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            bail!("SMB backup version path is not a regular directory")
-        }
-        versions.push((name, entry.path()));
+        destination
+            .open_child(&entry.file_name(), false)?
+            .context("SMB backup version path is not a real directory")?;
+        versions.push(name);
     }
-    versions.sort_by(|left, right| left.0.cmp(&right.0));
+    versions.sort();
     let remove_count = versions.len().saturating_sub(keep as usize);
-    for (_, path) in versions.into_iter().take(remove_count) {
+    for name in versions.into_iter().take(remove_count) {
         mount_check()?;
-        fs::remove_dir_all(path).context("remove expired SMB backup version")?;
+        destination
+            .open_child(std::ffi::OsStr::new(&name), false)?
+            .context("SMB backup version disappeared before retention")?;
+        fs::remove_dir_all(destination_path.join(&name))
+            .context("remove expired SMB backup version")?;
     }
     Ok(remove_count as u32)
 }
@@ -1165,15 +1310,14 @@ fn run_smb_backup_from_source(
             "SMB backup source",
         )?,
     };
-    let (mount, mount_identity) = cifs_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
-    let mount_check = || verify_cifs_mount_identity(&mount, &mount_identity, inspector.as_ref());
+    let (mount_path, mount_identity) = cifs_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
+    let mount_check =
+        || verify_cifs_mount_identity(&mount_path, &mount_identity, inspector.as_ref());
     mount_check()?;
-    let destination = destination_directory(&mount, &plan.destination)?;
+    let pinned_mount = pin_cifs_mount(&mount_path, &mount_identity, inspector.as_ref())?;
+    let destination_directory = destination_directory(&pinned_mount, &plan.destination)?;
+    let destination = destination_directory.path();
     mount_check()?;
-    let destination = fs::canonicalize(destination)?;
-    if !destination.starts_with(&mount) {
-        bail!("SMB backup destination escapes configured mount")
-    }
     let version = version_name()?;
     let staging = destination.join(format!(".homekhelper-{version}-{}", Uuid::new_v4()));
     let final_path = destination.join(&version);
@@ -1227,7 +1371,7 @@ fn run_smb_backup_from_source(
         ));
     }
     let removed_versions = match plan.keep_versions {
-        Some(keep) => apply_retention_with_mount_check(&destination, keep, &mount_check)?,
+        Some(keep) => apply_retention_with_mount_check(&destination_directory, keep, &mount_check)?,
         None => 0,
     };
     Ok(serde_json::json!({
@@ -1393,25 +1537,31 @@ impl Plugin for BackupSmbPlugin {
                     .and_then(serde_json::Value::as_str)
                     .context("SMB backup plan id is required")?;
                 let plan = self.plan(id)?;
-                let (mount, mount_identity) =
+                let (mount_path, mount_identity) =
                     cifs_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
-                let mount_check =
-                    || verify_cifs_mount_identity(&mount, &mount_identity, self.inspector.as_ref());
+                let mount_check = || {
+                    verify_cifs_mount_identity(
+                        &mount_path,
+                        &mount_identity,
+                        self.inspector.as_ref(),
+                    )
+                };
                 mount_check()?;
+                let mount = pin_cifs_mount(&mount_path, &mount_identity, self.inspector.as_ref())?;
                 let Some(destination) = existing_destination_directory(&mount, &plan.destination)?
                 else {
                     return Ok(serde_json::json!([]));
                 };
+                let destination_path = destination.path();
                 let mut versions = Vec::new();
-                for entry in fs::read_dir(destination)? {
+                for entry in fs::read_dir(&destination_path)? {
                     mount_check()?;
                     let entry = entry?;
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if is_version(&name) {
-                        let metadata = fs::symlink_metadata(entry.path())?;
-                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                            bail!("SMB backup version path is not a regular directory")
-                        }
+                        destination
+                            .open_child(&entry.file_name(), false)?
+                            .context("SMB backup version path is not a real directory")?;
                         versions.push(SmbBackupVersion { version: name });
                     }
                 }
@@ -1436,15 +1586,16 @@ impl Plugin for BackupSmbPlugin {
                 tokio::task::spawn_blocking(move || {
                     let resolved =
                         version_directory(&mount_root, inspector.as_ref(), &plan, &version)?;
+                    let version_path = resolved.path.path();
                     let mount_check = || {
                         verify_cifs_mount_identity(
-                            &resolved.mount,
+                            &resolved.mount_path,
                             &resolved.mount_identity,
                             inspector.as_ref(),
                         )
                     };
                     mount_check()?;
-                    let manifest = verify_smb_backup_version(&resolved.path)?;
+                    let manifest = verify_smb_backup_version(&version_path)?;
                     mount_check()?;
                     Ok(serde_json::json!({
                         "id": plan.id,
@@ -1508,15 +1659,16 @@ impl Plugin for BackupSmbPlugin {
                 &plan_for_check,
                 &version_for_check,
             )?;
+            let version_path = resolved.path.path();
             let mount_check = || {
                 verify_cifs_mount_identity(
-                    &resolved.mount,
+                    &resolved.mount_path,
                     &resolved.mount_identity,
                     inspector.as_ref(),
                 )
             };
             mount_check()?;
-            let manifest = verify_smb_backup_version(&resolved.path)?;
+            let manifest = verify_smb_backup_version(&version_path)?;
             mount_check()?;
             Ok(manifest)
         })
@@ -1856,6 +2008,10 @@ mod tests {
         )
         .unwrap();
         let version = report["version"].as_str().unwrap();
+        let resolved =
+            version_directory(&root.join("mounts"), &Mounted, &file_plan, version).unwrap();
+        let verified = verify_smb_backup_version(&resolved.path.path()).unwrap();
+        assert_eq!(verified.files.len(), 1);
         assert_eq!(
             fs::read(
                 root.join("mounts/nas/homekhelper/documents")
@@ -1970,6 +2126,31 @@ mod tests {
 
         assert!(format!("{error:#}").contains("SMB mount changed"));
         assert!(!root.join("mounts/nas/homekhelper/documents").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_directory_stays_on_opened_tree_when_its_path_is_replaced() {
+        let root = root("pinned-directory-replacement");
+        let mountpoint = root.join("mountpoint");
+        let detached_tree = root.join("detached-tree");
+        fs::create_dir_all(&mountpoint).unwrap();
+
+        let pinned = PinnedDirectory::open(&mountpoint).unwrap();
+        fs::rename(&mountpoint, &detached_tree).unwrap();
+        fs::create_dir(&mountpoint).unwrap();
+        fs::write(
+            pinned.path().join("pinned.txt"),
+            b"still on opened directory",
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(detached_tree.join("pinned.txt")).unwrap(),
+            b"still on opened directory"
+        );
+        assert!(!mountpoint.join("pinned.txt").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
