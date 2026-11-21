@@ -22,8 +22,18 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   operations to the local mount underlay. All 14 `backup-smb` tests pass, including path replacement
   and pinned-version checks. A real CIFS-mount rerun for these latest bytes remains outstanding.
 - Host checks were serialized to one CPU. No physical-disk, macOS or external-network test ran.
-  A fresh signed candidate and installation check of the current `1125952` source remains required
-  before treating these changes as release evidence.
+  A fresh signed candidate and installation check of these source changes remains required before
+  treating them as release evidence.
+
+- Further single-node fixes landed in commits `c4263bb`, `ce7498c`, `0fa361f` and `2497288`:
+  browser recovery now discards a failed/cancelled CSRF challenge before retry; the unified backup
+  scanner restores its retry state and reports unexpected rendering failures; installer and
+  recovery health checks parse a complete JSON object and require top-level `status: ok`; and the
+  Samba browser gate verifies a share-referenced account cannot be removed and still authenticates.
+  Compose proxy rollback fixtures now load the same runtime identity parser used by production.
+  Focused browser/script checks, Prettier, packaging/recovery checks and documentation checks pass.
+  These source changes have not yet been installed from one new signed candidate; real CIFS and
+  combined authenticated admin-browser VM runs remain outstanding.
 
 ## Exact-head single-node Podman/Compose acceptance — 2026-11-20
 
