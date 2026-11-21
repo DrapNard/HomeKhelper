@@ -73,6 +73,14 @@ struct SmbBackupManifestFile {
 /// The trait is injected so the copy/retention boundaries are testable without a real share.
 pub trait SmbMountInspector: Send + Sync {
     fn is_cifs_mount(&self, mount: &Path) -> Result<bool>;
+
+    /// Identity of the currently mounted SMB filesystem. Implementations that can observe mount
+    /// replacement should return a value that changes when the mount instance changes.
+    fn mount_identity(&self, mount: &Path) -> Result<Option<String>> {
+        Ok(self
+            .is_cifs_mount(mount)?
+            .then(|| "cifs-mounted".to_owned()))
+    }
 }
 
 #[derive(Default)]
@@ -82,34 +90,7 @@ impl SmbMountInspector for SystemSmbMountInspector {
     fn is_cifs_mount(&self, mount: &Path) -> Result<bool> {
         #[cfg(target_os = "linux")]
         {
-            let canonical = fs::canonicalize(mount).context("resolve SMB mount")?;
-            let mountinfo =
-                fs::read_to_string("/proc/self/mountinfo").context("read Linux mount table")?;
-            for line in mountinfo.lines() {
-                let Some((before, after)) = line.split_once(" - ") else {
-                    continue;
-                };
-                let mut before_fields = before.split_whitespace();
-                let _id = before_fields.next();
-                let _parent = before_fields.next();
-                let _major_minor = before_fields.next();
-                let _root = before_fields.next();
-                let Some(point) = before_fields.next() else {
-                    continue;
-                };
-                let filesystem = after.split_whitespace().next().unwrap_or_default();
-                if !matches!(filesystem, "cifs" | "smb3") {
-                    continue;
-                }
-                if fs::canonicalize(unescape_mountinfo_path(point))
-                    .ok()
-                    .as_deref()
-                    == Some(canonical.as_path())
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            Ok(system_cifs_mount_identity(mount)?.is_some())
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -117,6 +98,63 @@ impl SmbMountInspector for SystemSmbMountInspector {
             Ok(false)
         }
     }
+
+    fn mount_identity(&self, mount: &Path) -> Result<Option<String>> {
+        #[cfg(target_os = "linux")]
+        {
+            system_cifs_mount_identity(mount)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mount;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_cifs_mount_identity(mount: &Path) -> Result<Option<String>> {
+    let canonical = fs::canonicalize(mount).context("resolve SMB mount")?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").context("read Linux mount table")?;
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut before_fields = before.split_whitespace();
+        let Some(mount_id) = before_fields.next() else {
+            continue;
+        };
+        let Some(parent_id) = before_fields.next() else {
+            continue;
+        };
+        let Some(major_minor) = before_fields.next() else {
+            continue;
+        };
+        let Some(filesystem_root) = before_fields.next() else {
+            continue;
+        };
+        let Some(point) = before_fields.next() else {
+            continue;
+        };
+        let mut after_fields = after.split_whitespace();
+        let filesystem = after_fields.next().unwrap_or_default();
+        let source = after_fields.next().unwrap_or_default();
+        if !matches!(filesystem, "cifs" | "smb3") {
+            continue;
+        }
+        if fs::canonicalize(unescape_mountinfo_path(point))
+            .ok()
+            .as_deref()
+            == Some(canonical.as_path())
+        {
+            // The mount ID distinguishes unmount/remount at the same pathname. Include the
+            // backing device and source too, so changes to the mounted share fail closed.
+            return Ok(Some(format!(
+                "{mount_id}:{parent_id}:{major_minor}:{filesystem_root}:{filesystem}:{source}"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -322,7 +360,11 @@ fn existing_directory_with_files(
     Ok(path)
 }
 
-fn cifs_mount(root: &Path, mount_id: &str, inspector: &dyn SmbMountInspector) -> Result<PathBuf> {
+fn cifs_mount(
+    root: &Path,
+    mount_id: &str,
+    inspector: &dyn SmbMountInspector,
+) -> Result<(PathBuf, String)> {
     if !portable_identifier(mount_id) {
         bail!("SMB mount id is invalid")
     }
@@ -336,10 +378,22 @@ fn cifs_mount(root: &Path, mount_id: &str, inspector: &dyn SmbMountInspector) ->
     if !mount.starts_with(&root) {
         bail!("SMB mount escapes configured mount root")
     }
-    if !inspector.is_cifs_mount(&mount)? {
-        bail!("configured SMB destination is not an active CIFS mount")
+    let identity = inspector
+        .mount_identity(&mount)?
+        .context("configured SMB destination is not an active CIFS mount")?;
+    Ok((mount, identity))
+}
+
+fn verify_cifs_mount_identity(
+    mount: &Path,
+    expected: &str,
+    inspector: &dyn SmbMountInspector,
+) -> Result<()> {
+    match inspector.mount_identity(mount)? {
+        Some(actual) if actual == expected => Ok(()),
+        Some(_) => bail!("SMB mount changed while the backup was running"),
+        None => bail!("SMB mount disappeared while the backup was running"),
     }
-    Ok(mount)
 }
 
 fn destination_directory(mount: &Path, relative: &str) -> Result<PathBuf> {
@@ -413,7 +467,9 @@ fn copy_tree(
     relative: &Path,
     manifest: &mut Vec<SmbBackupManifestFile>,
     exclude_manifest: bool,
+    mount_check: &dyn Fn() -> Result<()>,
 ) -> Result<(u64, u64)> {
+    mount_check()?;
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         bail!("SMB backup source must be a non-symlink directory")
@@ -449,11 +505,12 @@ fn copy_tree(
                 &child_relative,
                 manifest,
                 exclude_manifest,
+                mount_check,
             )?;
             files += child_files;
             bytes += child_bytes;
         } else if metadata.is_file() {
-            let copied = copy_regular_file(&source, &target)?;
+            let copied = copy_regular_file_with_mount_check(&source, &target, mount_check)?;
             bytes += copied.size;
             manifest.push(SmbBackupManifestFile {
                 path: manifest_relative_path(&child_relative)?,
@@ -479,7 +536,17 @@ struct CopiedFile {
     sha256: String,
 }
 
+#[cfg(test)]
 fn copy_regular_file(source: &Path, destination: &Path) -> Result<CopiedFile> {
+    copy_regular_file_with_mount_check(source, destination, &|| Ok(()))
+}
+
+fn copy_regular_file_with_mount_check(
+    source: &Path,
+    destination: &Path,
+    mount_check: &dyn Fn() -> Result<()>,
+) -> Result<CopiedFile> {
+    mount_check()?;
     let mut source_options = fs::OpenOptions::new();
     source_options.read(true);
     #[cfg(unix)]
@@ -505,6 +572,7 @@ fn copy_regular_file(source: &Path, destination: &Path) -> Result<CopiedFile> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
+        mount_check()?;
         let read = source_file
             .read(&mut buffer)
             .context("read SMB backup source file")?;
@@ -526,6 +594,7 @@ fn copy_regular_file(source: &Path, destination: &Path) -> Result<CopiedFile> {
     if !source_metadata_stable(&before, &after)? {
         bail!("SMB backup source file changed while it was being copied")
     }
+    mount_check()?;
     destination_file
         .sync_all()
         .context("synchronize SMB backup destination file")?;
@@ -867,11 +936,13 @@ fn version_directory(
     inspector: &dyn SmbMountInspector,
     plan: &SmbBackupPlan,
     version: &str,
-) -> Result<PathBuf> {
+) -> Result<ResolvedSmbVersion> {
     if !is_version(version) {
         bail!("SMB backup version id is invalid")
     }
-    let mount = cifs_mount(mount_root, &plan.mount_id, inspector)?;
+    let (mount, mount_identity) = cifs_mount(mount_root, &plan.mount_id, inspector)?;
+    let mount_check = || verify_cifs_mount_identity(&mount, &mount_identity, inspector);
+    mount_check()?;
     let Some(destination) = existing_destination_directory(&mount, &plan.destination)? else {
         bail!("SMB backup destination does not exist")
     };
@@ -884,7 +955,18 @@ fn version_directory(
     if !path.starts_with(&destination) {
         bail!("SMB backup version escapes its destination")
     }
-    Ok(path)
+    mount_check()?;
+    Ok(ResolvedSmbVersion {
+        mount,
+        mount_identity,
+        path,
+    })
+}
+
+struct ResolvedSmbVersion {
+    mount: PathBuf,
+    mount_identity: String,
+    path: PathBuf,
 }
 
 fn restore_smb_backup(
@@ -899,9 +981,18 @@ fn restore_smb_backup(
         .strip_prefix("files/")
         .context("SMB restore destination must be below files/")?;
     validate_relative_path(relative, "SMB restore destination")?;
-    let version_root = version_directory(mount_root, inspector, plan, version)?;
-    let manifest =
-        verify_smb_backup_version(&version_root).context("verify SMB backup before restore")?;
+    let resolved_version = version_directory(mount_root, inspector, plan, version)?;
+    let mount_check = || {
+        verify_cifs_mount_identity(
+            &resolved_version.mount,
+            &resolved_version.mount_identity,
+            inspector,
+        )
+    };
+    mount_check()?;
+    let manifest = verify_smb_backup_version(&resolved_version.path)
+        .context("verify SMB backup before restore")?;
+    mount_check()?;
     let target = resolve_restore_target(files_root, relative)?;
     let parent = target
         .parent()
@@ -921,11 +1012,12 @@ fn restore_smb_backup(
     }
     let staged = (|| {
         let (files, bytes) = copy_tree(
-            &version_root,
+            &resolved_version.path,
             &staging,
             Path::new(""),
             &mut Vec::new(),
             true,
+            &mount_check,
         )?;
         let mut staged_manifest = Vec::new();
         collect_payload(&staging, Path::new(""), &mut staged_manifest)?;
@@ -936,6 +1028,7 @@ fn restore_smb_backup(
             bail!("SMB backup changed while it was being restored")
         }
         sync_directory_tree(&staging).context("synchronize restored SMB data")?;
+        mount_check()?;
         publish_no_replace(&staging, &target)
             .context("publish SMB restore atomically without replacement")?;
         sync_directory(parent).context("synchronize SMB restore publication")?;
@@ -986,7 +1079,17 @@ fn is_version(value: &str) -> bool {
     value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+#[cfg(test)]
 fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
+    apply_retention_with_mount_check(destination, keep, &|| Ok(()))
+}
+
+fn apply_retention_with_mount_check(
+    destination: &Path,
+    keep: u32,
+    mount_check: &dyn Fn() -> Result<()>,
+) -> Result<u32> {
+    mount_check()?;
     let mut versions = Vec::new();
     for entry in fs::read_dir(destination)? {
         let entry = entry?;
@@ -1003,6 +1106,7 @@ fn apply_retention(destination: &Path, keep: u32) -> Result<u32> {
     versions.sort_by(|left, right| left.0.cmp(&right.0));
     let remove_count = versions.len().saturating_sub(keep as usize);
     for (_, path) in versions.into_iter().take(remove_count) {
+        mount_check()?;
         fs::remove_dir_all(path).context("remove expired SMB backup version")?;
     }
     Ok(remove_count as u32)
@@ -1061,8 +1165,11 @@ fn run_smb_backup_from_source(
             "SMB backup source",
         )?,
     };
-    let mount = cifs_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
+    let (mount, mount_identity) = cifs_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
+    let mount_check = || verify_cifs_mount_identity(&mount, &mount_identity, inspector.as_ref());
+    mount_check()?;
     let destination = destination_directory(&mount, &plan.destination)?;
+    mount_check()?;
     let destination = fs::canonicalize(destination)?;
     if !destination.starts_with(&mount) {
         bail!("SMB backup destination escapes configured mount")
@@ -1074,14 +1181,25 @@ fn run_smb_backup_from_source(
         bail!("SMB backup version collision")
     }
     let mut manifest_files = Vec::new();
-    let (files, bytes) =
-        match copy_tree(&source, &staging, Path::new(""), &mut manifest_files, false) {
-            Ok(report) => report,
-            Err(error) => {
+    let (files, bytes) = match copy_tree(
+        &source,
+        &staging,
+        Path::new(""),
+        &mut manifest_files,
+        false,
+        &mount_check,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            // If the share was unmounted, the path may now resolve to its local mountpoint
+            // directory. Leave the private staging tree for inspection instead of deleting
+            // through a pathname whose filesystem identity changed.
+            if mount_check().is_ok() {
                 let _ = fs::remove_dir_all(&staging);
-                return Err(error).context("stage SMB backup");
             }
-        };
+            return Err(error).context("stage SMB backup");
+        }
+    };
     manifest_files.sort();
     let manifest = SmbBackupManifest {
         schema_version: SMB_BACKUP_MANIFEST_SCHEMA,
@@ -1090,21 +1208,26 @@ fn run_smb_backup_from_source(
     // Payload and manifest files are individually synchronized. Sync nested directory entries
     // from the leaves up before the atomic rename, then sync the version parent before retention
     // may delete any older version.
-    let staged = write_smb_backup_manifest(&staging, &manifest)
+    let staged = mount_check()
+        .and_then(|()| write_smb_backup_manifest(&staging, &manifest))
         .and_then(|()| verify_smb_backup_version(&staging).map(|_| ()))
         .and_then(|()| sync_directory_tree(&staging))
+        .and_then(|()| mount_check())
         .and_then(|()| publish_no_replace(&staging, &final_path));
     if let Err(error) = staged {
-        let _ = fs::remove_dir_all(&staging);
+        if mount_check().is_ok() {
+            let _ = fs::remove_dir_all(&staging);
+        }
         return Err(error).context("verify and publish SMB backup version");
     }
+    mount_check()?;
     if let Err(error) = sync_directory(&destination) {
         return Err(error).context(format!(
             "SMB version {version} was published, but its destination directory could not be synchronized; retention was skipped"
         ));
     }
     let removed_versions = match plan.keep_versions {
-        Some(keep) => apply_retention(&destination, keep)?,
+        Some(keep) => apply_retention_with_mount_check(&destination, keep, &mount_check)?,
         None => 0,
     };
     Ok(serde_json::json!({
@@ -1270,13 +1393,18 @@ impl Plugin for BackupSmbPlugin {
                     .and_then(serde_json::Value::as_str)
                     .context("SMB backup plan id is required")?;
                 let plan = self.plan(id)?;
-                let mount = cifs_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
+                let (mount, mount_identity) =
+                    cifs_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())?;
+                let mount_check =
+                    || verify_cifs_mount_identity(&mount, &mount_identity, self.inspector.as_ref());
+                mount_check()?;
                 let Some(destination) = existing_destination_directory(&mount, &plan.destination)?
                 else {
                     return Ok(serde_json::json!([]));
                 };
                 let mut versions = Vec::new();
                 for entry in fs::read_dir(destination)? {
+                    mount_check()?;
                     let entry = entry?;
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if is_version(&name) {
@@ -1287,6 +1415,7 @@ impl Plugin for BackupSmbPlugin {
                         versions.push(SmbBackupVersion { version: name });
                     }
                 }
+                mount_check()?;
                 versions.sort_by(|left, right| right.version.cmp(&left.version));
                 Ok(serde_json::to_value(versions)?)
             }
@@ -1305,8 +1434,18 @@ impl Plugin for BackupSmbPlugin {
                 let mount_root = self.mount_root.clone();
                 let inspector = self.inspector.clone();
                 tokio::task::spawn_blocking(move || {
-                    let path = version_directory(&mount_root, inspector.as_ref(), &plan, &version)?;
-                    let manifest = verify_smb_backup_version(&path)?;
+                    let resolved =
+                        version_directory(&mount_root, inspector.as_ref(), &plan, &version)?;
+                    let mount_check = || {
+                        verify_cifs_mount_identity(
+                            &resolved.mount,
+                            &resolved.mount_identity,
+                            inspector.as_ref(),
+                        )
+                    };
+                    mount_check()?;
+                    let manifest = verify_smb_backup_version(&resolved.path)?;
+                    mount_check()?;
                     Ok(serde_json::json!({
                         "id": plan.id,
                         "version": version,
@@ -1362,14 +1501,24 @@ impl Plugin for BackupSmbPlugin {
         let inspector = self.inspector.clone();
         let version_for_check = version.clone();
         let plan_for_check = plan.clone();
-        let manifest = tokio::task::spawn_blocking(move || {
-            let path = version_directory(
+        let manifest = tokio::task::spawn_blocking(move || -> Result<SmbBackupManifest> {
+            let resolved = version_directory(
                 &mount_root,
                 inspector.as_ref(),
                 &plan_for_check,
                 &version_for_check,
             )?;
-            verify_smb_backup_version(&path)
+            let mount_check = || {
+                verify_cifs_mount_identity(
+                    &resolved.mount,
+                    &resolved.mount_identity,
+                    inspector.as_ref(),
+                )
+            };
+            mount_check()?;
+            let manifest = verify_smb_backup_version(&resolved.path)?;
+            mount_check()?;
+            Ok(manifest)
         })
         .await
         .map_err(|_| anyhow!("SMB backup verification worker terminated unexpectedly"))??;
@@ -1445,6 +1594,22 @@ mod tests {
     impl SmbMountInspector for Unmounted {
         fn is_cifs_mount(&self, _: &Path) -> Result<bool> {
             Ok(false)
+        }
+    }
+
+    struct ReplacedAfterValidation(AtomicUsize);
+    impl SmbMountInspector for ReplacedAfterValidation {
+        fn is_cifs_mount(&self, _: &Path) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn mount_identity(&self, _: &Path) -> Result<Option<String>> {
+            let identity = if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
+                "mount-before-replacement"
+            } else {
+                "mount-after-replacement"
+            };
+            Ok(Some(identity.to_owned()))
         }
     }
 
@@ -1785,6 +1950,26 @@ mod tests {
         fs::create_dir(destination.join("00000000000000000001")).unwrap();
         symlink("/tmp", destination.join("00000000000000000002")).unwrap();
         assert!(apply_retention(&destination, 1).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_stops_before_writing_when_smb_mount_identity_changes() {
+        let root = root("mount-replaced");
+        fs::create_dir_all(root.join("source/documents")).unwrap();
+        fs::write(root.join("source/documents/notes.txt"), b"private data").unwrap();
+        fs::create_dir_all(root.join("mounts/nas")).unwrap();
+
+        let error = run_smb_backup(
+            root.join("source"),
+            root.join("mounts"),
+            Arc::new(ReplacedAfterValidation(AtomicUsize::new(0))),
+            plan(),
+        )
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("SMB mount changed"));
+        assert!(!root.join("mounts/nas/homekhelper/documents").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
