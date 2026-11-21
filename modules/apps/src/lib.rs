@@ -2702,6 +2702,21 @@ impl Plugin for AppsPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "list_stacks" {
+            if input != serde_json::json!({}) {
+                bail!("list_stacks does not accept input")
+            }
+            let mut visible = Vec::new();
+            for stack in self.stacks()? {
+                if context
+                    .can(&format!("app:{}", stack.id), "app.stack.view")
+                    .await?
+                {
+                    visible.push(stack);
+                }
+            }
+            return Ok(serde_json::to_value(visible)?);
+        }
         if operation == "list_compose_migrations" {
             if input != serde_json::json!({}) {
                 bail!("list_compose_migrations does not accept input")
@@ -2856,6 +2871,8 @@ impl Plugin for AppsPlugin {
                 self.remove_uninstalled_catalog_entry(id)?;
                 Ok(serde_json::json!({"removed":id}))
             }
+            // Trusted in-process callers use this raw view for safety validation. HTTP and
+            // plugin requests go through `invoke_with_context`, which filters per stack.
             "list_stacks" => Ok(serde_json::to_value(self.stacks()?)?),
             "upsert_stack" => {
                 let stack: AppStack = serde_json::from_value(input)?;
@@ -4775,6 +4792,58 @@ mod tests {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
             Ok(action == "app.manage" && resource == "app:disabled-app")
         }
+    }
+
+    struct VisibleStackAuthorizer;
+
+    #[async_trait]
+    impl InvocationAuthorizer for VisibleStackAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(action == "app.stack.view" && resource == "app:visible-stack")
+        }
+    }
+
+    #[test]
+    fn stack_listing_is_context_only_and_per_stack_authorized() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let stack = |id: &str| AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: id.into(),
+            name: format!("{id} stack"),
+            runtime: AppStackRuntime::Podman,
+            app_ids: Vec::new(),
+            network: format!("{id}-network"),
+            enabled: true,
+        };
+        let visible = stack("visible-stack");
+        let hidden = stack("hidden-stack");
+        for stack in [&visible, &hidden] {
+            store
+                .put(
+                    STACKS_NAMESPACE,
+                    &stack.id,
+                    &serde_json::to_string(stack).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "list_stacks")
+            .unwrap();
+        assert_eq!(operation.capability, "app.stack.view");
+
+        let listed = ready(plugin.invoke_with_context(
+            "list_stacks",
+            serde_json::json!({}),
+            InvocationContext::new(Subject::bootstrap_admin(), Arc::new(VisibleStackAuthorizer)),
+        ))
+        .unwrap();
+        assert_eq!(listed, serde_json::json!([visible]));
     }
 
     #[test]
