@@ -9123,15 +9123,23 @@ fn managed_container_mount_paths_for_start(
 /// Before starting a previously-created workload, revalidate every HomeKhelper managed bind
 /// mount against the live storage root. This prevents a stopped container from starting against
 /// an ordinary directory underneath an absent removable Btrfs mount after reboot or unplug.
+#[cfg(target_os = "linux")]
 fn managed_container_supervisor_mount_units(
     binary: &str,
     id: &str,
 ) -> Result<Option<BTreeSet<String>>> {
     let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
     let roots = configured_managed_volume_roots()?;
-    // Do not implicitly recover a missing mount here: systemd-mount can activate stale Wants
-    // edges and start workloads before their individual subvolumes have been revalidated. An
-    // administrator explicitly mounts the volume first; this path remains fail-closed.
+    // Discover only roots named by this workload before checking subvolumes: those paths cannot
+    // be inspected until an external Btrfs root is mounted. Recovery temporarily suspends the
+    // exact HomeKhelper mount Wants edges, verifies the block identity and mount, then restores
+    // them without activating dependent workloads before their subvolumes have been checked.
+    // This lets an app start its own external disk on demand.
+    let declared_roots = managed_container_mount_paths_for_start(&output, &roots, |_, _| Ok(()))?;
+    for (root_id, mount_path) in managed_container_root_mount_paths(&declared_roots, &roots)? {
+        ensure_managed_root_mounted(&root_id, &mount_path)
+            .with_context(|| format!("mount storage root {root_id} for workload {id}"))?;
+    }
     let used_roots =
         managed_container_mount_paths_for_start(&output, &roots, |root_id, source| {
             validate_live_managed_container_mount(root_id, source)
@@ -9159,6 +9167,51 @@ fn managed_container_supervisor_mount_units(
         units.insert(storage_mount_unit(&record.mount_path)?);
     }
     Ok(Some(units))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn managed_container_supervisor_mount_units(
+    _binary: &str,
+    _id: &str,
+) -> Result<Option<BTreeSet<String>>> {
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_managed_root_mounted(root_id: &str, mount_path: &Path) -> Result<()> {
+    let registry = read_storage_mount_registry()?;
+    let record = registry
+        .values()
+        .find(|record| record.mount_path == mount_path)
+        .context("managed workload root has no registered HomeKhelper mount")?;
+    if verify_homekhelper_storage_mount(record)? {
+        return Ok(());
+    }
+    recover_managed_storage_mount(&homekhelper_privileged::StorageMountRecoveryCommand {
+        id: record.id.clone(),
+    })
+    .with_context(|| format!("recover registered storage mount for root {root_id}"))?;
+    if !verify_homekhelper_storage_mount(record)? {
+        bail!("managed workload storage mount did not remain active after recovery")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn managed_container_root_mount_paths(
+    root_ids: &BTreeSet<String>,
+    roots: &BTreeMap<String, PathBuf>,
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut mount_paths = Vec::new();
+    for root_id in root_ids {
+        let root = roots
+            .get(root_id)
+            .context("managed container root disappeared from registry")?;
+        if let Some(mount_path) = registered_managed_root_mount_path(root_id, root)? {
+            mount_paths.push((root_id.clone(), mount_path));
+        }
+    }
+    Ok(mount_paths)
 }
 
 #[cfg(target_os = "linux")]
@@ -18616,6 +18669,27 @@ mod tests {
             registered_managed_root_mount_path("default", Path::new(DEFAULT_CONTAINER_VOLUME_ROOT))
                 .unwrap(),
             None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workload_start_mount_discovery_selects_only_registered_external_roots() {
+        let roots = BTreeMap::from([
+            (
+                "default".to_owned(),
+                PathBuf::from(DEFAULT_CONTAINER_VOLUME_ROOT),
+            ),
+            (
+                "fast".to_owned(),
+                PathBuf::from("/srv/apps/.homekhelper/containers"),
+            ),
+        ]);
+        let used_roots = BTreeSet::from(["default".to_owned(), "fast".to_owned()]);
+
+        assert_eq!(
+            managed_container_root_mount_paths(&used_roots, &roots).unwrap(),
+            vec![("fast".to_owned(), PathBuf::from("/srv/apps"))]
         );
     }
 
