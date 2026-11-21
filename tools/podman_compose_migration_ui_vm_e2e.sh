@@ -48,6 +48,40 @@ scp_vm() {
 nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
 ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13'
 ssh_vm 'command -v podman >/dev/null && command -v chromium >/dev/null && command -v mkfs.btrfs >/dev/null && systemctl is-active --quiet homekhelperd.service && systemctl is-active --quiet homekhelper-privileged.service'
+
+# Install the exact cryptographically verified candidate before running Chromium. Checking only
+# the archive signature is insufficient: the VM may still be serving its previous daemon and its
+# compile-time-embedded web assets. This installer consumes the candidate artifacts and does not
+# run Cargo in the repository; offline mode prevents it from reaching the external network.
+printf 'Installing signed candidate %s in the disposable Debian guest before browser testing.\n' "$candidate_commit"
+HOMEKHELPER_VM_ROOT="$vm_root" \
+HOMEKHELPER_VM_SSH_PORT="$ssh_port" \
+HOMEKHELPER_VM_SSH_HOST=127.0.0.1 \
+HOMEKHELPER_VM_SSH_TARGET="$ssh_target" \
+HOMEKHELPER_VM_KNOWN_HOSTS="$ssh_known_hosts" \
+HOMEKHELPER_VM_OFFLINE=1 \
+HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
+    "$project_root/tools/install_vm_e2e.sh"
+
+expected_daemon_sha256=$(awk '$2 == "target/debug/homekhelperd" { print $1 }' \
+    "$candidate_directory/artifacts.sha256")
+expected_app_sha256=$(tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
+    web/app.js | sha256sum | cut -d ' ' -f 1)
+[[ $expected_daemon_sha256 =~ ^[0-9a-f]{64}$ && $expected_app_sha256 =~ ^[0-9a-f]{64}$ ]] || {
+    printf '%s\n' 'Signed candidate omitted a valid daemon or web application digest.' >&2
+    exit 2
+}
+ssh_vm "set -eu
+pid=\$(systemctl show --property MainPID --value homekhelperd.service)
+installed=\$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)
+running=\$(sha256sum \"/proc/\$pid/exe\" | cut -d ' ' -f 1)
+served=\$(curl --fail --silent --show-error http://127.0.0.1:9080/app.js | sha256sum | cut -d ' ' -f 1)
+printf 'Candidate daemon SHA-256 expected=%s installed=%s running=%s\\n' '$expected_daemon_sha256' \"\$installed\" \"\$running\"
+printf 'Candidate web/app.js SHA-256 expected=%s served=%s\\n' '$expected_app_sha256' \"\$served\"
+test \"\$installed\" = '$expected_daemon_sha256'
+test \"\$running\" = '$expected_daemon_sha256'
+test \"\$served\" = '$expected_app_sha256'
+"
 ssh_vm "test ! -e '$remote_root' && test ! -L '$remote_root' && install -d -o root -g root -m 0700 '$remote_root'"
 scp_vm "$project_root/tools/podman_compose_migration_ui_browser_e2e.py" \
     "$project_root/tools/storage_migration_ui_browser_e2e.py" \
