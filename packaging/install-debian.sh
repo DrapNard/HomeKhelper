@@ -124,6 +124,8 @@ done
 
 [[ $EUID -eq 0 ]] || fail 'run this installer as root'
 command -v flock >/dev/null || fail 'flock is required to serialize installer and recovery transactions'
+command -v python3 >/dev/null \
+    || fail 'python3 is required for structured health checks and installation diagnostics'
 [[ -d /run && ! -L /run ]] || fail '/run must be a real directory'
 if [[ -e $install_lock_directory || -L $install_lock_directory ]]; then
     [[ -d $install_lock_directory && ! -L $install_lock_directory ]] \

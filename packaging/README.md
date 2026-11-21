@@ -19,16 +19,19 @@ public key through a separate trusted channel, and confirm its fingerprint befor
 see the [release trust procedure](../operations/release-readiness.md#release-archive-trust-and-key-rotation).
 `--allow-unsupported-filesystem` is available only to explicitly exercise installs on disposable
 development/test guests without Btrfs; it disables the managed-state filesystem guarantee and
-must not be used for production installations.
+must not be used for production installations. The installer also requires `python3` for
+structured health checks and the installed diagnostic command, and Debian's `acl` package for
+managed Btrfs backup snapshots.
 
 The lower-level `install-debian.sh` accepts an artifact directory for development and VM testing;
 calling it directly does not authenticate a release archive. It
 creates the dedicated `homekhelper` service account, private Btrfs state subvolume, and service units;
 `homekhelperd` never runs as root. The installer refuses non-Btrfs managed state by default. Its
 `--allow-unsupported-filesystem` exception is for isolated development/testing only and does not
-provide SnapshotFS guarantees. Install Debian's `acl` package before installing HomeKhelper; the
-installer checks for `setfacl`, which the privileged helper uses to expose leased read-only Btrfs
-backup snapshots to the daemon service account.
+provide SnapshotFS guarantees. Install Debian's `acl` package and `python3` before installing
+HomeKhelper; the installer checks for both `setfacl` and `python3`. The privileged helper uses ACLs
+to expose leased read-only Btrfs backup snapshots to the daemon service account, while Python
+provides structured health-response validation in one-shot installer diagnostics and recovery.
 
 Before replacing binaries or units, the installer writes a private, digest-checked snapshot and
 recovery manifest. A root-owned one-shot systemd service replays a complete pending snapshot at

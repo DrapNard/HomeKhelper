@@ -605,6 +605,7 @@ def check_debian_installer() -> None:
         "exists but is not a Btrfs subvolume",
         "btrfs-progs is required for a Btrfs installation",
         "the Debian acl package is required for managed Btrfs backup snapshots (install acl)",
+        "python3 is required for structured health checks and installation diagnostics",
         "--artifacts must be a non-symbolic-link directory",
         "missing executable artifact",
         "systemd-analyze verify",
