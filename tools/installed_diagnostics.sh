@@ -95,6 +95,65 @@ verify_linux_install_inventory() {
     printf 'installed artifacts: verified (%s files)\n' "${#seen[@]}"
 }
 
+verify_linux_generation_selection() {
+    local root=$1
+    local generation_root="${root%/}/var/lib/homekhelper-generations"
+    local runtime_root=${HOMEKHELPER_DIAGNOSTICS_RUNTIME_ROOT:-/run/homekhelper}
+    local runtime_link="$runtime_root/current-daemon"
+    local current_pointer="$generation_root/current"
+    local trust_key="$generation_root/trusted-generation-public-key"
+    local generation_id generation_directory expected_target actual_target metadata verification
+
+    if [[ ! -e $generation_root && ! -L $generation_root ]]; then
+        expected_target="${root%/}/usr/bin/homekhelperd"
+        printf '%s\n' 'generation: package daemon (no activated generation)'
+    else
+        [[ -d $generation_root && ! -L $generation_root ]] \
+            || fail 'generation root is missing or unsafe; inspect the generation installation'
+        metadata=$(stat --format '%u:%g:%a' "$generation_root") \
+            || fail 'cannot inspect generation root ownership'
+        [[ $metadata == 0:0:755 ]] \
+            || fail 'generation root must be root-owned mode 0755'
+
+        if [[ ! -e $current_pointer && ! -L $current_pointer ]]; then
+            expected_target="${root%/}/usr/bin/homekhelperd"
+            printf '%s\n' 'generation: package daemon (no generation selected)'
+        else
+            [[ -f $current_pointer && ! -L $current_pointer ]] \
+                || fail 'current generation pointer is missing or unsafe'
+            metadata=$(stat --format '%u:%g:%a' "$current_pointer") \
+                || fail 'cannot inspect current generation pointer ownership'
+            [[ $metadata == 0:0:644 ]] \
+                || fail 'current generation pointer must be root-owned mode 0644'
+            generation_id=$(cat -- "$current_pointer") \
+                || fail 'cannot read current generation pointer'
+            [[ $generation_id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+                || fail 'current generation pointer is not a canonical UUID'
+            generation_directory="$generation_root/$generation_id"
+            [[ -d $generation_directory && ! -L $generation_directory ]] \
+                || fail 'selected generation directory is missing or unsafe'
+            metadata=$(stat --format '%u:%g:%a' "$trust_key") \
+                || fail 'cannot inspect generation trust key'
+            [[ -f $trust_key && ! -L $trust_key && $metadata == 0:0:644 ]] \
+                || fail 'generation trust key is missing or has unsafe ownership or permissions'
+            verification=$("${root%/}/usr/bin/corec" verify "$generation_directory" \
+                --trusted-public-key "$trust_key") \
+                || fail 'selected generation failed signature, payload or platform verification'
+            [[ $verification == "verified $generation_id" ]] \
+                || fail 'verified generation ID does not match the current pointer'
+            expected_target="$generation_directory/bin/homekhelperd"
+            printf 'generation: %s (signature, payloads and selection verified)\n' "$generation_id"
+        fi
+    fi
+
+    [[ -L $runtime_link ]] || fail 'resolved daemon runtime link is missing or unsafe'
+    actual_target=$(readlink -- "$runtime_link") \
+        || fail 'cannot read resolved daemon runtime link'
+    [[ $actual_target == "$expected_target" ]] \
+        || fail 'resolved daemon runtime link does not match the selected installation'
+    printf '%s\n' 'generation runtime link: verified'
+}
+
 verify_builder_client_install() {
     local root=$1
     local directory="${root%/}/etc/homekhelper"
@@ -257,6 +316,7 @@ case "$platform" in
             fail 'an interrupted install snapshot exists; run sudo /usr/lib/homekhelper/recover-debian-install.sh --recover'
         fi
         verify_linux_install_inventory "$diagnostics_root"
+        verify_linux_generation_selection "$diagnostics_root"
         command -v systemctl >/dev/null 2>&1 || fail 'systemctl is unavailable'
         for unit in homekhelper-privileged.service homekhelperd.service; do
             if ! systemctl is-active --quiet "$unit"; then

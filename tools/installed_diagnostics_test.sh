@@ -9,6 +9,9 @@ readonly diagnostics_root="$temporary_directory/install-root"
 trap 'rm -rf -- "$temporary_directory"' EXIT
 mkdir -p -- "$stubs" "$diagnostics_root/usr/bin" "$diagnostics_root/usr/lib/homekhelper" \
     "$diagnostics_root/etc/systemd/system"
+readonly runtime_root="$temporary_directory/runtime"
+mkdir -p -- "$runtime_root"
+export HOMEKHELPER_DIAGNOSTICS_RUNTIME_ROOT="$runtime_root"
 
 inventory="$diagnostics_root/usr/lib/homekhelper/installed-artifacts.sha256"
 : > "$inventory"
@@ -29,7 +32,17 @@ for relative in \
     etc/systemd/system/homekhelper-openvpn@.service \
     etc/systemd/system/homekhelper-openvpn-client@.service \
     etc/systemd/system/homekhelper-luks-boot@.service; do
-    printf 'diagnostic fixture: %s\n' "$relative" > "$diagnostics_root/$relative"
+    if [[ $relative == usr/bin/corec ]]; then
+        cat > "$diagnostics_root/$relative" <<'COREC_STUB'
+#!/usr/bin/env bash
+[[ $1 == verify && $3 == --trusted-public-key ]] || exit 2
+[[ ${TEST_COREC_VERIFY_FAILURE:-false} == false ]] || exit 1
+generation_id=${TEST_COREC_VERIFY_ID:-${2##*/}}
+printf 'verified %s\n' "$generation_id"
+COREC_STUB
+    else
+        printf 'diagnostic fixture: %s\n' "$relative" > "$diagnostics_root/$relative"
+    fi
     if [[ $relative == usr/bin/* || $relative == usr/lib/homekhelper/recover-debian-install.sh ]]; then
         chmod 0755 "$diagnostics_root/$relative"
     else
@@ -39,6 +52,7 @@ for relative in \
     printf '%s  %s\n' "$digest" "$relative" >> "$inventory"
 done
 chmod 0644 "$inventory"
+ln -s "$diagnostics_root/usr/bin/homekhelperd" "$runtime_root/current-daemon"
 
 cat > "$stubs/uname" <<'STUB'
 #!/usr/bin/env bash
@@ -122,9 +136,48 @@ HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" \
     > "$temporary_directory/linux.out"
 grep -Fxq 'health: ok' "$temporary_directory/linux.out"
-grep -Fxq 'installed artifacts: verified (19 files)' "$temporary_directory/linux.out"
+grep -Fxq 'installed artifacts: verified (20 files)' "$temporary_directory/linux.out"
+grep -Fxq 'generation: package daemon (no activated generation)' "$temporary_directory/linux.out"
+grep -Fxq 'generation runtime link: verified' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder service: disabled' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder client: disabled' "$temporary_directory/linux.out"
+
+# A selected generation must be signature-verified and match the systemd runtime link.
+generation_id=12345678-1234-1234-1234-123456789abc
+generation_root="$diagnostics_root/var/lib/homekhelper-generations"
+generation_directory="$generation_root/$generation_id"
+install -d "$generation_directory/bin"
+printf '%s\n' "$generation_id" > "$generation_root/current"
+printf '%s\n' 'test-only public key' > "$generation_root/trusted-generation-public-key"
+printf '%s\n' 'generation daemon fixture' > "$generation_directory/bin/homekhelperd"
+chmod 0644 "$generation_root/current" "$generation_root/trusted-generation-public-key"
+ln -s "$generation_directory/bin/homekhelperd" "$temporary_directory/generation-daemon-link"
+mv -Tf "$temporary_directory/generation-daemon-link" "$runtime_root/current-daemon"
+TEST_COREC_VERIFY_FAILURE=false HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation.out"
+grep -Fxq "generation: $generation_id (signature, payloads and selection verified)" \
+    "$temporary_directory/generation.out"
+ln -s "$diagnostics_root/usr/bin/homekhelperd" "$temporary_directory/package-daemon-link"
+mv -Tf "$temporary_directory/package-daemon-link" "$runtime_root/current-daemon"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation-mismatch.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a runtime link for a different selected generation' >&2
+    exit 1
+fi
+grep -Fq 'resolved daemon runtime link does not match the selected installation' \
+    "$temporary_directory/generation-mismatch.out"
+ln -s "$generation_directory/bin/homekhelperd" "$temporary_directory/generation-daemon-link"
+mv -Tf "$temporary_directory/generation-daemon-link" "$runtime_root/current-daemon"
+if TEST_COREC_VERIFY_FAILURE=true HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation-invalid-signature.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a generation rejected by corec verification' >&2
+    exit 1
+fi
+grep -Fq 'selected generation failed signature, payload or platform verification' \
+    "$temporary_directory/generation-invalid-signature.out"
+rm -rf -- "$generation_root"
+ln -s "$diagnostics_root/usr/bin/homekhelperd" "$temporary_directory/package-daemon-link"
+mv -Tf "$temporary_directory/package-daemon-link" "$runtime_root/current-daemon"
 luks_unit="$diagnostics_root/etc/systemd/system/homekhelper-luks-boot@.service"
 mv -- "$luks_unit" "$temporary_directory/homekhelper-luks-boot@.service"
 if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
