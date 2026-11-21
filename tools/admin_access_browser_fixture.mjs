@@ -57,6 +57,7 @@ const browserScript = [
     let authenticatedUser = 'admin';
     let simulatedUserPostResponseLoss = false;
     let simulatedGroupPostResponseLoss = false;
+    let simulatedPatchHttpErrorAfterCommit = false;
     const clone = (value) => JSON.parse(JSON.stringify(value));
     const matches = (pattern, value) => {
       const wildcard = pattern.indexOf('*');
@@ -126,6 +127,9 @@ const browserScript = [
         if (body.display_name !== undefined) target.display_name = body.display_name;
         if (body.enabled !== undefined) target.enabled = body.enabled;
         if (body.administrator !== undefined) target.roles = body.administrator ? [...new Set([...target.roles, 'administrator'])] : target.roles.filter((role) => role !== 'administrator');
+        if (username === 'outsider' && body.enabled === false && simulatedPatchHttpErrorAfterCommit) {
+          throw Object.assign(new Error('Simulated session revocation failed after user update'), { status: 500 });
+        }
         return clone(target);
       }
       if (userId && !userId.includes('/') && method === 'DELETE') {
@@ -193,7 +197,7 @@ const browserScript = [
     function toast(message) { toastMessages.push(message); }
     function errorMessage(reason, fallback) { return reason?.message || fallback; }
     window.confirm = () => true;
-    window.fixture = { state, json, authorize, setUser(username) { authenticatedUser = username; }, get lostResponses() { return {user: simulatedUserPostResponseLoss, group: simulatedGroupPostResponseLoss}; } };
+    window.fixture = { state, json, authorize, setUser(username) { authenticatedUser = username; }, get lostResponses() { return {user: simulatedUserPostResponseLoss, group: simulatedGroupPostResponseLoss}; }, simulatePatchHttpErrorAfterCommit(value) { simulatedPatchHttpErrorAfterCommit = value; } };
   `,
   `
     window.runJourney = async () => {
@@ -299,9 +303,11 @@ const browserScript = [
           document.querySelector('#server-groups').textContent.includes('permission to manage group management');
         const disableAccount = [...refreshedOutsiderRow.querySelectorAll('button')]
           .find((button) => button.textContent === 'Disable');
+        window.fixture.simulatePatchHttpErrorAfterCommit(true);
         await disableAccount.onclick();
-        const userManagementIndependentOfGroups = !state.users.find((user) => user.username === 'outsider').enabled &&
-          toastMessages.includes('User disabled');
+        const committedUserUpdateStillReportsHttpFailure = !state.users.find((user) => user.username === 'outsider').enabled &&
+          toastMessages.includes('Simulated session revocation failed after user update') &&
+          !toastMessages.includes('User disabled');
         const checks = {
           createdUserAndGroup: state.users.some((user) => user.username === 'casey') && state.groups.some((group) => group.name === 'family'),
           committedUserResponseLossRecovered: window.fixture.lostResponses.user && userCreateRecovered,
@@ -316,7 +322,7 @@ const browserScript = [
           appVisibleOnlyToGrantedGroup: app.status === 200 && outsiderStatus === 403,
           finalEnabledAdministratorCannotBeDemoted: finalAdminProtected,
           restrictedUserCannotGrantSelfAdministrator: roleGrantDenied,
-          userManagerWorksWithoutGroupManagerPermission: partialDirectory.usersAccess && userManagementIndependentOfGroups,
+          userManagerWorksWithoutGroupManagerPermission: partialDirectory.usersAccess && committedUserUpdateStillReportsHttpFailure,
           unavailableGroupToolsAreDisabled: userCanManageGroups,
         };
         document.body.dataset.checks = JSON.stringify(checks);

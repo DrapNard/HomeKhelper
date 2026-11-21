@@ -2952,7 +2952,11 @@ async function patchUserAndConfirm(username, patch, matchesPatch) {
 
   const directory = await refreshServerDirectory();
   if (mutationError) {
-    if (!directory.usersAccess) throw mutationError || directory.usersError;
+    // An HTTP error can report a partial server-side failure even when the requested field
+    // changed (for example, the account update committed but session revocation failed). Keep
+    // the refreshed directory visible, but preserve that actionable failure for the caller.
+    // Only a transport error with no HTTP status can be resolved from a matching readback.
+    if (!directory.usersAccess || mutationError.status) throw mutationError;
     const updatedUser = directory.users.find((user) => user.username === username);
     if (!updatedUser || !matchesPatch(updatedUser)) throw mutationError;
   }
