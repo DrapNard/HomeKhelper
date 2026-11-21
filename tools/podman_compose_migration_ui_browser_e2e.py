@@ -143,6 +143,8 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
     try:
         devtools = browser.connect_browser(process, port, BASE_URL, stderr, "Compose migration browser did not start")
         devtools.command("Page.enable")
+        devtools.command("Network.enable")
+        devtools.capture_navigation_network = True
         browser.navigate_browser(devtools, process, stderr, BASE_URL)
         login = json.loads(browser.evaluate(devtools, f"""(async()=>{{
           const r=await fetch('/api/v1/auth/login',{{method:'POST',headers:{{'content-type':'application/json'}},
@@ -158,11 +160,16 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
           const csrf=sessionStorage.getItem('homekhelper.csrf');
           const request=(url,options={{}})=>fetch(url,{{...options,credentials:'same-origin',headers:{{'x-csrf-token':csrf,...(options.headers||{{}})}}}});
           const nav=[...document.querySelectorAll('#nav button')].find(b=>b.getAttribute('aria-label')==='Apps');
-          if(!nav) throw Error('Apps workspace is unavailable'); nav.click(); await delay(500);
-          const cards=[...document.querySelectorAll('#plugin-page .app-manager-card')].filter(c=>c.textContent.includes({json.dumps(STACK_NAME)}));
-          const card=cards.find(c=>[...c.querySelectorAll('button')].some(b=>b.textContent.trim()==='Edit Compose'));
-          const edit=[...(card?.querySelectorAll('button')||[])].find(b=>b.textContent.trim()==='Edit Compose');
-          if(!edit) throw Error(`installed Podman stack editor is not visible; matching cards: ${{cards.length}}`);
+          if(!nav) throw Error('Apps workspace is unavailable'); nav.click();
+          let cards=[],card=null,edit=null;
+          for(let i=0;i<80;i++){{
+            await delay(100);
+            cards=[...document.querySelectorAll('#plugin-page .app-manager-card')].filter(c=>c.textContent.includes({json.dumps(STACK_NAME)}));
+            card=cards.find(c=>[...c.querySelectorAll('button')].some(b=>b.textContent.trim()==='Edit Compose'));
+            edit=[...(card?.querySelectorAll('button')||[])].find(b=>b.textContent.trim()==='Edit Compose');
+            if(edit) break;
+          }}
+          if(!edit) throw Error(`installed Podman stack editor is not visible after waiting 8 seconds; matching cards: ${{cards.length}}; page: ${{document.querySelector('#plugin-page')?.innerText.slice(0,1200)||'missing'}}`);
           if(edit.disabled) throw Error(`installed Podman stack editor is disabled: ${{edit.title||'runtime capability unavailable'}}`);
           edit.click();
           let form=null,textarea=null,editorError='';
@@ -197,13 +204,16 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
             if(isCopy&&copyCount===2&&response.ok){{lostCommittedCopy=true;return new Response(JSON.stringify({{error:'test injected lost response after provider commit'}}),{{status:500,headers:{{'content-type':'application/json'}}}});}}
             return response;
           }};
+          const applyButton=[...form.querySelectorAll('button')].find(x=>x.textContent.trim()==='Apply stack changes');
+          const wasApplyDisabled=applyButton?.disabled??true;
           clickText(form,'Apply stack changes');
+          if(wasApplyDisabled) return JSON.stringify({{copyCount,receiptLookupCount,lostCommittedCopy,wasApplyDisabled,formText:form.innerText}});
           for(let i=0;i<360;i++){{
             await delay(250);
             const dialog=document.querySelector('#host-access-dialog');
             if(dialog?.open&&!dialog.dataset.e2eSubmitted){{dialog.dataset.e2eSubmitted='true';const auth=document.querySelector('#host-access-form');auth.elements.password.value={json.dumps(migration.PASSWORD)};auth.elements.acknowledged.checked=true;auth.requestSubmit();}}
             const error=form.querySelector('.ui-alert--danger:not([hidden])');
-            if(error){{ if({str(inject_second_copy_failure).lower()}&&copyCount===2)return JSON.stringify({{error:error.textContent,copyCount,receiptLookupCount,lostCommittedCopy}}); if(!{str(inject_second_copy_failure).lower()}) throw Error(`migration UI error: ${{error.textContent}}`); }}
+            if(error){{ if({str(inject_second_copy_failure).lower()})return JSON.stringify({{error:error.textContent,copyCount,receiptLookupCount,lostCommittedCopy,migrationStatus:preview.querySelector('[role="status"]')?.innerText}}); throw Error(`migration UI error: ${{error.textContent}}`); }}
             if(!{str(inject_second_copy_failure).lower()}){{
               const [catalogResponse,runtimeResponse]=await Promise.all([
                 request('/api/v1/plugins/apps.core/operations/list_catalog',{{method:'POST',headers:{{'content-type':'application/json'}},body:'{{}}'}}),
@@ -214,9 +224,49 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
               if(ready)return JSON.stringify({{copyCount,ready:true}});
             }}
           }}
-          throw Error('Compose migration did not reach its expected result');
+          const resourceTrace=performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/v1/')).slice(-30).map(x=>({{path:new URL(x.name).pathname,duration:Math.round(x.duration),responseStart:Math.round(x.responseStart),responseEnd:Math.round(x.responseEnd),transferSize:x.transferSize}}));
+          return JSON.stringify({{copyCount,receiptLookupCount,lostCommittedCopy,wasApplyDisabled,applyDisabled:applyButton?.disabled,confirmed:preview.querySelector('[name="confirm-compose-update"]')?.checked,applyConfirmation:preview.querySelector('[name="apply-confirmation"]')?.value,volumeConfirmation:preview.querySelector('[name="volume-confirmation"]')?.value,migrationStatus:preview.querySelector('[role="status"]')?.innerText,alerts:[...form.querySelectorAll('.ui-alert--danger:not([hidden])')].map(x=>x.innerText),hostAccessDialogOpen:document.querySelector('#host-access-dialog')?.open||false,resourceTrace}});
         }})()"""
-        return json.loads(browser.evaluate(devtools, expression, timeout=240))
+        result = json.loads(browser.evaluate(devtools, expression, timeout=240))
+        result["networkEvents"] = [
+            {
+                "event": event.get("event"),
+                "request_id": event.get("request_id"),
+                "status": event.get("status"),
+                "path": event.get("path"),
+            }
+            for event in devtools.navigation_events
+            if event.get("path", "").startswith("/api/v1/plugins/")
+        ][-20:]
+        response_summaries = []
+        for event in devtools.navigation_events:
+            if (
+                event.get("event") != "Network.responseReceived"
+                or event.get("path") != "/api/v1/plugins/vpn.reverse-proxy/operations/list"
+                or not event.get("request_id")
+            ):
+                continue
+            try:
+                response_body = devtools.command(
+                    "Network.getResponseBody", requestId=event["request_id"]
+                )
+                payload = response_body.get("body", "")
+                if response_body.get("base64Encoded"):
+                    payload = base64.b64decode(payload).decode("utf-8")
+                parsed = json.loads(payload)
+                response_summaries.append(
+                    {
+                        "status": event.get("status"),
+                        "json_type": type(parsed).__name__,
+                        "array_length": len(parsed) if isinstance(parsed, list) else None,
+                    }
+                )
+            except Exception as error:
+                response_summaries.append(
+                    {"status": event.get("status"), "body_error": str(error)[:240]}
+                )
+        result["reverseProxyResponseSummaries"] = response_summaries
+        return result
     finally:
         if devtools is not None:
             devtools.close()
@@ -304,7 +354,8 @@ def main() -> None:
             or failed.get("receiptLookupCount", 0) < 1
         ):
             raise RuntimeError(
-                "failure injection did not lose the second committed copy response and query its durable receipt"
+                "failure injection did not lose the second committed copy response and query its durable receipt: "
+                f"{failed}"
             )
         after_failure = runtime_inventory(api)
         catalog_after_failure = catalog_entries(api)
