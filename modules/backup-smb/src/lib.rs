@@ -1075,6 +1075,41 @@ fn resolve_restore_target(files_root: &Path, relative: &str) -> Result<PathBuf> 
     Ok(target)
 }
 
+fn resolve_restore_target_pinned(
+    files_root: &Path,
+    relative: &str,
+) -> Result<(PinnedDirectory, PathBuf)> {
+    validate_relative_path(relative, "SMB restore destination")?;
+    let root = fs::canonicalize(files_root).context("resolve managed Files root")?;
+    let mut components = Path::new(relative)
+        .components()
+        .map(|component| match component {
+            Component::Normal(component) => Ok(component.to_os_string()),
+            _ => bail!("SMB restore destination must be a portable relative path"),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let name = components
+        .pop()
+        .context("SMB restore destination has no final component")?;
+    let mut parent = PinnedDirectory::open(&root)?;
+    for component in components {
+        parent = parent
+            .open_child(&component, false)?
+            .context("SMB restore parent directory does not exist")?;
+    }
+
+    // Build all subsequent paths from this open directory handle. This keeps staging and
+    // publication attached to the validated parent if another process renames or replaces its
+    // original name while the restore is in progress.
+    let target = parent.path().join(name);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => bail!("SMB restore destination exists; overwrite is not supported"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect SMB restore destination"),
+    }
+    Ok((parent, target))
+}
+
 fn version_directory(
     mount_root: &Path,
     inspector: &dyn SmbMountInspector,
@@ -1133,15 +1168,13 @@ fn restore_smb_backup(
     let manifest =
         verify_smb_backup_version(&version_path).context("verify SMB backup before restore")?;
     mount_check()?;
-    let target = resolve_restore_target(files_root, relative)?;
-    let parent = target
-        .parent()
-        .context("SMB restore destination has no parent")?;
+    let (parent, target) = resolve_restore_target_pinned(files_root, relative)?;
+    let parent_path = parent.path();
     let name = target
         .file_name()
         .and_then(|value| value.to_str())
         .context("SMB restore destination name is invalid")?;
-    let staging = parent.join(format!(
+    let staging = parent_path.join(format!(
         ".{name}.homekhelper-smb-restore-{}.staging",
         Uuid::new_v4()
     ));
@@ -1171,7 +1204,7 @@ fn restore_smb_backup(
         mount_check()?;
         publish_no_replace(&staging, &target)
             .context("publish SMB restore atomically without replacement")?;
-        sync_directory(parent).context("synchronize SMB restore publication")?;
+        sync_directory(&parent_path).context("synchronize SMB restore publication")?;
         Ok(serde_json::json!({
             "id": plan.id,
             "version": version,
@@ -1183,7 +1216,7 @@ fn restore_smb_backup(
     })();
     match staged {
         Ok(report) => Ok(report),
-        Err(error) => match cleanup_restore_staging(parent, &staging) {
+        Err(error) => match cleanup_restore_staging(&parent_path, &staging) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(error.context(format!(
                 "SMB restore failed; staging cleanup also failed at {}: {cleanup:#}",
@@ -1962,6 +1995,39 @@ mod tests {
             sha256: "c".repeat(64),
         }];
         assert!(smb_restore_acl_resources("restored", &invalid).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restore_publication_stays_with_pinned_parent_after_path_replacement() {
+        use std::os::unix::fs::symlink;
+
+        let root = root("restore-pinned-parent");
+        let files_root = root.join("files");
+        let named_parent = files_root.join("restore");
+        let detached_parent = files_root.join("restore-detached");
+        let outside = root.join("outside");
+        fs::create_dir_all(&named_parent).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let (parent, target) =
+            resolve_restore_target_pinned(&files_root, "restore/recovered").unwrap();
+        let parent_path = parent.path();
+        let staging = parent_path.join(".recovered.staging");
+
+        fs::rename(&named_parent, &detached_parent).unwrap();
+        symlink(&outside, &named_parent).unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("notes.txt"), b"restored safely").unwrap();
+        publish_no_replace(&staging, &target).unwrap();
+        sync_directory(&parent_path).unwrap();
+
+        assert_eq!(
+            fs::read(detached_parent.join("recovered/notes.txt")).unwrap(),
+            b"restored safely"
+        );
+        assert!(!outside.join("recovered").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
