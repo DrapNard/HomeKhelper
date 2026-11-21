@@ -10583,23 +10583,81 @@ fn merge_configured_managed_volume_roots(
 }
 
 fn list_managed_volume_roots() -> Result<Vec<ManagedVolumeRoot>> {
-    let roots = configured_managed_volume_roots()?;
-    roots
-        .into_keys()
-        .map(|id| {
-            let directory = managed_volume_root(Some(&id))?;
-            let mount_path = live_mount_containing(&directory)?
-                .map(|mount| mount.mount_path)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("managed volume root is not on a mounted filesystem")
-                })?;
-            Ok(ManagedVolumeRoot {
-                id,
-                mount_path,
-                directory,
+    #[cfg(target_os = "linux")]
+    {
+        // Keep the workload-root registry and storage-mount inventory stable together. An
+        // unplugged external disk is a normal state, though: omit that root from the usable
+        // workload choices while keeping the default root available.
+        return with_managed_storage_topology_lock(list_managed_volume_roots_locked);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        configured_managed_volume_roots()?
+            .into_keys()
+            .map(|id| {
+                let directory = managed_volume_root(Some(&id))?;
+                let mount_path = live_mount_containing(&directory)?
+                    .map(|mount| mount.mount_path)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("managed volume root is not on a mounted filesystem")
+                    })?;
+                Ok(ManagedVolumeRoot {
+                    id,
+                    mount_path,
+                    directory,
+                })
             })
-        })
-        .collect()
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn list_managed_volume_roots_locked() -> Result<Vec<ManagedVolumeRoot>> {
+    let roots = configured_managed_volume_roots()?;
+    let mounts = read_storage_mount_registry()?;
+    let mut available = Vec::with_capacity(roots.len());
+    for (id, root) in roots {
+        if let Some(expected_mount_path) = registered_managed_root_mount_path(&id, &root)? {
+            let record = mounts
+                .values()
+                .find(|record| record.mount_path == expected_mount_path)
+                .context("registered managed workload root has no storage mount record")?;
+            let mounted = verify_homekhelper_storage_mount(record)?;
+            let target_occupied = host_mount_at(&record.mount_path)?.is_some();
+            if !managed_volume_root_should_be_listed(&id, mounted, target_occupied)? {
+                continue;
+            }
+        }
+
+        let directory = managed_volume_root(Some(&id))?;
+        let mount_path = live_mount_containing(&directory)?
+            .map(|mount| mount.mount_path)
+            .ok_or_else(|| anyhow::anyhow!("managed volume root is not on a mounted filesystem"))?;
+        available.push(ManagedVolumeRoot {
+            id,
+            mount_path,
+            directory,
+        });
+    }
+    Ok(available)
+}
+
+#[cfg(target_os = "linux")]
+fn managed_volume_root_should_be_listed(
+    root_id: &str,
+    registered_mount_verified: bool,
+    mount_target_occupied: bool,
+) -> Result<bool> {
+    if root_id == "default" {
+        return Ok(true);
+    }
+    if registered_mount_verified {
+        return Ok(true);
+    }
+    if mount_target_occupied {
+        bail!("registered workload storage target is occupied by an unverified filesystem")
+    }
+    Ok(false)
 }
 
 fn register_managed_volume_root(id: &str, mount_path: &Path) -> Result<ManagedVolumeRoot> {
@@ -18355,6 +18413,15 @@ mod tests {
             validate_managed_volume_root_mount_layout(root, Some(expected), &replaced_parent)
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workload_root_inventory_omits_offline_roots_but_rejects_replaced_mounts() {
+        assert!(managed_volume_root_should_be_listed("default", false, false).unwrap());
+        assert!(managed_volume_root_should_be_listed("archive", true, true).unwrap());
+        assert!(!managed_volume_root_should_be_listed("archive", false, false).unwrap());
+        assert!(managed_volume_root_should_be_listed("archive", false, true).is_err());
     }
 
     #[test]
