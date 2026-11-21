@@ -630,6 +630,34 @@ fn validate_registry_index(registry: &PluginRegistryUnsigned, now_unix: u64) -> 
     Ok(())
 }
 
+fn select_registry_package<'a>(
+    packages: &'a [PluginRegistryPackage],
+    plugin_id: &str,
+    requirement: &semver::VersionReq,
+) -> Result<&'a PluginRegistryPackage> {
+    let mut candidates = packages
+        .iter()
+        .filter(|package| package.id == plugin_id)
+        .filter_map(|package| {
+            semver::Version::parse(&package.version)
+                .ok()
+                .filter(|version| requirement.matches(version))
+                .map(|version| (package, version))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| right.1.cmp_precedence(&left.1));
+    let (selected, selected_version) = candidates
+        .first()
+        .context("registry has no package matching the requested plugin and version")?;
+    if candidates
+        .get(1)
+        .is_some_and(|(_, version)| version.cmp_precedence(selected_version).is_eq())
+    {
+        bail!("signed registry has ambiguous equal-precedence versions for {plugin_id}")
+    }
+    Ok(selected)
+}
+
 fn validate_registry_dependency_availability(
     plugins: &BTreeMap<(String, String), ExternalPluginSource>,
 ) -> Result<()> {
@@ -1032,18 +1060,7 @@ async fn fetch_registry_package(
     )
     .await?;
     let registry = verify_signed_plugin_registry(&registry_bytes, &trusted, registry_now_unix()?)?;
-    let selected = registry
-        .packages
-        .iter()
-        .filter(|package| package.id == plugin_id)
-        .filter_map(|package| {
-            semver::Version::parse(&package.version)
-                .ok()
-                .filter(|version| requirement.matches(version))
-                .map(|version| (package, version))
-        })
-        .max_by(|left, right| left.1.cmp(&right.1))
-        .map(|(package, _)| package)
+    let selected = select_registry_package(&registry.packages, plugin_id, &requirement)
         .with_context(|| format!("registry has no {plugin_id} package matching {requirement}"))?;
     let manifest_url = registry_resource_url(&index_url, &selected.manifest_path)?;
     let payload_url = registry_resource_url(&index_url, &selected.payload_path)?;
@@ -4502,6 +4519,30 @@ mod tests {
                 .collect(),
             ui: Vec::new(),
         }
+    }
+
+    #[test]
+    fn single_package_selection_rejects_equal_precedence_build_metadata_versions() {
+        let package = |version: &str| PluginRegistryPackage {
+            id: "demo.plugin".into(),
+            version: version.into(),
+            manifest_path: format!("packages/demo.plugin/{version}/plugin.json"),
+            manifest_sha256: "a".repeat(64),
+            payload_path: format!("packages/demo.plugin/{version}/plugin.wasm"),
+            payload_sha256: "b".repeat(64),
+            payload_size_bytes: 8,
+        };
+        let requirement = semver::VersionReq::parse("*").unwrap();
+        let packages = vec![package("1.2.3+blue"), package("1.2.3+green")];
+
+        let error = select_registry_package(&packages, "demo.plugin", &requirement)
+            .err()
+            .expect("equal-precedence versions must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("ambiguous equal-precedence versions")
+        );
     }
 
     fn write_registry_source(root: &Path, source: &ExternalPluginSource) -> PathBuf {
