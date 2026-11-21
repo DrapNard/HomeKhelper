@@ -4575,6 +4575,7 @@ pub fn validate_managed_volume_mount_path(path: &Path) -> Result<()> {
         || path.as_os_str().as_encoded_bytes().contains(&0)
         || raw_path.ends_with('/')
         || raw_path.contains("//")
+        || raw_path.contains(',')
         || raw_path
             .split('/')
             .any(|component| matches!(component, "." | ".."))
@@ -5055,6 +5056,10 @@ fn validate_container_volumes(volumes: &[ContainerVolume]) -> Result<()> {
             || volume.mount_path == "/"
             || volume.mount_path.len() > 512
             || volume.mount_path.contains("//")
+            // `manage_container` passes bind mounts through the runtime's comma-separated
+            // `--mount` grammar. Until that grammar can safely encode commas in both host and
+            // container paths, reject them here instead of silently mounting a truncated path.
+            || volume.mount_path.contains(',')
             || volume.mount_path.ends_with('/')
             || volume
                 .mount_path
@@ -7070,6 +7075,7 @@ mod tests {
             "relative",
             "/mnt/../etc",
             "/mnt//data",
+            "/mnt/data,archive",
             "/mnt/./data",
             "/mnt/data/",
         ] {
@@ -9439,6 +9445,13 @@ mod tests {
             owner_gid: None,
         };
         assert!(validate_container_volumes(std::slice::from_ref(&safe)).is_ok());
+        assert!(
+            validate_container_volumes(&[ContainerVolume {
+                mount_path: "/var/lib/app,data".into(),
+                ..safe.clone()
+            }])
+            .is_err()
+        );
         let incomplete_owner = ContainerVolume {
             owner_uid: Some(1000),
             ..safe.clone()
