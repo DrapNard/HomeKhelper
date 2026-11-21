@@ -107,8 +107,7 @@ corec registry-fetch-closure \
   --output ./dist/example-app-closure
 
 corec build \
-  --plugin ./dist/example-app-closure/example.app/2.1.0/plugin.json \
-  --plugin ./dist/example-app-closure/example.lib/1.4.2/plugin.json \
+  --plugin-closure ./dist/example-app-closure \
   --signing-key /etc/homekhelper/generation-ed25519.key
 ```
 
@@ -118,7 +117,10 @@ conflicts, dependency cycles, equal-precedence ambiguous versions, closures over
 aggregate payloads over 512 MiB. It stages a complete package tree and atomically publishes it
 without replacing an existing output path. The generated package manifests use relative payload
 paths so they can be passed directly to `corec build`; the command prints each resolved manifest
-path so the exact dependency versions can be supplied to the builder.
+path so the exact dependency versions can be supplied to the builder. `corec build --plugin-closure`
+accepts this package tree directly, verifies each `<plugin-id>/<version>/plugin.json` identity and
+confined payload, then includes the complete closure in the signed generation. Individual local
+manifests can still be added with `--plugin`.
 
 ## Generation source identity
 

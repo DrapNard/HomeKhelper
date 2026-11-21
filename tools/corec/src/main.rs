@@ -88,6 +88,10 @@ enum Command {
         /// are copied into, and therefore authenticated by, the resulting generation.
         #[arg(long = "plugin")]
         plugins: Vec<PathBuf>,
+        /// A package tree created by `registry-fetch-closure`. Every plugin manifest and its
+        /// declared payload are verified and included in the signed generation.
+        #[arg(long = "plugin-closure")]
+        plugin_closures: Vec<PathBuf>,
         /// A declarative KV-state migration. Migration documents are copied into the signed
         /// generation and can only perform the bounded operations defined by corec.
         #[arg(long = "migration")]
@@ -3762,6 +3766,81 @@ fn assemble_generation(
     )
 }
 
+/// Discover manifests in `registry-fetch-closure` output trees. The tree format is deliberately
+/// fixed (`<plugin-id>/<semver>/plugin.json`) so a local install cannot silently omit a dependency
+/// or consume manifests from an unrelated directory. Payload paths are verified before the
+/// regular generation assembly repeats its own confinement checks.
+fn discover_plugin_closure_manifests(closures: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut manifests = Vec::new();
+    for closure in closures {
+        let package_count_before = manifests.len();
+        let metadata = fs::symlink_metadata(closure)
+            .with_context(|| format!("inspect plugin closure {}", closure.display()))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("plugin closure root must be a regular directory")
+        }
+
+        let mut plugin_directories = fs::read_dir(closure)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        plugin_directories.sort();
+        for plugin_directory in plugin_directories {
+            let plugin_metadata = fs::symlink_metadata(&plugin_directory)?;
+            if !plugin_metadata.is_dir() || plugin_metadata.file_type().is_symlink() {
+                bail!("plugin closure contains a non-directory package entry")
+            }
+            let plugin_id = plugin_directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("plugin closure contains a non-UTF-8 plugin ID")?;
+            validate_plugin_id(plugin_id)?;
+
+            let mut version_directories = fs::read_dir(&plugin_directory)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            version_directories.sort();
+            if version_directories.is_empty() {
+                bail!("plugin closure package has no version directory")
+            }
+            for version_directory in version_directories {
+                let version_metadata = fs::symlink_metadata(&version_directory)?;
+                if !version_metadata.is_dir() || version_metadata.file_type().is_symlink() {
+                    bail!("plugin closure contains a non-directory version entry")
+                }
+                let version = version_directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("plugin closure contains a non-UTF-8 package version")?;
+                validate_plugin_package_version(version)
+                    .context("plugin closure directory has an invalid package version")?;
+
+                let manifest_path = version_directory.join("plugin.json");
+                let manifest_metadata = fs::symlink_metadata(&manifest_path)
+                    .context("plugin closure version has no plugin.json manifest")?;
+                if !manifest_metadata.is_file() || manifest_metadata.file_type().is_symlink() {
+                    bail!("plugin closure manifest must be a regular non-symbolic-link file")
+                }
+                let source: ExternalPluginSource =
+                    serde_json::from_slice(&fs::read(&manifest_path)?)
+                        .context("parse plugin closure manifest")?;
+                if source.id != plugin_id || source.version != version {
+                    bail!("plugin closure manifest identity does not match its directory")
+                }
+                safe_plugin_payload(&manifest_path, &source.payload)
+                    .context("verify plugin closure payload confinement")?;
+                manifests.push(manifest_path);
+                if manifests.len() > MAX_PLUGIN_CLOSURE_PACKAGES {
+                    bail!("plugin closure exceeds its package limit")
+                }
+            }
+        }
+        if manifests.len() == package_count_before {
+            bail!("plugin closure contains no packages")
+        }
+    }
+    Ok(manifests)
+}
+
 fn assemble_generation_from(
     daemon: &Path,
     web_assets: &Path,
@@ -4148,10 +4227,13 @@ fn main() -> Result<()> {
             daemon,
             signing_key: key_path,
             plugins,
+            plugin_closures,
             migrations,
             reproducible,
         } => {
-            assemble_generation(&output, daemon.as_deref(), &plugins, &migrations)?;
+            let mut all_plugins = plugins;
+            all_plugins.extend(discover_plugin_closure_manifests(&plugin_closures)?);
+            assemble_generation(&output, daemon.as_deref(), &all_plugins, &migrations)?;
             let id = build(&output, &signing_key(&key_path)?, reproducible)?;
             println!("created signed generation {id}")
         }
@@ -5107,6 +5189,29 @@ mod tests {
         assert_eq!(
             registry_ca_certificate,
             Some(PathBuf::from("./test-ca.pem"))
+        );
+    }
+
+    #[test]
+    fn build_cli_accepts_a_fetched_plugin_closure() {
+        let cli = Cli::try_parse_from([
+            "corec",
+            "build",
+            "--plugin-closure",
+            "./dist/example-app-closure",
+            "--signing-key",
+            "generation.key",
+        ])
+        .unwrap();
+        let Command::Build {
+            plugin_closures, ..
+        } = cli.command
+        else {
+            panic!("expected build command")
+        };
+        assert_eq!(
+            plugin_closures,
+            [PathBuf::from("./dist/example-app-closure")]
         );
     }
 
@@ -6141,6 +6246,73 @@ mod tests {
             )
             .is_err()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_signed_build_discovers_and_bundles_every_registry_closure_dependency() {
+        let root = temp_dir("local-plugin-closure-build");
+        let daemon = root.join("daemon-source");
+        let web = root.join("web-source");
+        let closure = root.join("closure");
+        let output = root.join("output");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(&daemon, b"daemon").unwrap();
+        fs::write(web.join("app.js"), b"web app").unwrap();
+
+        for (id, version, dependencies) in [
+            ("example.app", "2.1.0", vec![("example.lib", "^1.0")]),
+            ("example.lib", "1.4.0", vec![]),
+        ] {
+            let version_directory = closure.join(id).join(version);
+            fs::create_dir_all(&version_directory).unwrap();
+            fs::write(version_directory.join("plugin.wasm"), b"wasm payload").unwrap();
+            let source = plugin_source(id, version, &dependencies);
+            fs::write(
+                version_directory.join("plugin.json"),
+                serde_json::to_vec(&source).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let manifests = discover_plugin_closure_manifests(std::slice::from_ref(&closure)).unwrap();
+        assert_eq!(manifests.len(), 2);
+        assemble_generation_from(&daemon, &web, &output, &manifests, &[]).unwrap();
+        build(&output, &key(), true).unwrap();
+        verify_generation(&output, &key().verifying_key()).unwrap();
+
+        let app: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(output.join("plugins/example.app.json")).unwrap())
+                .unwrap();
+        let library: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(output.join("plugins/example.lib.json")).unwrap())
+                .unwrap();
+        assert_eq!(app.dependencies.get("example.lib").unwrap(), "^1.0");
+        assert!(library.dependencies.is_empty());
+        assert_eq!(
+            fs::read(output.join("plugins/payloads/example.app.wasm")).unwrap(),
+            b"wasm payload"
+        );
+        assert_eq!(
+            fs::read(output.join("plugins/payloads/example.lib.wasm")).unwrap(),
+            b"wasm payload"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_signed_build_rejects_symlinked_plugin_closure_entries() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("local-plugin-closure-symlink");
+        let closure = root.join("closure");
+        let outside = root.join("outside");
+        fs::create_dir_all(&closure).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, closure.join("example.plugin")).unwrap();
+
+        assert!(discover_plugin_closure_manifests(&[closure]).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
