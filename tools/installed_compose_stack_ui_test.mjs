@@ -6,22 +6,38 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 const reconciliationStart = source.indexOf('async function reconcileComposeWorkloads(');
-const reconciliationEnd = source.indexOf('\nasync function removeComposeProxyPublications(', reconciliationStart);
-assert.ok(reconciliationStart >= 0 && reconciliationEnd > reconciliationStart, 'Compose reconciliation exists');
+const reconciliationEnd = source.indexOf(
+  '\nasync function removeComposeProxyPublications(',
+  reconciliationStart,
+);
+assert.ok(
+  reconciliationStart >= 0 && reconciliationEnd > reconciliationStart,
+  'Compose reconciliation exists',
+);
 const reconciliationSource = source.slice(reconciliationStart, reconciliationEnd);
 const beginJournal = reconciliationSource.indexOf("'begin_compose_migration'");
 const firstMutation = reconciliationSource.indexOf("pluginOperation(runtimePlugin, 'stop'");
-assert.ok(beginJournal >= 0 && firstMutation > beginJournal, 'migration journal begins before runtime mutation');
+assert.ok(
+  beginJournal >= 0 && firstMutation > beginJournal,
+  'migration journal begins before runtime mutation',
+);
 const applyingCheckpoint = reconciliationSource.indexOf("await checkpointMigration('applying');");
-const firstNetworkMutation = reconciliationSource.indexOf("pluginOperation(runtimePlugin, 'ensure_network'");
-assert.ok(applyingCheckpoint >= 0 && firstNetworkMutation > applyingCheckpoint, 'applying is durably checkpointed before network creation');
+const firstNetworkMutation = reconciliationSource.indexOf(
+  "pluginOperation(runtimePlugin, 'ensure_network'",
+);
+assert.ok(
+  applyingCheckpoint >= 0 && firstNetworkMutation > applyingCheckpoint,
+  'applying is durably checkpointed before network creation',
+);
 assert.equal(
   reconciliationSource.match(/await checkpointMigration\('applying'\);/g)?.length,
   1,
   'one applying checkpoint covers all subsequent runtime mutations',
 );
 assert.ok(
-  reconciliationSource.includes("await checkpointMigration('staging');\n        await pluginOperation(runtimePlugin, 'stop'"),
+  reconciliationSource.includes(
+    "await checkpointMigration('staging');\n        await pluginOperation(runtimePlugin, 'stop'",
+  ),
   'shared consumer identity is journaled before stop',
 );
 assert.ok(
@@ -29,17 +45,30 @@ assert.ok(
   'verified migration is marked committed',
 );
 const recoveryStart = source.indexOf('async function recoverComposeMigrationJournal(');
-const recoveryEnd = source.indexOf('\nasync function renderComposeMigrationRecovery(', recoveryStart);
+const recoveryEnd = source.indexOf(
+  '\nasync function renderComposeMigrationRecovery(',
+  recoveryStart,
+);
 assert.ok(recoveryStart >= 0 && recoveryEnd > recoveryStart, 'Compose recovery UI action exists');
 const recoverySource = source.slice(recoveryStart, recoveryEnd);
 assert.ok(
-  recoverySource.indexOf("'list_managed_volume_copies'") < recoverySource.indexOf('rollbackComposePrivateVolumeMigrations'),
+  recoverySource.indexOf("'list_managed_volume_copies'") <
+    recoverySource.indexOf('rollbackComposePrivateVolumeMigrations'),
   'recovery resolves lost responses to exact durable storage receipts before rollback',
 );
-assert.ok(recoverySource.includes("'rollback_managed_volume_copy'"), 'shared copies use receipt-bound rollback');
+assert.ok(
+  recoverySource.includes("'rollback_managed_volume_copy'"),
+  'shared copies use receipt-bound rollback',
+);
 const resumeTargetStart = source.indexOf('function assertComposeResumeTargets(');
-const resumeTargetEnd = source.indexOf('\nasync function resumeComposeApplyingJournal(', resumeTargetStart);
-assert.ok(resumeTargetStart >= 0 && resumeTargetEnd > resumeTargetStart, 'resume target validation exists');
+const resumeTargetEnd = source.indexOf(
+  '\nasync function resumeComposeApplyingJournal(',
+  resumeTargetStart,
+);
+assert.ok(
+  resumeTargetStart >= 0 && resumeTargetEnd > resumeTargetStart,
+  'resume target validation exists',
+);
 const resumeTargetSource = source.slice(resumeTargetStart, resumeTargetEnd);
 const resumeTargetContext = vm.createContext({});
 vm.runInContext(resumeTargetSource, resumeTargetContext);
@@ -51,7 +80,9 @@ const safeEntry = {
     image: `example.invalid/web@sha256:${'a'.repeat(64)}`,
     deployment: {
       ports: [{ host_port: 8080, container_port: 80, protocol: 'tcp' }],
-      volumes: [{ name: 'data', mount_path: '/data', storage_root: 'fast', btrfs_compression: 'zstd' }],
+      volumes: [
+        { name: 'data', mount_path: '/data', storage_root: 'fast', btrfs_compression: 'zstd' },
+      ],
       networks: [{ name: 'media-default', exposure: 'internal' }],
       secret_environment: [{ environment: 'API_KEY', secret_ref: 'web-api' }],
       devices: [],
@@ -60,7 +91,10 @@ const safeEntry = {
     },
   },
 };
-resumeTargetContext.assertComposeResumeTargets({ actions: [{ id: safeEntry.id, next: safeEntry }] }, [safeEntry]);
+resumeTargetContext.assertComposeResumeTargets(
+  { actions: [{ id: safeEntry.id, next: safeEntry }] },
+  [safeEntry],
+);
 for (const change of [
   (entry) => (entry.package.deployment.devices = [{ host_path: '/dev/sda' }]),
   (entry) => (entry.package.deployment.volumes[0].owner_uid = 0),
@@ -81,24 +115,54 @@ for (const change of [
 const resumeStart = source.indexOf('async function resumeComposeApplyingJournal(');
 const resumeEnd = source.indexOf('\nasync function renderComposeMigrationRecovery(', resumeStart);
 const resumeSource = source.slice(resumeStart, resumeEnd);
-assert.ok(resumeSource.includes("journal.resume.entries.map((entry) => structuredClone(entry))"));
-assert.ok(resumeSource.indexOf('assertComposeResumeTargets(plan, entries)') < resumeSource.indexOf('return reconcileComposeWorkloads('));
-assert.ok(resumeSource.includes("!id.startsWith(prefix + '-')"), 'saved removals cannot escape their stack prefix');
-const recoveryUiResumeSource = source.slice(recoveryEnd, source.indexOf('\nasync function renderAppsManager(', recoveryEnd));
-assert.ok(recoveryUiResumeSource.includes("journal.phase === 'applying' && journal.resume?.entries?.length"));
-assert.ok(recoveryUiResumeSource.includes('resumeComposeApplyingJournal(journal)'), 'Apps UI exposes explicit validated resume');
-const beginStart = source.indexOf("pluginOperation('apps.core', 'begin_compose_migration'", source.indexOf('async function reconcileComposeWorkloads('));
+assert.ok(resumeSource.includes('journal.resume.entries.map((entry) => structuredClone(entry))'));
+assert.ok(
+  resumeSource.indexOf('assertComposeResumeTargets(plan, entries)') <
+    resumeSource.indexOf('return reconcileComposeWorkloads('),
+);
+assert.ok(
+  resumeSource.includes("!id.startsWith(prefix + '-')"),
+  'saved removals cannot escape their stack prefix',
+);
+const recoveryUiResumeSource = source.slice(
+  recoveryEnd,
+  source.indexOf('\nasync function renderAppsManager(', recoveryEnd),
+);
+assert.ok(
+  recoveryUiResumeSource.includes(
+    "journal.phase === 'applying' && journal.resume?.entries?.length",
+  ),
+);
+assert.ok(
+  recoveryUiResumeSource.includes('resumeComposeApplyingJournal(journal)'),
+  'Apps UI exposes explicit validated resume',
+);
+const beginStart = source.indexOf(
+  "pluginOperation('apps.core', 'begin_compose_migration'",
+  source.indexOf('async function reconcileComposeWorkloads('),
+);
 assert.ok(beginStart >= 0);
 const beginEnd = source.indexOf('\n    });', beginStart);
 const beginRequest = source.slice(beginStart, beginEnd);
-assert.ok(beginRequest.includes('document: resumeOptions?.resume_of ? undefined : resumeOptions?.document'));
+assert.ok(
+  beginRequest.includes('document: resumeOptions?.resume_of ? undefined : resumeOptions?.document'),
+);
 assert.ok(beginRequest.includes('has_proxy_configurations:'));
 const recoveryUiStart = recoveryEnd;
 const recoveryUiEnd = source.indexOf('\nasync function renderAppsManager(', recoveryUiStart);
 const recoveryUiSource = source.slice(recoveryUiStart, recoveryUiEnd);
-assert.ok(recoveryUiSource.includes("['preparing', 'staging', 'needs_attention']"), 'only pre-apply states offer compensation');
-assert.ok(recoveryUiSource.includes('automatic storage-only compensation is disabled for this phase'), 'applying state remains review-only');
-assert.ok(source.includes('await renderComposeMigrationRecovery(shell);'), 'Apps manager displays interrupted migrations');
+assert.ok(
+  recoveryUiSource.includes("['preparing', 'staging', 'needs_attention']"),
+  'only pre-apply states offer compensation',
+);
+assert.ok(
+  recoveryUiSource.includes('automatic storage-only compensation is disabled for this phase'),
+  'applying state remains review-only',
+);
+assert.ok(
+  source.includes('await renderComposeMigrationRecovery(shell);'),
+  'Apps manager displays interrupted migrations',
+);
 const context = vm.createContext({});
 const documentStart = source.indexOf('function buildInstalledStackComposeDocument(');
 const documentEnd = source.indexOf('\n// Stack metadata is intentionally separate', documentStart);
@@ -411,6 +475,9 @@ assert.ok(postCheckStart >= 0 && postCheckEnd > postCheckStart);
 assert.ok(proxySnapshotStart >= 0 && proxySnapshotEnd > proxySnapshotStart);
 const runtimeContext = vm.createContext({
   runtimePluginId: (runtime) => `containers.${runtime}`,
+  AbortController,
+  setTimeout,
+  clearTimeout,
 });
 vm.runInContext(
   source.slice(recordsStart, recordsEnd) +
@@ -1468,6 +1535,103 @@ assert.equal(
   false,
   'an identity replacement is refused before mutation authorization preflights',
 );
+const hangingPreflightContext = vm.createContext({
+  runtimePluginId: (runtime) => `containers.${runtime}`,
+  prepareSharedStackVolumeMigrations: () => [],
+  visiblePluginIds: new Set(['vpn.reverse-proxy']),
+  AbortController,
+  setTimeout,
+  clearTimeout,
+});
+vm.runInContext(source.slice(composePreflightStart, composePreflightEnd), hangingPreflightContext);
+let hungRequestSignal;
+hangingPreflightContext.pluginOperation = async (_plugin, _operation, _input, options) => {
+  hungRequestSignal = options.signal;
+  return new Promise(() => {});
+};
+const preflightProgress = [];
+await assert.rejects(
+  hangingPreflightContext.preflightComposeReconciliation(
+    { runtime: 'docker', actions: [{ id: 'media-web' }], removalCandidates: [] },
+    new Set(),
+    new Map(),
+    (message) => preflightProgress.push(message),
+    5,
+  ),
+  /timed out while waiting for vpn\.reverse-proxy list/,
+  'a stuck read-only provider request fails visibly instead of leaving Apply pending forever',
+);
+assert.equal(hungRequestSignal.aborted, true, 'the timed-out browser request is aborted');
+assert.ok(
+  preflightProgress.some((message) => message.includes('Checking vpn.reverse-proxy list')),
+  'the in-progress provider operation is surfaced to the user',
+);
+const makeBrowserOperationContext = (fetch) => {
+  const browserContext = vm.createContext({
+    AbortController,
+    Headers,
+    setTimeout,
+    clearTimeout,
+    sessionStorage: { getItem: () => null },
+    csrfKey: 'csrf',
+    fetch,
+  });
+  vm.runInContext(
+    source.slice(
+      source.indexOf('async function json('),
+      source.indexOf('\nasync function optionalJson('),
+    ),
+    browserContext,
+  );
+  const operationStart = source.indexOf('async function pluginOperation(');
+  const operationEnd = source.indexOf(
+    '\nasync function confirmAdministratorElevation(',
+    operationStart,
+  );
+  vm.runInContext(source.slice(operationStart, operationEnd), browserContext);
+  browserContext.runtimePluginId = (runtime) => `containers.${runtime}`;
+  browserContext.prepareSharedStackVolumeMigrations = () => [];
+  browserContext.visiblePluginIds = new Set(['vpn.reverse-proxy']);
+  vm.runInContext(source.slice(composePreflightStart, composePreflightEnd), browserContext);
+  return browserContext;
+};
+for (const [name, fetch, expectedProgress] of [
+  [
+    'fetch',
+    (_url, options) =>
+      new Promise((_, reject) =>
+        options.signal.addEventListener('abort', () => reject(new Error('fetch aborted')), {
+          once: true,
+        }),
+      ),
+    [],
+  ],
+  [
+    'JSON body decode',
+    async () => ({ status: 200, ok: true, json: () => new Promise(() => {}) }),
+    ['HTTP 200 response received'],
+  ],
+]) {
+  const browserContext = makeBrowserOperationContext(fetch);
+  const stages = [];
+  await assert.rejects(
+    browserContext.preflightComposeReconciliation(
+      { runtime: 'docker', actions: [{ id: 'media-web' }], removalCandidates: [] },
+      new Set(),
+      new Map(),
+      (message) => stages.push(message),
+      5,
+    ),
+    /fetch aborted|timed out/,
+    `the browser operation reports a stalled ${name} request`,
+  );
+  for (const stage of expectedProgress) {
+    assert.ok(
+      stages.some((message) => message.includes(stage)),
+      `the ${name} stall reports stage: ${stage}`,
+    );
+  }
+}
 const separatedNetworkPlan = runtimeContext.planComposeWorkloadChanges(
   firstDeployEntries.map((entry, index) => ({
     ...entry,

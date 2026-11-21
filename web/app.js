@@ -640,11 +640,12 @@ function renderSettings(
   wallpaperRow.append(wallpaper, clearWallpaper);
   root.append(wallpaperRow);
 }
-async function json(url, options = {}) {
+async function json(url, options = {}, onRequestProgress = null) {
   const headers = new Headers(options.headers || {});
   const csrf = sessionStorage.getItem(csrfKey);
   if (csrf) headers.set('x-csrf-token', csrf);
   const r = await fetch(url, { ...options, headers, credentials: 'same-origin' });
+  onRequestProgress?.(`HTTP ${r.status} response received`);
   if (r.status === 401) {
     showLogin();
     throw new Error('Sign in required');
@@ -662,7 +663,9 @@ async function json(url, options = {}) {
     error.status = r.status;
     throw error;
   }
-  return r.json();
+  const payload = await r.json();
+  onRequestProgress?.('response decoded');
+  return payload;
 }
 
 async function optionalJson(url, fallback, options = {}) {
@@ -11081,17 +11084,22 @@ async function updateCatalogWorkloadWithRollback(
   }
 }
 
-async function planCatalogProxyRouteSync(appId, previousDeployment, nextDeployment) {
+async function planCatalogProxyRouteSync(
+  appId,
+  previousDeployment,
+  nextDeployment,
+  invoke = pluginOperation,
+) {
   if (!visiblePluginIds?.has('vpn.reverse-proxy')) return [];
   const previousPorts = catalogPublishedPorts(previousDeployment);
   const nextPorts = catalogPublishedPorts(nextDeployment);
-  const publications = await pluginOperation('vpn.reverse-proxy', 'list', {});
+  const publications = await invoke('vpn.reverse-proxy', 'list', {});
   if (!Array.isArray(publications)) {
     throw new Error('Reverse proxy returned an invalid publication list.');
   }
   const appPublications = publications.filter((publication) => publication?.app_id === appId);
   const exposures = visiblePluginIds?.has('network.external-exposure')
-    ? await pluginOperation('network.external-exposure', 'list', {})
+    ? await invoke('network.external-exposure', 'list', {})
     : [];
   if (!Array.isArray(exposures)) {
     throw new Error('External exposure returned an invalid intent list.');
@@ -11239,12 +11247,12 @@ async function applyCatalogProxyRoutePlan(plan) {
   }
 }
 
-async function planAppProxyRouteRemoval(appId) {
+async function planAppProxyRouteRemoval(appId, invoke = pluginOperation) {
   if (!visiblePluginIds?.has('vpn.reverse-proxy')) return [];
   const [publications, exposures] = await Promise.all([
-    pluginOperation('vpn.reverse-proxy', 'list', {}),
+    invoke('vpn.reverse-proxy', 'list', {}),
     visiblePluginIds.has('network.external-exposure')
-      ? pluginOperation('network.external-exposure', 'list', {})
+      ? invoke('network.external-exposure', 'list', {})
       : Promise.resolve([]),
   ]);
   if (!Array.isArray(publications)) {
@@ -12018,7 +12026,37 @@ async function preflightComposeReconciliation(
   plan,
   selectedRemovals,
   proxyConfigurations = new Map(),
+  onProgress = () => {},
+  requestTimeoutMs = 30_000,
 ) {
+  const preflightOperation = async (pluginId, operation, input) => {
+    const label = `${pluginId} ${operation}`;
+    const controller = new AbortController();
+    let timeout;
+    onProgress(`Checking ${label}…`);
+    try {
+      const result = await Promise.race([
+        pluginOperation(pluginId, operation, input, {
+          signal: controller.signal,
+          onRequestProgress: (message) => onProgress(`${label}: ${message}…`),
+        }),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => {
+            controller.abort();
+            reject(
+              new Error(
+                `Compose preflight timed out while waiting for ${label}. No workload changes were made; run Preview changes again before retrying.`,
+              ),
+            );
+          }, requestTimeoutMs);
+        }),
+      ]);
+      onProgress(`Checked ${label}.`);
+      return result;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
   const runtimePlugin = runtimePluginId(plan.runtime);
   const sharedMigrations = prepareSharedStackVolumeMigrations(plan);
   const proxyStateAppIds = new Set([
@@ -12029,7 +12067,7 @@ async function preflightComposeReconciliation(
   ]);
   let proxyStateSnapshot = null;
   if (visiblePluginIds?.has('vpn.reverse-proxy') && proxyStateAppIds.size) {
-    const routes = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    const routes = await preflightOperation('vpn.reverse-proxy', 'list', {});
     if (!Array.isArray(routes)) {
       throw new Error('Reverse proxy returned an invalid route list before preflight.');
     }
@@ -12040,7 +12078,7 @@ async function preflightComposeReconciliation(
     let exposures = [];
     const trackExposures = visiblePluginIds.has('network.external-exposure') && routeIds.size > 0;
     if (trackExposures) {
-      exposures = await pluginOperation('network.external-exposure', 'list', {});
+      exposures = await preflightOperation('network.external-exposure', 'list', {});
       if (!Array.isArray(exposures)) {
         throw new Error('External exposure returned an invalid list before preflight.');
       }
@@ -12057,11 +12095,11 @@ async function preflightComposeReconciliation(
   }
   const [currentCatalog, currentApps, currentStacks, currentInventory, currentNetworks] =
     await Promise.all([
-      pluginOperation('apps.core', 'list_catalog', {}),
-      pluginOperation('apps.core', 'list', {}),
-      pluginOperation('apps.core', 'list_stacks', {}),
-      pluginOperation(runtimePlugin, 'list', {}),
-      pluginOperation(runtimePlugin, 'list_networks', {}),
+      preflightOperation('apps.core', 'list_catalog', {}),
+      preflightOperation('apps.core', 'list', {}),
+      preflightOperation('apps.core', 'list_stacks', {}),
+      preflightOperation(runtimePlugin, 'list', {}),
+      preflightOperation(runtimePlugin, 'list_networks', {}),
     ]);
   if (
     JSON.stringify(currentCatalog) !== JSON.stringify(plan.catalogSnapshot) ||
@@ -12132,7 +12170,7 @@ async function preflightComposeReconciliation(
         'Install and enable the reverse-proxy core before publishing a Compose service.',
       );
     }
-    const publications = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    const publications = await preflightOperation('vpn.reverse-proxy', 'list', {});
     if (!Array.isArray(publications))
       throw new Error('Reverse proxy returned an invalid publication list.');
     const publicationIds = new Set(
@@ -12152,16 +12190,16 @@ async function preflightComposeReconciliation(
           );
         }
         publicationIds.add(publication.id);
-        await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', publication);
-        await pluginOperation(publication.provider_id, 'preflight_apply', {});
+        await preflightOperation('vpn.reverse-proxy', 'preflight_upsert', publication);
+        await preflightOperation(publication.provider_id, 'preflight_apply', {});
       }
       for (const exposure of item.proxyExposurePlan || []) {
-        await pluginOperation('network.external-exposure', 'preflight_upsert', exposure);
+        await preflightOperation('network.external-exposure', 'preflight_upsert', exposure);
         const publication = item.proxyCreatePlan.find(
           (candidate) => candidate.id === exposure.publication_id,
         );
         if (!publication) throw new Error('External exposure is missing its proxy route plan.');
-        await pluginOperation('network.external-exposure', 'preflight_apply', {
+        await preflightOperation('network.external-exposure', 'preflight_apply', {
           exposure,
           publication: { ...publication, mode: 'external_tls' },
         });
@@ -12169,53 +12207,55 @@ async function preflightComposeReconciliation(
     }
   }
   for (const candidate of plan.removalCandidates.filter((item) => selectedRemovals.has(item.id))) {
-    await pluginOperation('apps.core', 'preflight_catalog', { id: candidate.id });
-    await pluginOperation('apps.core', 'preflight_workload', { id: candidate.id });
+    await preflightOperation('apps.core', 'preflight_catalog', { id: candidate.id });
+    await preflightOperation('apps.core', 'preflight_workload', { id: candidate.id });
     if (candidate.runtimePresent) {
-      await pluginOperation(runtimePlugin, 'preflight_create', {
+      await preflightOperation(runtimePlugin, 'preflight_create', {
         id: candidate.id,
         image: candidate.previous.package.image,
         ...catalogWorkloadCreateInput(candidate.previous, candidate.previous.package.image),
         secret_environment: candidate.previous.package.deployment?.secret_environment || [],
       });
-      await pluginOperation(runtimePlugin, 'preflight_pull', {
+      await preflightOperation(runtimePlugin, 'preflight_pull', {
         image: candidate.previous.package.image,
       });
       for (const network of candidate.previous.package.deployment?.networks || []) {
         networkNames.add(network.name);
       }
     }
-    candidate.proxyPlan = await planAppProxyRouteRemoval(candidate.id);
+    candidate.proxyPlan = await planAppProxyRouteRemoval(candidate.id, preflightOperation);
     for (const route of candidate.proxyPlan) {
-      await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', route.previous);
-      await pluginOperation(route.providerId, 'preflight_apply', {});
+      await preflightOperation('vpn.reverse-proxy', 'preflight_upsert', route.previous);
+      await preflightOperation(route.providerId, 'preflight_apply', {});
       if (route.exposure) {
-        await pluginOperation('network.external-exposure', 'preflight_apply', {
+        await preflightOperation('network.external-exposure', 'preflight_apply', {
           id: route.exposure.id,
         });
       }
     }
     for (const stack of candidate.memberships) {
-      await pluginOperation('apps.core', 'preflight_stack', { id: stack.id });
+      await preflightOperation('apps.core', 'preflight_stack', { id: stack.id });
     }
   }
   const freshNetworkNames = parseRuntimeNetworkNamesStrict(currentNetworks);
   if (JSON.stringify(freshNetworkNames) !== JSON.stringify(plan.networkSnapshot)) {
     throw new Error('Runtime network state changed after preview. Plan again before applying.');
   }
-  await pluginOperation(runtimePlugin, 'preflight_list', {});
+  await preflightOperation(runtimePlugin, 'preflight_list', {});
   for (const item of plan.actions) {
     if (item.action === 'unchanged') continue;
-    await pluginOperation('apps.core', 'preflight_catalog', { id: item.id });
+    await preflightOperation('apps.core', 'preflight_catalog', { id: item.id });
     if (item.action === 'create' || item.nextApp) {
-      await pluginOperation('apps.core', 'preflight_workload', { id: item.id });
+      await preflightOperation('apps.core', 'preflight_workload', { id: item.id });
     }
     if (item.action === 'update' || item.action === 'create') {
       const createInput = catalogWorkloadCreateInput(item.next, item.next.package.image);
       createInput.secret_environment = item.next.package.deployment?.secret_environment || [];
-      await pluginOperation(runtimePlugin, 'preflight_create', createInput);
+      await preflightOperation(runtimePlugin, 'preflight_create', createInput);
       if (item.action === 'create' || item.previous.package.image !== item.next.package.image) {
-        await pluginOperation(runtimePlugin, 'preflight_pull', { image: item.next.package.image });
+        await preflightOperation(runtimePlugin, 'preflight_pull', {
+          image: item.next.package.image,
+        });
       }
       for (const network of item.next.package.deployment?.networks || []) {
         networkNames.add(network.name);
@@ -12234,7 +12274,7 @@ async function preflightComposeReconciliation(
                 'Install and enable storage.core before migrating a Compose workload volume.',
               );
             }
-            await pluginOperation('storage.core', 'preflight_managed_volume_copy', {
+            await preflightOperation('storage.core', 'preflight_managed_volume_copy', {
               runtime: plan.runtime,
               container: item.id,
               volume: volume.name,
@@ -12252,24 +12292,25 @@ async function preflightComposeReconciliation(
         item.id,
         item.previous.package.deployment || {},
         item.next.package?.deployment || {},
+        preflightOperation,
       );
       item.proxyPlan = proxyPlan;
       for (const route of proxyPlan) {
-        await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', route.next);
-        await pluginOperation(route.providerId, 'preflight_apply', {});
+        await preflightOperation('vpn.reverse-proxy', 'preflight_upsert', route.next);
+        await preflightOperation(route.providerId, 'preflight_apply', {});
       }
     }
   }
   const existingNetworks = freshNetworkNames;
   const missingNetworks = [...networkNames].filter((name) => !existingNetworks.includes(name));
   for (const id of missingNetworks) {
-    await pluginOperation(runtimePlugin, 'preflight_network', { id });
+    await preflightOperation(runtimePlugin, 'preflight_network', { id });
   }
   for (const migration of sharedMigrations) {
     if (!visiblePluginIds?.has('storage.core')) {
       throw new Error('Install and enable storage.core before moving a shared Compose volume.');
     }
-    await pluginOperation('storage.core', 'preflight_managed_volume_copy', {
+    await preflightOperation('storage.core', 'preflight_managed_volume_copy', {
       runtime: plan.runtime,
       container: migration.stack_id,
       shared_scope: migration.shared_scope,
@@ -12289,7 +12330,7 @@ async function preflightComposeReconciliation(
           item.memberships.some((stack) => stack.id === plan.nextStack.id),
       ))
   ) {
-    await pluginOperation('apps.core', 'preflight_stack', { id: plan.nextStack.id });
+    await preflightOperation('apps.core', 'preflight_stack', { id: plan.nextStack.id });
   }
 
   // Preflight operations can take long enough for another administrator or an external runtime
@@ -12297,11 +12338,11 @@ async function preflightComposeReconciliation(
   // immediately before reconcileComposeWorkloads starts mutating anything.
   const [verifiedCatalog, verifiedApps, verifiedStacks, verifiedInventory, verifiedNetworks] =
     await Promise.all([
-      pluginOperation('apps.core', 'list_catalog', {}),
-      pluginOperation('apps.core', 'list', {}),
-      pluginOperation('apps.core', 'list_stacks', {}),
-      pluginOperation(runtimePlugin, 'list', {}),
-      pluginOperation(runtimePlugin, 'list_networks', {}),
+      preflightOperation('apps.core', 'list_catalog', {}),
+      preflightOperation('apps.core', 'list', {}),
+      preflightOperation('apps.core', 'list_stacks', {}),
+      preflightOperation(runtimePlugin, 'list', {}),
+      preflightOperation(runtimePlugin, 'list_networks', {}),
     ]);
   if (
     JSON.stringify(verifiedCatalog) !== JSON.stringify(plan.catalogSnapshot) ||
@@ -12393,7 +12434,7 @@ async function preflightComposeReconciliation(
   ];
   let verifiedProxyRoutes = null;
   if (proxyStateSnapshot) {
-    verifiedProxyRoutes = await pluginOperation('vpn.reverse-proxy', 'list', {});
+    verifiedProxyRoutes = await preflightOperation('vpn.reverse-proxy', 'list', {});
     if (!Array.isArray(verifiedProxyRoutes)) {
       throw new Error(
         'Reverse proxy returned an invalid route list during preflight verification.',
@@ -12420,7 +12461,8 @@ async function preflightComposeReconciliation(
     }
   }
   if (expectedProxyRoutes.length) {
-    const routes = verifiedProxyRoutes || (await pluginOperation('vpn.reverse-proxy', 'list', {}));
+    const routes =
+      verifiedProxyRoutes || (await preflightOperation('vpn.reverse-proxy', 'list', {}));
     if (!Array.isArray(routes)) {
       throw new Error(
         'Reverse proxy returned an invalid route list during preflight verification.',
@@ -12448,7 +12490,7 @@ async function preflightComposeReconciliation(
       ),
   ];
   if (expectedExposures.length || proxyStateSnapshot?.trackExposures) {
-    const exposures = await pluginOperation('network.external-exposure', 'list', {});
+    const exposures = await preflightOperation('network.external-exposure', 'list', {});
     if (!Array.isArray(exposures)) {
       throw new Error('External exposure returned an invalid list during preflight verification.');
     }
@@ -12486,6 +12528,7 @@ async function preflightComposeReconciliation(
       }
     }
   }
+  onProgress('Compose preflight complete.');
   return { existingNetworks, missingNetworks, sharedMigrations };
 }
 
@@ -12992,7 +13035,12 @@ async function reconcileComposeWorkloads(
     throw new Error(`Confirm deletions by entering ${confirmation}.`);
   }
   const { existingNetworks, missingNetworks, sharedMigrations } =
-    await preflightComposeReconciliation(plan, selectedRemovals, proxyConfigurations);
+    await preflightComposeReconciliation(
+      plan,
+      selectedRemovals,
+      proxyConfigurations,
+      onMigrationProgress,
+    );
   const migrations = plan.actions.flatMap((item) =>
     item.action === 'update'
       ? managedVolumeRootMigrations(
@@ -15113,13 +15161,16 @@ async function pluginOperation(pluginId, operation, input, options = {}) {
     headers['x-homekhelper-container-device-grant'] =
       options.deviceGrant || (await requestContainerDeviceGrant(input.id, input.devices));
   }
+  const requestOptions = {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(input),
+    ...(options.signal ? { signal: options.signal } : {}),
+  };
   return json(
     `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(operation)}`,
-    {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(input),
-    },
+    requestOptions,
+    options.onRequestProgress,
   );
 }
 
