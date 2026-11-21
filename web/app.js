@@ -1845,17 +1845,28 @@ function pendingPluginInstallJobs() {
 }
 
 function rememberPendingPluginInstall(job) {
-  const jobs = pendingPluginInstallJobs().filter((entry) => entry.id !== job.id);
-  jobs.push(job);
-  sessionStorage.setItem('homekhelper.pendingPluginInstall', JSON.stringify(jobs.slice(-32)));
+  try {
+    const jobs = pendingPluginInstallJobs().filter((entry) => entry.id !== job.id);
+    jobs.push(job);
+    sessionStorage.setItem('homekhelper.pendingPluginInstall', JSON.stringify(jobs.slice(-32)));
+    return true;
+  } catch {
+    // Browser storage can be disabled by privacy settings or quota. It must not block a
+    // server-side signed-generation request; the daemon remains the source of job status.
+    return false;
+  }
 }
 
 function forgetPendingPluginInstall(jobId) {
-  const jobs = pendingPluginInstallJobs().filter((job) => job.id !== jobId);
-  if (jobs.length) {
-    sessionStorage.setItem('homekhelper.pendingPluginInstall', JSON.stringify(jobs));
-  } else {
-    sessionStorage.removeItem('homekhelper.pendingPluginInstall');
+  try {
+    const jobs = pendingPluginInstallJobs().filter((job) => job.id !== jobId);
+    if (jobs.length) {
+      sessionStorage.setItem('homekhelper.pendingPluginInstall', JSON.stringify(jobs));
+    } else {
+      sessionStorage.removeItem('homekhelper.pendingPluginInstall');
+    }
+  } catch {
+    // Job completion is already persisted by the daemon; browser cleanup is best effort.
   }
 }
 
@@ -17226,6 +17237,7 @@ async function renderBackupRecoveryWorkspace(root, job) {
   const renderRestoreStaging = async (target) => {
     const path = target.trim();
     if (!path) {
+      restoreList.replaceChildren();
       destination.focus();
       return 0;
     }

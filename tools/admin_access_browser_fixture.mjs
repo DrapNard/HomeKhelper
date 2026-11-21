@@ -150,6 +150,8 @@ const browserScript = [
         return null;
       }
       if (url === '/api/v1/groups' && method === 'POST') {
+        const allowed = authorize('groups', 'groups.manage');
+        if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
         if (state.groups.some((group) => group.name === body.name)) throw new Error('Group exists');
         const group = { name: body.name, display_name: body.display_name };
         state.groups.push(group);
@@ -161,11 +163,35 @@ const browserScript = [
         if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
         return clone(state.groups);
       }
-      if (url === '/api/v1/users/casey/groups' && method === 'PUT') {
-        state.users.find((user) => user.username === 'casey').groups = [...body.groups];
-        return clone(state.users.find((user) => user.username === 'casey'));
+      if (url.startsWith('/api/v1/users/') && url.endsWith('/groups') && method === 'PUT') {
+        const username = decodeURIComponent(url.slice('/api/v1/users/'.length, -'/groups'.length));
+        const allowed = authorize('groups', 'groups.membership.replace');
+        if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
+        const user = state.users.find((candidate) => candidate.username === username);
+        if (!user) reject(404, 'User not found');
+        if (body.groups.some((group) => !state.groups.some((entry) => entry.name === group))) {
+          reject(400, 'Unknown group');
+        }
+        user.groups = [...body.groups];
+        return clone(user);
+      }
+      const groupMembersMatch = url.match(/^\\/api\\/v1\\/groups\\/([^/]+)\\/members$/);
+      if (groupMembersMatch && method === 'POST') {
+        const allowed = authorize('groups', 'groups.membership.update');
+        if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
+        const groupName = decodeURIComponent(groupMembersMatch[1]);
+        const user = state.users.find((candidate) => candidate.username === body.username);
+        if (!state.groups.some((group) => group.name === groupName) || !user) {
+          reject(404, 'Group or user not found');
+        }
+        user.groups = body.member
+          ? [...new Set([...user.groups, groupName])]
+          : user.groups.filter((group) => group !== groupName);
+        return clone(user);
       }
       if (url === '/api/v1/policy/rules' && method === 'POST') {
+        const allowed = authorize('policy', 'policy.manage');
+        if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
         const existing = state.rules.findIndex((rule) => rule.id === body.id);
         if (existing < 0) state.rules.push(body);
         else state.rules[existing] = body;
@@ -295,6 +321,29 @@ const browserScript = [
         try { await window.fixture.json('/api/v1/files/shared/family/private/notes.txt'); }
         catch (error) { privateFileStatus = error.status || 0; }
         window.fixture.setUser('outsider');
+        const caseyGroupsBeforeRestrictedMutation = [...state.users.find((user) => user.username === 'casey').groups];
+        const familyRuleCountBeforeRestrictedMutation = state.rules.filter((rule) => rule.id === 'restricted-rule-attempt').length;
+        let membershipReplaceStatus = 0;
+        let membershipUpdateStatus = 0;
+        let policyMutationStatus = 0;
+        for (const [url, body, statusKey] of [
+          ['/api/v1/users/casey/groups', {groups: []}, 'membershipReplace'],
+          ['/api/v1/groups/family/members', {username: 'casey', member: false}, 'membershipUpdate'],
+          ['/api/v1/policy/rules', {id: 'restricted-rule-attempt', priority: 100, subject: {user: 'outsider'}, resource: 'file:/shared/family/*', action: 'files.read', effect: 'allow'}, 'policyMutation'],
+        ]) {
+          try {
+            await window.fixture.json(url, {method: statusKey === 'policyMutation' ? 'POST' : statusKey === 'membershipReplace' ? 'PUT' : 'POST', body: JSON.stringify(body)});
+          } catch (error) {
+            if (statusKey === 'membershipReplace') membershipReplaceStatus = error.status || 0;
+            else if (statusKey === 'membershipUpdate') membershipUpdateStatus = error.status || 0;
+            else policyMutationStatus = error.status || 0;
+          }
+        }
+        const restrictedMutationDenied = membershipReplaceStatus === 403
+          && membershipUpdateStatus === 403
+          && policyMutationStatus === 403
+          && JSON.stringify(state.users.find((user) => user.username === 'casey').groups) === JSON.stringify(caseyGroupsBeforeRestrictedMutation)
+          && state.rules.filter((rule) => rule.id === 'restricted-rule-attempt').length === familyRuleCountBeforeRestrictedMutation;
         let outsiderStatus = 0;
         try { await window.fixture.json('/api/v1/apps/photos'); }
         catch (error) { outsiderStatus = error.status || 0; }
@@ -349,6 +398,7 @@ const browserScript = [
           appVisibleOnlyToGrantedGroup: app.status === 200 && outsiderStatus === 403,
           finalEnabledAdministratorCannotBeDemoted: finalAdminProtected,
           restrictedUserCannotGrantSelfAdministrator: roleGrantDenied,
+          restrictedUserCannotChangeMembershipOrPolicy: restrictedMutationDenied,
           userManagerWorksWithoutGroupManagerPermission: partialDirectory.usersAccess && committedUserUpdateStillReportsHttpFailure,
           unavailableGroupToolsAreDisabled: userCanManageGroups,
         };

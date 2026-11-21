@@ -355,6 +355,15 @@ assert.ok(
   ),
   'restore cleanup sends the exact receipt-scoped server confirmation phrase',
 );
+destination.value = '';
+await restoreForm.onsubmit({ preventDefault() {} });
+assert.equal(
+  descendants(recoveryRoot).filter(
+    (element) => element.tagName === 'button' && element.textContent === 'Clean up owned staging',
+  ).length,
+  0,
+  'clearing the restore destination removes stale recovery actions',
+);
 
 failedRestoreProvider = 'backup.smb';
 await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});

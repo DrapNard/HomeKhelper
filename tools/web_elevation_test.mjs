@@ -523,6 +523,38 @@ generationPollDialog.open = false;
 generationPollContext.watchPluginInstallStatus({}, generationPollNotice, 'job-1');
 await generationPollTimers.shift()();
 assert.equal(generationPollEffects.requests, 0, 'closed settings dialog does not poll');
+
+const blockedGenerationStorageContext = vm.createContext({
+  sessionStorage: {
+    getItem: () => {
+      throw new Error('storage disabled');
+    },
+    setItem: () => {
+      throw new Error('storage disabled');
+    },
+    removeItem: () => {
+      throw new Error('storage disabled');
+    },
+  },
+});
+vm.runInContext(generationJobUi, blockedGenerationStorageContext);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(blockedGenerationStorageContext.pendingPluginInstallJobs())),
+  [],
+  'disabled browser storage leaves generation status to the daemon',
+);
+assert.equal(
+  blockedGenerationStorageContext.rememberPendingPluginInstall({
+    id: 'job-storage-disabled',
+    plugin_id: 'example.notify',
+  }),
+  false,
+  'disabled browser storage must not make plugin installation unavailable',
+);
+assert.doesNotThrow(
+  () => blockedGenerationStorageContext.forgetPendingPluginInstall('job-storage-disabled'),
+  'plugin completion must not fail while cleaning up disabled browser storage',
+);
 class TestElement {
   constructor(tagName = 'section') {
     this.tagName = tagName.toUpperCase();
@@ -1272,11 +1304,7 @@ function imageUpdateFixture({
         };
       }
       if (operation === 'list_networks') return { output: '[{"Name":"media-private"}]' };
-      if (
-        operation === 'start' &&
-        replaceCandidateBeforeStart &&
-        containers.has(input.id)
-      ) {
+      if (operation === 'start' && replaceCandidateBeforeStart && containers.has(input.id)) {
         containers.get(input.id).runtimeId = 'c'.repeat(64);
         replaceCandidateBeforeStart = false;
       }
@@ -2795,6 +2823,9 @@ function composeExternalRouteEditFixture() {
   };
   const context = vm.createContext({
     URL,
+    AbortController,
+    setTimeout,
+    clearTimeout,
     crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000001' },
     visiblePluginIds: new Set(['vpn.reverse-proxy', 'vpn.reverse-proxy.traefik', 'storage.core']),
     runtimePluginId: (runtime) => `containers.${runtime}`,
@@ -2946,6 +2977,9 @@ assert.ok(
 );
 
 const composePlanContext = vm.createContext({});
+composePlanContext.AbortController = AbortController;
+composePlanContext.setTimeout = setTimeout;
+composePlanContext.clearTimeout = clearTimeout;
 vm.runInContext(
   `${catalogProxyRouteSyncSource}\n${catalogPublishedPortsSource}\n${catalogProxyApplySource}\n${stackMatchSource}\n${strictRuntimeParsers}\n${runtimeIdentityParsers}\n${composeSharedVolumePlanning}\n${composeDependencyOrder}\n${composeDependencyDefinitionsSource}\n${composeWorkloadHelpers}\n${composeReconciliation}`,
   composePlanContext,
@@ -3957,6 +3991,9 @@ const externalOperation = async (plugin, operation, input) => {
 };
 const externalContext = vm.createContext({
   URL,
+  AbortController,
+  setTimeout,
+  clearTimeout,
   visiblePluginIds: new Set([
     'vpn.reverse-proxy',
     'vpn.reverse-proxy.caddy',
