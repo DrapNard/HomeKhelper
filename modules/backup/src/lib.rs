@@ -965,6 +965,20 @@ fn volume_restore_acl_resource(target: &AppVolumeRestoreTarget) -> String {
     )
 }
 
+async fn abort_volume_restore_after_denial(
+    manager: &dyn AppVolumeRestoreManager,
+    target: &AppVolumeRestoreTarget,
+    restore_id: &str,
+    denial: anyhow::Error,
+) -> anyhow::Error {
+    match manager.abort(target, restore_id).await {
+        Ok(()) => denial,
+        Err(abort_error) => denial.context(format!(
+            "restore staging lease {restore_id} needs helper recovery: {abort_error:#}"
+        )),
+    }
+}
+
 fn validate_acl_relative_path(value: &str, label: &str) -> Result<()> {
     validate_relative_path(value, label)?;
     if value.contains('\\')
@@ -2076,6 +2090,13 @@ impl Plugin for BackupPlugin {
                 .context("volume restore id is required")?
                 .to_owned();
             let resource = volume_restore_acl_resource(&target);
+            let backup_resource = format!("backup:{}", job.id);
+            if !context
+                .revalidate(&backup_resource, "backup.restore")
+                .await?
+            {
+                bail!("backup.restore denied while finalizing app-volume restore")
+            }
             if !context.revalidate(&resource, "storage.manage").await? {
                 bail!("storage.manage denied while finalizing app-volume restore")
             }
@@ -2094,7 +2115,14 @@ impl Plugin for BackupPlugin {
                 .clone()
                 .context("direct app-volume restore requires the privileged Btrfs helper")?;
             let resource = volume_restore_acl_resource(&target);
-            if !context.can(&resource, "storage.manage").await? {
+            let backup_resource = format!("backup:{}", job.id);
+            if !context
+                .revalidate(&backup_resource, "backup.restore")
+                .await?
+            {
+                bail!("backup.restore denied for managed app-volume restore")
+            }
+            if !context.revalidate(&resource, "storage.manage").await? {
                 bail!("storage.manage denied for managed app-volume restore")
             }
             let confirmation = input
@@ -2190,28 +2218,39 @@ impl Plugin for BackupPlugin {
                     };
                 }
             };
-            let revalidated = match context.revalidate(&resource, "storage.manage").await {
-                Ok(allowed) => allowed,
-                Err(error) => {
-                    return match manager.abort(&target, &lease.restore_id).await {
-                        Ok(()) => Err(error),
-                        Err(abort_error) => Err(error).context(format!(
-                            "restore staging lease {} needs helper recovery: {abort_error:#}",
-                            lease.restore_id
-                        )),
-                    };
-                }
-            };
-            if !revalidated {
-                let error =
-                    anyhow!("storage.manage was revoked before app-volume restore publication");
-                return match manager.abort(&target, &lease.restore_id).await {
-                    Ok(()) => Err(error),
-                    Err(abort_error) => Err(error).context(format!(
-                        "restore staging lease {} needs helper recovery: {abort_error:#}",
-                        lease.restore_id
-                    )),
+            for (permission_resource, action, denial_message) in [
+                (
+                    backup_resource.as_str(),
+                    "backup.restore",
+                    "backup.restore was revoked before app-volume restore publication",
+                ),
+                (
+                    resource.as_str(),
+                    "storage.manage",
+                    "storage.manage was revoked before app-volume restore publication",
+                ),
+            ] {
+                let revalidated = match context.revalidate(permission_resource, action).await {
+                    Ok(allowed) => allowed,
+                    Err(error) => {
+                        return Err(abort_volume_restore_after_denial(
+                            manager.as_ref(),
+                            &target,
+                            &lease.restore_id,
+                            error,
+                        )
+                        .await);
+                    }
                 };
+                if !revalidated {
+                    return Err(abort_volume_restore_after_denial(
+                        manager.as_ref(),
+                        &target,
+                        &lease.restore_id,
+                        anyhow!(denial_message),
+                    )
+                    .await);
+                }
             }
             if let Err(error) = manager
                 .commit(&target, &lease.restore_id, &job.id, &version, &confirmation)
@@ -2231,10 +2270,35 @@ impl Plugin for BackupPlugin {
                     )),
                 };
             }
-            manager
-                .finalize(&target, &lease.restore_id)
-                .await
-                .map_err(|error| {
+            for (permission_resource, action, denial_message) in [
+                (
+                    backup_resource.as_str(),
+                    "backup.restore",
+                    "backup.restore was revoked after volume publication; the original is retained",
+                ),
+                (
+                    resource.as_str(),
+                    "storage.manage",
+                    "storage.manage was revoked after volume publication; the original is retained",
+                ),
+            ] {
+                let authorized = match context.revalidate(permission_resource, action).await {
+                    Ok(authorized) => authorized,
+                    Err(error) => {
+                        return Err(error).context(format!(
+                            "{denial_message}; restore ID {} remains recoverable",
+                            lease.restore_id
+                        ));
+                    }
+                };
+                if !authorized {
+                    bail!(
+                        "{denial_message}; restore ID {} remains recoverable",
+                        lease.restore_id
+                    )
+                }
+            }
+            manager.finalize(&target, &lease.restore_id).await.map_err(|error| {
                     error.context(format!(
                         "restore is published; original volume retained; retry finalize_volume_restore with restore_id {}",
                         lease.restore_id
@@ -2385,18 +2449,30 @@ mod tests {
     }
 
     struct VolumeRestorePolicy {
-        checks: AtomicUsize,
+        storage_manage_checks: AtomicUsize,
+        storage_manage_checks_before_revocation: Option<usize>,
+        backup_restore_checks: AtomicUsize,
+        backup_restore_checks_before_revocation: Option<usize>,
     }
 
     #[async_trait]
     impl InvocationAuthorizer for VolumeRestorePolicy {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
-            anyhow::ensure!(
-                resource == "storage:workload-volume/media-stack/config"
-                    && action == "storage.manage",
-                "unexpected app-volume restore ACL check"
-            );
-            Ok(self.checks.fetch_add(1, Ordering::AcqRel) == 0)
+            if resource == "backup:documents" && action == "backup.restore" {
+                let check = self.backup_restore_checks.fetch_add(1, Ordering::AcqRel);
+                return Ok(self
+                    .backup_restore_checks_before_revocation
+                    .is_none_or(|allowed_checks| check < allowed_checks));
+            }
+            if resource == "storage:workload-volume/media-stack/config"
+                && action == "storage.manage"
+            {
+                let check = self.storage_manage_checks.fetch_add(1, Ordering::AcqRel);
+                return Ok(self
+                    .storage_manage_checks_before_revocation
+                    .is_none_or(|allowed_checks| check < allowed_checks));
+            }
+            anyhow::bail!("unexpected app-volume restore ACL check")
         }
     }
 
@@ -2405,6 +2481,9 @@ mod tests {
     #[async_trait]
     impl InvocationAuthorizer for AllowVolumeRestorePolicy {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            if resource == "backup:documents" && action == "backup.restore" {
+                return Ok(true);
+            }
             anyhow::ensure!(
                 resource == "storage:workload-volume/media-server/config"
                     && action == "storage.manage",
@@ -2814,7 +2893,10 @@ mod tests {
         let context = InvocationContext::new(
             Subject::bootstrap_admin(),
             Arc::new(VolumeRestorePolicy {
-                checks: AtomicUsize::new(0),
+                storage_manage_checks: AtomicUsize::new(0),
+                storage_manage_checks_before_revocation: Some(1),
+                backup_restore_checks: AtomicUsize::new(0),
+                backup_restore_checks_before_revocation: None,
             }),
         );
         let result = plugin
@@ -2835,6 +2917,136 @@ mod tests {
         assert_eq!(calls, ["prepare:media-stack/config", "abort"]);
         assert!(!calls.iter().any(|call| call == "commit"));
         assert!(!stage.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_docker_volume_restore_rechecks_backup_acl_before_publication() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-restore-backup-acl-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let backup_root = root.join("backups");
+        let stage = root.join("helper-staging");
+        fs::create_dir_all(source_root.join("documents"))?;
+        fs::write(source_root.join("documents/settings.ini"), b"volume data")?;
+        let backup = run_local_backup(source_root.clone(), backup_root.clone(), job())?;
+        let version = backup["version"].as_str().unwrap();
+        let manager = Arc::new(VolumeRestoreFixture {
+            path: stage.clone(),
+            calls: std::sync::Mutex::new(Vec::new()),
+            pending: Vec::new(),
+        });
+        let plugin =
+            BackupPlugin::new(&source_root, &backup_root).with_restore_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        plugin
+            .invoke("upsert", serde_json::to_value(job())?)
+            .await?;
+        let confirmation = format!(
+            "RESTORE BACKUP documents VERSION {version} TO VOLUME-SHARED:fast-btrfs/media-stack/config"
+        );
+        let result = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"volume-shared:fast-btrfs/media-stack/config",
+                    "runtime":"docker",
+                    "confirmation":confirmation,
+                }),
+                InvocationContext::new(
+                    Subject::bootstrap_admin(),
+                    Arc::new(VolumeRestorePolicy {
+                        storage_manage_checks: AtomicUsize::new(0),
+                        storage_manage_checks_before_revocation: None,
+                        backup_restore_checks: AtomicUsize::new(0),
+                        backup_restore_checks_before_revocation: Some(1),
+                    }),
+                ),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(format!("{:#}", result.unwrap_err()).contains("backup.restore was revoked"));
+        assert_eq!(
+            manager.calls.lock().unwrap().as_slice(),
+            ["prepare:media-stack/config", "abort"]
+        );
+        assert!(
+            !stage.exists(),
+            "only the helper-issued staging lease is removed"
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_docker_restore_keeps_original_when_acl_is_revoked_before_finalize() -> Result<()>
+    {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-restore-finalize-acl-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let backup_root = root.join("backups");
+        let stage = root.join("helper-staging");
+        fs::create_dir_all(source_root.join("documents"))?;
+        fs::write(source_root.join("documents/settings.ini"), b"volume data")?;
+        let backup = run_local_backup(source_root.clone(), backup_root.clone(), job())?;
+        let version = backup["version"].as_str().unwrap();
+        let manager = Arc::new(VolumeRestoreFixture {
+            path: stage.clone(),
+            calls: std::sync::Mutex::new(Vec::new()),
+            pending: Vec::new(),
+        });
+        let plugin =
+            BackupPlugin::new(&source_root, &backup_root).with_restore_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        plugin
+            .invoke("upsert", serde_json::to_value(job())?)
+            .await?;
+        let confirmation = format!(
+            "RESTORE BACKUP documents VERSION {version} TO VOLUME-SHARED:fast-btrfs/media-stack/config"
+        );
+        let result = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"volume-shared:fast-btrfs/media-stack/config",
+                    "runtime":"docker",
+                    "confirmation":confirmation,
+                }),
+                InvocationContext::new(
+                    Subject::bootstrap_admin(),
+                    Arc::new(VolumeRestorePolicy {
+                        storage_manage_checks: AtomicUsize::new(0),
+                        storage_manage_checks_before_revocation: None,
+                        backup_restore_checks: AtomicUsize::new(0),
+                        backup_restore_checks_before_revocation: Some(2),
+                    }),
+                ),
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(format!("{:#}", result.unwrap_err()).contains("original is retained"));
+        let calls = manager.calls.lock().unwrap().clone();
+        assert_eq!(calls, ["prepare:media-stack/config", "commit"]);
+        assert!(!calls.iter().any(|call| call == "finalize"));
         fs::remove_dir_all(root)?;
         Ok(())
     }
