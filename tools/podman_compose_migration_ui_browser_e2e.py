@@ -221,7 +221,8 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
               const entries=await catalogResponse.json(), runtimeOutput=String((await runtimeResponse.json()).output||'');let rows=[];
               try{{const decoded=JSON.parse(runtimeOutput);rows=Array.isArray(decoded)?decoded:[];}}catch{{rows=runtimeOutput.split('\\n').filter(Boolean).map(x=>{{try{{return JSON.parse(x)}}catch{{return null}}}}).flat().filter(Boolean);}}
               const ready={json.dumps(APP_IDS)}.every(id=>{{const e=entries.find(x=>x.id===id),v=e?.package?.deployment?.volumes?.[0];const w=rows.find(x=>String(x.Names||x.names||x.Name||x.name||'').includes(id));return v?.storage_root==={json.dumps(target_root)}&&w&&/^(up|running)/i.test(String(w.State||w.state||''))&&String(w.ID||w.Id||w.id)!=={json.dumps('')}}});
-              if(ready)return JSON.stringify({{copyCount,ready:true}});
+              const editorStillRunning=Boolean(document.querySelector('#plugin-page .manager-editor form.manager-form'));
+              if(ready&&!editorStillRunning)return JSON.stringify({{copyCount,ready:true}});
             }}
           }}
           const resourceTrace=performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/v1/')).slice(-30).map(x=>({{path:new URL(x.name).pathname,duration:Math.round(x.duration),responseStart:Math.round(x.responseStart),responseEnd:Math.round(x.responseEnd),transferSize:x.transferSize}}));
