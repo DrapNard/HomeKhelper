@@ -435,6 +435,28 @@ impl SharesPlugin {
         Ok(())
     }
 
+    fn validate_samba_share_accounts(&self, share: &Share) -> Result<()> {
+        if !matches!(share.protocol, ShareProtocol::Smb) {
+            return Ok(());
+        }
+        let store = self.store()?;
+        for username in &share.allowed_users {
+            let value = store
+                .get(SAMBA_ACCOUNTS_NAMESPACE, username)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Samba account {username} must be configured before granting it share access"
+                    )
+                })?;
+            let plan: SambaAccountPlan = serde_json::from_str(&value)?;
+            Self::validate_samba_account(&plan)?;
+            if plan.username != *username {
+                bail!("Samba account plan does not match the requested username")
+            }
+        }
+        Ok(())
+    }
+
     async fn provision_samba_account(
         &self,
         username: &str,
@@ -811,6 +833,7 @@ impl SharesPlugin {
 
     async fn upsert(&self, share: Share) -> Result<Share> {
         Self::validate(&share)?;
+        self.validate_samba_share_accounts(&share)?;
         self.managed_path(&share.path)?;
         let previous_applied = self
             .applier
@@ -1840,6 +1863,49 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn smb_share_users_must_match_configured_samba_account_plans() {
+        let root = root();
+        fs::create_dir_all(root.join("media")).unwrap();
+        let state = StateStore::open(":memory:").unwrap();
+        let plugin = SharesPlugin::new(&root);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut share = share(ShareProtocol::Smb);
+        share.allowed_users = vec!["family".into()];
+        let error = plugin.upsert(share.clone()).await.unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "Samba account family must be configured before granting it share access"
+            )
+        );
+        assert!(state.get(SHARES_NAMESPACE, &share.id).unwrap().is_none());
+
+        let account = SambaAccountPlan {
+            username: "family".into(),
+            password_secret_key: "family-password".into(),
+            enabled: true,
+        };
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                &account.username,
+                &serde_json::to_string(&account).unwrap(),
+            )
+            .unwrap();
+        let applied = plugin.upsert(share.clone()).await.unwrap();
+        assert_eq!(applied.allowed_users, share.allowed_users);
+        assert!(state.get(SHARES_NAMESPACE, &share.id).unwrap().is_some());
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

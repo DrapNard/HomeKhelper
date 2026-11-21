@@ -4174,9 +4174,16 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
           appRulePersisted &&
           (formElement.dataset.ensureAppsWorkspace !== 'true' || workspaceAccessPersisted)
         ) {
-          document.querySelector('#create-acl-rule-dialog').close();
-          toast(editingId ? 'Access rule updated' : 'Access rule saved');
-          return;
+          if (reason?.status) {
+            // A server-side HTTP error may describe a partial failure after policy persistence
+            // (for example, the audit record failed). Do not label that operation successful;
+            // the refreshed rule list is useful evidence, but the caller still needs the error.
+            message = `${errorMessage(reason, 'The server reported a failure while saving the rule.')} Current ACL rules were reloaded; verify the rule and audit status before retrying.`;
+          } else {
+            document.querySelector('#create-acl-rule-dialog').close();
+            toast(editingId ? 'Access rule updated' : 'Access rule saved');
+            return;
+          }
         }
         if (
           formElement.dataset.ensureAppsWorkspace === 'true' &&

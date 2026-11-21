@@ -58,6 +58,7 @@ const browserScript = [
     let simulatedUserPostResponseLoss = false;
     let simulatedGroupPostResponseLoss = false;
     let simulatedPatchHttpErrorAfterCommit = false;
+    let simulatedAclHttpErrorAfterCommit = false;
     const clone = (value) => JSON.parse(JSON.stringify(value));
     const matches = (pattern, value) => {
       const wildcard = pattern.indexOf('*');
@@ -168,6 +169,10 @@ const browserScript = [
         const existing = state.rules.findIndex((rule) => rule.id === body.id);
         if (existing < 0) state.rules.push(body);
         else state.rules[existing] = body;
+        if (simulatedAclHttpErrorAfterCommit) {
+          simulatedAclHttpErrorAfterCommit = false;
+          throw Object.assign(new Error('Simulated audit record failure after ACL update'), { status: 500 });
+        }
         return clone(body);
       }
       if (url === '/api/v1/policy/rules') return clone(state.rules);
@@ -197,7 +202,7 @@ const browserScript = [
     function toast(message) { toastMessages.push(message); }
     function errorMessage(reason, fallback) { return reason?.message || fallback; }
     window.confirm = () => true;
-    window.fixture = { state, json, authorize, setUser(username) { authenticatedUser = username; }, get lostResponses() { return {user: simulatedUserPostResponseLoss, group: simulatedGroupPostResponseLoss}; }, simulatePatchHttpErrorAfterCommit(value) { simulatedPatchHttpErrorAfterCommit = value; } };
+    window.fixture = { state, json, authorize, setUser(username) { authenticatedUser = username; }, get lostResponses() { return {user: simulatedUserPostResponseLoss, group: simulatedGroupPostResponseLoss}; }, simulatePatchHttpErrorAfterCommit(value) { simulatedPatchHttpErrorAfterCommit = value; }, simulateAclHttpErrorAfterCommit(value) { simulatedAclHttpErrorAfterCommit = value; } };
   `,
   `
     window.runJourney = async () => {
@@ -265,6 +270,24 @@ const browserScript = [
         await saveRule('outsider-user-list', 'user', 'outsider', 'users', 'users.manage', 'allow');
         await saveRule('outsider-user-records', 'user', 'outsider', 'user:*', 'users.manage', 'allow');
 
+        const aclForm = document.querySelector('#create-acl-rule-form');
+        set(aclForm, 'id', 'family-partial-save');
+        set(aclForm, 'priority', '100');
+        set(aclForm, 'subject_kind', 'group');
+        set(aclForm, 'subject_value', 'family');
+        set(aclForm, 'resource', 'app:photos');
+        set(aclForm, 'action', 'app.view');
+        set(aclForm, 'effect', 'allow');
+        const aclDialog = document.querySelector('#create-acl-rule-dialog');
+        const priorToastCount = toastMessages.length;
+        aclDialog.showModal();
+        window.fixture.simulateAclHttpErrorAfterCommit(true);
+        await submit('create-acl-rule-form');
+        const aclRulePersistedAfterHttpFailure = state.rules.some((rule) => rule.id === 'family-partial-save');
+        const aclErrorKeepsRuleDialogOpen = document.querySelector('#create-acl-rule-dialog').open;
+        const aclErrorIsActionable = document.querySelector('#create-acl-rule-error').textContent.includes('audit record failure');
+        const aclHttpFailureNotReportedAsSuccess = !toastMessages.slice(priorToastCount).includes('Access rule saved');
+
         window.fixture.setUser('casey');
         const app = await window.fixture.json('/api/v1/apps/photos');
         const file = await window.fixture.json('/api/v1/files/shared/family/readme.txt');
@@ -315,6 +338,10 @@ const browserScript = [
           duplicateUserConflictIsNotReportedAsSuccess: duplicateUserNotReportedAsCreated,
           duplicateGroupConflictIsNotReportedAsSuccess: duplicateGroupNotReportedAsCreated,
           membershipSaved: state.users.find((user) => user.username === 'casey')?.groups.includes('family'),
+          aclRulePersistedAfterHttpFailure,
+          aclErrorKeepsRuleDialogOpen,
+          aclErrorIsActionable,
+          aclHttpFailureNotReportedAsSuccess,
           appAllowedByApi: app.status === 200,
           managedFileAllowedByApi: file.status === 200,
           explicitSamePriorityDenyReturns403: privateFileStatus === 403,
