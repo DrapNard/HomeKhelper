@@ -132,6 +132,7 @@ verify_linux_generation_selection() {
             generation_directory="$generation_root/$generation_id"
             [[ -d $generation_directory && ! -L $generation_directory ]] \
                 || fail 'selected generation directory is missing or unsafe'
+            verify_linux_generation_tree "$generation_directory"
             metadata=$(stat --format '%u:%g:%a' "$trust_key") \
                 || fail 'cannot inspect generation trust key'
             [[ -f $trust_key && ! -L $trust_key && $metadata == 0:0:644 ]] \
@@ -152,6 +153,27 @@ verify_linux_generation_selection() {
     [[ $actual_target == "$expected_target" ]] \
         || fail 'resolved daemon runtime link does not match the selected installation'
     printf '%s\n' 'generation runtime link: verified'
+}
+
+verify_linux_generation_tree() {
+    local generation=$1 path metadata owner mode
+
+    find -P "$generation" -mindepth 0 -print0 |
+    while IFS= read -r -d '' path; do
+        if [[ -L $path ]] || { [[ ! -f $path ]] && [[ ! -d $path ]]; }; then
+            fail 'selected generation tree contains a symbolic link or unsupported file type'
+        fi
+        metadata=$(stat --format '%u:%a' "$path") \
+            || fail 'cannot inspect selected generation tree ownership or permissions'
+        [[ $metadata =~ ^([0-9]+):([0-7]+)$ ]] \
+            || fail 'selected generation tree has invalid ownership or permission metadata'
+        owner=${BASH_REMATCH[1]}
+        mode=${BASH_REMATCH[2]}
+        [[ $owner == 0 ]] \
+            || fail 'selected generation tree contains an entry not owned by root'
+        (( (8#$mode & 8#22) == 0 )) \
+            || fail 'selected generation tree contains a group- or world-writable entry'
+    done
 }
 
 verify_builder_client_install() {

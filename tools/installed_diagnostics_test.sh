@@ -126,6 +126,13 @@ if [[ "$1" == --format && "$2" == %u:%g:%a ]]; then
     printf '%s:%s\n' "$owner_group" "$mode"
 elif [[ "$1" == --format && "$2" == %u:%a && $3 == */builder.env ]]; then
     printf '%s\n' "${TEST_BUILDER_ENV_METADATA:-0:600}"
+elif [[ "$1" == --format && "$2" == %u:%a && $3 == */var/lib/homekhelper-generations/* ]]; then
+    if [[ $3 == "${TEST_GENERATION_UNSAFE_PATH:-}" ]]; then
+        printf '%s\n' "${TEST_GENERATION_UNSAFE_METADATA:-1000:755}"
+    else
+        mode=$(/usr/bin/stat --format '%a' "$3")
+        printf '0:%s\n' "$mode"
+    fi
 else
     exec /usr/bin/stat "$@"
 fi
@@ -157,6 +164,36 @@ TEST_COREC_VERIFY_FAILURE=false HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root"
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation.out"
 grep -Fxq "generation: $generation_id (signature, payloads and selection verified)" \
     "$temporary_directory/generation.out"
+if TEST_GENERATION_UNSAFE_PATH="$generation_directory" \
+    TEST_GENERATION_UNSAFE_METADATA=1000:755 \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" \
+    > "$temporary_directory/generation-unowned.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a selected generation directory not owned by root' >&2
+    exit 1
+fi
+grep -Fq 'selected generation tree contains an entry not owned by root' \
+    "$temporary_directory/generation-unowned.out"
+if TEST_GENERATION_UNSAFE_PATH="$generation_directory/bin" \
+    TEST_GENERATION_UNSAFE_METADATA=0:775 \
+    HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" \
+    > "$temporary_directory/generation-writable.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a group-writable generation directory' >&2
+    exit 1
+fi
+grep -Fq 'selected generation tree contains a group- or world-writable entry' \
+    "$temporary_directory/generation-writable.out"
+ln -s /etc/passwd "$generation_directory/unsafe-link"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" \
+    > "$temporary_directory/generation-symlink.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a symlink inside the selected generation' >&2
+    exit 1
+fi
+grep -Fq 'selected generation tree contains a symbolic link or unsupported file type' \
+    "$temporary_directory/generation-symlink.out"
+rm -f -- "$generation_directory/unsafe-link"
 ln -s "$diagnostics_root/usr/bin/homekhelperd" "$temporary_directory/package-daemon-link"
 mv -Tf "$temporary_directory/package-daemon-link" "$runtime_root/current-daemon"
 if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
