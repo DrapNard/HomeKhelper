@@ -1147,6 +1147,17 @@ impl Plugin for SharesPlugin {
                 _ => unreachable!("operation was checked above"),
             };
         }
+        if Self::uses_mutation_gate(operation) {
+            // The API authorizes before plugin dispatch, but a prior share/provider mutation can
+            // hold this gate while policy changes. Revalidate only after waiting so a revoked
+            // administrator cannot apply a stale authorization decision once the operation runs.
+            let _mutation_guard = self.mutation_gate.lock().await;
+            let resource = self.operation_resource(operation, &input)?;
+            if !context.revalidate(&resource, "share.manage").await? {
+                bail!("share management permission was revoked before mutation")
+            }
+            return self.invoke_unlocked(operation, input).await;
+        }
         if operation != "list" {
             return self.invoke(operation, input).await;
         }
@@ -1163,7 +1174,18 @@ impl Plugin for SharesPlugin {
     }
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
-        let _mutation_guard = if matches!(
+        let _mutation_guard = if SharesPlugin::uses_mutation_gate(operation) {
+            Some(self.mutation_gate.lock().await)
+        } else {
+            None
+        };
+        self.invoke_unlocked(operation, input).await
+    }
+}
+
+impl SharesPlugin {
+    fn uses_mutation_gate(operation: &str) -> bool {
+        matches!(
             operation,
             "upsert"
                 | "remove"
@@ -1172,11 +1194,14 @@ impl Plugin for SharesPlugin {
                 | "rotate_samba_account"
                 | "set_samba_account_enabled"
                 | "remove_samba_account"
-        ) {
-            Some(self.mutation_gate.lock().await)
-        } else {
-            None
-        };
+        )
+    }
+
+    async fn invoke_unlocked(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         match operation {
             "list" => Ok(serde_json::to_value(self.list()?)?),
             "upsert" => Ok(serde_json::to_value(
@@ -1268,7 +1293,7 @@ impl Plugin for SharesPlugin {
                 self.remove_samba_account(username, confirmation).await?;
                 Ok(serde_json::json!({"removed": username, "unix_identity_preserved": true}))
             }
-            _ => bail!("unknown operation {operation}"),
+            _ => bail!("unknown mutation operation {operation}"),
         }
     }
 }
@@ -1297,6 +1322,8 @@ mod tests {
     struct RevokingSambaPolicy {
         secret_checks: AtomicUsize,
     }
+
+    struct ToggleSharePolicy(AtomicBool);
 
     struct RejectingApplier;
 
@@ -1351,6 +1378,45 @@ mod tests {
                 .to_string()
                 .contains("Samba account plan does not exist")
         );
+    }
+
+    #[tokio::test]
+    async fn share_permission_is_revalidated_after_waiting_for_mutation_gate() {
+        let root = root();
+        fs::create_dir_all(root.join("media")).unwrap();
+        let plugin = Arc::new(SharesPlugin::new(&root));
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        let policy = Arc::new(ToggleSharePolicy(AtomicBool::new(true)));
+        let held = plugin.mutation_gate.lock().await;
+        let mutation = Arc::clone(&plugin);
+        let mutation_policy = Arc::clone(&policy);
+        let pending = tokio::spawn(async move {
+            mutation
+                .invoke_with_context(
+                    "upsert",
+                    serde_json::to_value(share(ShareProtocol::Smb)).unwrap(),
+                    InvocationContext::new(samba_subject(), mutation_policy),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished(), "share mutation waits on its gate");
+        policy.0.store(false, Ordering::SeqCst);
+        drop(held);
+
+        let error = pending.await.unwrap().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("share management permission was revoked before mutation")
+        );
+        assert!(plugin.list().unwrap().is_empty());
     }
 
     #[async_trait]
@@ -1574,6 +1640,15 @@ mod tests {
                 "secret.use" => self.secret_checks.fetch_add(1, Ordering::SeqCst) == 0,
                 _ => false,
             })
+        }
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for ToggleSharePolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(resource == "share:family-media"
+                && action == "share.manage"
+                && self.0.load(Ordering::SeqCst))
         }
     }
 
