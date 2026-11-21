@@ -567,14 +567,11 @@ impl InvocationAuthorizer for ApiInvocationAuthorizer {
             matches!(operation.kind, OperationKind::Command),
             "only command operations can be scheduled"
         );
-        anyhow::ensure!(
-            !operation_requires_administrator_elevation(
-                &request.plugin_id,
-                &request.operation_id,
-                &request.input
-            ),
-            "administrator-elevated operations cannot be scheduled"
-        );
+        if let Some(reason) =
+            scheduled_operation_rejection(&request.plugin_id, &request.operation_id, &request.input)
+        {
+            anyhow::bail!(reason);
+        }
         anyhow::ensure!(
             serde_json::to_vec(&request.input)?.len() <= MAX_SCHEDULED_OPERATION_INPUT_BYTES,
             "scheduled operation input exceeds its bound"
@@ -7473,7 +7470,25 @@ pub fn operation_requires_administrator_elevation(
                 }))
 }
 
-fn operation_requires_scoped_device_grant(
+/// Return a durable-scheduler rejection reason for operations whose browser-bound step-up
+/// authorizations cannot be replayed later by a background worker.
+pub fn scheduled_operation_rejection(
+    plugin_id: &str,
+    operation_id: &str,
+    input: &serde_json::Value,
+) -> Option<&'static str> {
+    if operation_requires_administrator_elevation(plugin_id, operation_id, input) {
+        Some("administrator-elevated operations cannot be scheduled")
+    } else if operation_requires_scoped_device_grant(plugin_id, operation_id, input) {
+        Some(
+            "container device access requires a fresh app- and device-scoped confirmation and cannot be scheduled",
+        )
+    } else {
+        None
+    }
+}
+
+pub fn operation_requires_scoped_device_grant(
     plugin_id: &str,
     _operation_id: &str,
     input: &serde_json::Value,
@@ -15010,6 +15025,24 @@ mod tests {
             "status",
             &serde_json::json!({"device":"/dev/vdb"})
         ));
+        assert_eq!(
+            scheduled_operation_rejection(
+                "containers.podman",
+                "create",
+                &serde_json::json!({"devices":[{"host_path":"/dev/dri/renderD128"}]})
+            ),
+            Some(
+                "container device access requires a fresh app- and device-scoped confirmation and cannot be scheduled"
+            )
+        );
+        assert_eq!(
+            scheduled_operation_rejection(
+                "containers.podman",
+                "create",
+                &serde_json::json!({"devices":[]})
+            ),
+            None
+        );
         for operation in [
             "format",
             "open",

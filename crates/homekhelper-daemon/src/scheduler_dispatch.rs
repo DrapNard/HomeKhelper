@@ -146,16 +146,12 @@ async fn dispatch_one_inner_with_timeout(
     {
         return audit_failure(core, &user, "scheduled operation contract changed");
     }
-    if homekhelper_api::operation_requires_administrator_elevation(
+    if let Some(reason) = homekhelper_api::scheduled_operation_rejection(
         &payload.plugin_id,
         &payload.operation_id,
         &payload.input,
     ) {
-        return audit_failure(
-            core,
-            &user,
-            "administrator-elevated operations cannot run from scheduled jobs",
-        );
+        return audit_failure(core, &user, reason);
     }
     if let Some(schema) = plugin.operation_input_schema(&payload.operation_id)
         && homekhelper_plugin_api::validate_operation_input(&schema, &payload.input).is_err()
