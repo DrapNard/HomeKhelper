@@ -727,6 +727,11 @@ impl ComposeDependsOnInput {
 struct ComposeDocument {
     #[serde(default)]
     version: Option<serde_json::Value>,
+    /// Compose v2 project label. HomeKhelper still requires an explicit identifier prefix at
+    /// import time, but accepts this standard field so otherwise valid Compose files are not
+    /// rejected solely for declaring their project name.
+    #[serde(default)]
+    name: Option<String>,
     services: BTreeMap<String, ComposeServiceInput>,
     #[serde(default)]
     networks: BTreeMap<String, serde_json::Value>,
@@ -841,6 +846,18 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     let parsed: ComposeDocument = serde_saphyr::from_str_with_options(document, options)
         .map_err(|error| anyhow!("Compose document is not in the supported subset: {error}"))?;
     let _ = parsed.version;
+    if parsed.name.as_deref().is_some_and(|name| {
+        name.is_empty()
+            || name.len() > 63
+            || !name.as_bytes()[0].is_ascii_lowercase() && !name.as_bytes()[0].is_ascii_digit()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+            })
+    }) {
+        bail!(
+            "Compose project name must start with a lowercase letter or digit and contain only lowercase letters, digits, underscores, or hyphens"
+        );
+    }
     if parsed.services.is_empty()
         || parsed.services.len() > 64
         || parsed.networks.len() > 32
@@ -4323,6 +4340,21 @@ mod tests {
         assert!(parse_compose_subset(&nested).is_err());
         let multiple = format!("services:\n  web:\n    image: {image}\n---\nservices: {{}}\n");
         assert!(parse_compose_subset(&multiple).is_err());
+    }
+
+    #[test]
+    fn compose_parser_accepts_standard_project_name_without_using_it_as_runtime_identity() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let document = format!("name: family-media\nservices:\n  web:\n    image: {image}\n");
+        assert!(parse_compose_subset(&document).is_ok());
+
+        let invalid = document.replace("family-media", "../family-media");
+        assert!(
+            parse_compose_subset(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("Compose project name")
+        );
     }
 
     #[test]
