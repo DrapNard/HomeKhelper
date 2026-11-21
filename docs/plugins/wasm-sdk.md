@@ -110,6 +110,11 @@ is removed. The SDK's `state_get`, `state_set`, and `state_delete` helpers use t
 is not a SecretStore: plugins must not save credentials or other secrets there. ABI v1 plugins
 cannot request `plugin.state`. `Notifications` remains a discovery hint without a guest service call.
 
+For a guest that wants a plain UTF-8 value as an owned string, `state_get_string(key)` provides a
+bounded convenience wrapper over the byte-buffer import. It allocates at most 4 KiB and returns
+`None` when the key is absent. Guests that avoid allocation can use `state_get(key, buffer)` and
+reuse their own buffer; both calls retain the same host-side grant and ACL checks.
+
 The SDK also provides `state_get_json<T>` and `state_set_json<T>` for generated serde request or
 result records. These helpers serialize one value as JSON and enforce the same 4 KiB per-value
 ceiling as the raw string helpers; reads use a bounded 4 KiB buffer. They report malformed stored

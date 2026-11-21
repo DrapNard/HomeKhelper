@@ -6949,12 +6949,7 @@ fn storage_mount_unit(target: &Path) -> Result<String> {
         bail!("could not derive the managed systemd mount unit")
     }
     let unit = String::from_utf8(output.stdout)?.trim().to_owned();
-    if unit.is_empty()
-        || !unit
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'\\'))
-        || !unit.ends_with(".mount")
-    {
+    if !container_supervision::valid_mount_unit(&unit) {
         bail!("systemd returned an invalid mount unit name")
     }
     Ok(unit)
@@ -9724,11 +9719,7 @@ fn supervised_mount_units_from_content(content: &[u8]) -> Result<BTreeSet<String
     for line in content.lines() {
         if let Some(value) = line.strip_prefix("BindsTo=") {
             for unit in value.split_whitespace() {
-                if !unit.ends_with(".mount")
-                    || !unit.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@')
-                    })
-                {
+                if !container_supervision::valid_mount_unit(unit) {
                     bail!("container service unit contains an invalid mount dependency")
                 }
                 units.insert(unit.to_owned());
@@ -18520,6 +18511,36 @@ mod tests {
             ("What".into(), "/dev/loop0".into()),
         ]);
         assert!(validate_inactive_storage_mount_unit(&record, &inconsistent_missing).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervised_mount_parser_accepts_systemd_escaped_path_units() {
+        let content = concat!(
+            "# Managed by HomeKhelper. Do not edit.\n",
+            "[Unit]\n",
+            r"BindsTo=mnt-homekhelper-storage-test\x2ddisk.mount",
+            "\n",
+            r"After=mnt-homekhelper-storage-test\x2ddisk.mount",
+            "\n",
+        );
+        let units = supervised_mount_units_from_content(content.as_bytes()).unwrap();
+        assert_eq!(
+            units,
+            BTreeSet::from([r"mnt-homekhelper-storage-test\x2ddisk.mount".to_owned()])
+        );
+
+        for dependency in [
+            r"mnt-homekhelper\q2dstorage.mount",
+            "mnt-homekhelper\\xzzstorage.mount",
+            "mnt-homekhelper\\\\x2dstorage.mount",
+        ] {
+            let invalid = format!("[Unit]\nBindsTo={dependency}\n");
+            assert!(
+                supervised_mount_units_from_content(invalid.as_bytes()).is_err(),
+                "invalid systemd escape must be rejected: {dependency:?}"
+            );
+        }
     }
 
     #[test]

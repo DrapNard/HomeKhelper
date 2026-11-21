@@ -7604,9 +7604,7 @@ async function renderAppsManager(root) {
       composeEdit.type = 'button';
       composeEdit.className = 'ui-button ui-button--ghost';
       composeEdit.textContent = 'Edit Compose';
-      composeEdit.disabled =
-        !['docker', 'podman'].includes(stack.runtime) ||
-        !runtimeSupports(runtimeOperations, stack.runtime, 'list', 'list_networks');
+      composeEdit.disabled = !canEditInstalledComposeStack(runtimeOperations, stack.runtime);
       composeEdit.title = composeEdit.disabled
         ? 'Compose stack editing requires an installed Docker or Podman provider with inventory access.'
         : 'Load the installed stack definition, review changes, and apply them safely.';
@@ -15613,7 +15611,10 @@ function runtimePluginAvailable(runtime) {
 }
 
 async function loadRuntimeOperationSets() {
-  const runtimes = ['docker', 'podman', 'apple_container'].filter(runtimePluginAvailable);
+  // Do not gate runtime discovery on the cached plugin inventory. Apps can be opened before
+  // bootstrap refresh has populated `visiblePluginIds`; the API remains the authority and
+  // applies `plugin.view` to every request below.
+  const runtimes = ['docker', 'podman', 'apple_container'];
   const results = await Promise.all(
     runtimes.map(async (runtime) => {
       try {
@@ -15622,9 +15623,9 @@ async function loadRuntimeOperationSets() {
         );
         return [runtime, new Set(operations.map((operation) => operation.id))];
       } catch (error) {
-        // A user who cannot discover a provider receives no operational hints about it. The
-        // runtime itself remains hidden by the central plugin-visibility policy.
-        if (error.status === 403) return [runtime, new Set()];
+        // Missing or hidden optional providers expose no operations. The API enforces
+        // `plugin.view`, so querying a known optional ID does not bypass plugin visibility.
+        if (error.status === 403 || error.status === 404) return [runtime, new Set()];
         throw error;
       }
     }),
@@ -15635,6 +15636,13 @@ async function loadRuntimeOperationSets() {
 function runtimeSupports(runtimeOperations, runtime, ...operations) {
   const available = runtimeOperations.get(runtime);
   return Boolean(available) && operations.every((operation) => available.has(operation));
+}
+
+function canEditInstalledComposeStack(runtimeOperations, runtime) {
+  return (
+    ['docker', 'podman'].includes(runtime) &&
+    runtimeSupports(runtimeOperations, runtime, 'list', 'list_networks')
+  );
 }
 
 function runtimeSupportsStack(runtimeOperations, runtime) {

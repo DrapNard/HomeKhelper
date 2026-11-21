@@ -228,12 +228,35 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn valid_mount_unit(unit: &str) -> bool {
-    unit.len() <= 256
-        && unit.ends_with(".mount")
-        && unit
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'\\'))
+pub(super) fn valid_mount_unit(unit: &str) -> bool {
+    if unit.len() > 256 {
+        return false;
+    }
+    let Some(name) = unit.strip_suffix(".mount") else {
+        return false;
+    };
+    if name.is_empty() {
+        return false;
+    }
+
+    let bytes = name.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            index += 1;
+        } else if byte == b'\\'
+            && bytes.get(index + 1) == Some(&b'x')
+            && bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit)
+            && bytes.get(index + 3).is_some_and(u8::is_ascii_hexdigit)
+        {
+            // `systemd-escape --path` represents reserved path bytes as `\xHH`.
+            index += 4;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

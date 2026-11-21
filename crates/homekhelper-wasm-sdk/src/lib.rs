@@ -376,6 +376,30 @@ pub fn state_get(key: &str, output: &mut [u8]) -> Result<Option<usize>, HostStat
     decode_state_get_result(result, output.len())
 }
 
+/// Read one UTF-8 state value into an owned string.
+///
+/// This convenience uses an allocation bounded by [`MAX_PLUGIN_STATE_VALUE_BYTES`]. Use
+/// [`state_get`] directly when the guest avoids allocation or already owns a reusable buffer.
+/// The host still checks the signed `plugin.state` grant and the `plugin.state.read` ACL.
+pub fn state_get_string(key: &str) -> Result<Option<alloc::string::String>, HostStateError> {
+    let mut output = alloc::vec![0; MAX_PLUGIN_STATE_VALUE_BYTES];
+    let Some(length) = state_get(key, &mut output)? else {
+        return Ok(None);
+    };
+    decode_plugin_state_string(output, length).map(Some)
+}
+
+fn decode_plugin_state_string(
+    mut output: alloc::vec::Vec<u8>,
+    length: usize,
+) -> Result<alloc::string::String, HostStateError> {
+    if length > output.len() {
+        return Err(HostStateError::HostFailure);
+    }
+    output.truncate(length);
+    alloc::string::String::from_utf8(output).map_err(|_| HostStateError::HostFailure)
+}
+
 fn decode_state_get_result(
     result: i32,
     output_capacity: usize,
@@ -593,6 +617,22 @@ mod tests {
         assert_eq!(
             decode_state_get_result(-3, 4),
             Err(HostStateError::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn state_get_string_decodes_only_the_reported_utf8_bytes() {
+        assert_eq!(
+            decode_plugin_state_string(alloc::vec![b'o', b'k', 0, 0], 2),
+            Ok(alloc::string::String::from("ok"))
+        );
+        assert_eq!(
+            decode_plugin_state_string(alloc::vec![0xff], 1),
+            Err(HostStateError::HostFailure)
+        );
+        assert_eq!(
+            decode_plugin_state_string(alloc::vec![b'o'], 2),
+            Err(HostStateError::HostFailure)
         );
     }
 

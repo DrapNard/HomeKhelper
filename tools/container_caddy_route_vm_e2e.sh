@@ -412,6 +412,23 @@ if [[ $image_mode == offline ]]; then
 else
   guest_ssh 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet caddy; test -f /etc/caddy/Caddyfile; test ! -L /etc/caddy/Caddyfile'
 fi
+
+# Reuse this already-installed, signed-candidate VM and the Podman image preloaded by the
+# container UI gate. The migration harness creates and formats only guest-local loop images;
+# its browser, API, and SSH traffic stay on guest/host loopback.
+verify_qemu_network_argv 'Podman Compose Btrfs migration'
+guest_ssh 'podman image inspect docker.io/library/nginx:1.27.3-alpine >/dev/null && command -v mkfs.btrfs >/dev/null'
+(
+  export HOMEKHELPER_RUN_PODMAN_COMPOSE_MIGRATION_UI_VM_E2E=1
+  export HOMEKHELPER_VM_ROOT="$vm_root"
+  export HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port"
+  export HOMEKHELPER_VM_ADMIN_PASSWORD="$admin_password"
+  export HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory_absolute"
+  export HOMEKHELPER_PODMAN_MIGRATION_IMAGE=docker.io/library/nginx:1.27.3-alpine
+  nice -n 19 taskset -c 2 tools/podman_compose_migration_ui_vm_e2e.sh
+)
+verify_qemu_network_argv 'Podman Compose Btrfs migration completion'
+
 nice -n 19 taskset -c 2 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" \
   -P "$vm_ssh_port" tools/openvscode_browser_vm_e2e.py tools/ui_browser_vm_e2e.py \

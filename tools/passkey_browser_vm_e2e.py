@@ -393,11 +393,27 @@ def main() -> None:
                     if (!recoveryForm.checkValidity()) {{
                       throw new Error('browser recovery form failed native validation before submit');
                     }}
+                    const recoveryFetch = window.fetch.bind(window);
+                    let rejectedRecoveryCsrf = null;
+                    window.fetch = async (input, options = {{}}) => {{
+                      if (String(input).endsWith('/api/v1/auth/recovery/password') &&
+                          rejectedRecoveryCsrf === null) {{
+                        const invalidHeaders = new Headers(options.headers || {{}});
+                        invalidHeaders.set('x-csrf-token', 'invalid-recovery-csrf');
+                        const rejected = await recoveryFetch(input, {{
+                          ...options,
+                          headers: invalidHeaders,
+                        }});
+                        rejectedRecoveryCsrf = rejected.status;
+                      }}
+                      return recoveryFetch(input, options);
+                    }};
                     recoveryForm.requestSubmit();
                     for (let attempt = 0; attempt < 200 && recoveryDialog.open &&
                          !document.querySelector('#browser-recovery-error').textContent; attempt++) {{
                       await new Promise(resolve => setTimeout(resolve, 25));
                     }}
+                    window.fetch = recoveryFetch;
                     if (recoveryDialog.open || !document.querySelector('#login-dialog').open) {{
                       const recoveryError = document.querySelector('#browser-recovery-error').textContent;
                       throw new Error(`browser recovery failed to return to sign-in: ${{recoveryError}}`);
@@ -430,6 +446,7 @@ def main() -> None:
                       browserElevation: uiElevationRequests.map(item => item.status),
                       tokenExpiresAt: elevated.body.expires_at_unix,
                       browserRecovery: recoveryDialog.open === false,
+                      rejectedRecoveryCsrf,
                       recoveryLogin: recoveredSession.status,
                     }});
                 }})()""",
@@ -444,6 +461,7 @@ def main() -> None:
             or result.get("elevationReplay") != 401
             or result.get("browserElevation") != [200, 200]
             or result.get("browserRecovery") is not True
+            or result.get("rejectedRecoveryCsrf") != 401
             or result.get("recoveryLogin") != 200
             or not isinstance(result.get("tokenExpiresAt"), int)
         ):
@@ -514,7 +532,8 @@ def main() -> None:
         devtools.command("WebAuthn.removeVirtualAuthenticator", authenticatorId=authenticator)
         print(
             "Passkey and browser recovery HTTPS integration passed "
-            "(prior sessions revoked, recovery code single-use, replacement password accepted)."
+            "(invalid CSRF rejected, prior sessions revoked, recovery code single-use, "
+            "replacement password accepted)."
         )
     finally:
         if devtools is not None:

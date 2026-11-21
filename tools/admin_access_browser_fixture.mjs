@@ -38,7 +38,9 @@ const closeMembership = `document.querySelectorAll('[data-action="close-manage-g
 
 const browserScript = [
   between('async function refreshServerDirectory()', '\nfunction subjectLabel('),
+  between('async function patchUserAndConfirm(', '\nfunction focusAdminError('),
   between('function focusAdminError(', '\nfunction renderServerUsers('),
+  between('function renderServerUsers(', '\nfunction openPasswordReset('),
   between('function openMembershipEditor(', '\nfunction renderServerGroups('),
   handler('create-user-form', closeUser),
   handler('create-group-form', closeGroup),
@@ -46,8 +48,12 @@ const browserScript = [
   handler('create-acl-rule-form', 'function selectView('),
   between('function subjectLabel(', '\nfunction updateAclSubjectFields('),
   `
-    const state = { users: [], groups: [], rules: [] };
-    let authenticatedUser = null;
+    const state = {
+      users: [{ username: 'admin', display_name: 'Administrator', enabled: true, groups: [], roles: ['administrator'] }],
+      groups: [],
+      rules: [],
+    };
+    let authenticatedUser = 'admin';
     let simulatedUserPostResponseLoss = false;
     let simulatedGroupPostResponseLoss = false;
     const clone = (value) => JSON.parse(JSON.stringify(value));
@@ -63,6 +69,7 @@ const browserScript = [
     const authorize = (resource, action) => {
       const user = state.users.find((candidate) => candidate.username === authenticatedUser);
       if (!user) return { status: 401, body: { error: 'Authentication required' } };
+      if (user.roles.includes('administrator')) return { status: 200, body: { resource, action, allowed: true } };
       const applicable = state.rules
         .filter((rule) => matchesSubject(rule, user) && matches(rule.resource, resource) && matches(rule.action, action))
         .sort((left, right) =>
@@ -76,12 +83,19 @@ const browserScript = [
       }
       return { status: 200, body: { resource, action, allowed: true } };
     };
+    const reject = (status, message) => { throw Object.assign(new Error(message), { status }); };
     async function json(url, options = {}) {
       const method = options.method || 'GET';
       const body = options.body ? JSON.parse(options.body) : {};
       if (url === '/api/v1/users' && method === 'POST') {
+        const createAllowed = authorize('users', 'users.manage');
+        if (createAllowed.status !== 200) reject(createAllowed.status, createAllowed.body.error);
+        if (body.administrator) {
+          const roleAllowed = authorize('users', 'users.roles.manage');
+          if (roleAllowed.status !== 200) reject(roleAllowed.status, roleAllowed.body.error);
+        }
         if (state.users.some((user) => user.username === body.username)) throw new Error('User exists');
-        const user = { username: body.username, display_name: body.display_name, enabled: true, groups: [], roles: [] };
+        const user = { username: body.username, display_name: body.display_name, enabled: true, groups: [], roles: body.administrator ? ['administrator'] : [] };
         state.users.push(user);
         if (body.username === 'casey') {
           simulatedUserPostResponseLoss = true;
@@ -89,7 +103,46 @@ const browserScript = [
         }
         return clone(user);
       }
-      if (url === '/api/v1/users') return clone(state.users);
+      if (url === '/api/v1/users') {
+        const allowed = authorize('users', 'users.manage');
+        if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
+        return clone(state.users);
+      }
+      const userId = url.startsWith('/api/v1/users/') ? decodeURIComponent(url.slice('/api/v1/users/'.length)) : '';
+      if (userId && !userId.includes('/') && method === 'PATCH') {
+        const username = userId;
+        const target = state.users.find((user) => user.username === username);
+        if (!target) reject(404, 'User not found');
+        const basicAllowed = authorize('user:' + username, 'users.manage');
+        if (basicAllowed.status !== 200) reject(basicAllowed.status, basicAllowed.body.error);
+        if (target.roles.includes('administrator') || body.administrator !== undefined) {
+          const roleAllowed = authorize('users', 'users.roles.manage');
+          if (roleAllowed.status !== 200) reject(roleAllowed.status, roleAllowed.body.error);
+        }
+        if (target.enabled && target.roles.includes('administrator') && (body.enabled === false || body.administrator === false) && state.users.filter((user) => user.enabled && user.roles.includes('administrator')).length === 1) {
+          reject(400, 'Cannot disable or demote the final enabled administrator');
+        }
+        if (body.display_name !== undefined) target.display_name = body.display_name;
+        if (body.enabled !== undefined) target.enabled = body.enabled;
+        if (body.administrator !== undefined) target.roles = body.administrator ? [...new Set([...target.roles, 'administrator'])] : target.roles.filter((role) => role !== 'administrator');
+        return clone(target);
+      }
+      if (userId && !userId.includes('/') && method === 'DELETE') {
+        const username = userId;
+        const target = state.users.find((user) => user.username === username);
+        if (!target) reject(404, 'User not found');
+        const basicAllowed = authorize('user:' + username, 'users.manage');
+        if (basicAllowed.status !== 200) reject(basicAllowed.status, basicAllowed.body.error);
+        if (target.roles.includes('administrator')) {
+          const roleAllowed = authorize('users', 'users.roles.manage');
+          if (roleAllowed.status !== 200) reject(roleAllowed.status, roleAllowed.body.error);
+        }
+        if (target.enabled && target.roles.includes('administrator') && state.users.filter((user) => user.enabled && user.roles.includes('administrator')).length === 1) {
+          reject(400, 'Cannot delete the final enabled administrator');
+        }
+        state.users = state.users.filter((user) => user.username !== username);
+        return null;
+      }
       if (url === '/api/v1/groups' && method === 'POST') {
         if (state.groups.some((group) => group.name === body.name)) throw new Error('Group exists');
         const group = { name: body.name, display_name: body.display_name };
@@ -124,11 +177,16 @@ const browserScript = [
     }
     let serverUsers = [];
     let serverGroups = [];
-    function renderServerUsers() {}
+    function focusAdminNamedAction() {}
+    function openPasswordReset() {}
+    function openDirectoryDisplayNameEditor() {}
+    function deleteDirectoryRecordAndConfirm() {}
     function renderServerGroups() {}
     function renderAclRules() {}
-    function toast() {}
+    const toastMessages = [];
+    function toast(message) { toastMessages.push(message); }
     function errorMessage(reason, fallback) { return reason?.message || fallback; }
+    window.confirm = () => true;
     window.fixture = { state, json, authorize, setUser(username) { authenticatedUser = username; }, get lostResponses() { return {user: simulatedUserPostResponseLoss, group: simulatedGroupPostResponseLoss}; } };
   `,
   `
@@ -176,14 +234,14 @@ const browserScript = [
         familyMembership.checked = true;
         await submit('group-membership-form');
 
-        const saveRule = async (id, resource, effect) => {
+        const saveRule = async (id, subjectKind, subjectValue, resource, action, effect) => {
           const aclForm = document.querySelector('#create-acl-rule-form');
           set(aclForm, 'id', id);
           set(aclForm, 'priority', '100');
-          set(aclForm, 'subject_kind', 'group');
-          set(aclForm, 'subject_value', 'family');
+          set(aclForm, 'subject_kind', subjectKind);
+          set(aclForm, 'subject_value', subjectValue);
           set(aclForm, 'resource', resource);
-          set(aclForm, 'action', resource.startsWith('app:') ? 'app.view' : 'files.read');
+          set(aclForm, 'action', action);
           set(aclForm, 'effect', effect);
           aclForm.dataset.ensureAppsWorkspace = '';
           await submit('create-acl-rule-form');
@@ -191,9 +249,11 @@ const browserScript = [
             throw new Error(document.querySelector('#create-acl-rule-error').textContent || 'ACL save failed');
           }
         };
-        await saveRule('family-photos', 'app:photos', 'allow');
-        await saveRule('family-files', 'file:/shared/family/*', 'allow');
-        await saveRule('family-private-deny', 'file:/shared/family/private/*', 'deny');
+        await saveRule('family-photos', 'group', 'family', 'app:photos', 'app.view', 'allow');
+        await saveRule('family-files', 'group', 'family', 'file:/shared/family/*', 'files.read', 'allow');
+        await saveRule('family-private-deny', 'group', 'family', 'file:/shared/family/private/*', 'files.read', 'deny');
+        await saveRule('outsider-user-list', 'user', 'outsider', 'users', 'users.manage', 'allow');
+        await saveRule('outsider-user-records', 'user', 'outsider', 'user:*', 'users.manage', 'allow');
 
         window.fixture.setUser('casey');
         const app = await window.fixture.json('/api/v1/apps/photos');
@@ -205,6 +265,25 @@ const browserScript = [
         let outsiderStatus = 0;
         try { await window.fixture.json('/api/v1/apps/photos'); }
         catch (error) { outsiderStatus = error.status || 0; }
+
+        window.fixture.setUser('admin');
+        await refreshServerDirectory();
+        const adminRow = [...document.querySelectorAll('#server-users .setting-row')]
+          .find((row) => row.dataset.username === 'admin');
+        const demoteFinalAdmin = [...adminRow.querySelectorAll('button')]
+          .find((button) => button.textContent === 'Remove administrator');
+        await demoteFinalAdmin.onclick();
+        const finalAdminProtected = state.users.find((user) => user.username === 'admin')
+          .roles.includes('administrator') && toastMessages.some((message) => /final enabled administrator/i.test(message));
+
+        window.fixture.setUser('outsider');
+        const outsiderRow = [...document.querySelectorAll('#server-users .setting-row')]
+          .find((row) => row.dataset.username === 'outsider');
+        const selfPromote = [...outsiderRow.querySelectorAll('button')]
+          .find((button) => button.textContent === 'Make administrator');
+        await selfPromote.onclick();
+        const roleGrantDenied = !state.users.find((user) => user.username === 'outsider')
+          .roles.includes('administrator') && toastMessages.some((message) => /No matching allow rule/.test(message));
         const checks = {
           createdUserAndGroup: state.users.some((user) => user.username === 'casey') && state.groups.some((group) => group.name === 'family'),
           committedUserResponseLossRecovered: window.fixture.lostResponses.user && userCreateRecovered,
@@ -216,6 +295,9 @@ const browserScript = [
           managedFileAllowedByApi: file.status === 200,
           explicitSamePriorityDenyReturns403: privateFileStatus === 403,
           nonMemberDeniedByApi: outsiderStatus === 403,
+          appVisibleOnlyToGrantedGroup: app.status === 200 && outsiderStatus === 403,
+          finalEnabledAdministratorCannotBeDemoted: finalAdminProtected,
+          restrictedUserCannotGrantSelfAdministrator: roleGrantDenied,
         };
         document.body.dataset.checks = JSON.stringify(checks);
         document.body.dataset.result = Object.values(checks).every(Boolean) ? 'passed' : JSON.stringify(checks);
@@ -232,7 +314,7 @@ const fixtureHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Adm
   <dialog id="create-group-dialog">${form('create-group-form')}</dialog>
   <dialog id="group-membership-dialog">${form('group-membership-form')}</dialog>
   <dialog id="create-acl-rule-dialog">${form('create-acl-rule-form')}</dialog>
-  <main id="fixture-result"></main><script>${browserScript}</script></body></html>`;
+  <main id="server-users"></main><main id="fixture-result"></main><script>${browserScript}</script></body></html>`;
 const temporaryDirectory = mkdtempSync(join(tmpdir(), 'homekhelper-admin-acl-browser-'));
 try {
   const htmlPath = join(temporaryDirectory, 'admin-acl.html');
@@ -257,10 +339,10 @@ try {
   assert.equal(
     journeyResult?.[1],
     'passed',
-    `Admin browser journey did not pass: ${journeyResult?.[1] || result.stdout.slice(-1000)}`,
+    `Admin browser journey did not pass: ${journeyResult?.[1] || `stderr=${result.stderr.slice(-1000)} stdout=${result.stdout.slice(-2000)}`}`,
   );
   console.log(
-    'Admin browser fixture created a user/group, saved app/file ACLs, and checked API allow/deny responses.',
+    'Admin Chromium fixture verified user/group management, role restrictions, final-admin safety, app visibility, and file ACL allow/deny.',
   );
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });

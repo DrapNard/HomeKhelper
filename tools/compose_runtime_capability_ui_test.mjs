@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Verify Compose import offers only Docker/Podman providers with its full lifecycle operation set.
+// Verify Compose runtime capabilities and installed-stack operation discovery.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -56,6 +56,51 @@ assert.equal(
   context.runtimeSupportsComposeReconciliation(new Map([['apple_container', complete]]), 'apple_container'),
   false,
   'Compose reconciliation does not offer runtimes outside the supported Docker/Podman contract',
+);
+
+const runtimeIdStart = source.indexOf('function runtimePluginId(');
+const runtimeIdEnd = source.indexOf(
+  '\nfunction unsupportedContainerDeviceRequest(',
+  runtimeIdStart,
+);
+const runtimeDiscoveryStart = source.indexOf('function runtimePluginAvailable(', runtimeIdEnd);
+const runtimeDiscoveryEnd = source.indexOf('\nfunction runtimeSupportsStack(', runtimeDiscoveryStart);
+assert.ok(runtimeIdStart >= 0 && runtimeIdEnd > runtimeIdStart);
+assert.ok(runtimeDiscoveryStart >= 0 && runtimeDiscoveryEnd > runtimeDiscoveryStart);
+const requests = [];
+const inventoryContext = vm.createContext({
+  // Apps may render before bootstrap has populated the plugin inventory.
+  visiblePluginIds: null,
+  json: async (url) => {
+    requests.push(url);
+    if (url === '/api/v1/plugins/containers.podman/operations') {
+      return [{ id: 'list' }, { id: 'list_networks' }];
+    }
+    const error = new Error('optional provider is not installed');
+    error.status = 404;
+    throw error;
+  },
+});
+vm.runInContext(
+  source.slice(runtimeIdStart, runtimeIdEnd) +
+    '\n' +
+    source.slice(runtimeDiscoveryStart, runtimeDiscoveryEnd),
+  inventoryContext,
+);
+const installedRuntimeOperations = await inventoryContext.loadRuntimeOperationSets();
+assert.ok(
+  requests.includes('/api/v1/plugins/containers.podman/operations'),
+  'runtime operation discovery queries Podman even before plugin inventory bootstrap completes',
+);
+assert.equal(
+  inventoryContext.canEditInstalledComposeStack(installedRuntimeOperations, 'podman'),
+  true,
+  'installed Podman inventory enables Compose editing before plugin inventory bootstrap completes',
+);
+assert.equal(
+  inventoryContext.canEditInstalledComposeStack(installedRuntimeOperations, 'apple_container'),
+  false,
+  'Apple Container does not expose the Docker/Podman Compose editor',
 );
 
 const editorStart = source.indexOf('function renderComposeImportEditor(');

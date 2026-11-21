@@ -159,12 +159,22 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
           const request=(url,options={{}})=>fetch(url,{{...options,credentials:'same-origin',headers:{{'x-csrf-token':csrf,...(options.headers||{{}})}}}});
           const nav=[...document.querySelectorAll('#nav button')].find(b=>b.getAttribute('aria-label')==='Apps');
           if(!nav) throw Error('Apps workspace is unavailable'); nav.click(); await delay(500);
-          const card=[...document.querySelectorAll('#plugin-page .app-manager-card')].find(c=>c.textContent.includes({json.dumps(STACK_NAME)}));
+          const cards=[...document.querySelectorAll('#plugin-page .app-manager-card')].filter(c=>c.textContent.includes({json.dumps(STACK_NAME)}));
+          const card=cards.find(c=>[...c.querySelectorAll('button')].some(b=>b.textContent.trim()==='Edit Compose'));
           const edit=[...(card?.querySelectorAll('button')||[])].find(b=>b.textContent.trim()==='Edit Compose');
-          if(!edit) throw Error('installed Podman stack editor is not visible'); edit.click(); await delay(250);
-          const form=document.querySelector('#plugin-page form.manager-form');
-          const textarea=form?.querySelector('[name="compose-document"]');
-          if(!textarea) throw Error('installed Compose document editor did not render');
+          if(!edit) throw Error(`installed Podman stack editor is not visible; matching cards: ${{cards.length}}`);
+          if(edit.disabled) throw Error(`installed Podman stack editor is disabled: ${{edit.title||'runtime capability unavailable'}}`);
+          edit.click();
+          let form=null,textarea=null,editorError='';
+          for(let i=0;i<80;i++){{
+            await delay(100);
+            form=document.querySelector('#plugin-page .manager-editor form.manager-form');
+            textarea=form?.querySelector('textarea[name="compose-document"]');
+            if(textarea)break;
+            editorError=document.querySelector('#plugin-page .ui-alert--danger:not([hidden])')?.textContent||'';
+            if(editorError)break;
+          }}
+          if(!textarea) throw Error(editorError?`Compose editor failed: ${{editorError}}`:'installed Compose document editor did not render after waiting 8 seconds');
           const composeDocument=JSON.parse(textarea.value);
           for(const volume of Object.values(composeDocument.volumes||{{}})) volume['x-homekhelper'].storage_root={json.dumps(target_root)};
           textarea.value=JSON.stringify(composeDocument,null,2); textarea.dispatchEvent(new Event('input',{{bubbles:true}}));
@@ -177,11 +187,15 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
           applyText.value=`APPLY COMPOSE STACK {STACK_ID}`;
           const volumeText=preview.querySelector('[name="volume-confirmation"]');
           if(!volumeText) throw Error('managed volume confirmation missing'); volumeText.value=`APPLY STACK VOLUMES {STACK_ID}`;
-          const priorFetch=window.fetch.bind(window); let copyCount=0;
+          const priorFetch=window.fetch.bind(window); let copyCount=0,receiptLookupCount=0,lostCommittedCopy=false;
           if({str(inject_second_copy_failure).lower()}) window.fetch=async(input,options={{}})=>{{
             const url=typeof input==='string'?input:input.url;
-            if(url.includes('/api/v1/plugins/storage.core/operations/copy_managed_volume')){{copyCount++;if(copyCount===2)return new Response(JSON.stringify({{error:'test injected failure before provider request'}}),{{status:500,headers:{{'content-type':'application/json'}}}});}}
-            return priorFetch(input,options);
+            const isCopy=url.includes('/api/v1/plugins/storage.core/operations/copy_managed_volume');
+            if(isCopy)copyCount++;
+            if(url.includes('/api/v1/plugins/storage.core/operations/list_managed_volume_copies'))receiptLookupCount++;
+            const response=await priorFetch(input,options);
+            if(isCopy&&copyCount===2&&response.ok){{lostCommittedCopy=true;return new Response(JSON.stringify({{error:'test injected lost response after provider commit'}}),{{status:500,headers:{{'content-type':'application/json'}}}});}}
+            return response;
           }};
           clickText(form,'Apply stack changes');
           for(let i=0;i<360;i++){{
@@ -189,7 +203,7 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
             const dialog=document.querySelector('#host-access-dialog');
             if(dialog?.open&&!dialog.dataset.e2eSubmitted){{dialog.dataset.e2eSubmitted='true';const auth=document.querySelector('#host-access-form');auth.elements.password.value={json.dumps(migration.PASSWORD)};auth.elements.acknowledged.checked=true;auth.requestSubmit();}}
             const error=form.querySelector('.ui-alert--danger:not([hidden])');
-            if(error){{ if({str(inject_second_copy_failure).lower()}&&copyCount===2)return JSON.stringify({{error:error.textContent,copyCount}}); if(!{str(inject_second_copy_failure).lower()}) throw Error(`migration UI error: ${{error.textContent}}`); }}
+            if(error){{ if({str(inject_second_copy_failure).lower()}&&copyCount===2)return JSON.stringify({{error:error.textContent,copyCount,receiptLookupCount,lostCommittedCopy}}); if(!{str(inject_second_copy_failure).lower()}) throw Error(`migration UI error: ${{error.textContent}}`); }}
             if(!{str(inject_second_copy_failure).lower()}){{
               const [catalogResponse,runtimeResponse]=await Promise.all([
                 request('/api/v1/plugins/apps.core/operations/list_catalog',{{method:'POST',headers:{{'content-type':'application/json'}},body:'{{}}'}}),
@@ -284,6 +298,14 @@ def main() -> None:
             raise RuntimeError("Podman did not return stable runtime identities")
 
         failed = browser_migrate(api, ROOT_IDS[1], True)
+        if (
+            failed.get("copyCount") != 2
+            or not failed.get("lostCommittedCopy")
+            or failed.get("receiptLookupCount", 0) < 1
+        ):
+            raise RuntimeError(
+                "failure injection did not lose the second committed copy response and query its durable receipt"
+            )
         after_failure = runtime_inventory(api)
         catalog_after_failure = catalog_entries(api)
         if set(after_failure) != set(APP_IDS) or any(identity(after_failure[item]) != original_ids[item]
@@ -294,6 +316,18 @@ def main() -> None:
             raise RuntimeError("failed stack migration changed the catalog root")
         if any((root_dirs[ROOT_IDS[1]] / app_id / VOLUMES[i]).exists() for i, app_id in enumerate(APP_IDS)):
             raise RuntimeError("failed stack migration left a destination volume behind")
+        for index, app_id in enumerate(APP_IDS):
+            receipts = api.operation(
+                "storage.core", "list_managed_volume_copies", {"container": app_id}
+            )
+            if any(
+                receipt.get("container") == app_id
+                and receipt.get("volume") == VOLUMES[index]
+                and receipt.get("source_root") == ROOT_IDS[0]
+                and receipt.get("target_root") == ROOT_IDS[1]
+                for receipt in receipts
+            ):
+                raise RuntimeError(f"rollback left an active storage receipt for {app_id}")
 
         succeeded = browser_migrate(api, ROOT_IDS[1], False)
         after_success = runtime_inventory(api)

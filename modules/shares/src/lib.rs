@@ -435,7 +435,11 @@ impl SharesPlugin {
         Ok(())
     }
 
-    async fn provision_samba_account(&self, username: &str) -> Result<()> {
+    async fn provision_samba_account(
+        &self,
+        username: &str,
+        context: Option<&InvocationContext>,
+    ) -> Result<()> {
         if !samba_username(username) {
             bail!("Samba account username is invalid")
         }
@@ -454,6 +458,14 @@ impl SharesPlugin {
             .await?
             .ok_or_else(|| anyhow!("Samba password is not present in SecretStore"))?;
         let password = samba_secret_string(password, "Samba password")?;
+        if let Some(context) = context {
+            require_samba_secret_permissions(
+                context,
+                username,
+                std::slice::from_ref(&plan.password_secret_key),
+            )
+            .await?;
+        }
         self.samba_account_applier
             .as_ref()
             .ok_or_else(|| anyhow!("Samba account privileged provider is unavailable"))?
@@ -470,7 +482,12 @@ impl SharesPlugin {
             .await
     }
 
-    async fn rotate_samba_account(&self, username: &str, new_secret_key: &str) -> Result<bool> {
+    async fn rotate_samba_account(
+        &self,
+        username: &str,
+        new_secret_key: &str,
+        context: Option<&InvocationContext>,
+    ) -> Result<bool> {
         if !samba_username(username) {
             bail!("Samba account username is invalid")
         }
@@ -518,6 +535,17 @@ impl SharesPlugin {
         )?;
         let next_password =
             samba_secret_string(std::mem::take(&mut *next_bytes), "new Samba password")?;
+        if let Some(context) = context {
+            require_samba_secret_permissions(
+                context,
+                username,
+                &[
+                    previous.password_secret_key.clone(),
+                    new_secret_key.to_owned(),
+                ],
+            )
+            .await?;
+        }
         let applier = self
             .samba_account_applier
             .as_ref()
@@ -852,6 +880,26 @@ fn samba_secret_string(bytes: Vec<u8>, description: &str) -> Result<Zeroizing<St
     }
 }
 
+async fn require_samba_secret_permissions(
+    context: &InvocationContext,
+    username: &str,
+    secret_keys: &[String],
+) -> Result<()> {
+    if !context
+        .revalidate(&format!("samba-account:{username}"), "share.manage")
+        .await?
+    {
+        bail!("Samba account permission was revoked before helper dispatch")
+    }
+    for key in secret_keys {
+        let resource = format!("secret:shares.samba/{key}");
+        if !context.revalidate(&resource, "secret.use").await? {
+            bail!("Samba secret permission was revoked before helper dispatch")
+        }
+    }
+    Ok(())
+}
+
 fn secret_key_reference(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -1040,6 +1088,65 @@ impl Plugin for SharesPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if matches!(
+            operation,
+            "provision_samba_account" | "rotate_samba_account"
+        ) {
+            let username = input
+                .get("username")
+                .and_then(serde_json::Value::as_str)
+                .filter(|username| samba_username(username))
+                .ok_or_else(|| anyhow!("Samba account username is required"))?;
+            let account_resource = format!("samba-account:{username}");
+            if !context.can(&account_resource, "share.manage").await? {
+                bail!("not authorized to manage this Samba account")
+            }
+            let _mutation_guard = self.mutation_gate.lock().await;
+            let value = self
+                .store()?
+                .get(SAMBA_ACCOUNTS_NAMESPACE, username)?
+                .ok_or_else(|| anyhow!("Samba account plan does not exist"))?;
+            let plan: SambaAccountPlan = serde_json::from_str(&value)?;
+            Self::validate_samba_account(&plan)?;
+            let mut secret_keys = vec![plan.password_secret_key];
+            if operation == "rotate_samba_account" {
+                let next_key = input
+                    .get("password_secret_key")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("new Samba password secret reference is required"))?;
+                if !secret_key_reference(next_key) {
+                    bail!("Samba password secret reference is invalid")
+                }
+                secret_keys.push(next_key.to_owned());
+            }
+            for key in &secret_keys {
+                let resource = format!("secret:shares.samba/{key}");
+                if !context.can(&resource, "secret.use").await? {
+                    bail!("not authorized to use this Samba password secret")
+                }
+            }
+
+            return match operation {
+                "provision_samba_account" => {
+                    self.provision_samba_account(username, Some(&context))
+                        .await?;
+                    Ok(serde_json::json!({"provisioned": username}))
+                }
+                "rotate_samba_account" => {
+                    let next_key = secret_keys
+                        .last()
+                        .context("Samba rotation is missing its new SecretStore reference")?;
+                    let cleanup_pending = self
+                        .rotate_samba_account(username, next_key, Some(&context))
+                        .await?;
+                    Ok(serde_json::json!({
+                        "rotated": username,
+                        "old_secret_cleanup_pending": cleanup_pending
+                    }))
+                }
+                _ => unreachable!("operation was checked above"),
+            };
+        }
         if operation != "list" {
             return self.invoke(operation, input).await;
         }
@@ -1117,7 +1224,7 @@ impl Plugin for SharesPlugin {
                     .get("username")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("Samba account username is required"))?;
-                self.provision_samba_account(username).await?;
+                self.provision_samba_account(username, None).await?;
                 Ok(serde_json::json!({"provisioned": username}))
             }
             "rotate_samba_account" => {
@@ -1130,7 +1237,7 @@ impl Plugin for SharesPlugin {
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow!("new Samba password secret reference is required"))?;
                 let old_secret_cleanup_pending = self
-                    .rotate_samba_account(username, password_secret_key)
+                    .rotate_samba_account(username, password_secret_key, None)
                     .await?;
                 Ok(serde_json::json!({
                     "rotated": username,
@@ -1177,11 +1284,19 @@ mod tests {
         collections::BTreeMap,
         sync::Arc,
         sync::Mutex,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
     struct FamilyOnly;
+
+    struct SambaPolicy {
+        denied_secret: Option<String>,
+    }
+
+    struct RevokingSambaPolicy {
+        secret_checks: AtomicUsize,
+    }
 
     struct RejectingApplier;
 
@@ -1193,6 +1308,11 @@ mod tests {
     }
 
     struct TestSecrets(Mutex<BTreeMap<(String, String), Vec<u8>>>, AtomicBool);
+
+    struct CountingSecrets {
+        values: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+        reads: AtomicUsize,
+    }
 
     #[tokio::test]
     async fn share_and_samba_account_mutations_share_one_serialization_gate() {
@@ -1258,6 +1378,36 @@ mod tests {
                 bail!("injected SecretStore delete failure")
             }
             self.0
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SecretStore for CountingSecrets {
+        fn kind(&self) -> SecretBackendKind {
+            SecretBackendKind::EncryptedVault
+        }
+        async fn put(&self, namespace: &str, key: &str, secret: &[u8]) -> Result<()> {
+            self.values
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), secret.into());
+            Ok(())
+        }
+        async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .values
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+        async fn delete(&self, namespace: &str, key: &str) -> Result<()> {
+            self.values
                 .lock()
                 .unwrap()
                 .remove(&(namespace.into(), key.into()));
@@ -1403,6 +1553,157 @@ mod tests {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
             Ok(resource == "share:family-media" && action == "share.view")
         }
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for SambaPolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(match action {
+                "share.manage" => resource.starts_with("samba-account:"),
+                "secret.use" => self.denied_secret.as_deref() != Some(resource),
+                _ => false,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for RevokingSambaPolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(match action {
+                "share.manage" => resource == "samba-account:family",
+                "secret.use" => self.secret_checks.fetch_add(1, Ordering::SeqCst) == 0,
+                _ => false,
+            })
+        }
+    }
+
+    fn samba_subject() -> Subject {
+        Subject {
+            id: uuid::Uuid::nil(),
+            username: "share-admin".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        }
+    }
+
+    async fn samba_secret_acl_fixture(
+        secrets: Arc<CountingSecrets>,
+        accounts: Arc<CapturingSambaAccountLifecycle>,
+    ) -> (SharesPlugin, StateStore) {
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                SAMBA_ACCOUNTS_NAMESPACE,
+                "family",
+                &serde_json::to_string(&SambaAccountPlan {
+                    username: "family".into(),
+                    password_secret_key: "current-key".into(),
+                    enabled: true,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        secrets
+            .put("shares.samba", "current-key", b"current-password")
+            .await
+            .unwrap();
+        secrets
+            .put("shares.samba", "next-key", b"next-password")
+            .await
+            .unwrap();
+        let plugin = SharesPlugin::with_share_and_samba_appliers(
+            root(),
+            Arc::new(RejectingApplier),
+            secrets,
+            accounts,
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        (plugin, state)
+    }
+
+    fn counting_secrets() -> Arc<CountingSecrets> {
+        Arc::new(CountingSecrets {
+            values: Mutex::new(BTreeMap::new()),
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    #[tokio::test]
+    async fn samba_provision_and_rotation_require_secret_use_before_reading_credentials() {
+        for (operation, input, denied_secret) in [
+            (
+                "provision_samba_account",
+                serde_json::json!({"username":"family"}),
+                "secret:shares.samba/current-key",
+            ),
+            (
+                "rotate_samba_account",
+                serde_json::json!({"username":"family","password_secret_key":"next-key"}),
+                "secret:shares.samba/next-key",
+            ),
+        ] {
+            let secrets = counting_secrets();
+            let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+            let (plugin, _) = samba_secret_acl_fixture(secrets.clone(), accounts.clone()).await;
+
+            let error = plugin
+                .invoke_with_context(
+                    operation,
+                    input,
+                    InvocationContext::new(
+                        samba_subject(),
+                        Arc::new(SambaPolicy {
+                            denied_secret: Some(denied_secret.into()),
+                        }),
+                    ),
+                )
+                .await
+                .unwrap_err();
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("not authorized to use this Samba password secret")
+            );
+            assert_eq!(secrets.reads.load(Ordering::SeqCst), 0);
+            assert!(accounts.provisioned.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn samba_secret_permission_revocation_blocks_helper_dispatch_after_secret_read() {
+        let secrets = counting_secrets();
+        let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+        let (plugin, _) = samba_secret_acl_fixture(secrets.clone(), accounts.clone()).await;
+
+        let error = plugin
+            .invoke_with_context(
+                "provision_samba_account",
+                serde_json::json!({"username":"family"}),
+                InvocationContext::new(
+                    samba_subject(),
+                    Arc::new(RevokingSambaPolicy {
+                        secret_checks: AtomicUsize::new(0),
+                    }),
+                ),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Samba secret permission was revoked")
+        );
+        assert_eq!(secrets.reads.load(Ordering::SeqCst), 1);
+        assert!(accounts.provisioned.lock().unwrap().is_empty());
     }
 
     fn root() -> PathBuf {

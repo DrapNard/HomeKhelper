@@ -520,35 +520,50 @@ fn sync_and_publish_restore_with(
     destination: &Path,
     sync_entry: &mut impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
-    sync_restore_tree_with(source, sync_entry)?;
+    sync_regular_tree_with(source, sync_entry)?;
     publish_no_replace(source, destination)
 }
 
-fn sync_restore_tree_with(
+fn sync_and_publish_backup_with(
+    staging: &Path,
+    destination: &Path,
+    sync_entry: &mut impl FnMut(&Path) -> Result<()>,
+    sync_parent: &mut impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    sync_regular_tree_with(staging, sync_entry)
+        .context("synchronize complete backup staging tree")?;
+    publish_no_replace(staging, destination)?;
+    let parent = destination
+        .parent()
+        .context("backup version destination has no parent")?;
+    sync_parent(parent).context("synchronize published backup version")
+}
+
+fn sync_regular_tree_with(
     path: &Path,
     sync_entry: &mut impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).context("inspect restored backup tree for sync")?;
+    let metadata = fs::symlink_metadata(path).context("inspect backup tree for synchronization")?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!("restored backup synchronization root is not a real directory")
+        bail!("backup synchronization root is not a real directory")
     }
-    for entry in fs::read_dir(path).context("read restored backup tree for sync")? {
-        let entry = entry.context("read restored backup tree entry")?;
+    for entry in fs::read_dir(path).context("read backup tree for synchronization")? {
+        let entry = entry.context("read backup tree entry for synchronization")?;
         let child = entry.path();
-        let metadata = fs::symlink_metadata(&child).context("inspect restored backup entry")?;
+        let metadata =
+            fs::symlink_metadata(&child).context("inspect backup entry for synchronization")?;
         if metadata.file_type().is_symlink() {
-            bail!("restored backup synchronization tree contains a symbolic link")
+            bail!("backup synchronization tree contains a symbolic link")
         }
         if metadata.is_dir() {
-            sync_restore_tree_with(&child, sync_entry)?;
+            sync_regular_tree_with(&child, sync_entry)?;
         } else if metadata.is_file() {
             sync_entry(&child)?;
         } else {
-            bail!("restored backup synchronization tree contains an unsupported entry")
+            bail!("backup synchronization tree contains an unsupported entry")
         }
     }
-    sync_entry(path)
-        .with_context(|| format!("synchronize restored backup directory {}", path.display()))
+    sync_entry(path).with_context(|| format!("synchronize backup directory {}", path.display()))
 }
 
 fn restore_target_with_files(
@@ -1443,6 +1458,9 @@ fn run_local_backup_from_source(
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir(&destination).context("create backup destination directory")?;
+            if let Some(parent) = destination.parent() {
+                sync_directory(parent).context("synchronize new backup destination entry")?;
+            }
         }
         Err(error) => return Err(error).context("inspect backup destination directory"),
     }
@@ -1474,7 +1492,17 @@ fn run_local_backup_from_source(
         manifest_file
             .sync_all()
             .context("sync backup integrity manifest")?;
-        fs::rename(&staging, &final_destination).context("atomically publish backup version")?;
+        sync_and_publish_backup_with(
+            &staging,
+            &final_destination,
+            &mut |entry| {
+                fs::File::open(entry)
+                    .with_context(|| format!("open staged backup entry {}", entry.display()))?
+                    .sync_all()
+                    .with_context(|| format!("synchronize staged backup entry {}", entry.display()))
+            },
+            &mut sync_directory,
+        )?;
         Ok(files)
     })();
     let files = match staged_files {
@@ -2180,7 +2208,7 @@ impl Plugin for BackupPlugin {
                 )?;
                 verify_payload(&stage_path, &manifest)
                     .context("verify staged Btrfs restore before publication")?;
-                sync_restore_tree_with(&stage_path, &mut |entry| {
+                sync_regular_tree_with(&stage_path, &mut |entry| {
                     fs::File::open(entry)
                         .with_context(|| format!("open staged restore entry {}", entry.display()))?
                         .sync_all()
@@ -4025,7 +4053,7 @@ mod tests {
         fs::write(&file, b"durable restore").unwrap();
 
         let mut synced = Vec::new();
-        sync_restore_tree_with(&staging, &mut |path| {
+        sync_regular_tree_with(&staging, &mut |path| {
             synced.push(path.to_path_buf());
             Ok(())
         })
@@ -4052,6 +4080,108 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(attempted, vec![file]);
         assert!(!destination.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_syncs_staging_before_no_replace_publish_and_syncs_parent_afterward() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-publish-sync-{nonce}"));
+        let nested = root.join("staging/nested");
+        fs::create_dir_all(&nested).unwrap();
+        let staging = root.join("staging");
+        let file = nested.join("data.bin");
+        let destination = root.join("published");
+        fs::write(&file, b"durable backup").unwrap();
+
+        let mut synced_entries = Vec::new();
+        let mut synced_parents = Vec::new();
+        sync_and_publish_backup_with(
+            &staging,
+            &destination,
+            &mut |path| {
+                synced_entries.push(path.to_path_buf());
+                Ok(())
+            },
+            &mut |path| {
+                synced_parents.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            synced_entries,
+            vec![file.clone(), nested.clone(), staging.clone()]
+        );
+        assert_eq!(synced_parents, vec![root.clone()]);
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(destination.join("nested/data.bin")).unwrap(),
+            b"durable backup"
+        );
+
+        let collision_staging = root.join("collision-staging");
+        let collision_destination = root.join("existing-version");
+        fs::create_dir(&collision_staging).unwrap();
+        fs::write(collision_staging.join("source"), b"staged").unwrap();
+        fs::create_dir(&collision_destination).unwrap();
+        fs::write(collision_destination.join("existing"), b"keep me").unwrap();
+        assert!(publish_no_replace(&collision_staging, &collision_destination).is_err());
+        assert!(collision_staging.join("source").is_file());
+        assert_eq!(
+            fs::read(collision_destination.join("existing")).unwrap(),
+            b"keep me"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_sync_failure_before_publication_keeps_only_staging() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-sync-fail-{nonce}"));
+        let staging = root.join("staging");
+        let destination = root.join("published");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("data.bin"), b"not yet published").unwrap();
+
+        let result = sync_and_publish_backup_with(
+            &staging,
+            &destination,
+            &mut |_| bail!("simulated file sync failure"),
+            &mut |_| Ok(()),
+        );
+        assert!(result.is_err());
+        assert!(staging.join("data.bin").is_file());
+        assert!(!destination.exists());
+
+        let after_rename_staging = root.join("after-rename-staging");
+        let after_rename_destination = root.join("after-rename-published");
+        fs::create_dir(&after_rename_staging).unwrap();
+        fs::write(
+            after_rename_staging.join("data.bin"),
+            b"published, sync uncertain",
+        )
+        .unwrap();
+        let result = sync_and_publish_backup_with(
+            &after_rename_staging,
+            &after_rename_destination,
+            &mut |_| Ok(()),
+            &mut |_| bail!("simulated parent sync failure"),
+        );
+        assert!(result.is_err());
+        assert!(!after_rename_staging.exists());
+        assert_eq!(
+            fs::read(after_rename_destination.join("data.bin")).unwrap(),
+            b"published, sync uncertain"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

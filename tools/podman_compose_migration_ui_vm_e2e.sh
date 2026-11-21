@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the real installed-candidate Podman/Btrfs Compose migration scenario in a disposable
-# Debian 13 QCOW guest. This uploads test code only; the VM's backing QCOW is never modified.
+# Debian 13 QCOW guest. Test files and temporary sparse loop images stay inside the guest.
 set -euo pipefail
 umask 077
 
