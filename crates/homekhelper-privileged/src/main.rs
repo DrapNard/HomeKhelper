@@ -3871,7 +3871,9 @@ impl SystemActions for LinuxActions {
                         bail!("remove the container before changing managed volume compression")
                     }
                     let volume = volumes.first().expect("validated single managed volume");
-                    set_managed_volume_compression(id, volume)?;
+                    with_container_volume_registry_lock(|| {
+                        set_managed_volume_compression(id, volume)
+                    })?;
                     return Ok(String::new());
                 }
                 ContainerAction::RecompressManagedVolume => {
@@ -3880,7 +3882,7 @@ impl SystemActions for LinuxActions {
                         bail!("remove the container before recompressing its managed volume")
                     }
                     let volume = volumes.first().expect("validated single managed volume");
-                    recompress_managed_volume(id, volume)?;
+                    with_container_volume_registry_lock(|| recompress_managed_volume(id, volume))?;
                     return Ok(String::new());
                 }
                 ContainerAction::List => {
@@ -5528,6 +5530,23 @@ fn with_storage_mount_registry_lock<T>(operation: impl FnOnce() -> Result<T>) ->
         return Err(std::io::Error::last_os_error()).context("unlock storage mount registry");
     }
     result
+}
+
+#[cfg(target_os = "linux")]
+fn with_managed_storage_topology_lock<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let parent = Path::new(CONTAINER_VOLUME_ROOTS_FILE)
+        .parent()
+        .context("managed volume registry has no parent directory")?;
+    with_managed_storage_topology_lock_at(parent, 0, || with_storage_mount_registry_lock(operation))
+}
+
+#[cfg(target_os = "linux")]
+fn with_managed_storage_topology_lock_at<T>(
+    parent: &Path,
+    expected_owner: u32,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    with_container_volume_registry_lock_at(parent, expected_owner, operation)
 }
 
 #[cfg(target_os = "linux")]
@@ -7425,7 +7444,10 @@ fn mount_managed_storage(command: &StorageMountCommand) -> Result<PathBuf> {
     command.validate()?;
     let target = managed_storage_mount_path(&command.id)?;
     ensure_root_owned_directory(Path::new(STORAGE_MOUNT_ROOT), STORAGE_MOUNT_ROOT_MODE)?;
-    with_storage_mount_registry_lock(|| {
+    // Serialize filesystem topology changes with managed workload-root registration. Without
+    // this shared lock, a concurrent root registration could observe a mount partway through
+    // activation and leave a root record whose device identity was never committed.
+    with_managed_storage_topology_lock(|| {
         let mut mounts = read_storage_mount_registry()?;
         if let Some(record) = mounts.get(&command.id) {
             if record.filesystem_uuid != command.filesystem_uuid
@@ -7587,7 +7609,7 @@ fn recover_managed_storage_mount(
     command: &homekhelper_privileged::StorageMountRecoveryCommand,
 ) -> Result<(PathBuf, bool)> {
     command.validate()?;
-    with_storage_mount_registry_lock(|| {
+    with_managed_storage_topology_lock(|| {
         let mounts = read_storage_mount_registry()?;
         let record = mounts
             .get(&command.id)
@@ -7699,7 +7721,10 @@ fn rollback_verified_storage_mount(record: &StorageMountRecord) -> Result<()> {
 fn unmount_managed_storage(command: &StorageUnmountCommand) -> Result<bool> {
     command.validate()?;
     let target = managed_storage_mount_path(&command.id)?;
-    with_storage_mount_registry_lock(|| {
+    // Keep the managed-root inventory stable from the last root check through systemd's
+    // unmount. Root registration uses this lock too, so a Btrfs root cannot appear between
+    // the check and the actual unmount.
+    with_managed_storage_topology_lock(|| {
         let mut mounts = read_storage_mount_registry()?;
         let Some(record) = mounts.get(&command.id).cloned() else {
             let properties = systemd_mount_properties(&target)?;
@@ -17378,7 +17403,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_volume_creation_serializes_with_storage_root_unregister() {
+    fn storage_topology_changes_serialize_with_workload_root_registration() {
         let parent = std::env::temp_dir().join(format!(
             "homekhelper-volume-root-lock-{}",
             SystemTime::now()
@@ -17387,13 +17412,13 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&parent).unwrap();
-        // Test through the same lock helper while matching the current test runner's directory
-        // owner; production always supplies UID 0 through the root-owned registry wrapper.
+        // Test through the same lock helper used by mount/unmount while matching the current
+        // test runner's directory owner; production supplies UID 0 for the root-owned registry.
         let owner = fs::symlink_metadata(&parent).unwrap().uid();
 
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (created_tx, created_rx) = std::sync::mpsc::channel();
-        let worker = with_container_volume_registry_lock_at(&parent, owner, || {
+        let worker = with_managed_storage_topology_lock_at(&parent, owner, || {
             let worker_parent = parent.clone();
             let worker = std::thread::spawn(move || {
                 started_tx.send(()).unwrap();
