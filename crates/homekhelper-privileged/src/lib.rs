@@ -5195,7 +5195,7 @@ pub fn plan(request: &PrivilegedRequest, paths: &HelperPaths) -> Result<ApplyPla
     // A provider's first configuration must not require another optional provider to be
     // installed or pre-authorized. Existing files are still rendered empty on final-share
     // removal so a previously active provider is reconciled and stopped safely.
-    if !smb.is_empty() || samba_include_is_active(paths) {
+    if !smb.is_empty() || samba_include_is_active(paths)? {
         files.push(RenderedFile {
             target: paths.samba_include.clone(),
             content: render_samba(&smb),
@@ -5266,18 +5266,25 @@ fn validate_samba_account_removals(usernames: &[String]) -> Result<()> {
 /// A stale generated include is not evidence that Samba itself was configured to use it. This
 /// lets an unrelated provider recover cleanly if an interrupted apply left an empty include
 /// behind, while retaining final-SMB-share reconciliation after Samba was actually activated.
-fn samba_include_is_active(paths: &HelperPaths) -> bool {
-    fs::read_to_string(&paths.samba_main)
-        .map(|content| {
-            content.lines().any(|line| {
-                let Some((key, value)) = line.split_once('=') else {
-                    return false;
-                };
-                key.trim().eq_ignore_ascii_case("include")
-                    && Path::new(value.trim()) == paths.samba_include
-            })
-        })
-        .unwrap_or(false)
+fn samba_include_is_active(paths: &HelperPaths) -> Result<bool> {
+    let content = match fs::read_to_string(&paths.samba_main) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "read administrator-owned Samba configuration {}",
+                    paths.samba_main.display()
+                )
+            });
+        }
+    };
+    Ok(content.lines().any(|line| {
+        let Some((key, value)) = line.split_once('=') else {
+            return false;
+        };
+        key.trim().eq_ignore_ascii_case("include") && Path::new(value.trim()) == paths.samba_include
+    }))
 }
 
 /// Apply one fully validated plan. Existing files are copied to the helper-owned backup
@@ -9997,6 +10004,22 @@ mod tests {
         // The previous WebDAV configuration existed, so a failed provider apply must reconcile
         // the sidecar with that restored file as well as restoring SMB/NFS.
         assert_eq!(actions.webdav_updates.get(), 1);
+        fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn share_plan_fails_closed_when_samba_main_cannot_be_inspected() {
+        let paths = paths("samba-main-read-failure");
+        let request = PrivilegedRequest::ApplyShares { shares: vec![] };
+
+        fs::remove_file(&paths.samba_main).unwrap();
+        assert!(plan(&request, &paths).unwrap().files.is_empty());
+
+        fs::create_dir(&paths.samba_main).unwrap();
+        let error = plan(&request, &paths).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("read administrator-owned Samba configuration"));
+
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
     }
 
