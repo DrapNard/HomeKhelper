@@ -1877,6 +1877,7 @@ impl Plugin for BackupPlugin {
             "upsert" => {
                 let job: BackupJob = serde_json::from_value(input)?;
                 Self::validate(&job)?;
+                let _lease = self.begin_data_operation()?;
                 self.store()?.put(
                     BACKUP_JOBS_NAMESPACE,
                     &job.id,
@@ -1892,6 +1893,7 @@ impl Plugin for BackupPlugin {
                 if !portable_identifier(id) {
                     bail!("backup job id is invalid")
                 }
+                let _lease = self.begin_data_operation()?;
                 self.store()?.delete(BACKUP_JOBS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed": id}))
             }
@@ -1900,11 +1902,11 @@ impl Plugin for BackupPlugin {
                     .get("id")
                     .and_then(serde_json::Value::as_str)
                     .context("backup job id is required")?;
+                let lease = self.begin_data_operation()?;
                 let job = self.job(id)?;
                 if !job.enabled {
                     bail!("backup job is disabled")
                 }
-                let lease = self.begin_data_operation()?;
                 let prepared = BackupSource::prepare(
                     &job.source,
                     &self.source_root,
@@ -3641,6 +3643,55 @@ mod tests {
         assert!(plugin.begin_data_operation().is_err());
         drop(first);
         assert!(plugin.begin_data_operation().is_ok());
+    }
+
+    #[tokio::test]
+    async fn backup_job_mutations_cannot_orphan_an_in_flight_volume_backup() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-job-mutation-{}",
+            Uuid::new_v4().simple()
+        ));
+        let plugin = BackupPlugin::new(root.join("data"), root.join("backups"));
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        let original = job();
+        plugin
+            .invoke("upsert", serde_json::to_value(&original)?)
+            .await?;
+
+        // A run holds this lease across the app-volume snapshot, copy, publication, and snapshot
+        // release. Configuration changes must fail fast until that unit completes.
+        let active_volume_backup = plugin.begin_data_operation()?;
+        let mut replacement = original.clone();
+        replacement.source = "volumes/default/other-app/data".into();
+        assert!(
+            plugin
+                .invoke("upsert", serde_json::to_value(&replacement)?)
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke("remove", serde_json::json!({"id": original.id}))
+                .await
+                .is_err()
+        );
+        assert_eq!(plugin.job("documents")?, original);
+
+        drop(active_volume_backup);
+        plugin
+            .invoke("upsert", serde_json::to_value(&replacement)?)
+            .await?;
+        assert_eq!(plugin.job("documents")?, replacement);
+        plugin
+            .invoke("remove", serde_json::json!({"id":"documents"}))
+            .await?;
+        assert!(plugin.job("documents").is_err());
+        Ok(())
     }
 
     #[tokio::test]
