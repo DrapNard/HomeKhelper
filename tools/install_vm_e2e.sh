@@ -308,11 +308,12 @@ import subprocess
 
 limits = {
     'homekhelperd.service': 2.0,
-    # Debian 13 reports 6.2 for this rootful helper. Rootful storage and container operations
-    # require the real device/cgroup/network namespaces and host mount view; its typed protocol,
-    # peer-credential check, ACL and session elevation are the confinement boundary. Keep 6.2 as
-    # a hard cap so future sandbox regressions still fail this guest check.
-    'homekhelper-privileged.service': 6.2,
+    # Debian 13's systemd 257.13 scores the required rootful storage/container helper at 6.4.
+    # Earlier systemd 257 builds reported 6.2 for the same unit. Rootful operations require the
+    # real device/cgroup/network namespaces and host mount view; its typed protocol,
+    # peer-credential check, ACL and session elevation are the confinement boundary. Keep 6.4 as
+    # a hard cap so security regressions still fail this guest check across supported updates.
+    'homekhelper-privileged.service': 6.4,
     'homekhelper-webdav.service': 4.0,
 }
 for unit, maximum in limits.items():
