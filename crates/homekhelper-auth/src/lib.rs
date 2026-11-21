@@ -1278,21 +1278,15 @@ impl AuthService {
         lifetime_seconds: u64,
     ) -> Result<HostAccessToken> {
         let _ = HostAccessPolicy::new(lifetime_seconds, SecondFactorRequirement::WhenAvailable)?;
-        let subject = self.authenticate_session(browser_session_token)?;
-        if subject.id != user_id {
-            bail!("browser session does not belong to the requested user")
-        }
-        if !subject.roles.contains("administrator") {
-            bail!("host filesystem elevation requires administrator role")
-        }
         let token = random_token()?;
         let now = now_unix()?;
         let expires_at_unix = now
             .checked_add(lifetime_seconds)
             .context("host access token expiry overflow")?;
+        let session_key = token_hash(browser_session_token)?;
         let stored = StoredHostAccessToken {
             user_id,
-            session_token_hash: token_hash(browser_session_token)?,
+            session_token_hash: session_key.clone(),
             expires_at_unix,
         };
         let key = token_hash(&token)?;
@@ -1300,7 +1294,39 @@ impl AuthService {
         // Keep pruning, capacity enforcement, and insertion in one SQLite transaction. Separate
         // list/delete/put calls allowed concurrent step-up requests to exceed the bounded token
         // table, even though every individual request checked the same cap.
-        self.state.transaction(|transaction| {
+        let inserted = self.state.transaction(|transaction| {
+            // Session validation, current account-role validation, pruning and token insertion
+            // must be one state transition. Checking the session before this transaction allowed
+            // logout/demotion to revoke credentials, then a racing step-up request to insert an
+            // orphan elevation after the revocation had completed.
+            let session_value = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (SESSIONS_NAMESPACE, &session_key),
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .context("invalid or expired session")?;
+            let session: StoredSession =
+                serde_json::from_str(&session_value).context("stored session is invalid")?;
+            if session.expires_at_unix <= now {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (SESSIONS_NAMESPACE, &session_key),
+                )?;
+                return Ok(false);
+            }
+            if session.user_id != user_id {
+                bail!("browser session does not belong to the requested user")
+            }
+            let current_user = Self::load_user_by_id_in_transaction(transaction, user_id)?;
+            if !current_user.user.enabled {
+                bail!("user is disabled")
+            }
+            if !current_user.user.roles.contains("administrator") {
+                bail!("host filesystem elevation requires administrator role")
+            }
+
             let existing = {
                 let mut statement =
                     transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1")?;
@@ -1345,8 +1371,11 @@ impl AuthService {
                 "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
                 (HOST_ACCESS_TOKENS_NAMESPACE, key, value),
             )?;
-            Ok(())
+            Ok(true)
         })?;
+        if !inserted {
+            bail!("invalid or expired session")
+        }
         Ok(HostAccessToken {
             token,
             expires_at_unix,
@@ -2622,6 +2651,29 @@ mod tests {
         assert!(
             auth.authenticate_host_access_token(&first.token, &elevation.token)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn elevation_cannot_be_issued_from_a_session_revoked_before_insert() {
+        let auth = service();
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        auth.revoke_session(&session.token).unwrap();
+
+        assert!(
+            auth.issue_host_access_token(administrator.id, &session.token)
+                .is_err()
+        );
+        assert!(
+            auth.state
+                .list(HOST_ACCESS_TOKENS_NAMESPACE)
+                .unwrap()
+                .is_empty()
         );
     }
 
