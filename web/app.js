@@ -143,6 +143,7 @@ const ui = {
 let pluginUi = [];
 let serverGroups = [];
 let serverUsers = [];
+let serverDirectoryAccess = { users: false, groups: false };
 let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
@@ -1408,6 +1409,25 @@ async function renderServerPower(root) {
   root.append(section);
 }
 
+function renderSettingsSectionFailure(root, label, error) {
+  root.replaceChildren();
+  const notice = document.createElement('p');
+  notice.className = error?.status === 403 ? 'hint' : 'ui-alert';
+  notice.textContent =
+    error?.status === 403
+      ? `You do not have permission to manage ${label}.`
+      : `${label} could not be loaded: ${errorMessage(error, 'Request failed.')}`;
+  root.append(notice);
+}
+
+async function loadSettingsSection(root, label, load, render) {
+  try {
+    render(await load());
+  } catch (error) {
+    renderSettingsSectionFailure(root, label, error);
+  }
+}
+
 document.querySelector('[data-action="settings"]').onclick = async () => {
   const root = document.querySelector('#server-settings');
   const powerRoot = document.querySelector('#server-power');
@@ -1497,29 +1517,46 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   } catch (error) {
     root.textContent = error.message;
   }
-  try {
-    const [users, groups, rules, audit, externalPlugins, generationJobs] = await Promise.all([
-      json('/api/v1/users'),
-      json('/api/v1/groups'),
-      json('/api/v1/policy/rules'),
-      json('/api/v1/audit'),
-      json('/api/v1/plugins/external'),
-      json('/api/v1/generations/jobs'),
-    ]);
-    serverUsers = users;
-    serverGroups = groups;
-    renderServerUsers(users);
-    renderServerGroups(groups);
-    renderAclRules(rules);
-    renderAuditLog(audit);
-    renderExternalPlugins(pluginsRoot, externalPlugins);
-    renderGenerationJobs(generationsRoot, generationJobs);
-    await renderServerApps(appsRoot);
-    renderServerNetwork(networkRoot);
-    await renderOidcProvider(oidcProviderRoot);
-  } catch {
-    // A regular user may inspect server status, but account management remains admin-only.
-  }
+  await refreshServerDirectory();
+  await Promise.all([
+    loadSettingsSection(
+      aclRoot,
+      'access rules',
+      () => json('/api/v1/policy/rules'),
+      renderAclRules,
+    ),
+    loadSettingsSection(auditRoot, 'audit log', () => json('/api/v1/audit'), renderAuditLog),
+    loadSettingsSection(
+      pluginsRoot,
+      'plugin management',
+      () => json('/api/v1/plugins/external'),
+      (plugins) => renderExternalPlugins(pluginsRoot, plugins),
+    ),
+    loadSettingsSection(
+      generationsRoot,
+      'generation management',
+      () => json('/api/v1/generations/jobs'),
+      (jobs) => renderGenerationJobs(generationsRoot, jobs),
+    ),
+    loadSettingsSection(
+      appsRoot,
+      'application management',
+      () => renderServerApps(appsRoot),
+      () => {},
+    ),
+    loadSettingsSection(
+      networkRoot,
+      'network provider settings',
+      () => renderServerNetwork(networkRoot),
+      () => {},
+    ),
+    loadSettingsSection(
+      oidcProviderRoot,
+      'OIDC provider settings',
+      () => renderOidcProvider(oidcProviderRoot),
+      () => {},
+    ),
+  ]);
   if (isAdministrator) await renderHostAccessPolicy(securityRoot);
 };
 
@@ -2915,6 +2952,7 @@ async function patchUserAndConfirm(username, patch, matchesPatch) {
 
   const directory = await refreshServerDirectory();
   if (mutationError) {
+    if (!directory.usersAccess) throw mutationError || directory.usersError;
     const updatedUser = directory.users.find((user) => user.username === username);
     if (!updatedUser || !matchesPatch(updatedUser)) throw mutationError;
   }
@@ -2964,6 +3002,8 @@ function renderServerUsers(users) {
     membership.className = 'ui-button ui-button--ghost';
     membership.type = 'button';
     membership.textContent = 'Groups';
+    membership.disabled = !serverDirectoryAccess.groups;
+    if (membership.disabled) membership.title = 'Group management permission is required.';
     membership.setAttribute('aria-label', `Manage groups for ${user.username}`);
     membership.onclick = () => openMembershipEditor(user);
     const password = document.createElement('button');
@@ -3137,6 +3177,9 @@ async function submitDirectoryDisplayNameEdit(event) {
       // genuine failure.
       try {
         const directory = await refreshServerDirectory();
+        if (kind === 'user' ? !directory.usersAccess : !directory.groupsAccess) {
+          throw mutationError;
+        }
         const records = kind === 'user' ? directory.users : directory.groups;
         const key = kind === 'user' ? 'username' : 'name';
         if (
@@ -3222,6 +3265,7 @@ function renderAuditLog(records) {
 }
 
 function openMembershipEditor(user) {
+  if (!serverDirectoryAccess.groups) return;
   const dialog = document.querySelector('#group-membership-dialog');
   const options = document.querySelector('#group-membership-options');
   document.querySelector('#group-membership-title').textContent = `Groups · ${user.username}`;
@@ -3277,15 +3321,19 @@ function renderServerGroups(groups) {
     id.textContent = group.name;
     const memberSummary = document.createElement('small');
     memberSummary.className = 'group-members-summary';
-    memberSummary.textContent = members.length
-      ? `${members.length} member${members.length === 1 ? '' : 's'} · ${members
-          .map((user) => user.username)
-          .join(', ')}`
-      : 'No members yet';
+    memberSummary.textContent = !serverDirectoryAccess.users
+      ? 'Member list unavailable'
+      : members.length
+        ? `${members.length} member${members.length === 1 ? '' : 's'} · ${members
+            .map((user) => user.username)
+            .join(', ')}`
+        : 'No members yet';
     const manageMembers = document.createElement('button');
     manageMembers.className = 'ui-button ui-button--ghost';
     manageMembers.type = 'button';
     manageMembers.textContent = 'Members';
+    manageMembers.disabled = !serverDirectoryAccess.users;
+    if (manageMembers.disabled) manageMembers.title = 'User listing permission is required.';
     manageMembers.setAttribute('aria-label', `Manage members of ${group.display_name}`);
     manageMembers.onclick = () => openGroupMembersEditor(group);
     const editName = document.createElement('button');
@@ -3328,6 +3376,7 @@ function renderServerGroups(groups) {
 }
 
 function openGroupMembersEditor(group) {
+  if (!serverDirectoryAccess.users) return;
   const dialog = document.querySelector('#manage-group-members-dialog');
   const options = document.querySelector('#manage-group-members-options');
   document.querySelector('#manage-group-members-title').textContent =
@@ -3355,12 +3404,38 @@ function openGroupMembersEditor(group) {
 }
 
 async function refreshServerDirectory() {
-  const [users, groups] = await Promise.all([json('/api/v1/users'), json('/api/v1/groups')]);
-  serverUsers = users;
-  serverGroups = groups;
-  renderServerUsers(users);
-  renderServerGroups(groups);
-  return { users, groups };
+  const [usersResult, groupsResult] = await Promise.allSettled([
+    json('/api/v1/users'),
+    json('/api/v1/groups'),
+  ]);
+  serverDirectoryAccess = {
+    users: usersResult.status === 'fulfilled',
+    groups: groupsResult.status === 'fulfilled',
+  };
+  serverUsers = serverDirectoryAccess.users ? usersResult.value : [];
+  serverGroups = serverDirectoryAccess.groups ? groupsResult.value : [];
+  if (serverDirectoryAccess.users) renderServerUsers(serverUsers);
+  else
+    renderSettingsSectionFailure(
+      document.querySelector('#server-users'),
+      'user management',
+      usersResult.reason,
+    );
+  if (serverDirectoryAccess.groups) renderServerGroups(serverGroups);
+  else
+    renderSettingsSectionFailure(
+      document.querySelector('#server-groups'),
+      'group management',
+      groupsResult.reason,
+    );
+  return {
+    users: serverUsers,
+    groups: serverGroups,
+    usersAccess: serverDirectoryAccess.users,
+    groupsAccess: serverDirectoryAccess.groups,
+    usersError: usersResult.status === 'rejected' ? usersResult.reason : null,
+    groupsError: groupsResult.status === 'rejected' ? groupsResult.reason : null,
+  };
 }
 
 async function deleteDirectoryRecordAndConfirm(kind, identifier) {
@@ -3377,6 +3452,11 @@ async function deleteDirectoryRecordAndConfirm(kind, identifier) {
     directory = await refreshServerDirectory();
   } catch (error) {
     throw mutationError || error;
+  }
+  const accessAvailable = kind === 'user' ? directory.usersAccess : directory.groupsAccess;
+  if (!accessAvailable) {
+    if (mutationError) throw mutationError;
+    return;
   }
   const records = directory[collection];
   const stillExists = records.some((record) =>

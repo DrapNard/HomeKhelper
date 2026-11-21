@@ -38,6 +38,7 @@ const closeMembership = `document.querySelectorAll('[data-action="close-manage-g
 
 const browserScript = [
   between('async function refreshServerDirectory()', '\nfunction subjectLabel('),
+  between('function renderSettingsSectionFailure(', '\nasync function loadSettingsSection('),
   between('async function patchUserAndConfirm(', '\nfunction focusAdminError('),
   between('function focusAdminError(', '\nfunction renderServerUsers('),
   between('function renderServerUsers(', '\nfunction openPasswordReset('),
@@ -150,7 +151,11 @@ const browserScript = [
         simulatedGroupPostResponseLoss = true;
         throw new Error('Simulated lost response after group commit');
       }
-      if (url === '/api/v1/groups') return clone(state.groups);
+      if (url === '/api/v1/groups') {
+        const allowed = authorize('groups', 'groups.manage');
+        if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
+        return clone(state.groups);
+      }
       if (url === '/api/v1/users/casey/groups' && method === 'PUT') {
         state.users.find((user) => user.username === 'casey').groups = [...body.groups];
         return clone(state.users.find((user) => user.username === 'casey'));
@@ -177,6 +182,7 @@ const browserScript = [
     }
     let serverUsers = [];
     let serverGroups = [];
+    let serverDirectoryAccess = { users: false, groups: false };
     function focusAdminNamedAction() {}
     function openPasswordReset() {}
     function openDirectoryDisplayNameEditor() {}
@@ -284,6 +290,18 @@ const browserScript = [
         await selfPromote.onclick();
         const roleGrantDenied = !state.users.find((user) => user.username === 'outsider')
           .roles.includes('administrator') && toastMessages.some((message) => /No matching allow rule/.test(message));
+        const partialDirectory = await refreshServerDirectory();
+        const refreshedOutsiderRow = [...document.querySelectorAll('#server-users .setting-row')]
+          .find((row) => row.dataset.username === 'outsider');
+        const groupsAction = [...refreshedOutsiderRow.querySelectorAll('button')]
+          .find((button) => button.textContent === 'Groups');
+        const userCanManageGroups = !partialDirectory.groupsAccess && groupsAction.disabled &&
+          document.querySelector('#server-groups').textContent.includes('permission to manage group management');
+        const disableAccount = [...refreshedOutsiderRow.querySelectorAll('button')]
+          .find((button) => button.textContent === 'Disable');
+        await disableAccount.onclick();
+        const userManagementIndependentOfGroups = !state.users.find((user) => user.username === 'outsider').enabled &&
+          toastMessages.includes('User disabled');
         const checks = {
           createdUserAndGroup: state.users.some((user) => user.username === 'casey') && state.groups.some((group) => group.name === 'family'),
           committedUserResponseLossRecovered: window.fixture.lostResponses.user && userCreateRecovered,
@@ -298,6 +316,8 @@ const browserScript = [
           appVisibleOnlyToGrantedGroup: app.status === 200 && outsiderStatus === 403,
           finalEnabledAdministratorCannotBeDemoted: finalAdminProtected,
           restrictedUserCannotGrantSelfAdministrator: roleGrantDenied,
+          userManagerWorksWithoutGroupManagerPermission: partialDirectory.usersAccess && userManagementIndependentOfGroups,
+          unavailableGroupToolsAreDisabled: userCanManageGroups,
         };
         document.body.dataset.checks = JSON.stringify(checks);
         document.body.dataset.result = Object.values(checks).every(Boolean) ? 'passed' : JSON.stringify(checks);
@@ -314,7 +334,7 @@ const fixtureHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Adm
   <dialog id="create-group-dialog">${form('create-group-form')}</dialog>
   <dialog id="group-membership-dialog">${form('group-membership-form')}</dialog>
   <dialog id="create-acl-rule-dialog">${form('create-acl-rule-form')}</dialog>
-  <main id="server-users"></main><main id="fixture-result"></main><script>${browserScript}</script></body></html>`;
+  <main id="server-users"></main><main id="server-groups"></main><main id="fixture-result"></main><script>${browserScript}</script></body></html>`;
 const temporaryDirectory = mkdtempSync(join(tmpdir(), 'homekhelper-admin-acl-browser-'));
 try {
   const htmlPath = join(temporaryDirectory, 'admin-acl.html');
