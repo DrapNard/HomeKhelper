@@ -6356,19 +6356,32 @@ fn restore_live_provider_state(
     nfs_changed: bool,
     webdav_managed: bool,
 ) -> Result<()> {
+    let mut failures = Vec::new();
     if samba_changed {
-        actions.reload_samba()?;
+        if let Err(error) = actions.reload_samba() {
+            failures.push(format!("reload restored Samba configuration: {error:#}"));
+        }
     }
     if nfs_changed {
-        actions.reload_nfs()?;
+        if let Err(error) = actions.reload_nfs() {
+            failures.push(format!("reload restored NFS configuration: {error:#}"));
+        }
     }
     if webdav_managed {
         // The sidecar implementation must treat a missing/empty config as a stop request. This
         // makes deleting the final WebDAV share fail closed instead of leaving it serving stale
         // authorization settings.
-        actions.manage_webdav(&paths.webdav_config)?;
+        if let Err(error) = actions.manage_webdav(&paths.webdav_config) {
+            failures.push(format!(
+                "reconcile restored WebDAV configuration: {error:#}"
+            ));
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!("provider restore failures: {}", failures.join("; "))
+    }
 }
 
 fn normalize_share(share: &ShareDefinition, paths: &HelperPaths) -> Result<ShareDefinition> {
@@ -9972,6 +9985,26 @@ mod tests {
         // the sidecar with that restored file as well as restoring SMB/NFS.
         assert_eq!(actions.webdav_updates.get(), 1);
         fs::remove_dir_all(paths.samba_include.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn provider_rollback_attempts_all_changed_providers_after_samba_failure() {
+        let paths = paths("provider-rollback-continues-after-samba-failure");
+        let actions = TestActions {
+            samba_reload_failures: Cell::new(1),
+            fail_first_nfs_reload: Cell::new(true),
+            ..TestActions::stable()
+        };
+
+        let error = restore_live_provider_state(&actions, &paths, true, true, true)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("reload restored Samba configuration"));
+        assert!(error.contains("reload restored NFS configuration"));
+        assert_eq!(actions.samba_reloads.get(), 1);
+        assert_eq!(actions.nfs_reloads.get(), 1);
+        assert_eq!(actions.webdav_updates.get(), 1);
     }
 
     #[test]

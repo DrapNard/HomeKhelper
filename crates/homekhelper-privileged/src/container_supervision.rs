@@ -68,6 +68,37 @@ pub(super) fn apply_file_changes(
     Ok(snapshots)
 }
 
+/// Suspend only known HomeKhelper mount consumers. Every matching drop-in must be a regular
+/// managed file with the exact expected `Wants` content; malformed or replaced files fail closed
+/// before any mutation. Callers restore the exact snapshot after the mount passes validation;
+/// failures keep the dependencies disarmed so systemd cannot start an unvalidated workload.
+pub(super) fn suspend_mount_consumer_dropins(
+    store: &mut impl FileStore,
+    entries: impl IntoIterator<Item = (PathBuf, String)>,
+) -> Result<Vec<FileChange>> {
+    let mut changes = Vec::new();
+    for (path, filename) in entries {
+        let Some(container_id) = mount_dropin_container_id(&filename)? else {
+            continue;
+        };
+        let expected = render_mount_wants(&unit_name(container_id)?)?;
+        let contents = store
+            .read(&path)?
+            .context("HomeKhelper mount dependency disappeared during inspection")?;
+        if contents != expected.as_bytes() {
+            bail!("HomeKhelper mount dependency content does not match its managed service")
+        }
+        changes.push(FileChange {
+            path,
+            content: None,
+        });
+    }
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    apply_file_changes(store, &changes)
+}
+
 pub(super) fn snapshot_files(
     store: &mut impl FileStore,
     paths: &[PathBuf],
@@ -123,6 +154,22 @@ pub(super) fn mount_dropin_name(id: &str) -> Result<String> {
         bail!("container supervision id is invalid")
     }
     Ok(format!("homekhelper-container-{id}.conf"))
+}
+
+/// Recognize only the exact HomeKhelper-owned workload drop-in filename. The caller still reads
+/// each matching file through the secure FileStore and validates its complete managed content
+/// before suspending it; unrelated systemd drop-ins are never changed.
+pub(super) fn mount_dropin_container_id(name: &str) -> Result<Option<&str>> {
+    let Some(id) = name
+        .strip_prefix("homekhelper-container-")
+        .and_then(|name| name.strip_suffix(".conf"))
+    else {
+        return Ok(None);
+    };
+    if !valid_id(id) {
+        bail!("HomeKhelper container mount drop-in name is invalid")
+    }
+    Ok(Some(id))
 }
 
 pub(super) fn render_unit(
@@ -193,7 +240,8 @@ fn valid_mount_unit(unit: &str) -> bool {
 mod tests {
     use super::{
         FileChange, FileStore, StopAction, apply_file_changes, choose_stop_action,
-        mount_dropin_name, render_mount_wants, render_unit, restore_file_changes, unit_name,
+        mount_dropin_container_id, mount_dropin_name, render_mount_wants, render_unit,
+        restore_file_changes, suspend_mount_consumer_dropins, unit_name,
     };
     use anyhow::{Result, anyhow};
     use homekhelper_privileged::ContainerRuntime;
@@ -265,6 +313,95 @@ mod tests {
             .is_err()
         );
         assert!(render_mount_wants("systemd-user-sessions.service").is_err());
+    }
+
+    #[test]
+    fn mount_dropin_scan_selects_only_valid_homekhelper_consumers() {
+        assert_eq!(
+            mount_dropin_container_id("homekhelper-container-media-app.conf").unwrap(),
+            Some("media-app")
+        );
+        assert_eq!(
+            mount_dropin_container_id("other-service.conf").unwrap(),
+            None
+        );
+        assert!(mount_dropin_container_id("homekhelper-container-../bad.conf").is_err());
+        assert!(mount_dropin_container_id("homekhelper-container-.conf").is_err());
+    }
+
+    #[test]
+    fn mount_recovery_suspends_only_exact_homekhelper_consumer_edges() {
+        let mount_dir = PathBuf::from("/etc/systemd/system/mnt-data.mount.d");
+        let managed = mount_dir.join("homekhelper-container-media-app.conf");
+        let unrelated = mount_dir.join("site-policy.conf");
+        let mut store = MemoryStore::default();
+        store.files.insert(
+            managed.clone(),
+            render_mount_wants(&unit_name("media-app").unwrap())
+                .unwrap()
+                .into_bytes(),
+        );
+        store
+            .files
+            .insert(unrelated.clone(), b"# local policy\n[Unit]\n".to_vec());
+
+        let snapshot = suspend_mount_consumer_dropins(
+            &mut store,
+            [
+                (
+                    managed.clone(),
+                    "homekhelper-container-media-app.conf".into(),
+                ),
+                (unrelated.clone(), "site-policy.conf".into()),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.len(), 1);
+        assert!(!store.files.contains_key(&managed));
+        assert_eq!(
+            store.files.get(&unrelated).unwrap(),
+            b"# local policy\n[Unit]\n"
+        );
+
+        store.files.insert(
+            managed.clone(),
+            b"# replaced by an administrator\n[Unit]\nWants=unreviewed.service\n".to_vec(),
+        );
+        assert!(
+            suspend_mount_consumer_dropins(
+                &mut store,
+                [(
+                    managed.clone(),
+                    "homekhelper-container-media-app.conf".into()
+                )],
+            )
+            .is_err(),
+            "a replaced or malformed drop-in is never removed based on its filename alone"
+        );
+        assert!(store.files.contains_key(&managed));
+    }
+
+    #[test]
+    fn validated_mount_restores_exact_consumer_dropin_snapshot() {
+        let path = PathBuf::from(
+            "/etc/systemd/system/mnt-data.mount.d/homekhelper-container-media-app.conf",
+        );
+        let original = render_mount_wants(&unit_name("media-app").unwrap())
+            .unwrap()
+            .into_bytes();
+        let mut store = MemoryStore::default();
+        store.files.insert(path.clone(), original.clone());
+
+        let snapshot = suspend_mount_consumer_dropins(
+            &mut store,
+            [(path.clone(), "homekhelper-container-media-app.conf".into())],
+        )
+        .unwrap();
+        assert!(!store.files.contains_key(&path));
+
+        restore_file_changes(&mut store, &snapshot).unwrap();
+        assert_eq!(store.files.get(&path), Some(&original));
     }
 
     #[derive(Default)]

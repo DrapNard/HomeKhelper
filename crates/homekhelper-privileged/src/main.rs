@@ -7464,6 +7464,7 @@ fn mount_managed_storage(command: &StorageMountCommand) -> Result<PathBuf> {
         let target_text = target
             .to_str()
             .context("storage mount target is not UTF-8")?;
+        let suspended_consumers = suspend_homekhelper_mount_consumers(&target)?;
         run_systemd_mount_command(&[
             "--no-block",
             "--collect",
@@ -7566,6 +7567,8 @@ fn mount_managed_storage(command: &StorageMountCommand) -> Result<PathBuf> {
                 )),
             };
         }
+        restore_homekhelper_mount_consumers(&suspended_consumers)
+            .context("storage mount succeeded, but restoring workload mount dependencies failed")?;
         Ok(target)
     })
 }
@@ -7616,6 +7619,12 @@ fn recover_managed_storage_mount(
             bail!("storage recovery target is not empty")
         }
 
+        // A systemd mount unit may still have Wants edges from a prior workload start. Preserve
+        // their exact bytes, temporarily remove only HomeKhelper-owned edges, and reload PID 1
+        // before mounting. This prevents an implicit stale workload start while allowing us to
+        // restore the dependencies after the mount has passed identity verification.
+        let suspended_consumers = suspend_homekhelper_mount_consumers(&record.mount_path)?;
+
         // The source path and every mount setting are reconstructed from the validated record
         // and fixed policy. The only source selector sent to PID 1 is its previously recorded UUID.
         let target_text = record
@@ -7643,6 +7652,9 @@ fn recover_managed_storage_mount(
         loop {
             match verify_homekhelper_storage_mount(record) {
                 Ok(true) => {
+                    restore_homekhelper_mount_consumers(&suspended_consumers).context(
+                        "storage recovery validated, but restoring workload mount dependencies failed",
+                    )?;
                     return Ok((record.mount_path.clone(), false));
                 }
                 Ok(false) => {}
@@ -7761,6 +7773,67 @@ fn list_managed_storage_mounts() -> Result<Vec<ManagedStorageMount>> {
             })
             .collect()
     })
+}
+
+/// Temporarily remove only HomeKhelper-generated mount Wants before PID 1 mounts a filesystem.
+/// Those Wants could start workloads before this helper validates the mounted Btrfs subvolumes.
+/// The caller must restore the exact returned snapshot only after successful mount verification.
+#[cfg(target_os = "linux")]
+fn suspend_homekhelper_mount_consumers(
+    mount_path: &Path,
+) -> Result<Vec<container_supervision::FileChange>> {
+    let mount_unit = storage_mount_unit(mount_path)?;
+    let directory = Path::new(CONTAINER_SUPERVISION_UNIT_ROOT).join(format!("{mount_unit}.d"));
+    let metadata = match fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("inspect managed storage mount dependencies"),
+        Ok(metadata)
+            if metadata.file_type().is_symlink()
+                || !metadata.is_dir()
+                || metadata.uid() != 0
+                || metadata.mode() & 0o022 != 0 =>
+        {
+            bail!("managed storage mount dependency directory is not securely root-owned")
+        }
+        Ok(metadata) => metadata,
+    };
+    let _ = metadata;
+
+    let mut entries = fs::read_dir(&directory)
+        .context("list managed storage mount dependencies")?
+        .collect::<std::io::Result<Vec<_>>>()
+        .context("read managed storage mount dependency entries")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    let mut consumers = Vec::new();
+    for entry in entries {
+        let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        consumers.push((entry.path(), filename));
+    }
+    let mut store = ContainerSupervisorFileStore;
+    let suspended = container_supervision::suspend_mount_consumer_dropins(&mut store, consumers)?;
+    if suspended.is_empty() {
+        return Ok(suspended);
+    }
+    reload_systemd_units().context(
+        "could not reload systemd after disabling implicit workload starts; mount recovery was not attempted",
+    )?;
+    Ok(suspended)
+}
+
+/// Restore validated workload dependency files exactly as they were before mount validation.
+/// `daemon-reload` refreshes unit definitions without activating the restored Wants.
+#[cfg(target_os = "linux")]
+fn restore_homekhelper_mount_consumers(
+    snapshot: &[container_supervision::FileChange],
+) -> Result<()> {
+    if snapshot.is_empty() {
+        return Ok(());
+    }
+    let mut store = ContainerSupervisorFileStore;
+    container_supervision::restore_file_changes(&mut store, snapshot)?;
+    reload_systemd_units()
 }
 
 fn verify_luks_device_identity(device: &Path, expected: &str) -> Result<()> {
@@ -9061,6 +9134,9 @@ fn managed_container_supervisor_mount_units(
 ) -> Result<Option<BTreeSet<String>>> {
     let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
     let roots = configured_managed_volume_roots()?;
+    // Do not implicitly recover a missing mount here: systemd-mount can activate stale Wants
+    // edges and start workloads before their individual subvolumes have been revalidated. An
+    // administrator explicitly mounts the volume first; this path remains fail-closed.
     let used_roots =
         managed_container_mount_paths_for_start(&output, &roots, |root_id, source| {
             validate_live_managed_container_mount(root_id, source)
