@@ -98,7 +98,78 @@ cleanup_upload() {
 }
 trap cleanup_upload EXIT
 
+ensure_integration_admin() {
+    local remote_script
+    remote_script=$(cat <<'PY'
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+password = sys.stdin.read()
+base_url = "http://127.0.0.1:9080"
+
+def post(path, payload):
+    request = urllib.request.Request(
+        base_url + path,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+login = {"username": "integration-admin", "password": password}
+status = post("/api/v1/auth/login", login)
+if status == 200:
+    print("Disposable integration administrator login is ready.")
+    raise SystemExit(0)
+if status != 401:
+    raise SystemExit(f"Initial integration administrator login returned HTTP {status}.")
+
+bootstrap = {
+    **login,
+    "display_name": "Disposable Podman E2E Administrator",
+}
+status = post("/api/v1/auth/bootstrap", bootstrap)
+if status == 201:
+    print("Disposable integration administrator bootstrapped.")
+elif status == 400:
+    subprocess.run(
+        [
+            "/usr/bin/homectl",
+            "recovery",
+            "reset-password",
+            "integration-admin",
+            "--state-path",
+            "/var/lib/homekhelper/homekhelper.db",
+            "--i-understand-this-resets-local-access",
+        ],
+        input=password.encode("utf-8"),
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    print("Disposable integration administrator recovered locally.")
+else:
+    raise SystemExit(f"Integration administrator bootstrap returned HTTP {status}.")
+
+status = post("/api/v1/auth/login", login)
+if status != 200:
+    raise SystemExit(f"Integration administrator login after setup returned HTTP {status}.")
+PY
+)
+    printf '%s' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
+        ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" \
+            "$ssh_target" "python3 -c $(printf '%q' "$remote_script")"
+}
+
 printf 'Running Podman multi-service migration against signed candidate %s. The image must already be present in the guest.\n' "$candidate_commit"
+ensure_integration_admin
 remote_started=true
 printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
     ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
