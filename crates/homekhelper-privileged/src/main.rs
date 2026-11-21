@@ -3128,6 +3128,19 @@ fn set_samba_enabled_state(username: &str, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+fn run_samba_command(command: &mut Command, operation: &str) -> Result<()> {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("start {operation}"))?;
+    let status = wait_for_child_with_timeout(&mut child, SAMBA_ACCOUNT_COMMAND_TIMEOUT, operation)?;
+    if !status.success() {
+        bail!("{operation} failed")
+    }
+    Ok(())
+}
+
 fn remove_samba_passdb_entry(username: &str) -> Result<()> {
     let mut child = system_command("/usr/bin/pdbedit")
         .args(["-x", username])
@@ -3314,26 +3327,18 @@ impl SystemActions for LinuxActions {
     }
 
     fn validate_samba(&self, configuration: &Path) -> Result<()> {
-        let status = system_command("testparm")
-            .args([
-                "--suppress-prompt",
-                configuration.to_str().context("Samba path")?,
-            ])
-            .status()?;
-        if !status.success() {
-            bail!("Samba configuration validation failed")
-        }
-        Ok(())
+        let mut command = system_command("testparm");
+        command.args([
+            "--suppress-prompt",
+            configuration.to_str().context("Samba path")?,
+        ]);
+        run_samba_command(&mut command, "Samba configuration validation")
     }
 
     fn reload_samba(&self) -> Result<()> {
-        let status = system_command("systemctl")
-            .args(["reload", "smb"])
-            .status()?;
-        if !status.success() {
-            bail!("Samba reload failed")
-        }
-        Ok(())
+        let mut command = system_command("systemctl");
+        command.args(["reload", "smb"]);
+        run_samba_command(&mut command, "Samba reload")
     }
 
     fn apply_samba_accounts(&self, accounts: &[SambaAccountApply]) -> Result<()> {
@@ -3418,16 +3423,7 @@ impl SystemActions for LinuxActions {
         set_samba_account_enabled_with_compensation(
             previous_enabled,
             enabled,
-            |state| {
-                let action = if state { "-e" } else { "-d" };
-                let status = system_command("/usr/bin/smbpasswd")
-                    .args([action, username])
-                    .status()?;
-                if !status.success() {
-                    bail!("Samba account enabled state update failed")
-                }
-                Ok(())
-            },
+            |state| set_samba_enabled_state(username, state),
             || self.reload_samba(),
         )
     }
@@ -9964,33 +9960,50 @@ fn managed_volume_path_under_registry_lock(
     let btrfs = filesystem_is_btrfs(&root)?;
     let (container_root, container_parent) =
         managed_volume_container_root(&root, container, volume.shared_scope.as_deref());
-    if volume.shared_scope.is_some() {
-        let shared_parent = root.join(".homekhelper-shared");
-        match fs::symlink_metadata(&shared_parent) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                bail!("managed shared-volume root is not a real directory")
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&shared_parent)?;
-            }
-            Err(error) => return Err(error).context("inspect managed shared-volume root"),
-        }
-    }
-    let canonical_parent = fs::canonicalize(&container_parent)?;
-    if canonical_parent != container_parent
-        && (volume.shared_scope.is_some() || canonical_parent != root)
-    {
-        bail!("managed container volume parent escaped its storage boundary")
-    }
-    if volume.shared_scope.is_some() && canonical_parent.parent() != Some(root.as_path()) {
-        bail!("managed shared-volume root escaped its storage boundary")
-    }
+    let shared_parent = volume
+        .shared_scope
+        .is_some()
+        .then(|| root.join(".homekhelper-shared"));
     let mut created = Vec::new();
+    let mut created_shared_parent_identity = None;
     // A failure after creating a directory or subvolume used to leak it when, for example, a
     // requested Btrfs compression property was invalid. The caller only receives `created` on
-    // success, so perform compensation here for every later validation or property error.
+    // success, so perform compensation here for every later validation or property error. Keep
+    // parent creation and boundary validation inside this guarded scope too: canonicalization
+    // can fail immediately after `.homekhelper-shared` was created.
     let result = (|| -> Result<PathBuf> {
+        if let Some(shared_parent) = &shared_parent {
+            match fs::symlink_metadata(shared_parent) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    bail!("managed shared-volume root is not a real directory")
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(shared_parent)?;
+                    let metadata = fs::symlink_metadata(shared_parent)
+                        .context("identify newly created shared-volume root")?;
+                    // Record the inode before validating ownership or type. If a later check
+                    // fails, the compensation path can still remove only this exact empty dir.
+                    created_shared_parent_identity = Some((metadata.dev(), metadata.ino()));
+                    if metadata.file_type().is_symlink()
+                        || !metadata.is_dir()
+                        || metadata.uid() != 0
+                    {
+                        bail!("new shared-volume root is not securely owned")
+                    }
+                }
+                Err(error) => return Err(error).context("inspect managed shared-volume root"),
+            }
+        }
+        let canonical_parent = fs::canonicalize(&container_parent)?;
+        if canonical_parent != container_parent
+            && (volume.shared_scope.is_some() || canonical_parent != root)
+        {
+            bail!("managed container volume parent escaped its storage boundary")
+        }
+        if volume.shared_scope.is_some() && canonical_parent.parent() != Some(root.as_path()) {
+            bail!("managed shared-volume root escaped its storage boundary")
+        }
         if !container_root.exists() {
             if btrfs {
                 run_btrfs([
@@ -10093,13 +10106,70 @@ fn managed_volume_path_under_registry_lock(
             path,
             created: std::mem::take(&mut created),
         }),
-        Err(error) => match rollback_newly_created_managed_volumes(&created) {
-            Ok(()) => Err(error),
-            Err(cleanup_error) => Err(error.context(format!(
-                "cleanup of newly created managed volumes also failed: {cleanup_error:#}"
-            ))),
-        },
+        Err(error) => {
+            let volume_cleanup = rollback_newly_created_managed_volumes(&created);
+            let shared_parent_cleanup = if let Some(identity) = created_shared_parent_identity {
+                shared_parent
+                    .as_deref()
+                    .map(|path| remove_created_empty_shared_volume_root(path, &root, identity, 0))
+                    .transpose()
+            } else {
+                Ok(None)
+            };
+            match (volume_cleanup, shared_parent_cleanup) {
+                (Ok(()), Ok(_)) => Err(error),
+                (volume_cleanup, shared_parent_cleanup) => {
+                    let cleanup_errors = [
+                        volume_cleanup
+                            .err()
+                            .map(|error| format!("managed volumes: {error:#}")),
+                        shared_parent_cleanup
+                            .err()
+                            .map(|error| format!("shared-volume root: {error:#}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                    Err(error.context(format!(
+                        "cleanup of newly created managed storage also failed: {}",
+                        cleanup_errors.join("; ")
+                    )))
+                }
+            }
+        }
     }
+}
+
+/// Remove only the shared-volume parent created by the current failed request. This directory
+/// is outside the tracked container/subvolume list, so without explicit compensation a failed
+/// create could leave an empty `.homekhelper-shared` behind and make an otherwise empty root
+/// impossible to unregister. Recheck its identity and emptiness before the non-recursive remove.
+fn remove_created_empty_shared_volume_root(
+    path: &Path,
+    root: &Path,
+    expected_identity: (u64, u64),
+    expected_owner_uid: u32,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect created shared-volume root"),
+        Ok(metadata)
+            if metadata.file_type().is_symlink()
+                || !metadata.is_dir()
+                || metadata.uid() != expected_owner_uid
+                || (metadata.dev(), metadata.ino()) != expected_identity =>
+        {
+            bail!("created shared-volume root is no longer a real directory")
+        }
+        Ok(_) => {}
+    }
+    if fs::canonicalize(path)?.parent() != Some(root) {
+        bail!("created shared-volume root escaped its registered storage root")
+    }
+    if fs::read_dir(path)?.next().is_some() {
+        return Ok(());
+    }
+    fs::remove_dir(path).context("remove empty shared-volume root created by failed request")
 }
 
 fn managed_volume_container_root(
@@ -17357,6 +17427,18 @@ mod tests {
     }
 
     #[test]
+    fn stalled_samba_service_command_is_bounded() {
+        let mut command = system_command("/bin/sleep");
+        command.arg("30");
+        let started = Instant::now();
+
+        let error = run_samba_command(&mut command, "Samba reload").unwrap_err();
+
+        assert!(format!("{error:#}").contains("Samba reload timed out"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn container_action_timeouts_allow_image_pulls_longer_than_local_queries() {
         assert!(
             homekhelper_privileged::container_action_timeout(&ContainerAction::PullImage)
@@ -19617,6 +19699,49 @@ mod tests {
         assert_eq!(
             fs::read_to_string(existing_volume.join("keep")).unwrap(),
             "application data"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_shared_volume_create_removes_only_its_new_empty_parent() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-shared-volume-rollback-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shared_root = root.join(".homekhelper-shared");
+        fs::create_dir_all(&shared_root).unwrap();
+        let metadata = fs::symlink_metadata(&shared_root).unwrap();
+        let identity = (metadata.dev(), metadata.ino());
+        let owner_uid = metadata.uid();
+
+        remove_created_empty_shared_volume_root(&shared_root, &root, identity, owner_uid).unwrap();
+        assert!(!shared_root.exists());
+
+        fs::create_dir(&shared_root).unwrap();
+        let replacement = fs::symlink_metadata(&shared_root).unwrap();
+        let replacement_identity = (replacement.dev(), replacement.ino());
+        let stale_identity = (identity.0, identity.1.wrapping_add(1));
+        let error =
+            remove_created_empty_shared_volume_root(&shared_root, &root, stale_identity, owner_uid)
+                .unwrap_err();
+        assert!(error.to_string().contains("no longer a real directory"));
+        assert!(shared_root.is_dir());
+
+        fs::write(shared_root.join("keep"), "retained shared volume").unwrap();
+        remove_created_empty_shared_volume_root(
+            &shared_root,
+            &root,
+            replacement_identity,
+            owner_uid,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(shared_root.join("keep")).unwrap(),
+            "retained shared volume"
         );
         fs::remove_dir_all(root).unwrap();
     }
