@@ -18258,6 +18258,88 @@ async function renderSftpBackupsManager(root) {
       const versions = document.createElement('div');
       versions.className = 'backup-s3-versions';
       versions.hidden = true;
+      const recoveryButton = ui.button('Interrupted transfers', {
+        variant: 'ghost',
+        icon: 'refresh',
+      });
+      const recoveryList = document.createElement('div');
+      recoveryList.className = 'backup-sftp-recovery';
+      recoveryList.hidden = true;
+      const recoveryStatus = document.createElement('p');
+      recoveryStatus.className = 'hint';
+      recoveryStatus.setAttribute('role', 'status');
+      recoveryStatus.setAttribute('aria-live', 'polite');
+      const renderRecovery = async () => {
+        recoveryList.replaceChildren();
+        recoveryStatus.textContent = 'Checking for interrupted SFTP transfers…';
+        const records = await pluginOperation('backup.sftp', 'staging_status', { id: plan.id });
+        if (!Array.isArray(records))
+          throw new Error('SFTP recovery returned an invalid inventory.');
+        if (!records.length) {
+          recoveryStatus.textContent = 'No interrupted transfer needs recovery.';
+          recoveryList.append(
+            ui.emptyState('No interrupted transfer', 'Completed remote versions are unchanged.', {
+              icon: 'archive',
+            }),
+          );
+          return;
+        }
+        recoveryStatus.textContent = `${records.length} interrupted transfer(s) need attention.`;
+        for (const record of records) {
+          if (record.plan_id !== plan.id || typeof record.version_id !== 'string') {
+            throw new Error('SFTP recovery returned an invalid staging record.');
+          }
+          const recoveryCard = ui.card([], { className: 'backup-recovery-attempt' });
+          const label = document.createElement('strong');
+          label.textContent = `Transfer ${record.version_id}`;
+          const detail = document.createElement('p');
+          detail.className = 'hint';
+          detail.textContent = `${record.entry_count} staged item(s) · ${record.status || 'recovery pending'}. This only removes the recorded temporary transfer; published versions are preserved.`;
+          const recover = ui.button('Clean up partial transfer', { variant: 'danger' });
+          recover.onclick = async () => {
+            const confirmation = `recover-sftp-staging:${record.version_id}`;
+            const typed = window.prompt(
+              `Remove only this interrupted SFTP transfer? Published versions are preserved. Type the exact phrase to continue:\n\n${confirmation}`,
+            );
+            if (typed !== confirmation) return;
+            recover.disabled = true;
+            recoveryStatus.textContent = 'Removing the recorded temporary transfer…';
+            try {
+              await pluginOperation('backup.sftp', 'recover_staging', {
+                id: plan.id,
+                version_id: record.version_id,
+                confirmation,
+              });
+              toast('Interrupted SFTP transfer cleaned up');
+              await renderRecovery();
+            } catch (error) {
+              recoveryStatus.textContent = errorMessage(
+                error,
+                'The interrupted SFTP transfer could not be recovered.',
+              );
+            } finally {
+              recover.disabled = false;
+            }
+          };
+          recoveryCard.append(label, detail, recover);
+          recoveryList.append(recoveryCard);
+        }
+      };
+      recoveryButton.onclick = async () => {
+        recoveryButton.disabled = true;
+        recoveryList.hidden = false;
+        try {
+          await renderRecovery();
+        } catch (error) {
+          recoveryStatus.textContent = errorMessage(
+            error,
+            'Interrupted SFTP transfers could not be inspected.',
+          );
+          recoveryList.replaceChildren();
+        } finally {
+          recoveryButton.disabled = false;
+        }
+      };
       versionsButton.disabled = !plan.enabled;
       versionsButton.onclick = async () => {
         versionsButton.disabled = true;
@@ -18382,8 +18464,8 @@ async function renderSftpBackupsManager(root) {
       };
       const controls = document.createElement('div');
       controls.className = 'app-manager-controls';
-      controls.append(versionsButton);
-      card.append(top, status, controls, versions);
+      controls.append(versionsButton, recoveryButton);
+      card.append(top, status, controls, versions, recoveryStatus, recoveryList);
       grid.append(card);
     }
   } catch (error) {

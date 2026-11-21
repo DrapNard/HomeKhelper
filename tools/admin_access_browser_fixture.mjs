@@ -207,6 +207,11 @@ const browserScript = [
         if (result.status !== 200) throw Object.assign(new Error(result.body.error), { status: result.status });
         return { ...result.body, status: result.status };
       }
+      if (url === '/api/v1/apps/photos/open') {
+        const result = authorize('app:photos', 'app.open');
+        if (result.status !== 200) throw Object.assign(new Error(result.body.error), { status: result.status });
+        return { ...result.body, status: result.status };
+      }
       if (url.startsWith('/api/v1/files/')) {
         const path = decodeURIComponent(url.slice('/api/v1/files/'.length));
         const result = authorize('file:/' + path, 'files.read');
@@ -291,10 +296,15 @@ const browserScript = [
           }
         };
         await saveRule('family-photos', 'group', 'family', 'app:photos', 'app.view', 'allow');
+        await saveRule('family-photos-open', 'group', 'family', 'app:photos', 'app.open', 'allow');
+        window.fixture.setUser('casey');
+        const appOpenAllowedBeforeDeny = await window.fixture.json('/api/v1/apps/photos/open');
+        window.fixture.setUser('admin');
         await saveRule('family-files', 'group', 'family', 'file:/shared/family/*', 'files.read', 'allow');
         await saveRule('family-private-deny', 'group', 'family', 'file:/shared/family/private/*', 'files.read', 'deny');
         await saveRule('outsider-user-list', 'user', 'outsider', 'users', 'users.manage', 'allow');
         await saveRule('outsider-user-records', 'user', 'outsider', 'user:*', 'users.manage', 'allow');
+        await saveRule('family-photos-open-deny', 'group', 'family', 'app:photos', 'app.open', 'deny');
 
         const aclForm = document.querySelector('#create-acl-rule-form');
         set(aclForm, 'id', 'family-partial-save');
@@ -316,6 +326,9 @@ const browserScript = [
 
         window.fixture.setUser('casey');
         const app = await window.fixture.json('/api/v1/apps/photos');
+        let appOpenStatus = 0;
+        try { await window.fixture.json('/api/v1/apps/photos/open'); }
+        catch (error) { appOpenStatus = error.status || 0; }
         const file = await window.fixture.json('/api/v1/files/shared/family/readme.txt');
         let privateFileStatus = 0;
         try { await window.fixture.json('/api/v1/files/shared/family/private/notes.txt'); }
@@ -392,6 +405,10 @@ const browserScript = [
           aclErrorIsActionable,
           aclHttpFailureNotReportedAsSuccess,
           appAllowedByApi: app.status === 200,
+          appOpenHasSeparateAuthorization: app.status === 200 && appOpenAllowedBeforeDeny.status === 200,
+          appOpenDenyAppliedSeparately: appOpenStatus === 403,
+          samePriorityAppOpenDenyWins: state.rules.some((rule) => rule.id === 'family-photos-open' && rule.priority === 100 && rule.effect === 'allow') &&
+            state.rules.some((rule) => rule.id === 'family-photos-open-deny' && rule.priority === 100 && rule.effect === 'deny'),
           managedFileAllowedByApi: file.status === 200,
           explicitSamePriorityDenyReturns403: privateFileStatus === 403,
           nonMemberDeniedByApi: outsiderStatus === 403,
@@ -445,7 +462,7 @@ try {
     `Admin browser journey did not pass: ${journeyResult?.[1] || `stderr=${result.stderr.slice(-1000)} stdout=${result.stdout.slice(-2000)}`}`,
   );
   console.log(
-    'Admin Chromium fixture verified user/group management, role restrictions, final-admin safety, app visibility, and file ACL allow/deny.',
+    'Admin Chromium fixture verified user/group management, role restrictions, final-admin safety, separate app.view/app.open ACLs, and file allow/deny.',
   );
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });
