@@ -639,16 +639,9 @@ if [[ $boot_recovery != true ]]; then
                 if command -v curl >/dev/null 2>&1; then
                     if health=$(curl --fail --silent --show-error --connect-timeout 1 --max-time 3 \
                         http://127.0.0.1:9080/api/v1/health 2>&1); then
-                        if ! printf '%s' "$health" | python3 -c '
-import json, sys
-try:
-    value = json.load(sys.stdin)
-except (ValueError, TypeError):
-    raise SystemExit(1)
-raise SystemExit(0 if isinstance(value, dict) and value.get("status") == "ok" else 1)
-                    '; then
-                        fail "restored daemon health endpoint returned a non-ok response: ${health:0:256}"
-                    fi
+                        if ! homekhelper_health_json_is_ok "$health"; then
+                            fail "restored daemon health endpoint returned a non-ok response: ${health:0:256}"
+                        fi
                         health_ready=true
                         break
                     fi

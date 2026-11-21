@@ -656,6 +656,11 @@ def check_debian_installer() -> None:
         raise RuntimeError(
             "daemon health checker must return failure so the installer EXIT rollback can finish"
         )
+    if 'homekhelper_health_json_is_ok "$health"' not in health_check:
+        raise RuntimeError("installer must parse the complete daemon health JSON before committing")
+    recovery_helper = (ROOT / "packaging/recover-debian-install.sh").read_text()
+    if 'homekhelper_health_json_is_ok "$health"' not in recovery_helper:
+        raise RuntimeError("recovery must parse the complete daemon health JSON before clearing its journal")
     if not installer.index('cp -a -- "$target" "$rollback_staging_directory/$key"') < installer.index(
         "transaction_started=true"
     ):

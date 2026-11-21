@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # Readiness probe for the Debian installer when curl is unavailable.
 
+homekhelper_health_json_is_ok() {
+    local body=$1
+    python3 -c '
+import json, sys
+try:
+    payload = json.load(sys.stdin)
+except (ValueError, TypeError):
+    raise SystemExit(1)
+raise SystemExit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1)
+' <<<"$body"
+}
+
 homekhelper_probe_health_without_curl() {
     local port=${1:-9080} response status_line body
     [[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || return 1
@@ -16,5 +28,5 @@ homekhelper_probe_health_without_curl() {
     [[ $status_line =~ ^HTTP/1\.[01][[:space:]]+200([[:space:]]|$) ]] || return 1
     [[ $response == *$'\r\n\r\n'* ]] || return 1
     body=${response#*$'\r\n\r\n'}
-    grep --extended-regexp --quiet '"status"[[:space:]]*:[[:space:]]*"ok"' <<<"$body"
+    homekhelper_health_json_is_ok "$body"
 }

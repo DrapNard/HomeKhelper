@@ -97,7 +97,7 @@ wait_for_daemon_health() {
         if command -v curl >/dev/null 2>&1; then
             if health=$(curl --silent --show-error --fail --connect-timeout 1 --max-time 2 \
                 http://127.0.0.1:9080/api/v1/health 2>/dev/null) \
-                && grep --fixed-strings --quiet '"status":"ok"' <<<"$health"; then
+                && homekhelper_health_json_is_ok "$health"; then
                 return 0
             fi
         elif homekhelper_probe_health_without_curl 9080; then

@@ -61,6 +61,9 @@ def main():
         assert probe(server, 200, b'{"status": "ok"}')
         assert not probe(server, 503, b'{"status":"ok"}')
         assert not probe(server, 200, b'{"status":"starting"}')
+        assert not probe(server, 200, b'{"status":"starting","detail":"\\"status\\":\\"ok\\""}')
+        assert not probe(server, 200, b'{"nested":{"status":"ok"}}')
+        assert not probe(server, 200, b'not-json {"status":"ok"}')
         assert not probe(server, 200, b"x" * 8192 + b'{"status":"ok"}')
     finally:
         server.shutdown()
