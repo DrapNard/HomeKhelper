@@ -9,6 +9,15 @@ const start = app.indexOf("document.querySelector('#browser-recovery-form').onsu
 const end = app.indexOf("\ndocument.querySelector('#passkey-login').onclick", start);
 assert.ok(start >= 0 && end > start, 'browser recovery submit handler exists');
 const handler = app.slice(start, end);
+const cancelStart = app.indexOf(
+  "document.querySelector('#browser-recovery-cancel').onclick = () => {",
+);
+const cancelEnd = app.indexOf(
+  "\ndocument.querySelector('#browser-recovery-form').onsubmit = async",
+  cancelStart,
+);
+assert.ok(cancelStart >= 0 && cancelEnd > cancelStart, 'browser recovery cancel handler exists');
+const cancelHandler = app.slice(cancelStart, cancelEnd);
 
 const values = {
   username: 'admin',
@@ -18,13 +27,20 @@ const values = {
 };
 const requests = [];
 const error = { hidden: true, textContent: '' };
-const recoveryDialog = { close() {} };
+const recoveryDialog = {
+  open: true,
+  close() {
+    this.open = false;
+  },
+};
 const loginUsername = { value: '' };
 const loginPassword = { value: '' };
+const cancelButton = {};
 const form = {};
 const document = {
   querySelector(selector) {
     if (selector === '#browser-recovery-form') return form;
+    if (selector === '#browser-recovery-cancel') return cancelButton;
     if (selector === '#browser-recovery-error') return error;
     if (selector === '#browser-recovery-dialog') return recoveryDialog;
     if (selector === '#login-username') return loginUsername;
@@ -43,12 +59,26 @@ const context = vm.createContext({
   FormData: FormDataFixture,
   JSON,
   browserRecoveryCsrfToken: null,
+  challengeCount: 0,
+  passwordAttemptCount: 0,
   fetch: async (url, options) => {
     requests.push({ url, options });
     if (url.endsWith('/recovery/challenge')) {
-      return { ok: true, json: async () => ({ csrf_token: 'short-lived-csrf' }) };
+      context.challengeCount += 1;
+      return {
+        ok: true,
+        json: async () => ({ csrf_token: `short-lived-csrf-${context.challengeCount}` }),
+      };
     }
     if (url.endsWith('/recovery/password')) {
+      context.passwordAttemptCount += 1;
+      if (context.passwordAttemptCount === 1) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({ error: 'Recovery challenge expired.' }),
+        };
+      }
       return { ok: true, json: async () => ({ recovered: true }) };
     }
     throw new Error(`unexpected request ${url}`);
@@ -69,10 +99,42 @@ assert.deepEqual(JSON.parse(requests[0].options.body), {
 });
 assert.equal(requests[1].url, '/api/v1/auth/recovery/password');
 assert.equal(requests[1].options.credentials, 'same-origin');
-assert.equal(requests[1].options.headers['x-csrf-token'], 'short-lived-csrf');
+assert.equal(requests[1].options.headers['x-csrf-token'], 'short-lived-csrf-1');
+const failedAttemptDiscardedChallenge = context.browserRecoveryCsrfToken === null;
+assert.equal(error.textContent, 'Recovery challenge expired.');
+assert.equal(error.hidden, false);
+
+await form.onsubmit({ preventDefault() {}, currentTarget: form });
+const retryObtainedFreshChallenge =
+  requests.length === 4 &&
+  requests[2].url === '/api/v1/auth/recovery/challenge' &&
+  requests[3].url === '/api/v1/auth/recovery/password' &&
+  requests[3].options.headers['x-csrf-token'] === 'short-lived-csrf-2';
 assert.equal(loginUsername.value, 'admin');
 assert.equal(loginPassword.value, '');
 assert.equal(context.browserRecoveryCsrfToken, null);
+assert.equal(recoveryDialog.open, false);
 assert.equal(error.hidden, true);
 
-console.log('Browser recovery challenge, cookie-backed CSRF handoff, and password reset UI passed.');
+context.browserRecoveryCsrfToken = 'challenge-to-discard-on-cancel';
+recoveryDialog.open = true;
+vm.runInContext(cancelHandler, context);
+cancelButton.onclick();
+const cancelDiscardedChallenge = context.browserRecoveryCsrfToken === null;
+assert.deepEqual(
+  {
+    failedAttemptDiscardedChallenge,
+    retryObtainedFreshChallenge,
+    cancelDiscardedChallenge,
+  },
+  {
+    failedAttemptDiscardedChallenge: true,
+    retryObtainedFreshChallenge: true,
+    cancelDiscardedChallenge: true,
+  },
+  'recovery retries and cancellation must discard the old one-use challenge',
+);
+
+console.log(
+  'Browser recovery challenge retry/cancel, cookie-backed CSRF handoff, and password reset UI passed.',
+);

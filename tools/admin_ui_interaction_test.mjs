@@ -304,6 +304,7 @@ async function userEditDeleteFlow() {
         return true;
       },
     },
+    serverDirectoryAccess: { users: true, groups: true },
     serverGroups: [],
     renderServerUsers() {},
     renderServerGroups() {},
@@ -635,6 +636,7 @@ async function groupCreateDeleteFlow() {
       createElement: (tag) => new ElementStub(tag),
     },
     window: { confirm: () => true },
+    serverDirectoryAccess: { users: true, groups: true },
     serverUsers: [{ username: 'casey', groups: ['family'] }],
     serverGroups: [{ name: 'family', display_name: 'Family' }],
     json: async (url, options = {}) => {
@@ -809,6 +811,8 @@ async function directoryDisplayNameEditFlow() {
       refreshServerDirectory: async () => {
         directoryReads += 1;
         return {
+          usersAccess: true,
+          groupsAccess: true,
           users: kind === 'user' ? [record()] : [],
           groups: kind === 'group' ? [record()] : [],
         };
@@ -1272,6 +1276,7 @@ async function adminUserGroupAppFileAclJourney() {
       createElement: (tag) => new ElementStub(tag),
     },
     window: { confirm: () => true },
+    serverDirectoryAccess: { users: true, groups: true },
     serverGroups: clone(state.groups),
     json: api,
     refreshServerDirectory: async () => ({

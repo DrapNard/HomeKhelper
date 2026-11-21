@@ -63,6 +63,7 @@ let confirmCount = 0;
 let unavailableProvider = null;
 let unavailablePlanVersionsProvider = null;
 let failedRestoreProvider = null;
+let failInventoryRendering = false;
 let removableMountAvailable = true;
 let promptResponse = null;
 const context = vm.createContext({
@@ -85,6 +86,9 @@ const context = vm.createContext({
       return button;
     },
     card(children = [], options = {}) {
+      if (failInventoryRendering && options.className === 'backup-restore-provider-card') {
+        throw new Error('inventory rendering failed');
+      }
       const card = new Element('article');
       card.className = options.className || '';
       card.append(...children);
@@ -456,6 +460,29 @@ assert.equal(
     .length,
   connectedVersionRequestsBefore + 1,
   'version discovery resumes after the drive is available',
+);
+
+failInventoryRendering = true;
+await context.renderUnifiedBackupRestoreWorkspace(root, async () => {});
+const scanWithRenderFailure = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
+);
+await scanWithRenderFailure.onclick();
+assert.equal(
+  scanWithRenderFailure.disabled,
+  false,
+  'a rendering failure leaves scanning retryable',
+);
+assert.equal(
+  descendants(root)
+    .find((element) => element.className.includes('backup-restore-inventory'))
+    .attributes.get('aria-busy'),
+  'false',
+  'a rendering failure clears the inventory busy state',
+);
+assert.ok(
+  descendants(root).some((element) => element.textContent.includes('inventory rendering failed')),
+  'unexpected inventory rendering failures are shown in the restore center',
 );
 
 console.log('Unified backup restore workspace interaction checks passed');
