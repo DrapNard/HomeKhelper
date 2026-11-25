@@ -517,6 +517,27 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
         .ok_or_else(|| anyhow!("container id is required"))
 }
 
+fn validate_container_create_fields(input: &serde_json::Value) -> Result<()> {
+    let object = input
+        .as_object()
+        .ok_or_else(|| anyhow!("container create input must be an object"))?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "id" | "image"
+                | "devices"
+                | "ports"
+                | "volumes"
+                | "command"
+                | "network"
+                | "secret_environment"
+        )
+    }) {
+        bail!("container create input contains unsupported fields")
+    }
+    Ok(())
+}
+
 fn managed_volume_resources(operation: &str, input: &serde_json::Value) -> Result<Vec<String>> {
     if !matches!(
         operation,
@@ -934,6 +955,9 @@ impl PodmanPlugin {
         input: serde_json::Value,
         environment: Vec<ContainerEnvironment>,
     ) -> Result<serde_json::Value> {
+        if matches!(operation, "create" | "preflight_create") {
+            validate_container_create_fields(&input)?;
+        }
         if operation == "preflight_list" {
             if input != serde_json::json!({}) {
                 bail!("container inventory preflight accepts no fields")
@@ -1018,22 +1042,6 @@ impl PodmanPlugin {
                 .as_deref()
                 .filter(|image| valid_image(image))
                 .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
-            if input.as_object().is_some_and(|object| {
-                object.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "id" | "image"
-                            | "devices"
-                            | "ports"
-                            | "volumes"
-                            | "command"
-                            | "network"
-                            | "secret_environment"
-                    )
-                })
-            }) {
-                bail!("container create preflight contains unsupported fields")
-            }
             validate_container_environment(&environment, true)?;
             return Ok(serde_json::json!({"authorized":true,"id":id,"image":image}));
         }
@@ -1403,6 +1411,25 @@ fn parse_secret_environment(input: &serde_json::Value) -> Result<Vec<SecretEnvir
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn create_rejects_unmodeled_runtime_options_before_helper_dispatch() {
+        let plugin = PodmanPlugin::new("/nonexistent/podman-helper.sock");
+        for operation in ["create", "preflight_create"] {
+            let error = plugin
+                .invoke(
+                    operation,
+                    serde_json::json!({
+                        "id":"media-app",
+                        "image":"registry.example/demo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "privileged":true
+                    }),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("unsupported fields"));
+        }
+    }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[tokio::test]

@@ -321,6 +321,17 @@ assert.equal(
   'media',
   'Compose export retains the stack volume identity when the definition is edited or re-imported',
 );
+const podmanStackDocument = JSON.parse(
+  context.buildInstalledStackComposeDocument(
+    { ...stack, runtime: 'podman' },
+    sharedCatalog.map((entry) => ({ ...entry, runtime: 'podman' })),
+  ),
+);
+assert.equal(
+  podmanStackDocument.volumes.database['x-homekhelper'].shared_scope,
+  'media',
+  'the safe shared-volume export path is available to Podman stacks as well as Docker stacks',
+);
 const privateThenSharedCatalog = [
   {
     ...catalog[0],
