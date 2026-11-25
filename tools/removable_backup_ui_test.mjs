@@ -52,6 +52,34 @@ class Element {
   }
 }
 
+const eventSockets = [];
+const scheduledTimers = new Map();
+let nextTimerId = 0;
+class FakeWebSocket {
+  constructor(url) {
+    this.url = String(url);
+    this.closed = false;
+    eventSockets.push(this);
+  }
+  open() {
+    this.onopen?.({});
+  }
+  sendEvent(event) {
+    this.onmessage?.({ data: JSON.stringify(event) });
+  }
+  close() {
+    this.closed = true;
+    this.onclose?.({ code: 1000 });
+  }
+}
+
+const runTimerWithDelay = (delay) => {
+  const match = [...scheduledTimers].find(([, timer]) => timer.delay === delay);
+  assert.ok(match, `expected a scheduled timer with delay ${delay}ms`);
+  scheduledTimers.delete(match[0]);
+  match[1].callback();
+};
+
 function descendants(node) {
   return [
     node,
@@ -69,6 +97,16 @@ let confirmCount = 0;
 const context = vm.createContext({
   document: { createElement: (name) => new Element(name), createTextNode: (text) => text },
   window: {
+    location: { href: 'http://homekhelper.test/' },
+    WebSocket: FakeWebSocket,
+    setTimeout(callback, delay = 0) {
+      const id = ++nextTimerId;
+      scheduledTimers.set(id, { callback, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      scheduledTimers.delete(id);
+    },
     confirm: () => {
       confirmCount += 1;
       return confirmResult;
@@ -141,7 +179,16 @@ const context = vm.createContext({
   renderRemovableBackupsManager: async () => {},
   toast: () => {},
   errorMessage: (error) => String(error?.message || error),
+  URL,
 });
+
+vm.runInContext(
+  `let activeView = 'plugin:backup.removable';
+   let workspaceTabs = [{ id: activeView, route: activeView }];\n` +
+    between('let removableBackupEventGeneration', 'function activeWorkspaceRoute()') +
+    between('function activeWorkspaceRoute()', 'function renderWorkspaceTabs()'),
+  context,
+);
 
 vm.runInContext(
   between(
@@ -267,14 +314,13 @@ const managerRoot = new Element('main');
 const readMountState = () => {
   const rendered = descendants(managerRoot);
   return {
-    status: rendered.find(
-      (element) => element.attributes.get('aria-live') === 'polite',
-    ).textContent,
+    status: rendered.find((element) => element.attributes.get('aria-live') === 'polite')
+      .textContent,
     runDisabled: rendered.find((element) => element.textContent === 'Run now').disabled,
     run: rendered.find((element) => element.textContent === 'Run now'),
     refresh: rendered.find((element) => element.textContent === 'Refresh status'),
     snapshotNotice: rendered.find((element) =>
-      element.textContent.includes('Connection status is checked when this view loads'),
+      element.textContent.includes('This view refreshes when Linux reports a drive change'),
     ),
   };
 };
@@ -286,12 +332,19 @@ let mountView = await renderAndReadMountState();
 assert.match(mountView.status, /Drive connected/);
 assert.equal(mountView.runDisabled, false);
 assert.ok(mountView.refresh, 'the UI exposes an explicit status refresh command');
-assert.ok(mountView.snapshotNotice, 'the UI explains that connection state is a snapshot');
+assert.ok(
+  mountView.snapshotNotice,
+  'the UI explains that connection state refreshes on drive events',
+);
 assert.equal(mountListRequests, 1);
 mountState = false;
 await mountView.run.onclick();
 mountView = readMountState();
-assert.equal(mountView.runDisabled, true, 'a mount loss discovered during a run marks the status stale');
+assert.equal(
+  mountView.runDisabled,
+  true,
+  'a mount loss discovered during a run marks the status stale',
+);
 assert.match(mountView.status, /Refresh status before trying again/);
 await mountView.refresh.onclick();
 mountView = readMountState();
@@ -302,6 +355,102 @@ mountState = true;
 await mountView.refresh.onclick();
 mountView = readMountState();
 assert.match(mountView.status, /Drive connected/);
-assert.equal(mountView.runDisabled, false, 'reconnected media can be used after refreshing the list');
+assert.equal(
+  mountView.runDisabled,
+  false,
+  'reconnected media can be used after refreshing the list',
+);
 assert.equal(mountListRequests, 3);
+
+let eventSocket = eventSockets.at(-1);
+assert.match(eventSocket.url, /^ws:\/\/homekhelper\.test\/api\/v1\/events$/);
+eventSocket.close();
+assert.equal([...scheduledTimers.values()][0]?.delay, 1000, 'failed initial connection retries');
+runTimerWithDelay(1000);
+eventSocket = eventSockets.at(-1);
+eventSocket.open();
+assert.equal(
+  [...scheduledTimers.values()][0]?.delay,
+  0,
+  'first successful connection after failure refreshes the missed state',
+);
+runTimerWithDelay(0);
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(mountListRequests, 4, 'initial reconnect reloads the drive state');
+
+eventSocket = eventSockets.at(-1);
+eventSocket.open();
+eventSocket.sendEvent({ topic: 'system.health.changed' });
+assert.equal(
+  [...scheduledTimers.values()].some((timer) => timer.delay === 250),
+  false,
+  'unrelated events do not refresh removable backup state',
+);
+eventSocket.sendEvent({ topic: 'backup.removable.media.changed' });
+assert.equal(
+  [...scheduledTimers.values()].some((timer) => timer.delay === 250),
+  true,
+  'removable-drive events schedule a coalesced refresh',
+);
+runTimerWithDelay(250);
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(mountListRequests, 5, 'a removable-media event reloads the plan and mount state');
+
+eventSocket = eventSockets.at(-1);
+eventSocket.open();
+eventSocket.close();
+assert.equal([...scheduledTimers.values()][0]?.delay, 1000, 'reconnect starts with one second');
+runTimerWithDelay(1000);
+eventSocket = eventSockets.at(-1);
+eventSocket.open();
+assert.equal(
+  [...scheduledTimers.values()][0]?.delay,
+  0,
+  'a reconnected stream refreshes missed state',
+);
+runTimerWithDelay(0);
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(
+  mountListRequests,
+  6,
+  'successful reconnect reloads state that may have changed offline',
+);
+
+const retryDelays = [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000];
+for (const delay of retryDelays) {
+  eventSocket = eventSockets.at(-1);
+  eventSocket.close();
+  assert.equal(
+    [...scheduledTimers.values()][0]?.delay,
+    delay,
+    'retry delay is exponentially bounded',
+  );
+  runTimerWithDelay(delay);
+}
+eventSocket = eventSockets.at(-1);
+eventSocket.close();
+assert.equal(scheduledTimers.size, 0, 'the reconnect attempt count is bounded');
+
+vm.runInContext("activeView = 'home'; workspaceTabs = [{ id: 'home', route: 'home' }]", context);
+const routeStaleSocket = eventSockets.at(-1);
+routeStaleSocket.sendEvent({ topic: 'backup.removable.media.changed' });
+assert.equal(scheduledTimers.size, 0, 'events are ignored after the workspace route changes');
+vm.runInContext('stopRemovableBackupEventStream()', context);
+assert.equal(routeStaleSocket.closed, true, 'session/route teardown closes the socket');
+
+assert.match(
+  source,
+  /function resetWorkspaceForSession\(\) \{\s*stopRemovableBackupEventStream\(\);/,
+  'session reset closes the live event stream',
+);
+assert.match(
+  source,
+  /function selectView\([^)]*\) \{\s*stopRemovableBackupEventStream\(\);/,
+  'switching to a non-plugin workspace closes the live event stream',
+);
+assert.match(
+  source,
+  /async function selectPluginPage\([^)]*\) \{\s*if \(pluginId !== 'backup\.removable'\) stopRemovableBackupEventStream\(\);/,
+  'opening another plugin closes the live event stream',
+);
 console.log('Removable backup plan editor and operation wiring checks passed');

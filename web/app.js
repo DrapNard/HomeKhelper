@@ -189,6 +189,125 @@ prefs.colors ??= {};
 prefs.wallpaper ??= '';
 let activeView = 'home';
 let workspaceTabs = [{ id: 'home', route: 'home', label: 'Home', closable: false }];
+let removableBackupEventGeneration = 0;
+let removableBackupEventSocket = null;
+let removableBackupEventRetryTimer = null;
+let removableBackupEventRefreshTimer = null;
+let removableBackupEventRetryAttempt = 0;
+const REMOVABLE_BACKUP_EVENT_MAX_RETRIES = 8;
+
+function stopRemovableBackupEventStream() {
+  removableBackupEventGeneration += 1;
+  removableBackupEventRetryAttempt = 0;
+  window.clearTimeout(removableBackupEventRetryTimer);
+  window.clearTimeout(removableBackupEventRefreshTimer);
+  removableBackupEventRetryTimer = null;
+  removableBackupEventRefreshTimer = null;
+  if (removableBackupEventSocket) {
+    removableBackupEventSocket.onclose = null;
+    removableBackupEventSocket.onerror = null;
+    removableBackupEventSocket.onmessage = null;
+    removableBackupEventSocket.close();
+    removableBackupEventSocket = null;
+  }
+}
+
+function startRemovableBackupEventStream(root) {
+  stopRemovableBackupEventStream();
+  if (typeof window.WebSocket !== 'function') return;
+  const generation = removableBackupEventGeneration;
+  let connectionAttempted = false;
+
+  const connect = () => {
+    if (
+      generation !== removableBackupEventGeneration ||
+      activeWorkspaceRoute() !== 'plugin:backup.removable'
+    ) {
+      return;
+    }
+    const reconnecting = connectionAttempted;
+    connectionAttempted = true;
+    const url = new URL('/api/v1/events', window.location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    let socket;
+    try {
+      socket = new window.WebSocket(url);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    removableBackupEventSocket = socket;
+    socket.onopen = () => {
+      if (
+        generation !== removableBackupEventGeneration ||
+        activeWorkspaceRoute() !== 'plugin:backup.removable'
+      ) {
+        socket.close();
+        return;
+      }
+      removableBackupEventRetryAttempt = 0;
+      if (reconnecting) {
+        window.clearTimeout(removableBackupEventRefreshTimer);
+        removableBackupEventRefreshTimer = window.setTimeout(() => {
+          if (
+            generation === removableBackupEventGeneration &&
+            activeWorkspaceRoute() === 'plugin:backup.removable'
+          ) {
+            renderRemovableBackupsManager(root).catch((error) => renderPluginError(root, error));
+          }
+        }, 0);
+      }
+    };
+    socket.onmessage = (message) => {
+      if (
+        generation !== removableBackupEventGeneration ||
+        activeWorkspaceRoute() !== 'plugin:backup.removable'
+      ) {
+        return;
+      }
+      let event;
+      try {
+        event = JSON.parse(message.data);
+      } catch {
+        return;
+      }
+      if (event?.topic !== 'backup.removable.media.changed') return;
+      window.clearTimeout(removableBackupEventRefreshTimer);
+      removableBackupEventRefreshTimer = window.setTimeout(() => {
+        if (
+          generation === removableBackupEventGeneration &&
+          activeWorkspaceRoute() === 'plugin:backup.removable'
+        ) {
+          renderRemovableBackupsManager(root).catch((error) => renderPluginError(root, error));
+        }
+      }, 250);
+    };
+    socket.onclose = () => {
+      if (removableBackupEventSocket === socket) removableBackupEventSocket = null;
+      scheduleReconnect();
+    };
+    socket.onerror = () => socket.close();
+  };
+
+  function scheduleReconnect() {
+    if (
+      generation !== removableBackupEventGeneration ||
+      activeWorkspaceRoute() !== 'plugin:backup.removable' ||
+      removableBackupEventRetryTimer !== null ||
+      removableBackupEventRetryAttempt >= REMOVABLE_BACKUP_EVENT_MAX_RETRIES
+    ) {
+      return;
+    }
+    const delay = Math.min(30_000, 1_000 * 2 ** Math.min(removableBackupEventRetryAttempt, 5));
+    removableBackupEventRetryAttempt += 1;
+    removableBackupEventRetryTimer = window.setTimeout(() => {
+      removableBackupEventRetryTimer = null;
+      connect();
+    }, delay);
+  }
+
+  connect();
+}
 
 function activeWorkspaceRoute() {
   return workspaceTabs.find((tab) => tab.id === activeView)?.route || activeView;
@@ -359,6 +478,7 @@ function setCurrentSubject(subject) {
   account.querySelector('span:last-child').textContent = subject?.username || 'Account';
 }
 function resetWorkspaceForSession() {
+  stopRemovableBackupEventStream();
   pluginUi = [];
   installedApps = [];
   visiblePluginIds = null;
@@ -4215,6 +4335,7 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
   }
 };
 function selectView(id, label, tabId = id) {
+  stopRemovableBackupEventStream();
   activeView = tabId;
   openWorkspaceTab(tabId, id, label);
   if (id === 'files') {
@@ -4831,6 +4952,7 @@ function renderPluginTools() {
 }
 
 async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
+  if (pluginId !== 'backup.removable') stopRemovableBackupEventStream();
   activeView = tabId;
   openWorkspaceTab(tabId, `plugin:${pluginId}`, title);
   document.querySelector('#page-title').textContent = title;
@@ -17875,6 +17997,7 @@ function removableBackupPlanEditor(root, existing = null) {
 }
 
 async function renderRemovableBackupsManager(root) {
+  startRemovableBackupEventStream(root);
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
@@ -17910,7 +18033,7 @@ async function renderRemovableBackupsManager(root) {
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
-    'The selected mount must already exist in Storage and be an active removable-device filesystem. HomeKhelper will not format or mount it. Connection status is checked when this view loads; refresh it after connecting or removing a drive. Restores are verified and always go to a new managed folder.';
+    'The selected mount must already exist in Storage and be an active removable-device filesystem. HomeKhelper will not format or mount it. This view refreshes when Linux reports a drive change; use Refresh status if notifications are unavailable. Restores are verified and always go to a new managed folder.';
   const grid = document.createElement('section');
   grid.className = 'apps-manager-grid';
   grid.setAttribute('aria-busy', 'true');
