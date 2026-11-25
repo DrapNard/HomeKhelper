@@ -10625,7 +10625,7 @@ fn list_managed_volume_roots() -> Result<Vec<ManagedVolumeRoot>> {
         // Keep the workload-root registry and storage-mount inventory stable together. An
         // unplugged external disk is a normal state, though: omit that root from the usable
         // workload choices while keeping the default root available.
-        return with_managed_storage_topology_lock(list_managed_volume_roots_locked);
+        with_managed_storage_topology_lock(list_managed_volume_roots_locked)
     }
     #[cfg(not(target_os = "linux"))]
     {
