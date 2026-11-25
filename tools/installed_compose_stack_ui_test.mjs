@@ -2275,13 +2275,50 @@ const privateMigrationContext = vm.createContext({
   },
 });
 const privateMigrationHelpers = source.slice(privateMigrationStart, privateMigrationEnd);
+const receiptHelpersStart = source.indexOf('function managedVolumeCopyReceiptsForIntent(');
 const rollbackInputStart = source.indexOf('function managedVolumeCopyRollbackInput(');
 const rollbackInputEnd = source.indexOf('\nfunction renderComposeProxyFields(', rollbackInputStart);
-assert.ok(rollbackInputStart >= 0 && rollbackInputEnd > rollbackInputStart);
+assert.ok(
+  receiptHelpersStart >= 0 &&
+    rollbackInputStart > receiptHelpersStart &&
+    rollbackInputEnd > rollbackInputStart,
+);
 vm.runInContext(
-  source.slice(rollbackInputStart, rollbackInputEnd) + privateMigrationHelpers,
+  source.slice(receiptHelpersStart, rollbackInputEnd) + privateMigrationHelpers,
   privateMigrationContext,
 );
+const receiptIntent = {
+  runtime: 'podman',
+  container: 'media-web',
+  volume: 'web-data',
+  source_root: 'source-a',
+  target_root: 'target-a',
+  shared_scope: 'media',
+};
+const validReceipt = {
+  container: 'media-web',
+  volume: 'web-data',
+  source_root: 'source-a',
+  target_root: 'target-a',
+  shared_scope: 'media',
+  target_subvolume_uuid: '123e4567-e89b-42d3-a456-426614174000',
+};
+assert.deepEqual(
+  privateMigrationContext.managedVolumeCopyReceiptsForIntent([validReceipt], receiptIntent),
+  [validReceipt],
+  'recovery accepts only an exact runtime/container/volume/root receipt',
+);
+for (const changed of [
+  { ...validReceipt, container: 'media-db' },
+  { ...validReceipt, shared_scope: 'other-stack' },
+  { ...validReceipt, volume: 'other-volume' },
+]) {
+  assert.equal(
+    privateMigrationContext.managedVolumeCopyReceiptsForIntent([changed], receiptIntent).length,
+    0,
+    'a receipt for another container or volume cannot be relabeled during rollback',
+  );
+}
 const privateMigrationItems = ['media-web', 'media-db'].map((id) => ({
   id,
   action: 'update',

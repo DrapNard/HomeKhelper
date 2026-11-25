@@ -976,19 +976,65 @@ fn validate_private_directory(_: &Path, _: &fs::Metadata) -> Result<()> {
 fn secure_signing_key(path: &Path) -> Result<SigningKey> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = fs::symlink_metadata(path).context("inspect builder signing key")?;
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        const MAX_SIGNING_KEY_FILE_BYTES: u64 = 64;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .context("open builder signing key without following symbolic links")?;
+        let metadata = file
+            .metadata()
+            .context("inspect opened builder signing key")?;
         // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
         let uid = unsafe { libc::geteuid() };
         if !metadata.is_file()
-            || metadata.file_type().is_symlink()
             || metadata.uid() != uid
             || metadata.mode() & 0o077 != 0
+            || metadata.len() > MAX_SIGNING_KEY_FILE_BYTES
         {
-            bail!("builder signing key must be a service-owned private regular file")
+            bail!("builder signing key must be a bounded, service-owned private regular file")
         }
+
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        (&mut file)
+            .take(MAX_SIGNING_KEY_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .context("read opened builder signing key")?;
+        let after_read = file
+            .metadata()
+            .context("reinspect opened builder signing key")?;
+        if bytes.len() as u64 != metadata.len()
+            || after_read.len() != metadata.len()
+            || after_read.dev() != metadata.dev()
+            || after_read.ino() != metadata.ino()
+        {
+            bail!("builder signing key changed while it was read")
+        }
+
+        let is_hex = std::str::from_utf8(&bytes)
+            .ok()
+            .is_some_and(|text| text.trim().len() == 64);
+        let key_bytes = if is_hex {
+            let text = std::str::from_utf8(&bytes).context("builder signing key is not UTF-8")?;
+            decode_hex(text.trim()).context("decode hexadecimal builder signing key")?
+        } else {
+            bytes
+        };
+        let key_bytes: [u8; 32] = key_bytes.try_into().map_err(|_| {
+            anyhow::anyhow!(
+                "builder signing key must contain 32 raw bytes or 64 hexadecimal characters"
+            )
+        })?;
+        Ok(SigningKey::from_bytes(&key_bytes))
     }
-    signing_key(path)
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        bail!("remote builder signing keys require Unix file ownership checks")
+    }
 }
 
 async fn handle_request(
@@ -1830,6 +1876,32 @@ mod tests {
             let error = validate_builder_bind(address.parse().unwrap()).unwrap_err();
             assert!(error.to_string().contains("loopback address"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_key_loader_requires_a_private_regular_file_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("corec-builder-key-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let key_path = root.join("response.key");
+        let link_path = root.join("response-link.key");
+        fs::write(&key_path, [0x5a; 32]).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let loaded = secure_signing_key(&key_path).unwrap();
+        assert_eq!(loaded.to_bytes(), [0x5a; 32]);
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+        assert!(secure_signing_key(&link_path).is_err());
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(secure_signing_key(&key_path).is_err());
+
+        make_private_tree_removable(&root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
