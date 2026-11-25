@@ -1896,6 +1896,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
         assert!(secure_signing_key(&link_path).is_err());
+        fs::remove_file(&link_path).unwrap();
 
         fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
         assert!(secure_signing_key(&key_path).is_err());
