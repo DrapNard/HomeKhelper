@@ -335,15 +335,26 @@ dump_installer_failure() {
 }
 trap 'dump_installer_failure "$?" "$LINENO"' ERR
 
-# The VM root is ext4. A production installation must reject it before it makes changes.
-if "$root/packaging/install-debian.sh" --artifacts "$artifacts" >"$root/refusal.log" 2>&1; then
-    printf '%s\n' 'installer accepted an unsupported filesystem without an explicit development override' >&2
-    exit 1
+state_filesystem=$(findmnt --noheadings --output FSTYPE --target /var/lib)
+filesystem_install_args=()
+if [[ $state_filesystem == btrfs ]]; then
+    expected_snapshot_filesystem=btrfs
+    printf '%s\n' '/var/lib is Btrfs; verifying the production install path.'
+    "$root/packaging/install-debian.sh" --artifacts "$artifacts" --enable
+    btrfs subvolume show /var/lib/homekhelper
+else
+    expected_snapshot_filesystem=unsupported
+    printf '/var/lib uses %s; verifying refusal then the explicit development override.\n' \
+        "${state_filesystem:-unknown}"
+    if "$root/packaging/install-debian.sh" --artifacts "$artifacts" >"$root/refusal.log" 2>&1; then
+        printf '%s\n' 'installer accepted an unsupported filesystem without an explicit development override' >&2
+        exit 1
+    fi
+    grep --fixed-strings --quiet 'HomeKhelper managed state requires Btrfs' "$root/refusal.log"
+    filesystem_install_args=(--allow-unsupported-filesystem)
+    "$root/packaging/install-debian.sh" --artifacts "$artifacts" \
+        "${filesystem_install_args[@]}" --enable
 fi
-grep --fixed-strings --quiet 'HomeKhelper managed state requires Btrfs' "$root/refusal.log"
-
-"$root/packaging/install-debian.sh" --artifacts "$artifacts" \
-    --allow-unsupported-filesystem --enable
 wait_for_homekhelperd
 systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
@@ -371,7 +382,7 @@ cp -- "$artifacts"/* "$invalid_artifacts/"
 rm -- "$invalid_artifacts/corec"
 installed_daemon_before=$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)
 if "$root/packaging/install-debian.sh" --artifacts "$invalid_artifacts" \
-    --allow-unsupported-filesystem --enable >"$root/upgrade-refusal.log" 2>&1; then
+    "${filesystem_install_args[@]}" --enable >"$root/upgrade-refusal.log" 2>&1; then
     printf '%s\n' 'installer accepted an incomplete upgrade artifact set' >&2
     exit 1
 fi
@@ -390,7 +401,7 @@ findmnt --target /
 findmnt --target /var/tmp
 du -sh "$artifacts" /usr/bin
 "$root/packaging/install-debian.sh" --artifacts "$artifacts" \
-    --allow-unsupported-filesystem --enable
+    "${filesystem_install_args[@]}" --enable
 wait_for_homekhelperd
 systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
@@ -460,7 +471,8 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 printf '%s' "$health" | grep --fixed-strings --quiet '"status":"ok"'
-printf '%s' "$health" | grep --fixed-strings --quiet '"snapshot_fs":"unsupported"'
+printf '%s' "$health" | grep --fixed-strings --quiet \
+    "\"snapshot_fs\":\"$expected_snapshot_filesystem\""
 REMOTE
 
 printf '%s\n' 'Debian installer VM integration test passed.'

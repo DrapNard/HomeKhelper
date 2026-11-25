@@ -611,6 +611,24 @@ class AcceptanceHarnessTests(unittest.TestCase):
         reuse_branch = INSTALL_VM_GATE[INSTALL_VM_GATE.index("if [[ $reuse_build_artifacts == 1 ]]; then") :]
         self.assertIn("cargo build --workspace --locked --jobs 1", reuse_branch)
 
+    def test_installer_vm_selects_production_btrfs_or_ext4_development_path(self) -> None:
+        self.assertIn(
+            "state_filesystem=$(findmnt --noheadings --output FSTYPE --target /var/lib)",
+            INSTALL_VM_GATE,
+        )
+        self.assertIn("if [[ $state_filesystem == btrfs ]]; then", INSTALL_VM_GATE)
+        self.assertIn(
+            '"$root/packaging/install-debian.sh" --artifacts "$artifacts" --enable',
+            INSTALL_VM_GATE,
+        )
+        self.assertIn("btrfs subvolume show /var/lib/homekhelper", INSTALL_VM_GATE)
+        self.assertIn("HomeKhelper managed state requires Btrfs", INSTALL_VM_GATE)
+        self.assertIn("filesystem_install_args=(--allow-unsupported-filesystem)", INSTALL_VM_GATE)
+        self.assertIn('"${filesystem_install_args[@]}" --enable', INSTALL_VM_GATE)
+        self.assertIn('expected_snapshot_filesystem=btrfs', INSTALL_VM_GATE)
+        self.assertIn('expected_snapshot_filesystem=unsupported', INSTALL_VM_GATE)
+        self.assertIn('"\\"snapshot_fs\\":\\"$expected_snapshot_filesystem\\""', INSTALL_VM_GATE)
+
     def test_installer_vm_staging_uses_bounded_disk_space_and_owned_cleanup(self) -> None:
         self.assertIn("remote_stage_max_bytes=4294967296", INSTALL_VM_GATE)
         self.assertIn("remote_stage_reserve_bytes=268435456", INSTALL_VM_GATE)

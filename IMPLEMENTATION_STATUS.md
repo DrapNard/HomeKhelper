@@ -112,7 +112,7 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - The guest ended healthy with the daemon and privileged helper active, builder disabled and
   inactive, and temporary builder data removed. No physical host disk or macOS test was used.
 
-## Compose startup-recovery coverage — 2026-11-25
+## Compose startup-recovery coverage — 2026-11-26
 
 - Added focused daemon tests for recoverable pre-apply phases, initiator ownership, malformed
   journal claim revisions, copy/runtime/consumer scope validation, duplicate runtime identities,
@@ -121,6 +121,25 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   retry/timeout handling, boot-budget behavior, plugin integration, or recovery after a real daemon
   crash. A guest-level crash-recovery run remains required before treating that path as fully
   verified.
+
+## Exact signed single-node Linux candidate on Btrfs — 2026-11-26
+
+- Candidate `/var/tmp/homekhelper-v1-fbb4ee5` was built from exact clean commit
+  `fbb4ee527947089ad6e7df61076c78811ead158a`, including the debug workspace, release daemon and
+  optional WASM component worker. Signature, source inventory and artifact hashes verified. The
+  archive SHA-256 is `51498c09625e8a53c91ede851fb23a655204fa15444e578aab80c444146f6cdf`.
+- In the disposable Debian 13 guest, `/var/lib` was backed by a Btrfs loop image created inside the
+  guest. The host root remained untouched; the guest's ext4 root stayed ext4. The production
+  installer path ran with no unsupported-filesystem override, created
+  `/var/lib/homekhelper` as a real Btrfs subvolume, and left the daemon healthy. Installed and
+  running daemon SHA-256 matched the signed candidate.
+- The same candidate passed installer upgrade/preflight checks, artifact inventory and systemd
+  boundary checks. The signed verified-installer E2E then passed first install, same-payload upgrade,
+  diagnostics, tamper rejection, failed-upgrade rollback and interrupted-install recovery while
+  health continued to report `snapshot_fs: btrfs`.
+- After installing, the guest still has active daemon/helper services and a healthy API on Btrfs.
+  This is an acceptance-signed candidate, not a public release signature. No host block device or
+  macOS test was used.
 
 ## Single-node Linux follow-up — 2026-11-21
 
