@@ -553,10 +553,10 @@ mod tests {
         Capability, GUEST_API_VERSION, HostAuthorizationError, HostLogError, HostStateError,
         INVOCATION_ABI_VERSION, LogLevel, MAX_AUTHORIZATION_ACTION_BYTES,
         MAX_AUTHORIZATION_RESOURCE_BYTES, MAX_HOST_LOG_BYTES, MAX_INVOCATION_BYTES,
-        MAX_PLUGIN_STATE_VALUE_BYTES, can, decode_plugin_state_json, decode_state_get_result,
-        encode_plugin_state_json, has_capability, host_api_version, invocation_abi_version,
-        is_host_compatible, is_invocation_abi_compatible, log, pack_result, unpack_result,
-        validate_authorization_query,
+        MAX_PLUGIN_STATE_VALUE_BYTES, can, decode_plugin_state_json, decode_plugin_state_string,
+        decode_state_get_result, encode_plugin_state_json, has_capability, host_api_version,
+        invocation_abi_version, is_host_compatible, is_invocation_abi_compatible, log, pack_result,
+        unpack_result, validate_authorization_query,
     };
 
     #[test]
