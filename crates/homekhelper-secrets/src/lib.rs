@@ -3471,6 +3471,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_replacement_tpm_restore_preserves_package_and_publishes_nothing() {
+        #[derive(Clone)]
+        struct TestTpmProvider;
+        impl TpmCredentialProvider for TestTpmProvider {
+            fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+                seal_recovery_data(&[0x5a; 32], b"restore-failure-test-v1", plaintext)
+            }
+
+            fn decrypt(&self, _: &[u8]) -> Result<Vec<u8>> {
+                bail!("simulated replacement TPM verification failure")
+            }
+        }
+
+        let root = temporary_vault_root();
+        create_private_directory(&root).unwrap();
+        let source_root = root.join("source");
+        let recovery_key = [0x5b; 32];
+        let source_provider: Arc<dyn TpmCredentialProvider> = Arc::new(TestTpmProvider);
+        let source = RecoverableTpmVaultStore::initialize_with_tpm_provider(
+            &source_root,
+            &recovery_key,
+            Some(Arc::clone(&source_provider)),
+        )
+        .unwrap();
+        source
+            .put("backup", "credential", b"keep-recovery-package")
+            .await
+            .unwrap();
+        let package = root.join("portable-recovery");
+        assert_eq!(
+            source
+                .export_recovery_package(&package, &recovery_key)
+                .unwrap(),
+            1
+        );
+
+        let destination = root.join("replacement-host");
+        assert!(
+            RecoverableTpmVaultStore::restore_from_package_with_tpm_provider(
+                &package,
+                &destination,
+                &recovery_key,
+                Some(Arc::new(TestTpmProvider)),
+            )
+            .is_err()
+        );
+
+        assert!(!destination.exists());
+        assert_eq!(
+            EncryptedVaultStore::verify_recovery_package_integrity(&package, &recovery_key)
+                .unwrap(),
+            1
+        );
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("recoverable-restore")
+        }));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn recoverable_tpm_vault_survives_tpm_loss_and_rewraps_on_restore() {
         const TEST_HOST_KEY: [u8; 32] = [0x31; 32];
         fn fake_host_wrapper(root: &Path, key: &[u8; 32]) -> Result<()> {
