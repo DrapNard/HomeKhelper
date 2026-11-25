@@ -44,10 +44,11 @@ assert.ok(
   reconciliationSource.includes("await checkpointMigration('committed');"),
   'verified migration is marked committed',
 );
-const installedEditorStart = source.indexOf(
-  'async function renderInstalledStackComposeEditor(',
+const installedEditorStart = source.indexOf('async function renderInstalledStackComposeEditor(');
+const installedEditorEnd = source.indexOf(
+  '\nfunction renderComposeImportEditor(',
+  installedEditorStart,
 );
-const installedEditorEnd = source.indexOf('\nfunction renderComposeImportEditor(', installedEditorStart);
 assert.ok(
   installedEditorStart >= 0 && installedEditorEnd > installedEditorStart,
   'installed stack editor exists',
@@ -57,7 +58,7 @@ const applyHandlerStart = installedEditorSource.indexOf('apply.onclick = async (
 assert.ok(applyHandlerStart > 0, 'installed stack apply handler exists');
 assert.ok(
   installedEditorSource.indexOf('let migrationStatus = null;') < applyHandlerStart &&
-    installedEditorSource.indexOf('migrationStatus = document.createElement(\'p\');') <
+    installedEditorSource.indexOf("migrationStatus = document.createElement('p');") <
       applyHandlerStart,
   'migration progress is owned by the editor closure and exists when Apply runs',
 );
@@ -2306,7 +2307,7 @@ const validReceipt = {
 assert.deepEqual(
   privateMigrationContext.managedVolumeCopyReceiptsForIntent([validReceipt], receiptIntent),
   [validReceipt],
-  'recovery accepts only an exact runtime/container/volume/root receipt',
+  'recovery accepts only an exact container/volume/scope/root receipt',
 );
 for (const changed of [
   { ...validReceipt, container: 'media-db' },

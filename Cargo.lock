@@ -2210,9 +2210,12 @@ dependencies = [
 name = "homekhelper-sdk"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "homekhelper-capabilities",
  "homekhelper-events",
  "homekhelper-plugin-api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
