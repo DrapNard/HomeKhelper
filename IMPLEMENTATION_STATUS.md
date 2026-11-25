@@ -19,14 +19,19 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   as the source. Focused API tests deny both existing and new protected destinations and allow a
   new destination when granted. Module and API tests, formatting, and focused UI/script checks
   pass.
-- A fresh signed candidate for exact commit `1efbe6732cb83e7a04073f28d0f7456a07916182` was built
+- A fresh acceptance-signed candidate for exact commit `7a263cdb061fd654f3d27595e652d5e7dd8c3d36` was built
   and verified. Its archive SHA-256 is
-  `5de761d18128172582b508c712f2d5f0230bb039e5f215d21969f4595f647fe2`; its debug daemon SHA-256 is
-  `5694d34d656738660b907f66dcb30ea877f575587490fe7f89d3ab6d3f20a09b`. The existing authenticated
+  `eb72546e1d3eaf66fd011ee1d6ece3bcfc780039ddf0103033178e4bdf99af87`; its debug daemon SHA-256 is
+  `c8dd53c62d271823bf42692a8340ce0a7b1791108c1be498e8ea12d62247414a`. The existing authenticated
   Chromium suite passed against this candidate daemon in an isolated state directory inside the
   Debian guest. The optional LUKS UI checks were skipped because `storage.luks` was not installed.
-  This validates the UI candidate path, not the full signed installer/upgrade gate for this exact
-  commit.
+- The same exact candidate passed `tools/verified_install_vm_e2e.sh`: signed installation, exact
+  payload verification, same-payload successful upgrade, diagnostics, tamper rejection, failed
+  upgrade rollback, and interrupted-update recovery. The guest service remained healthy afterward;
+  the temporary installer staging directory was removed. Log:
+  `/var/tmp/homekhelper-v1-acceptance-6d1cf8d/verified-install-7a263cd.log`. This acceptance run used
+  the disposable guest's ext4 root with the install test's explicit unsupported-filesystem override;
+  it does not claim SnapshotFS support on ext4.
 - All VM-side work used the disposable Debian guest and at most one host logical CPU for heavy
   checks. No host physical disk or macOS test was used. The VM remains available for inspection;
   its test state is clean.
