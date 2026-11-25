@@ -6369,15 +6369,11 @@ fn restore_live_provider_state(
     webdav_managed: bool,
 ) -> Result<()> {
     let mut failures = Vec::new();
-    if samba_changed {
-        if let Err(error) = actions.reload_samba() {
-            failures.push(format!("reload restored Samba configuration: {error:#}"));
-        }
+    if samba_changed && let Err(error) = actions.reload_samba() {
+        failures.push(format!("reload restored Samba configuration: {error:#}"));
     }
-    if nfs_changed {
-        if let Err(error) = actions.reload_nfs() {
-            failures.push(format!("reload restored NFS configuration: {error:#}"));
-        }
+    if nfs_changed && let Err(error) = actions.reload_nfs() {
+        failures.push(format!("reload restored NFS configuration: {error:#}"));
     }
     if webdav_managed {
         // The sidecar implementation must treat a missing/empty config as a stop request. This
