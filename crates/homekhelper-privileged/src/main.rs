@@ -9890,6 +9890,52 @@ fn container_runtime_mounts_include_source(output: &str, expected_source: &Path)
     }))
 }
 
+fn container_runtime_mounts_overlap_source(output: &str, expected_source: &Path) -> Result<bool> {
+    let mounts: Option<Vec<ContainerRuntimeMount>> =
+        serde_json::from_str(output).context("parse managed-volume workload mount inventory")?;
+    let expected_source = fs::canonicalize(expected_source)
+        .context("canonicalize managed-volume source subvolume")?;
+    for mount in mounts.unwrap_or_default() {
+        let source = PathBuf::from(mount.source);
+        if !source.is_absolute() {
+            bail!("container runtime returned a relative bind mount")
+        }
+        let source = canonicalize_allow_missing_suffix(&source)?;
+        if source.starts_with(&expected_source) || expected_source.starts_with(&source) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve an absolute path even when its final bind-mount components have not been created.
+/// Canonicalizing the deepest existing ancestor resolves symlinks before the missing suffix is
+/// appended, so path-overlap checks cannot be tricked by a symlinked parent.
+fn canonicalize_allow_missing_suffix(path: &Path) -> Result<PathBuf> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = ancestor
+                    .file_name()
+                    .context("bind-mount path has no existing ancestor")?;
+                suffix.push(name.to_os_string());
+                ancestor = ancestor
+                    .parent()
+                    .context("bind-mount path has no existing ancestor")?;
+            }
+            Err(error) => return Err(error).context("inspect bind-mount path ancestor"),
+        }
+    }
+    let mut resolved = fs::canonicalize(ancestor).context("canonicalize bind-mount ancestor")?;
+    for component in suffix.iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
 /// Inspect only the runtime's compact network map before connecting or disconnecting a workload.
 /// This makes the typed attachment operations retry-safe without exposing full container inspect
 /// data or accepting caller-provided runtime arguments.
@@ -10299,13 +10345,12 @@ fn managed_volume_compression_create_action<'a>(
     Ok(None)
 }
 
-fn ensure_managed_shared_volume_unmounted(
-    shared_scope: Option<&str>,
+fn ensure_managed_volume_unmounted(
     path: &Path,
     check_mounts: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<()> {
-    if shared_scope.is_some() && check_mounts(path)? {
-        bail!("remove every Docker and Podman consumer before changing this shared volume")
+    if check_mounts(path)? {
+        bail!("remove every Docker and Podman consumer before changing this managed volume")
     }
     Ok(())
 }
@@ -10330,11 +10375,7 @@ fn set_managed_volume_compression(container: &str, volume: &ContainerVolume) -> 
     }
     validate_existing_managed_subvolume(&path, &container_root)?;
     ensure_no_nested_btrfs_subvolumes(&path)?;
-    ensure_managed_shared_volume_unmounted(
-        volume.shared_scope.as_deref(),
-        &path,
-        managed_shared_volume_is_mounted,
-    )?;
+    ensure_managed_volume_unmounted(&path, managed_volume_is_mounted)?;
     let algorithm = match volume.btrfs_compression.as_ref() {
         Some(ContainerVolumeBtrfsCompression::Zstd) => "zstd",
         Some(ContainerVolumeBtrfsCompression::Lzo) => "lzo",
@@ -10365,11 +10406,7 @@ fn recompress_managed_volume(container: &str, volume: &ContainerVolume) -> Resul
     }
     validate_existing_managed_subvolume(&path, &container_root)?;
     ensure_no_nested_btrfs_subvolumes(&path)?;
-    ensure_managed_shared_volume_unmounted(
-        volume.shared_scope.as_deref(),
-        &path,
-        managed_shared_volume_is_mounted,
-    )?;
+    ensure_managed_volume_unmounted(&path, managed_volume_is_mounted)?;
 
     let compression = volume
         .btrfs_compression
@@ -11231,25 +11268,15 @@ fn purge_managed_container_volumes(container: &str, volumes: &[ContainerVolume])
     // failures before the first irreversible operation.
     with_container_volume_registry_lock(|| {
         let targets = plan_managed_volume_purge(container, volumes)?;
-        for volume in volumes
-            .iter()
-            .filter(|volume| volume.shared_scope.is_some())
-        {
-            let Some(target) = targets
-                .iter()
-                .find(|target| target.path.ends_with(&volume.name))
-            else {
-                continue;
-            };
-            if managed_shared_volume_is_mounted(&target.path)? {
-                bail!("shared managed volume is still mounted by a container")
-            }
+        for target in &targets {
+            ensure_managed_volume_unmounted(&target.path, managed_volume_is_mounted)
+                .context("refuse to purge a managed volume still used by Docker or Podman")?;
         }
         execute_managed_volume_purge_targets(targets)
     })
 }
 
-fn managed_shared_volume_is_mounted(volume_path: &Path) -> Result<bool> {
+fn managed_volume_is_mounted(volume_path: &Path) -> Result<bool> {
     for binary in ["/usr/bin/docker", "/usr/bin/podman"] {
         if !Path::new(binary).exists() {
             continue;
@@ -11268,7 +11295,7 @@ fn managed_shared_volume_is_mounted(volume_path: &Path) -> Result<bool> {
                 bail!("{binary} returned an invalid container ID")
             }
             let mounts = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
-            if container_runtime_mounts_include_source(&mounts, volume_path)? {
+            if container_runtime_mounts_overlap_source(&mounts, volume_path)? {
                 return Ok(true);
             }
         }
@@ -12752,7 +12779,7 @@ fn validate_managed_volume_retirement_mount_state(
     }
     let mounts_output = mounts_output
         .context("managed-volume retirement could not inspect the running workload's mounts")?;
-    if container_runtime_mounts_include_source(mounts_output, source)? {
+    if container_runtime_mounts_overlap_source(mounts_output, source)? {
         bail!("workload still mounts the old managed volume selected for retirement")
     }
     Ok(())
@@ -17694,6 +17721,45 @@ mod tests {
     }
 
     #[test]
+    fn managed_volume_mount_inventory_detects_parent_and_child_bind_mounts() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-mount-overlap-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let volume = root.join("app-a").join("config");
+        fs::create_dir_all(&volume).unwrap();
+        let nested_path = volume.join("future-subdirectory").join("data");
+        let nested_mount = serde_json::json!([{
+            "Source": nested_path.to_string_lossy()
+        }]);
+        let parent_mount = serde_json::json!([{
+            "Source": root.to_string_lossy()
+        }]);
+        let sibling_mount = serde_json::json!([{
+            "Source": root.join("other-app").join("config").to_string_lossy()
+        }]);
+
+        assert!(
+            container_runtime_mounts_overlap_source(&nested_mount.to_string(), &volume).unwrap(),
+            "a bind mount below the volume still uses data in the volume"
+        );
+        assert!(
+            container_runtime_mounts_overlap_source(&parent_mount.to_string(), &volume).unwrap(),
+            "a bind mount of a parent exposes the managed volume"
+        );
+        assert!(
+            !container_runtime_mounts_overlap_source(&sibling_mount.to_string(), &volume).unwrap()
+        );
+        assert!(container_runtime_mounts_overlap_source("not-json", &volume).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn managed_volume_retirement_allows_a_live_workload_only_after_it_leaves_the_source() {
         let root = std::env::temp_dir().join(format!(
             "homekhelper-volume-retirement-mount-check-{}",
@@ -18981,11 +19047,11 @@ mod tests {
     }
 
     #[test]
-    fn shared_compression_mutation_requires_all_runtime_consumers_absent() {
+    fn managed_volume_compression_requires_all_runtime_consumers_absent() {
         let path = Path::new("/managed/.homekhelper-shared/media-stack/database");
         let mut inspected = false;
         assert!(
-            ensure_managed_shared_volume_unmounted(Some("media-stack"), path, |actual| {
+            ensure_managed_volume_unmounted(path, |actual| {
                 inspected = true;
                 assert_eq!(actual, path);
                 Ok(true)
@@ -18994,26 +19060,38 @@ mod tests {
         );
         assert!(
             inspected,
-            "shared volumes must query the Docker and Podman inventories"
+            "managed volumes must query the Docker and Podman inventories"
         );
 
+        assert!(ensure_managed_volume_unmounted(path, |_| Ok(false)).is_ok());
         assert!(
-            ensure_managed_shared_volume_unmounted(Some("media-stack"), path, |_| Ok(false))
-                .is_ok()
-        );
-        assert!(
-            ensure_managed_shared_volume_unmounted(Some("media-stack"), path, |_| {
-                bail!("Podman inventory failed")
-            })
-            .is_err(),
+            ensure_managed_volume_unmounted(path, |_| bail!("Podman inventory failed")).is_err(),
             "an unavailable runtime inventory must fail closed"
         );
+    }
 
+    #[test]
+    fn managed_volume_purge_checks_all_runtime_consumers_for_private_and_shared_volumes() {
+        let private_path = Path::new("/managed/app-a/config");
+        let mut inspected = false;
         assert!(
-            ensure_managed_shared_volume_unmounted(None, path, |_| {
-                panic!("private volumes use their exact container-ID guard")
+            ensure_managed_volume_unmounted(private_path, |actual| {
+                inspected = true;
+                assert_eq!(actual, private_path);
+                Ok(true)
             })
-            .is_ok()
+            .is_err()
+        );
+        assert!(
+            inspected,
+            "private volume purge must inspect Docker and Podman mounts"
+        );
+
+        assert!(ensure_managed_volume_unmounted(private_path, |_| Ok(false)).is_ok());
+        assert!(
+            ensure_managed_volume_unmounted(private_path, |_| bail!("Podman inventory failed"))
+                .is_err(),
+            "an unavailable runtime inventory must fail closed before purge"
         );
     }
 

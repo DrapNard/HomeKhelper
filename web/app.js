@@ -7084,20 +7084,9 @@ async function recoverComposeMigrationJournal(journal) {
       container: copy.container,
     });
     if (!Array.isArray(receipts)) throw new Error('Storage returned an invalid copy-receipt list.');
-    return receipts
-      .filter(
-        (receipt) =>
-          receipt.volume === copy.volume &&
-          receipt.source_root === copy.source_root &&
-          receipt.target_root === copy.target_root &&
-          (copy.shared_scope || null) === (receipt.shared_scope || null),
-      )
-      .map((receipt) =>
-        managedVolumeCopyRollbackInput(copy, {
-          ...receipt,
-          container: copy.container,
-        }),
-      );
+    return managedVolumeCopyReceiptsForIntent(receipts, copy).map((receipt) =>
+      managedVolumeCopyRollbackInput(copy, receipt),
+    );
   };
   const privateAttempts = journal.recovery?.private_copy_attempts || [];
   const recoveredPrivateReceipts = [
@@ -11731,6 +11720,20 @@ function validateComposeLauncherUrl(value, appId) {
   return url;
 }
 
+function managedVolumeCopyReceiptsForIntent(receipts, copy) {
+  if (!Array.isArray(receipts)) {
+    throw new Error('Storage returned an invalid copy-receipt list.');
+  }
+  return receipts.filter(
+    (receipt) =>
+      receipt?.container === copy.container &&
+      (receipt.shared_scope || null) === (copy.shared_scope || null) &&
+      receipt.volume === copy.volume &&
+      receipt.source_root === copy.source_root &&
+      receipt.target_root === copy.target_root,
+  );
+}
+
 function managedVolumeCopyRollbackInput(copy, result) {
   const uuid = result?.target_subvolume_uuid;
   if (
@@ -13020,21 +13023,9 @@ async function stageComposePrivateVolumeMigrations(
         receiptLookupError = lookupError;
         return [];
       });
-      const receipt = Array.isArray(receipts)
-        ? receipts.find(
-            (candidate) =>
-              candidate.volume === copyInput.volume &&
-              candidate.source_root === copyInput.source_root &&
-              candidate.target_root === copyInput.target_root,
-          )
-        : null;
+      const receipt = managedVolumeCopyReceiptsForIntent(receipts, copyInput)[0] || null;
       if (receipt) {
-        transaction.receipts.push(
-          managedVolumeCopyRollbackInput(copyInput, {
-            ...receipt,
-            container: copyInput.container,
-          }),
-        );
+        transaction.receipts.push(managedVolumeCopyRollbackInput(copyInput, receipt));
       } else {
         const ambiguity = `Managed-volume copy ${copyInput.container}/${copyInput.volume} has an ambiguous result; no matching receipt was confirmed${receiptLookupError ? ` because receipt lookup failed: ${errorMessage(receiptLookupError, 'storage receipt lookup failed')}` : ''}. Keep the source intact and inspect storage.core copy receipts before retrying.`;
         transaction.ambiguousCopies ||= [];
@@ -13322,22 +13313,9 @@ async function reconcileComposeWorkloads(
         const receipts = await pluginOperation('storage.core', 'list_managed_volume_copies', {
           container: copy.container,
         }).catch(() => []);
-        const receipt = Array.isArray(receipts)
-          ? receipts.find(
-              (item) =>
-                item.shared_scope === copy.shared_scope &&
-                item.volume === copy.volume &&
-                item.source_root === copy.source_root &&
-                item.target_root === copy.target_root,
-            )
-          : null;
+        const receipt = managedVolumeCopyReceiptsForIntent(receipts, copy)[0] || null;
         if (receipt) {
-          sharedCopyReceipts.push(
-            managedVolumeCopyRollbackInput(copy, {
-              ...receipt,
-              container: copy.container,
-            }),
-          );
+          sharedCopyReceipts.push(managedVolumeCopyRollbackInput(copy, receipt));
         }
         throw error;
       }

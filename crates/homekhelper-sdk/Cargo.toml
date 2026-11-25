@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-events = { path = "../homekhelper-events" }
 homekhelper-capabilities = { path = "../homekhelper-capabilities" }
+serde.workspace = true
+serde_json.workspace = true

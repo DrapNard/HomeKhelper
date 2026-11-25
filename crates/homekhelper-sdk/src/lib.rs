@@ -1,13 +1,58 @@
 pub use homekhelper_capabilities::{Capability, CapabilitySet};
 pub use homekhelper_events::{Event, EventBus};
-pub use homekhelper_plugin_api::{
-    NativePluginHostApi, NativePluginHostApiV2, NativePluginHostApiV3, NativePluginLogLevel,
-    NativePluginOutputV1, RustNativePluginV2, RustNativePluginV3, RustNativePluginV4,
-};
 pub use homekhelper_plugin_api::{Plugin, PluginContext, PluginMetadata, PluginTier};
 pub use homekhelper_plugin_api::{
-    export_native_plugin_v2, export_native_plugin_v3, export_native_plugin_v4,
+    export_native_plugin_v1, export_native_plugin_v2, export_native_plugin_v3,
+    export_native_plugin_v4,
 };
+pub use native::{
+    NativePluginHostApi, NativePluginHostApiV2, NativePluginHostApiV3, NativePluginLogLevel,
+    NativePluginOutputV1, RustNativePluginV1, RustNativePluginV2, RustNativePluginV3,
+    RustNativePluginV4,
+};
+
+/// Ergonomic native-plugin helpers that preserve HomeKhelper's fixed C ABI at the boundary.
+///
+/// Native plugins remain trusted, in-process code. The helpers here do not grant additional host
+/// access: V2/V3/V4 host APIs are callback-scoped and V4 authorization results are precomputed
+/// by the core policy engine.
+pub mod native {
+    use anyhow::Result;
+    use serde::{Serialize, de::DeserializeOwned};
+
+    pub use homekhelper_plugin_api::{
+        NativePluginHostApi, NativePluginHostApiV2, NativePluginHostApiV3, NativePluginLogLevel,
+        NativePluginOutputV1, RustNativePluginV1, RustNativePluginV2, RustNativePluginV3,
+        RustNativePluginV4,
+    };
+
+    /// Run a typed JSON handler within the host-owned native response buffer.
+    ///
+    /// Both decoding and encoding remain inside the plugin process; no Rust allocation or type
+    /// crosses the C ABI. Invalid JSON, handler failures, serialization errors, and insufficient
+    /// output capacity become a documented plugin-defined failure response (`status = 1`).
+    pub fn respond_json<I, O, F>(
+        payload: &[u8],
+        output: &mut [u8],
+        handler: F,
+    ) -> NativePluginOutputV1
+    where
+        I: DeserializeOwned,
+        O: Serialize,
+        F: FnOnce(I) -> Result<O>,
+    {
+        match homekhelper_plugin_api::invoke_native_json(payload, output, handler) {
+            Ok(payload_len) => NativePluginOutputV1 {
+                status: 0,
+                payload_len,
+            },
+            Err(_) => NativePluginOutputV1 {
+                status: 1,
+                payload_len: 0,
+            },
+        }
+    }
+}
 
 pub mod ui {
     #[derive(Clone, Debug)]
@@ -57,6 +102,7 @@ mod tests {
         NativePluginRequestV1, NativePluginResponseV1, validate_native_plugin_descriptor_v1,
         validate_native_plugin_operations_v3,
     };
+    use serde::{Deserialize, Serialize};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static HOST_LOG_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -165,5 +211,44 @@ mod tests {
         assert_eq!(HOST_TIME_CALLS.load(Ordering::SeqCst), 1);
         // SAFETY: the same generated static lifecycle callback remains valid until test exit.
         unsafe { assert_eq!((descriptor.lifecycle.stop.unwrap())(), 0) };
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Serialize)]
+    struct EchoRequest {
+        text: String,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq, Serialize)]
+    struct EchoResponse {
+        echoed: String,
+    }
+
+    #[test]
+    fn native_json_response_helper_keeps_typed_values_inside_the_plugin_boundary() {
+        let mut output = [0_u8; 128];
+        let response = native::respond_json(
+            br#"{"text":"hello"}"#,
+            &mut output,
+            |request: EchoRequest| {
+                Ok(EchoResponse {
+                    echoed: request.text,
+                })
+            },
+        );
+        assert_eq!(response.status, 0);
+        assert_eq!(
+            serde_json::from_slice::<EchoResponse>(&output[..response.payload_len]).unwrap(),
+            EchoResponse {
+                echoed: "hello".into()
+            }
+        );
+
+        let failure = native::respond_json(b"not-json", &mut output, |_: EchoRequest| {
+            Ok(EchoResponse {
+                echoed: "unreachable".into(),
+            })
+        });
+        assert_eq!(failure.status, 1);
+        assert_eq!(failure.payload_len, 0);
     }
 }
