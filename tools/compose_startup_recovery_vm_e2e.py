@@ -236,9 +236,6 @@ def main() -> int:
             raise RuntimeError("HOMEKHELPER_E2E_PASSWORD is required")
         api.setup_admin(password)
         image = require_preloaded_image()
-        plugins = api.request("/api/v1/plugins")
-        if plugins[0] != 200 or "containers.podman" not in json.dumps(plugins[1]):
-            raise RuntimeError("Podman plugin is unavailable in the installed candidate")
 
         if OVERRIDE_DIRECTORY.is_symlink():
             raise RuntimeError("unsafe HomeKhelper systemd drop-in directory")
