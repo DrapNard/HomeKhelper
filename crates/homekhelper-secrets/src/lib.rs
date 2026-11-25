@@ -3473,14 +3473,19 @@ mod tests {
     #[tokio::test]
     async fn failed_replacement_tpm_restore_preserves_package_and_publishes_nothing() {
         #[derive(Clone)]
-        struct TestTpmProvider;
+        struct TestTpmProvider {
+            fail_decrypt: bool,
+        }
         impl TpmCredentialProvider for TestTpmProvider {
             fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
                 seal_recovery_data(&[0x5a; 32], b"restore-failure-test-v1", plaintext)
             }
 
-            fn decrypt(&self, _: &[u8]) -> Result<Vec<u8>> {
-                bail!("simulated replacement TPM verification failure")
+            fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+                if self.fail_decrypt {
+                    bail!("simulated replacement TPM verification failure")
+                }
+                open_recovery_data(&[0x5a; 32], b"restore-failure-test-v1", ciphertext)
             }
         }
 
@@ -3488,7 +3493,9 @@ mod tests {
         create_private_directory(&root).unwrap();
         let source_root = root.join("source");
         let recovery_key = [0x5b; 32];
-        let source_provider: Arc<dyn TpmCredentialProvider> = Arc::new(TestTpmProvider);
+        let source_provider: Arc<dyn TpmCredentialProvider> = Arc::new(TestTpmProvider {
+            fail_decrypt: false,
+        });
         let source = RecoverableTpmVaultStore::initialize_with_tpm_provider(
             &source_root,
             &recovery_key,
@@ -3513,7 +3520,7 @@ mod tests {
                 &package,
                 &destination,
                 &recovery_key,
-                Some(Arc::new(TestTpmProvider)),
+                Some(Arc::new(TestTpmProvider { fail_decrypt: true })),
             )
             .is_err()
         );
