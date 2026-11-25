@@ -101,12 +101,7 @@ pub async fn recover_pending(core: Arc<Core>) -> Result<()> {
             }
         };
         for journal in journals {
-            if journal.initiated_by != Some(subject.id)
-                || !matches!(
-                    journal.phase.as_str(),
-                    "preparing" | "staging" | "recovering"
-                )
-            {
+            if !journal_is_recoverable_for(&journal, subject.id) {
                 continue;
             }
             recovered += 1;
@@ -157,9 +152,7 @@ async fn recover_one(
         }),
     )
     .await?;
-    journal.revision = claimed["revision"]
-        .as_u64()
-        .ok_or_else(|| anyhow!("recovery claim returned an invalid journal revision"))?;
+    journal.revision = claimed_revision(&claimed)?;
 
     let mut failures = Vec::new();
     let mut copies = recovery.private_copy_attempts.clone();
@@ -440,6 +433,20 @@ fn receipt_identity_matches(receipt: &Value, copy: &VolumeCopy) -> bool {
         && receipt.get("shared_scope").and_then(Value::as_str) == copy.shared_scope.as_deref()
 }
 
+fn journal_is_recoverable_for(journal: &MigrationJournal, user_id: Uuid) -> bool {
+    journal.initiated_by == Some(user_id)
+        && matches!(
+            journal.phase.as_str(),
+            "preparing" | "staging" | "recovering"
+        )
+}
+
+fn claimed_revision(claimed: &Value) -> Result<u64> {
+    claimed["revision"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("recovery claim returned an invalid journal revision"))
+}
+
 fn validate_journal_scope(journal: &MigrationJournal, recovery: &MigrationRecovery) -> Result<()> {
     if !matches!(journal.runtime.as_str(), "docker" | "podman")
         || !portable_identifier(&journal.stack_id)
@@ -713,6 +720,129 @@ fn subject_from_user(user: UserRecord) -> Subject {
 mod tests {
     use super::*;
 
+    fn journal(initiated_by: Option<Uuid>, phase: &str, recovery: Value) -> MigrationJournal {
+        MigrationJournal {
+            id: Uuid::new_v4(),
+            stack_id: "demo".into(),
+            runtime: "podman".into(),
+            phase: phase.into(),
+            revision: 1,
+            initiated_by,
+            recovery,
+        }
+    }
+
+    fn valid_runtime_id() -> String {
+        "a".repeat(64)
+    }
+
+    fn copy_intent() -> Value {
+        json!({
+            "private_copy_attempts": [{
+                "runtime": "podman",
+                "container": "demo-web",
+                "volume": "web-data",
+                "source_root": "volume-source-1",
+                "target_root": "volume-target-1"
+            }]
+        })
+    }
+
+    #[test]
+    fn only_pre_apply_journals_for_the_initiating_user_are_recoverable() {
+        let user_id = Uuid::new_v4();
+        for phase in ["preparing", "staging", "recovering"] {
+            let candidate = journal(Some(user_id), phase, json!({}));
+            assert!(journal_is_recoverable_for(&candidate, user_id), "{phase}");
+        }
+        for phase in ["applying", "published", "rolled_back", "needs_attention"] {
+            let candidate = journal(Some(user_id), phase, json!({}));
+            assert!(!journal_is_recoverable_for(&candidate, user_id), "{phase}");
+        }
+        let other_user = journal(Some(Uuid::new_v4()), "staging", json!({}));
+        assert!(!journal_is_recoverable_for(&other_user, user_id));
+        let legacy_without_initiator = journal(None, "staging", json!({}));
+        assert!(!journal_is_recoverable_for(
+            &legacy_without_initiator,
+            user_id
+        ));
+    }
+
+    #[test]
+    fn recovery_claim_must_return_a_nonnegative_integer_revision() {
+        assert_eq!(claimed_revision(&json!({"revision": 2})).unwrap(), 2);
+        for malformed in [json!({}), json!({"revision": "2"}), json!({"revision": -1})] {
+            assert!(claimed_revision(&malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn copy_and_runtime_intents_must_stay_inside_the_saved_stack_and_runtime() {
+        let mut recovery: MigrationRecovery =
+            serde_json::from_value(copy_intent()).expect("valid copy fixture");
+        validate_journal_scope(&journal(None, "staging", copy_intent()), &recovery).unwrap();
+
+        recovery.private_copy_attempts[0].container = "other-web".into();
+        assert!(validate_journal_scope(&journal(None, "staging", json!({})), &recovery).is_err());
+
+        let wrong_runtime: MigrationRecovery = serde_json::from_value(json!({
+            "private_copy_attempts": [{
+                "runtime": "docker",
+                "container": "demo-web",
+                "volume": "web-data",
+                "source_root": "volume-source-1",
+                "target_root": "volume-target-1"
+            }]
+        }))
+        .unwrap();
+        assert!(
+            validate_journal_scope(&journal(None, "staging", json!({})), &wrong_runtime).is_err()
+        );
+    }
+
+    #[test]
+    fn backup_and_stopped_consumer_identities_are_validated_before_recovery() {
+        let valid = MigrationRecovery {
+            private_backups: vec![RuntimeBackup {
+                id: "demo-web".into(),
+                backup_id: "hk-rb-demo-web".into(),
+                runtime_id: valid_runtime_id(),
+                was_running: true,
+            }],
+            stopped_consumers: vec![StoppedConsumer {
+                id: "demo-db".into(),
+                runtime_id: valid_runtime_id(),
+            }],
+            ..MigrationRecovery::default()
+        };
+        validate_journal_scope(&journal(None, "staging", json!({})), &valid).unwrap();
+
+        let invalid_backup = MigrationRecovery {
+            private_backups: vec![RuntimeBackup {
+                id: "foreign-web".into(),
+                backup_id: "untrusted-backup".into(),
+                runtime_id: "short".into(),
+                was_running: true,
+            }],
+            ..MigrationRecovery::default()
+        };
+        assert!(
+            validate_journal_scope(&journal(None, "staging", json!({})), &invalid_backup).is_err()
+        );
+
+        let invalid_consumer = MigrationRecovery {
+            stopped_consumers: vec![StoppedConsumer {
+                id: "other-db".into(),
+                runtime_id: valid_runtime_id(),
+            }],
+            ..MigrationRecovery::default()
+        };
+        assert!(
+            validate_journal_scope(&journal(None, "staging", json!({})), &invalid_consumer)
+                .is_err()
+        );
+    }
+
     #[test]
     fn runtime_identity_requires_full_unambiguous_identity_and_known_state() {
         let inventory = json!({"output": "[{\"Names\":[\"/hk-rb-abc\"],\"ID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"State\":\"exited\"}]"});
@@ -730,5 +860,11 @@ mod tests {
         assert!(runtime_identity(&malformed, "hk-rb-abc").is_err());
         let unknown_state = json!({"output": "[{\"Names\":[\"hk-rb-abc\"],\"ID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"State\":\"paused\"}]"});
         assert!(runtime_identity(&unknown_state, "hk-rb-abc").is_err());
+
+        let duplicated = json!({"output": "[{\"Names\":[\"hk-rb-abc\"],\"ID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"State\":\"exited\"},{\"Names\":[\"/hk-rb-abc\"],\"ID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"State\":\"exited\"}]"});
+        assert!(runtime_identity(&duplicated, "hk-rb-abc").is_err());
+
+        let absent = json!({"output": "[]"});
+        assert!(runtime_identity(&absent, "hk-rb-abc").unwrap().is_none());
     }
 }

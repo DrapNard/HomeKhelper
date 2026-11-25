@@ -112,6 +112,16 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - The guest ended healthy with the daemon and privileged helper active, builder disabled and
   inactive, and temporary builder data removed. No physical host disk or macOS test was used.
 
+## Compose startup-recovery coverage — 2026-11-25
+
+- Added focused daemon tests for recoverable pre-apply phases, initiator ownership, malformed
+  journal claim revisions, copy/runtime/consumer scope validation, duplicate runtime identities,
+  and absent identities. The focused test set passes (5 tests) using one CPU.
+- These unit tests do not yet prove full recovery side-effect ordering, authorization denial,
+  retry/timeout handling, boot-budget behavior, plugin integration, or recovery after a real daemon
+  crash. A guest-level crash-recovery run remains required before treating that path as fully
+  verified.
+
 ## Single-node Linux follow-up — 2026-11-21
 
 - The installed Compose editor's Apply path no longer references preview-local state. This fixed a
