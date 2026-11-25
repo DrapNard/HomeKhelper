@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -68,6 +69,248 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def _create_signed_archive_only_candidate(self, candidate: Path) -> bytes:
+        payloads = {
+            "target/debug/homekhelperd": b"signed archive-only daemon fixture\n",
+            "target/debug/homekhelper-privileged": b"helper fixture\n",
+            "target/debug/homekhelper-webdav": b"webdav fixture\n",
+            "target/debug/homekhelper-generation-resolver": b"resolver fixture\n",
+            "target/debug/homekhelper-buildd": b"builder fixture\n",
+            "target/debug/homectl": b"cli fixture\n",
+            "target/debug/corec": b"compiler fixture\n",
+            "target/release/homekhelperd": b"release daemon fixture\n",
+            "web/index.html": b"<!doctype html>\n",
+            "web/app.js": b"export {};\n",
+            "web/style.css": b"body {}\n",
+            "web/favicon.svg": b"<svg xmlns='http://www.w3.org/2000/svg'/>\n",
+        }
+        daemon_bytes = payloads["target/debug/homekhelperd"]
+        archive_path = candidate / "candidate-artifact.tar"
+        with tempfile.TemporaryDirectory() as staging:
+            staging_path = Path(staging)
+            for relative_path, data in payloads.items():
+                path = staging_path / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            archived = subprocess.run(
+                ["tar", "--create", "--file", str(archive_path), *payloads],
+                cwd=staging_path,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(archived.returncode, 0, archived.stderr)
+
+        inventory = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {relative_path}\n"
+            for relative_path, data in payloads.items()
+            if relative_path.startswith("target/")
+        )
+        (candidate / "artifacts.sha256").write_text(inventory)
+        package_digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        (candidate / "candidate-package.sha256").write_text(
+            f"{package_digest}  candidate-artifact.tar\n"
+        )
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            text=True,
+            cwd=Path(__file__).parents[1],
+        ).strip()
+        (candidate / "candidate-artifact.manifest").write_text(
+            "format homekhelper-candidate-v1\n"
+            f"commit {commit}\n"
+            "source-artifact-digests\n"
+            f"{inventory}"
+            "signed-package-digest\n"
+            f"{package_digest}  candidate-artifact.tar\n"
+        )
+        private_key = candidate / ".candidate-test-key.pem"
+        public_key = candidate / "candidate-artifact.pub.pem"
+        subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private_key)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                str(private_key),
+                "-in",
+                str(candidate / "candidate-artifact.manifest"),
+                "-out",
+                str(candidate / "candidate-artifact.sig"),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        private_key.unlink()
+        return daemon_bytes
+
+    def _run_ui_preflight(
+        self,
+        candidate: Path,
+        temporary_root: Path,
+        *,
+        available_kib: int,
+        fail_second_daemon_extract: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        vm_root = temporary_root / "vm"
+        vm_root.mkdir(parents=True)
+        (vm_root / "id_ed25519").write_text("test key fixture\n")
+        (vm_root / "known_hosts").write_text("[127.0.0.1]:2222 ssh-ed25519 fixture\n")
+        temporary_directory = temporary_root / "tmp"
+        temporary_directory.mkdir()
+        fake_bin = temporary_root / "bin"
+        fake_bin.mkdir()
+        ssh = fake_bin / "ssh"
+        ssh.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "remote_command=\"${!#}\"\n"
+            "if [[ $remote_command == *systemd-detect-virt* ]]; then\n"
+            "  printf '%s\\n' 'kvm debian 13 chromium-ready'\n"
+            "elif [[ $remote_command == *'df -Pk /tmp'* ]]; then\n"
+            "  printf '%s\\n' \"$UI_PREFLIGHT_AVAILABLE_BYTES\"\n"
+            "else\n"
+            "  printf 'unexpected non-read-only SSH command: %s\\n' \"$remote_command\" >&2\n"
+            "  exit 91\n"
+            "fi\n"
+        )
+        ssh.chmod(0o755)
+        env = dict(os.environ)
+        env.update(
+            {
+                "HOMEKHELPER_UI_VM_PREFLIGHT": "1",
+                "HOMEKHELPER_SIGNED_CANDIDATE_DIR": str(candidate),
+                "HOMEKHELPER_VM_ROOT": str(vm_root),
+                "HOMEKHELPER_VM_SSH_PORT": "2222",
+                "HOMEKHELPER_VM_KNOWN_HOSTS": str(vm_root / "known_hosts"),
+                "HOMEKHELPER_VM_SSH_KEY": str(vm_root / "id_ed25519"),
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "TMPDIR": str(temporary_directory),
+                "UI_PREFLIGHT_AVAILABLE_BYTES": str(available_kib * 1024),
+            }
+        )
+        if fail_second_daemon_extract:
+            tar = fake_bin / "tar"
+            real_tar = Path("/usr/bin/tar")
+            state = temporary_root / "daemon-extract-count"
+            tar.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "arguments=\" $* \"\n"
+                "if [[ $arguments == *' target/debug/homekhelperd '* && $arguments == *' --extract '* && $arguments == *' --to-stdout '* ]]; then\n"
+                f"  count=$(cat {shlex.quote(str(state))} 2>/dev/null || printf 0)\n"
+                "  count=$((count + 1))\n"
+                f"  printf '%s\\n' \"$count\" > {shlex.quote(str(state))}\n"
+                "  if (( count > 1 )); then exit 92; fi\n"
+                "fi\n"
+                f"exec {shlex.quote(str(real_tar))} \"$@\"\n"
+            )
+            tar.chmod(0o755)
+        result = subprocess.run(
+            ["bash", str(Path(__file__).parent / "ui_vm_e2e.sh")],
+            cwd=Path(__file__).parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        return result
+
+    def test_ui_preflight_accepts_signed_archive_only_candidate_and_cleans_temp_daemon(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            candidate = root / "candidate"
+            candidate.mkdir()
+            daemon_bytes = self._create_signed_archive_only_candidate(candidate)
+            self.assertFalse((candidate / "target/debug/homekhelperd").exists())
+            required_free_bytes = len(daemon_bytes) + 104857600
+            available_kib = (required_free_bytes + 1023) // 1024
+
+            result = self._run_ui_preflight(
+                candidate,
+                root,
+                available_kib=available_kib,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("candidate signature and payload digests verify", result.stdout)
+            self.assertIn(
+                f"signed candidate daemon extracted and digest verified ({len(daemon_bytes)} bytes)",
+                result.stdout,
+            )
+            self.assertIn("guest /tmp has room for the candidate daemon", result.stdout)
+            self.assertIn("Preflight passed", result.stdout)
+            self.assertEqual(list((root / "tmp").iterdir()), [])
+
+    def test_ui_preflight_archive_extraction_error_cleans_private_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            candidate = root / "candidate"
+            candidate.mkdir()
+            self._create_signed_archive_only_candidate(candidate)
+
+            result = self._run_ui_preflight(
+                candidate,
+                root,
+                available_kib=500_000,
+                fail_second_daemon_extract=True,
+            )
+
+            self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+            self.assertIn("signed candidate archive does not contain a readable debug daemon", result.stderr)
+            self.assertIn("Preflight failed", result.stderr)
+            self.assertEqual(list((root / "tmp").iterdir()), [])
+
+    def test_ui_preflight_capacity_gate_accounts_for_extracted_archive_daemon_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            candidate = root / "candidate"
+            candidate.mkdir()
+            daemon_bytes = self._create_signed_archive_only_candidate(candidate)
+
+            result = self._run_ui_preflight(
+                candidate,
+                root,
+                available_kib=102400,
+            )
+
+            self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+            self.assertIn(
+                f"guest /tmp free space is insufficient or could not be read (daemon={len(daemon_bytes)} bytes, available=104857600)",
+                result.stderr,
+            )
+            self.assertIn("Preflight failed", result.stderr)
+            self.assertEqual(list((root / "tmp").iterdir()), [])
+
+    def test_ui_preflight_rejects_tampered_candidate_signature_without_temp_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            candidate = root / "candidate"
+            candidate.mkdir()
+            self._create_signed_archive_only_candidate(candidate)
+            signature = candidate / "candidate-artifact.sig"
+            signature.write_bytes(signature.read_bytes() + b"tampered")
+
+            result = self._run_ui_preflight(
+                candidate,
+                root,
+                available_kib=500_000,
+            )
+
+            self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+            self.assertIn("candidate signature or payload digest verification failed", result.stderr)
+            self.assertNotIn("guest /tmp has room", result.stdout)
+            self.assertEqual(list((root / "tmp").iterdir()), [])
+
     def test_isolated_ui_browser_uses_the_temporary_daemon_backup_root(self) -> None:
         self.assertIn('HOMEKHELPER_STATE_PATH=str(root / "state.db")', ISOLATED_UI_DRIVER)
         self.assertIn('HOMEKHELPER_UI_BACKUP_ROOT=str(root / "data" / "backups")', ISOLATED_UI_DRIVER)

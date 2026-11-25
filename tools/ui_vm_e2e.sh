@@ -39,25 +39,68 @@ if [[ ${HOMEKHELPER_UI_VM_PREFLIGHT:-0} == 1 ]]; then
 
     candidate_directory=''
     candidate_daemon=''
+    candidate_daemon_bytes=''
+    candidate_preflight_stage=''
+    cleanup_candidate_preflight() {
+        if [[ -n $candidate_preflight_stage ]]; then
+            rm -rf -- "$candidate_preflight_stage"
+        fi
+    }
+    trap cleanup_candidate_preflight EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     if [[ -z ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
         fail 'HOMEKHELPER_SIGNED_CANDIDATE_DIR is not set'
     elif [[ ! -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR || -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]]; then
         fail 'signed candidate path must be an existing real directory'
     else
         candidate_directory="$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)"
-        candidate_daemon="$candidate_directory/target/debug/homekhelperd"
-        if [[ ! -f $candidate_daemon || -L $candidate_daemon || ! -x $candidate_daemon ]]; then
-            fail "candidate daemon is missing, not executable, or a symlink: $candidate_daemon"
-        elif [[ ! -f $candidate_directory/candidate-artifact.manifest || -L $candidate_directory/candidate-artifact.manifest ]]; then
-            fail 'candidate manifest is missing or is a symlink'
+        if [[ ! -f $candidate_directory/candidate-artifact.manifest \
+            || -L $candidate_directory/candidate-artifact.manifest \
+            || ! -f $candidate_directory/candidate-artifact.tar \
+            || -L $candidate_directory/candidate-artifact.tar \
+            || ! -f $candidate_directory/candidate-artifact.pub.pem \
+            || -L $candidate_directory/candidate-artifact.pub.pem \
+            || ! -f $candidate_directory/candidate-artifact.sig \
+            || -L $candidate_directory/candidate-artifact.sig \
+            || ! -f $candidate_directory/artifacts.sha256 \
+            || -L $candidate_directory/artifacts.sha256 ]]; then
+            fail 'signed candidate archive or verification evidence is missing or unsafe'
         else
-            pass 'candidate daemon exists and is executable'
             candidate_commit="$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")"
             checkout_commit="$(git -C "$source_root" rev-parse HEAD)"
             if [[ -n $candidate_commit && $candidate_commit == "$checkout_commit" ]]; then
                 pass "candidate commit matches checkout ($checkout_commit)"
                 if cpu2 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"; then
                     pass 'candidate signature and payload digests verify'
+                    candidate_daemon_digest_count="$(awk '$2 == "target/debug/homekhelperd" { count += 1 } END { print count + 0 }' \
+                        "$candidate_directory/artifacts.sha256")"
+                    candidate_daemon_digest="$(awk '$2 == "target/debug/homekhelperd" { print $1 }' \
+                        "$candidate_directory/artifacts.sha256")"
+                    if [[ $candidate_daemon_digest_count != 1 \
+                        || ! $candidate_daemon_digest =~ ^[0-9a-f]{64}$ ]]; then
+                        fail 'signed candidate inventory must contain one valid debug daemon digest'
+                    else
+                        candidate_preflight_stage="$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-ui-preflight.XXXXXXXX")"
+                        chmod 0700 "$candidate_preflight_stage"
+                        candidate_daemon="$candidate_preflight_stage/homekhelperd"
+                        if tar --extract --to-stdout \
+                            --file "$candidate_directory/candidate-artifact.tar" \
+                            -- target/debug/homekhelperd > "$candidate_daemon"; then
+                            chmod 0600 "$candidate_daemon"
+                            extracted_candidate_daemon_digest="$(sha256sum -- "$candidate_daemon" \
+                                | cut -d ' ' -f 1)"
+                            if [[ $extracted_candidate_daemon_digest == "$candidate_daemon_digest" ]]; then
+                                candidate_daemon_bytes="$(wc -c < "$candidate_daemon")"
+                                pass "signed candidate daemon extracted and digest verified ($candidate_daemon_bytes bytes)"
+                            else
+                                fail 'extracted candidate daemon digest differs from the signed artifact inventory'
+                            fi
+                        else
+                            fail 'signed candidate archive does not contain a readable debug daemon'
+                        fi
+                    fi
                 else
                     fail 'candidate signature or payload digest verification failed'
                 fi
@@ -83,13 +126,12 @@ if [[ ${HOMEKHELPER_UI_VM_PREFLIGHT:-0} == 1 ]]; then
             else
                 fail 'Chromium is missing; install it in the disposable guest before running the mutating browser gate'
             fi
-            if [[ -n $candidate_daemon && -f $candidate_daemon ]]; then
-                candidate_bytes="$(wc -c < "$candidate_daemon")"
+            if [[ -n $candidate_daemon_bytes ]]; then
                 remote_available="$(ssh "${ssh_options[@]}" "$ssh_target" 'df -Pk /tmp | awk "NR == 2 { print \$4 * 1024 }"' 2>/dev/null || true)"
-                if [[ $remote_available =~ ^[0-9]+$ ]] && (( remote_available >= candidate_bytes + 104857600 )); then
+                if [[ $remote_available =~ ^[0-9]+$ ]] && (( remote_available >= candidate_daemon_bytes + 104857600 )); then
                     pass 'guest /tmp has room for the candidate daemon and temporary files'
                 else
-                    fail "guest /tmp free space is insufficient or could not be read (daemon=${candidate_bytes} bytes, available=${remote_available:-unknown})"
+                    fail "guest /tmp free space is insufficient or could not be read (daemon=${candidate_daemon_bytes} bytes, available=${remote_available:-unknown})"
                 fi
             fi
         else
