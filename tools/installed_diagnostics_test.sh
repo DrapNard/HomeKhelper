@@ -291,9 +291,22 @@ printf '%s\n' 'test-only builder response key' > "$builder_directory/builder-res
 chmod 0600 "$builder_directory/builder-client.env" "$builder_directory/builder.token"
 chmod 0644 "$builder_directory/builder-response.pub"
 HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
-    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-client.out"
+    "$root_directory/tools/installed_diagnostics.sh" \
+    > "$temporary_directory/builder-client.out" 2>&1
 grep -Fxq 'optional remote builder client: configured (credential metadata verified)' \
     "$temporary_directory/builder-client.out"
+for sensitive_value in \
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq' \
+    'https://builder.example' \
+    '/etc/homekhelper/builder-response.pub' \
+    '/etc/homekhelper/builder.token'; do
+    if grep --fixed-strings --quiet -- "$sensitive_value" \
+        "$temporary_directory/builder-client.out"; then
+        printf 'diagnostics exposed sensitive builder configuration: %s\n' \
+            "$sensitive_value" >&2
+        exit 1
+    fi
+done
 printf '%s\n' 'invalid-builder-token' > "$builder_directory/builder.token"
 if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/builder-invalid-token.out" 2>&1; then
