@@ -4408,12 +4408,11 @@ async fn create_user(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
-    if request.administrator {
-        if let Err(error) =
+    if request.administrator
+        && let Err(error) =
             authorize_mutating(&state, &headers, "users", "users.roles.manage").await
-        {
-            return error.into_response();
-        }
+    {
+        return error.into_response();
     }
     let username = request.username.trim().to_ascii_lowercase();
     let existing_user = match state.core.auth.list_users() {
@@ -4500,12 +4499,11 @@ async fn update_user(
             .into_response();
         }
     };
-    if target_is_administrator || request.administrator.is_some() {
-        if let Err(error) =
+    if (target_is_administrator || request.administrator.is_some())
+        && let Err(error) =
             authorize_mutating(&state, &headers, "users", "users.roles.manage").await
-        {
-            return error.into_response();
-        }
+    {
+        return error.into_response();
     }
     match state.core.auth.update_user(
         &username,
@@ -4570,12 +4568,11 @@ async fn delete_user(
             .into_response();
         }
     };
-    if target_is_administrator {
-        if let Err(error) =
+    if target_is_administrator
+        && let Err(error) =
             authorize_mutating(&state, &headers, "users", "users.roles.manage").await
-        {
-            return error.into_response();
-        }
+    {
+        return error.into_response();
     }
     match state.core.auth.delete_user(&username) {
         Ok(()) => {
