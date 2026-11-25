@@ -1189,6 +1189,7 @@ dependencies = [
  "homekhelper-auth",
  "homekhelper-core",
  "homekhelper-events",
+ "homekhelper-module-files",
  "homekhelper-module-nodes",
  "homekhelper-oidc",
  "homekhelper-oidc-provider",

@@ -2,7 +2,8 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use homekhelper_plugin_api::{
-    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationAuthorizationRequest, OperationKind, Plugin, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 use std::{
     fs,
@@ -225,6 +226,23 @@ impl Plugin for FilesPlugin {
                 .and_then(|value| value.as_str())
                 .unwrap_or(""),
         )
+    }
+    async fn authorization_requirements(
+        &self,
+        operation: &str,
+        input: &serde_json::Value,
+    ) -> Result<Vec<InvocationAuthorizationRequest>> {
+        if operation != "rename" {
+            return Ok(Vec::new());
+        }
+        let destination = input
+            .get("destination")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("destination required"))?;
+        Ok(vec![InvocationAuthorizationRequest {
+            resource: Self::resource_path(destination)?,
+            action: "files.write".into(),
+        }])
     }
     async fn invoke(&self, op: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         let rel = input.get("path").and_then(|x| x.as_str()).unwrap_or("");
@@ -551,6 +569,45 @@ mod tests {
             )
             .await
             .is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn rename_requires_write_authority_for_its_destination() {
+        let (plugin, root) = plugin();
+        fs::create_dir_all(root.join("private")).unwrap();
+        fs::write(root.join("private/existing.txt"), b"existing destination").unwrap();
+
+        for destination in ["private/new.txt", "private/existing.txt"] {
+            let requirements = plugin
+                .authorization_requirements(
+                    "rename",
+                    &serde_json::json!({"path":"public/report.txt","destination":destination}),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(requirements.len(), 1);
+            assert_eq!(requirements[0].resource, format!("file:/{destination}"));
+            assert_eq!(requirements[0].action, "files.write");
+        }
+        assert!(
+            plugin
+                .authorization_requirements(
+                    "rename",
+                    &serde_json::json!({"path":"public/report.txt"})
+                )
+                .await
+                .is_err()
+        );
+        assert!(plugin
+            .authorization_requirements(
+                "rename",
+                &serde_json::json!({"path":"public/report.txt","destination":"../private/report.txt"}),
+            )
+            .await
+            .is_err());
+
         let _ = fs::remove_dir_all(root);
     }
 }

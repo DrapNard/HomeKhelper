@@ -38,6 +38,7 @@ reqwest.workspace = true
 homekhelper-secrets = { path = "../homekhelper-secrets" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
 homekhelper-module-nodes = { path = "../../modules/nodes" }
+homekhelper-module-files = { path = "../../modules/files" }
 homekhelper-state = { path = "../homekhelper-state" }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }

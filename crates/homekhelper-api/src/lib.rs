@@ -8403,6 +8403,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::SigningKey;
     use homekhelper_core::{PolicyEvaluationAuthorityContext, PolicyEvaluationAuthorityGuard};
+    use homekhelper_module_files::FilesPlugin;
     use homekhelper_oidc::ReqwestOidcHttpClient;
     use homekhelper_plugin_api::{
         MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES, OperationKind, Plugin, PluginMetadata,
@@ -9928,6 +9929,82 @@ mod tests {
             evaluate_plugin_authorization_requirements(&context, vec![invalid]).await,
             Err(PluginAuthorizationPreflightError::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn files_rename_requires_central_write_authority_for_existing_and_new_destinations() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-api-files-rename-acl-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("private")).unwrap();
+        std::fs::write(root.join("private/existing.txt"), b"protected destination").unwrap();
+        let plugin = FilesPlugin::new(&root);
+
+        for destination in ["private/existing.txt", "private/new.txt"] {
+            let input = serde_json::json!({
+                "path":"public/report.txt",
+                "destination":destination
+            });
+            let source = plugin.operation_resource("rename", &input).unwrap();
+            assert_eq!(source, "file:/public/report.txt");
+            let requirements = plugin
+                .authorization_requirements("rename", &input)
+                .await
+                .unwrap();
+            assert_eq!(requirements.len(), 1);
+            assert_eq!(requirements[0].resource, format!("file:/{destination}"));
+            assert_eq!(requirements[0].action, "files.write");
+
+            let authorizer = Arc::new(StaticInvocationAuthorizer {
+                results: BTreeMap::from([(
+                    (format!("file:/{destination}"), "files.write".into()),
+                    false,
+                )]),
+                calls: Mutex::new(Vec::new()),
+            });
+            let context = InvocationContext::new(Subject::bootstrap_admin(), authorizer.clone());
+            let result = evaluate_plugin_authorization_requirements(&context, requirements).await;
+            assert!(matches!(
+                result,
+                Err(PluginAuthorizationPreflightError::Denied(denied))
+                    if denied.resource == format!("file:/{destination}")
+                        && denied.action == "files.write"
+            ));
+            assert_eq!(
+                *authorizer.calls.lock().unwrap(),
+                vec![(format!("file:/{destination}"), "files.write".into())]
+            );
+        }
+
+        let new_destination = "private/allowed-new.txt";
+        let allowed_requirements = plugin
+            .authorization_requirements(
+                "rename",
+                &serde_json::json!({
+                    "path":"public/report.txt",
+                    "destination":new_destination
+                }),
+            )
+            .await
+            .unwrap();
+        let allowed_authorizer = Arc::new(StaticInvocationAuthorizer {
+            results: BTreeMap::from([(
+                (format!("file:/{new_destination}"), "files.write".into()),
+                true,
+            )]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let allowed_context =
+            InvocationContext::new(Subject::bootstrap_admin(), allowed_authorizer);
+        let allowed =
+            evaluate_plugin_authorization_requirements(&allowed_context, allowed_requirements)
+                .await
+                .unwrap();
+        assert_eq!(allowed.len(), 1);
+        assert!(allowed[0].allowed);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn browser_recovery_headers() -> HeaderMap {
