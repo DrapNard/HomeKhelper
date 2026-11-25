@@ -2,6 +2,28 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Linux acceptance update — 2026-11-25
+
+- Signed candidate `ac1cb3a11e224d2971fc066e1c1ec5d6b5f75851` was verified and installed in the
+  disposable Debian 13 guest. The candidate archive SHA-256 is
+  `6084a7626b142fa60c980881c30e0d1d85fbbb792c8a4087cd37bc7535005f7b`.
+- On that candidate, Podman module tests passed (13/13), the Podman/Btrfs volume lifecycle passed,
+  the real Compose migration UI passed both lost-response rollback and successful migration, and
+  SMB backup/verify/restore passed over a real guest CIFS mount.
+- `tools/shares_vm_e2e.sh` passed in the same disposable guest with the Chromium Samba account flow,
+  real SMB authentication and password rotation, Samba config validation and rollback cases, and
+  an NFS export plus read-only NFSv3 mount. Its final cleanup left no test users, passdb entries,
+  secrets, active shares/exports, mounts, or temporary executable replacements. Log:
+  `/var/tmp/homekhelper-v1-acceptance-6d1cf8d/shares-vm-e2e-final.log`.
+- `files.core.rename` now requests central `files.write` authorization for the destination as well
+  as the source. Focused API tests deny both existing and new protected destinations and allow a
+  new destination when granted. Module and API tests, formatting, and focused UI/script checks
+  pass. This source change is newer than the signed candidate and still needs inclusion in a new
+  signed candidate before release evidence can cover it.
+- All VM-side work used the disposable Debian guest and at most one host logical CPU for heavy
+  checks. No host physical disk or macOS test was used. The VM remains available for inspection;
+  its test state is clean.
+
 ## Single-node Linux follow-up — 2026-11-21
 
 - The installed Compose editor's Apply path no longer references preview-local state. This fixed a
@@ -20,7 +42,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Linux SMB backup destinations and version directories are pinned to opened directory handles.
   This prevents a swapped mountpoint from redirecting backup, restore, verification or retention
   operations to the local mount underlay. All 14 `backup-smb` tests pass, including path replacement
-  and pinned-version checks. A real CIFS-mount rerun for these latest bytes remains outstanding.
+  and pinned-version checks. The real CIFS-mount rerun subsequently passed; see the 2026-11-25
+  acceptance update above.
 - Host checks were serialized to one CPU. No physical-disk, macOS or external-network test ran.
   A fresh signed candidate and installation check of these source changes remains required before
   treating them as release evidence.
@@ -33,7 +56,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   Compose proxy rollback fixtures now load the same runtime identity parser used by production.
   Focused browser/script checks, Prettier, packaging/recovery checks and documentation checks pass.
   These source changes have not yet been installed from one new signed candidate; real CIFS and
-  combined authenticated admin-browser VM runs remain outstanding.
+  combined authenticated admin-browser VM runs subsequently passed, as recorded in the 2026-11-25
+  acceptance update above.
 
 ## Exact-head single-node Podman/Compose acceptance — 2026-11-20
 

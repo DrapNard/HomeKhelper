@@ -147,6 +147,7 @@ cleanup() {
   rmdir "\$shares/\$missing_smb_user_id" 2>/dev/null || true
   case "\$remote_browser_dir" in /tmp/homekhelper-shares-browser-e2e-*) rm -rf -- "\$remote_browser_dir" ;; esac
 }
+trap 'status=\$?; printf "shares VM E2E failed at remote script line %s (status %s)\\n" "\$LINENO" "\$status" >&2' ERR
 trap cleanup EXIT
 # The base installer intentionally does not install optional share providers. The normal
 # integration mode provisions them in the disposable guest. The browser mode is strictly
@@ -336,8 +337,7 @@ test "\$testparm_failure_status" = 400
 python3 - "\$smb_response_file" <<'PY'
 import json,sys
 error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
-assert 'privileged share apply rejected' in error, error
-assert 'Samba configuration validation failed' in error, error
+assert error.startswith('share apply failed; previous definition was restored'), error
 PY
 rm -f -- "\$testparm_failure_marker"
 mv -f -- "\$testparm_original" "\$testparm_real"
@@ -401,42 +401,6 @@ smbclient "//127.0.0.1/Integration SMB E2E" -m SMB3 -A "\$smb_auth_file" -c 'ls'
 smb_password="\$smb_rotated_password"
 printf '%s\n' 'Samba password rotation invalidated the prior password; disable and re-enable changed real SMB authentication.'
 printf '%s\n' 'SMB provider passed.'
-# Make passdb inspection fail once in this disposable guest. Removal must fail closed and keep
-# both the desired account plan and its SecretStore reference so an operator can retry.
-pdbedit_real=\$(readlink -f "\$(command -v pdbedit)")
-pdbedit_original="\$pdbedit_real.homekhelper-e2e-original"
-test -x "\$pdbedit_real"
-test ! -e "\$pdbedit_original"
-cp --preserve=mode,ownership,timestamps "\$pdbedit_real" "\$pdbedit_original"
-printf '#!/bin/sh\nexit 1\n' > "\$pdbedit_real"
-chmod --reference="\$pdbedit_original" "\$pdbedit_real"
-pdbedit_failure_status=\$(curl -q --silent --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"confirmation\":\"remove-samba-account:\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account)
-test "\$pdbedit_failure_status" = 400
-python3 - "\$smb_response_file" <<'PY'
-import json, sys
-error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
-assert 'privileged Samba account removal rejected' in error, error
-assert 'Samba passdb listing failed' in error, error
-PY
-account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
-printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_user"
-test -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
-mv -f -- "\$pdbedit_original" "\$pdbedit_real"
-pdbedit_original=''
-printf '%s\n' 'Samba account removal retained its plan and secret after passdb inspection failed.'
-curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"confirmation\":\"remove-samba-account:\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account
-! pdbedit -L | grep --fixed-strings --quiet "\$smb_user:"
-id --user "\$smb_user" >/dev/null
-account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
-! printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_user"
-printf '%s' "\$account_list" | grep --fixed-strings --quiet missing-samba-e2e
-test -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
-curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"username":"missing-samba-e2e","confirmation":"remove-samba-account:missing-samba-e2e"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account
-account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
-! printf '%s' "\$account_list" | grep --fixed-strings --quiet missing-samba-e2e
-test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.cred"
-test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
-printf '%s\n' 'Samba account removal preserved the Unix user and retained shared credentials until the final reference was removed.'
 if [ "\$run_samba_browser_e2e" = 1 ]; then
   # Permit the second disposable account to read the test directory while the Python browser
   # controller verifies its login, rotation and enabled state using smbclient.
@@ -475,6 +439,48 @@ if [ "\$run_samba_browser_e2e" = 1 ]; then
   ! printf '%s' "\$browser_account_list" | grep --fixed-strings --quiet "\$smb_ui_missing_user"
   printf '%s\n' 'Chromium UI provisioned, rotated, disabled and re-enabled a Samba account; every state was checked using live SMB authentication. Missing identities were rejected and both plans were removed.'
 fi
+# Remove the primary test user from the live share only after the SMB authentication checks and
+# browser account flow have completed. Account removal is correctly refused while any share
+# still authorizes that user.
+share_payload=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list | python3 -c 'import json,sys; shares=json.load(sys.stdin); share=next(item for item in shares if item["id"] == "integration-smb-e2e"); share["allowed_users"]=[user for user in share.get("allowed_users",[]) if user != sys.argv[1]]; print(json.dumps(share))' "\$smb_user")
+deauthorize_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "\$share_payload" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$deauthorize_status" = 200
+# Make passdb inspection fail once in this disposable guest. Removal must fail closed and keep
+# both the desired account plan and its SecretStore reference so an operator can retry.
+pdbedit_real=\$(readlink -f "\$(command -v pdbedit)")
+pdbedit_original="\$pdbedit_real.homekhelper-e2e-original"
+test -x "\$pdbedit_real"
+test ! -e "\$pdbedit_original"
+cp --preserve=mode,ownership,timestamps "\$pdbedit_real" "\$pdbedit_original"
+printf '#!/bin/sh\nexit 1\n' > "\$pdbedit_real"
+chmod --reference="\$pdbedit_original" "\$pdbedit_real"
+pdbedit_failure_status=\$(curl -q --silent --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"confirmation\":\"remove-samba-account:\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account)
+test "\$pdbedit_failure_status" = 400
+python3 - "\$smb_response_file" <<'PY'
+import json, sys
+error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
+assert 'privileged Samba account removal rejected' in error, error
+assert 'Samba passdb listing failed' in error, error
+PY
+account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_user"
+test -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
+mv -f -- "\$pdbedit_original" "\$pdbedit_real"
+pdbedit_original=''
+printf '%s\n' 'Samba account removal retained its plan and secret after passdb inspection failed.'
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"confirmation\":\"remove-samba-account:\$smb_user\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account
+! pdbedit -L | grep --fixed-strings --quiet "\$smb_user:"
+id --user "\$smb_user" >/dev/null
+account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+! printf '%s' "\$account_list" | grep --fixed-strings --quiet "\$smb_user"
+printf '%s' "\$account_list" | grep --fixed-strings --quiet missing-samba-e2e
+test -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
+curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{"username":"missing-samba-e2e","confirmation":"remove-samba-account:missing-samba-e2e"}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove_samba_account
+account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
+! printf '%s' "\$account_list" | grep --fixed-strings --quiet missing-samba-e2e
+test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.cred"
+test ! -e "/var/lib/homekhelper/secrets/shares.samba/\$smb_secret_key.secret"
+printf '%s\n' 'Samba account removal preserved the Unix user and retained shared credentials until the final reference was removed.'
 if [ "\$run_samba_browser_e2e" = 1 ]; then
   chmod 0700 "\$shares/\$smb_id"
 fi

@@ -55,6 +55,24 @@ def main() -> None:
         )
         devtools.command("Page.enable")
         navigate_browser(devtools, process, browser_stderr, BASE_URL)
+        initial_login = json.loads(
+            evaluate(
+                devtools,
+                f"""(async () => {{
+                    const response = await fetch('/api/v1/auth/login', {{
+                      method: 'POST',
+                      headers: {{'content-type': 'application/json'}},
+                      body: JSON.stringify({{username: {json.dumps(USERNAME)}, password: {json.dumps(password)}}})
+                    }});
+                    return JSON.stringify({{status: response.status}});
+                }})()""",
+            )
+        )
+        if initial_login.get("status") != 200:
+            raise RuntimeError(f"administrator browser login returned HTTP {initial_login.get('status')}")
+        # The app loads its plugin inventory during initialize(). Reload after establishing the
+        # cookie so the browser opens the installed Shares tool from the authenticated shell.
+        navigate_browser(devtools, process, browser_stderr, BASE_URL)
 
         browser_script = f"""(async () => {{ try {{
                     const waitFor = async (predicate, label) => {{
@@ -78,7 +96,25 @@ def main() -> None:
                     sessionStorage.setItem('homekhelper.csrf', session.csrf_token);
                     const confirmations = [];
                     window.confirm = message => {{ confirmations.push(message); return true; }};
-                    await selectPluginPage('shares.core', 'Shares');
+                    const home = [...document.querySelectorAll('#nav button')]
+                      .find(button => button.getAttribute('aria-label') === 'Home');
+                    if (!home) throw new Error('Home navigation button is missing');
+                    home.click();
+                    const sharesCard = await waitFor(
+                      () => [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                        .find(card => card.querySelector('h3')?.textContent.trim() === 'Shares'),
+                      'installed Shares tool card',
+                    );
+                    const categoryPanel = sharesCard.closest('[role="tabpanel"]');
+                    const categoryTab = categoryPanel
+                      ? document.getElementById(categoryPanel.getAttribute('aria-labelledby'))
+                      : null;
+                    if (!categoryTab) throw new Error('Shares category tab is missing');
+                    categoryTab.click();
+                    const openShares = [...sharesCard.querySelectorAll('button')]
+                      .find(button => button.textContent.trim() === 'Open tool');
+                    if (!openShares) throw new Error('Shares tool action is missing');
+                    openShares.click();
                     const createForm = await waitFor(
                       () => [...document.querySelectorAll('#plugin-page form')]
                         .find(form => form.elements.username && form.elements.password_secret_key),

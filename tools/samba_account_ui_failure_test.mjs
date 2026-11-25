@@ -5,6 +5,34 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const browserHarness = readFileSync(new URL('./samba_account_browser_e2e.py', import.meta.url), 'utf8');
+const vmHarness = readFileSync(new URL('./shares_vm_e2e.sh', import.meta.url), 'utf8');
+assert.ok(!browserHarness.includes('selectPluginPage('), 'browser harness must navigate through the UI');
+assert.ok(
+  browserHarness.indexOf('initial_login = json.loads') <
+    browserHarness.indexOf('Reload after establishing the'),
+  'the app is reloaded after authentication so its plugin inventory initializes in-session',
+);
+assert.ok(
+  browserHarness.includes("document.querySelectorAll('#plugin-tools .plugin-tool-card')") &&
+    browserHarness.includes("sharesCard.closest('[role=\"tabpanel\"]')") &&
+    browserHarness.includes("categoryTab.click()") &&
+    browserHarness.includes("button.textContent.trim() === 'Open tool'"),
+  'Samba browser harness selects the Shares card category and opens it through the user-facing tool action',
+);
+const shareAuthPassed = vmHarness.indexOf("'SMB provider passed.'");
+const browserFlow = vmHarness.indexOf('PYTHONPATH=');
+const deauthorizeAccount = vmHarness.indexOf('deauthorize_status=');
+const passdbFailure = vmHarness.indexOf('pdbedit_failure_status=');
+assert.ok(
+  shareAuthPassed >= 0 && browserFlow > shareAuthPassed &&
+    deauthorizeAccount > browserFlow && passdbFailure > deauthorizeAccount,
+  'passdb-failure simulation runs only after real SMB and browser flows, with the user deauthorized',
+);
+assert.ok(
+  vmHarness.includes("error.startswith('share apply failed; previous definition was restored')"),
+  'test checks the stable rollback error exposed by the API',
+);
 const shareUi = source.slice(
   source.indexOf('function shareEditor('),
   source.indexOf('function backupEditor('),
