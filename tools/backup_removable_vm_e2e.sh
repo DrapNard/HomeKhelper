@@ -555,6 +555,52 @@ print(json.dumps({'id':plan,'name':'Disposable removable backup','mount_id':moun
  'source':source,'destination':'homekhelper/backups','enabled':True,'keep_versions':1}))
 PY
 )" >/dev/null
+
+# Exercise live hot-unplug/reconnect visibility after the daemon has started. The removable mount
+# is created only in PID 1's namespace; the daemon must lose and regain that exact mount through
+# its one-way slave propagation, while retaining the saved plan and rejecting offline operations.
+daemon_mount_id_before=$(awk -v target="$mount_path" \
+  '$5 == target { print $1; found = 1; exit } END { if (!found) exit 1 }' "/proc/$daemon_pid/mountinfo")
+[[ $daemon_mount_id_before =~ ^[0-9]+$ ]]
+nsenter -t 1 -m -- umount "$mount_path"
+mounted=false
+daemon_mount_removed=false
+for attempt in $(seq 1 50); do
+  if ! awk -v target="$mount_path" '$5 == target { found = 1 } END { exit !found }' \
+    "/proc/$daemon_pid/mountinfo"; then
+    daemon_mount_removed=true
+    break
+  fi
+  sleep 0.1
+done
+[[ $daemon_mount_removed == true ]] || {
+  printf '%s\n' 'Unmount did not propagate out of the daemon namespace.' >&2
+  exit 1
+}
+offline_plan=$(post list '{}')
+python3 -c 'import json,sys; plans=json.load(sys.stdin); plan=next((item for item in plans if item.get("id") == sys.argv[1]),None); assert plan is not None and plan.get("mount_available") is False, plan' \
+  "$plan" <<<"$offline_plan"
+nsenter -t 1 -m -- mount -t ext4 -o rw,nosuid,nodev,noexec "$device" "$mount_path"
+mounted=true
+daemon_mount_id_after=''
+for attempt in $(seq 1 50); do
+  daemon_mount_id_after=$(awk -v target="$mount_path" \
+    '$5 == target { print $1; found = 1; exit } END { if (!found) exit 1 }' \
+    "/proc/$daemon_pid/mountinfo") || daemon_mount_id_after=''
+  [[ -n $daemon_mount_id_after ]] && break
+  sleep 0.1
+done
+[[ $daemon_mount_id_after =~ ^[0-9]+$ && $daemon_mount_id_after != "$daemon_mount_id_before" ]] || {
+  printf 'Remounted drive did not arrive as a new daemon mount identity (before=%s after=%s).\n' \
+    "$daemon_mount_id_before" "${daemon_mount_id_after:-missing}" >&2
+  exit 1
+}
+online_plan=$(post list '{}')
+python3 -c 'import json,sys; plans=json.load(sys.stdin); plan=next((item for item in plans if item.get("id") == sys.argv[1]),None); assert plan is not None and plan.get("mount_available") is True, plan' \
+  "$plan" <<<"$online_plan"
+printf 'Live removable mount propagation recovered with new daemon mount ID %s (previous %s).\n' \
+  "$daemon_mount_id_after" "$daemon_mount_id_before"
+
 first=$(post run "{\"id\":\"$plan\"}")
 one=$(printf %s "$first" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
 [[ $one =~ ^[0-9]{20}$ ]]

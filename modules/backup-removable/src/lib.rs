@@ -408,7 +408,9 @@ async fn removable_media_hotplug_events(
                     Ok(None) | Err(_) => break,
                 }
             }
-            publish_media_refresh(&events);
+            // Keep the UI event path tied to the same strict block/action filter tested below.
+            // Payloads intentionally contain no kernel device path or other host inventory.
+            let _ = publish_block_uevent_refresh(&message, &events);
         }
     }
 }
@@ -428,6 +430,15 @@ fn publish_media_refresh(events: &EventBus) {
         "backup.removable",
         serde_json::json!({"state":"changed"}),
     ));
+}
+
+#[cfg(target_os = "linux")]
+fn publish_block_uevent_refresh(message: &[u8], events: &EventBus) -> bool {
+    if !is_block_uevent(message) {
+        return false;
+    }
+    publish_media_refresh(events);
+    true
 }
 
 #[cfg(target_os = "linux")]
@@ -2381,7 +2392,15 @@ mod tests {
 
         let events = EventBus::default();
         let mut receiver = events.subscribe();
-        publish_media_refresh(&events);
+        assert!(!publish_block_uevent_refresh(
+            b"add@/devices/virtual/net/lo\0ACTION=add\0SUBSYSTEM=net\0",
+            &events,
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert!(publish_block_uevent_refresh(
+            b"remove@/devices/pci0000:00/usb1/block/sdb\0ACTION=remove\0SUBSYSTEM=block\0",
+            &events,
+        ));
         let event = receiver.try_recv().unwrap();
         assert_eq!(event.topic, "backup.removable.media.changed");
         assert_eq!(event.source, "backup.removable");
