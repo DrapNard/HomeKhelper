@@ -44,6 +44,33 @@ assert.ok(runner.includes('target/debug/homekhelperd'));
 assert.ok(runner.includes('/proc/\\$pid/exe'));
 assert.ok(runner.includes('http://127.0.0.1:9080/app.js'));
 assert.ok(runner.includes('expected_app_sha256'));
+const prepareOverride = runner.indexOf('prepare_podman_runtime() {');
+const restoreOverride = runner.indexOf('restore_podman_runtime() {');
+const cleanup = runner.indexOf('cleanup() {');
+assert.ok(prepareOverride >= 0 && restoreOverride > prepareOverride && cleanup > restoreOverride);
+assert.ok(
+  runner.includes('[[ -L $override_file || ( -e $override_file && ! -f $override_file ) ]]'),
+  'the runner fails closed for symlink and non-regular override targets',
+);
+assert.ok(
+  runner.includes('cp -a -- "$override_file" "$snapshot/original.conf"'),
+  'a pre-existing regular override is copied with ownership and mode preserved',
+);
+assert.ok(runner.includes('original_digest=$(sha256sum "$snapshot/original.conf"'));
+assert.ok(runner.includes('installed_identity=$(stat -c \'%d:%i\' "$temporary_override")'));
+assert.ok(runner.includes('current_identity == "$installed_identity"'));
+assert.ok(
+  runner.includes('The test override was modified during the run; refusing to overwrite it.'),
+);
+assert.ok(runner.includes('The override was changed externally; refusing to overwrite it.'));
+assert.ok(runner.includes('A different override appeared during the test; refusing to delete it.'));
+assert.ok(runner.includes('trap cleanup EXIT') && runner.includes("trap 'exit 130' INT"));
+assert.ok(runner.includes("trap 'exit 143' TERM"));
+assert.ok(
+  runner.indexOf('if restore_podman_runtime; then', cleanup) <
+    runner.indexOf("rm -rf -- '$remote_root'", cleanup),
+  'override restoration runs before uploaded harness cleanup on every trapped exit',
+);
 assert.ok(makefile.includes('podman-compose-migration-ui-vm-e2e:'));
 
 const lostResponse = browserTest.indexOf('if(isCopy&&copyCount===2&&response.ok)');

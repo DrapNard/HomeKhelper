@@ -19,6 +19,7 @@ readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@127.0.0.1}"
 readonly token=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 readonly remote_root="/var/tmp/homekhelper-podman-compose-migration-$token"
+readonly remote_override_snapshot="/var/tmp/homekhelper-podman-override-$token"
 
 [[ ${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1} == 127.0.0.1 && $ssh_target == root@127.0.0.1 ]] || {
     printf '%s\n' 'This acceptance runner permits only a loopback SSH forward to the disposable VM.' >&2
@@ -42,12 +43,83 @@ ssh_vm() {
 }
 
 prepare_podman_runtime() {
-    ssh_vm "set -eu
+    remote_override_prepared=true
+    local snapshot_q
+    printf -v snapshot_q '%q' "$remote_override_snapshot"
+    ssh_vm "bash -s -- $snapshot_q $token" <<'REMOTE'
+set -euo pipefail
+snapshot=$1
+token=$2
 override_directory=/etc/systemd/system/homekhelperd.service.d
-override_file=\$override_directory/20-homekhelper-podman-migration-e2e.conf
-install --directory --mode 0755 \"\$override_directory\"
-printf '[Service]\\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\\nEnvironment=HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS=true\\n' > \"\$override_file\"
-chmod 0644 \"\$override_file\"
+override_file=$override_directory/20-homekhelper-podman-migration-e2e.conf
+
+# Validate both the target and snapshot paths before making any changes. Never follow a
+# symlink or replace a non-regular override file.
+if [[ -L $override_directory || ( -e $override_directory && ! -d $override_directory ) ]]; then
+    printf '%s\n' 'Refusing a symlink or non-directory systemd drop-in directory.' >&2
+    exit 1
+fi
+if [[ -L $override_file || ( -e $override_file && ! -f $override_file ) ]]; then
+    printf '%s\n' 'Refusing a symlink or non-regular Podman migration override.' >&2
+    exit 1
+fi
+if [[ -e $snapshot || -L $snapshot ]]; then
+    printf '%s\n' 'Refusing an existing Podman migration snapshot path.' >&2
+    exit 1
+fi
+
+directory_existed=false
+[[ ! -d $override_directory ]] || directory_existed=true
+file_existed=false
+original_digest=-
+install -d -o root -g root -m 0700 -- "$snapshot"
+printf '%s\n' "$token" >"$snapshot/owner"
+chmod 0600 "$snapshot/owner"
+if [[ -f $override_file ]]; then
+    file_existed=true
+    cp -a -- "$override_file" "$snapshot/original.conf"
+    original_digest=$(sha256sum "$snapshot/original.conf" | cut -d ' ' -f 1)
+fi
+install -d -o root -g root -m 0700 -- "$snapshot/state.tmp"
+printf '%s\n%s\n%s\n%s\n' "$token" "$directory_existed" "$file_existed" - >"$snapshot/state.tmp/fields"
+printf '%s\n' "$original_digest" >"$snapshot/state.tmp/original-digest"
+mv -- "$snapshot/state.tmp/fields" "$snapshot/fields"
+mv -- "$snapshot/state.tmp/original-digest" "$snapshot/original-digest"
+rmdir -- "$snapshot/state.tmp"
+
+if [[ $directory_existed == false ]]; then
+    mkdir -m 0755 -- "$override_directory"
+fi
+[[ -d $override_directory && ! -L $override_directory ]] || {
+    printf '%s\n' 'The systemd drop-in directory changed after its snapshot; refusing to continue.' >&2
+    exit 1
+}
+if [[ $file_existed == true ]]; then
+    [[ -f $override_file && ! -L $override_file ]] || {
+        printf '%s\n' 'The override changed after its snapshot; refusing to replace it.' >&2
+        exit 1
+    }
+    [[ $(sha256sum "$override_file" | cut -d ' ' -f 1) == "$original_digest" ]] || {
+        printf '%s\n' 'The override changed after its snapshot; refusing to replace it.' >&2
+        exit 1
+    }
+else
+    [[ ! -e $override_file && ! -L $override_file ]] || {
+        printf '%s\n' 'An override appeared after the snapshot; refusing to replace it.' >&2
+        exit 1
+    }
+fi
+temporary_override=$(mktemp "$override_directory/.20-homekhelper-podman-migration-e2e.XXXXXX")
+trap 'rm -f -- "$temporary_override"' EXIT
+printf '[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\nEnvironment=HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS=true\n' >"$temporary_override"
+chown root:root "$temporary_override"
+chmod 0644 "$temporary_override"
+expected_digest=$(sha256sum "$temporary_override" | cut -d ' ' -f 1)
+installed_identity=$(stat -c '%d:%i' "$temporary_override")
+printf '%s\n%s\n%s\n%s\n' "$token" "$directory_existed" "$file_existed" "$installed_identity" >"$snapshot/fields.tmp"
+mv -- "$snapshot/fields.tmp" "$snapshot/fields"
+mv -f -- "$temporary_override" "$override_file"
+trap - EXIT
 systemctl daemon-reload
 systemctl restart homekhelperd.service
 systemctl is-active --quiet homekhelperd.service
@@ -61,7 +133,126 @@ if ! podman image inspect --format '{{.Digest}}' nginx:1.27.3-alpine >/dev/null 
     docker image save nginx:1.27.3-alpine | podman load
 fi
 podman image inspect --format '{{.Digest}}' nginx:1.27.3-alpine >/dev/null
-"
+REMOTE
+}
+
+restore_podman_runtime() {
+    local snapshot_q
+    printf -v snapshot_q '%q' "$remote_override_snapshot"
+    ssh_vm "bash -s -- $snapshot_q $token" <<'REMOTE'
+set -euo pipefail
+snapshot=$1
+token=$2
+override_directory=/etc/systemd/system/homekhelperd.service.d
+override_file=$override_directory/20-homekhelper-podman-migration-e2e.conf
+if [[ ! -e $snapshot && ! -L $snapshot ]]; then
+    exit 0
+fi
+[[ -d $snapshot && ! -L $snapshot ]] || {
+    printf '%s\n' 'The Podman migration snapshot is not a regular directory; preserving it.' >&2
+    exit 1
+}
+[[ -f $snapshot/owner && ! -L $snapshot/owner && $(<"$snapshot/owner") == "$token" ]] || {
+    printf '%s\n' 'The Podman migration snapshot owner marker is invalid; preserving it.' >&2
+    exit 1
+}
+if [[ ! -e $snapshot/fields || ! -e $snapshot/original-digest ]]; then
+    # The override is not touched until both metadata files are atomically published.
+    # An interrupted snapshot setup therefore has no target state to restore.
+    rm -rf -- "$snapshot"
+    exit 0
+fi
+[[ -f $snapshot/fields && ! -L $snapshot/fields && -f $snapshot/original-digest && ! -L $snapshot/original-digest ]] || {
+    printf '%s\n' 'The Podman migration snapshot is incomplete; preserving it.' >&2
+    exit 1
+}
+mapfile -t fields <"$snapshot/fields"
+[[ ${#fields[@]} == 4 && ${fields[0]} == "$token" ]] || {
+    printf '%s\n' 'The Podman migration snapshot token is invalid; preserving it.' >&2
+    exit 1
+}
+directory_existed=${fields[1]}
+file_existed=${fields[2]}
+installed_identity=${fields[3]}
+original_digest=$(<"$snapshot/original-digest")
+[[ $directory_existed == true || $directory_existed == false ]] || exit 1
+[[ $file_existed == true || $file_existed == false ]] || exit 1
+expected_digest=$(printf '[Service]\nEnvironment=HOMEKHELPER_PODMAN_RUNTIME=true\nEnvironment=HOMEKHELPER_BACKUP_APP_VOLUME_SNAPSHOTS=true\n' | sha256sum | cut -d ' ' -f 1)
+[[ $installed_identity == - || $installed_identity =~ ^[0-9]+:[0-9]+$ ]] || exit 1
+
+if [[ -L $override_directory || ( -e $override_directory && ! -d $override_directory ) ]]; then
+    printf '%s\n' 'Refusing to restore through a symlink or non-directory systemd drop-in directory.' >&2
+    exit 1
+fi
+if [[ -L $override_file || ( -e $override_file && ! -f $override_file ) ]]; then
+    printf '%s\n' 'Refusing to restore over a symlink or non-regular systemd override.' >&2
+    exit 1
+fi
+if [[ $directory_existed == true && ! -d $override_directory ]]; then
+    printf '%s\n' 'The pre-existing systemd drop-in directory disappeared; preserving snapshot.' >&2
+    exit 1
+fi
+
+current_digest=-
+current_identity=-
+temporary_restore=
+cleanup_restore_temp() {
+    [[ -z $temporary_restore ]] || rm -f -- "$temporary_restore"
+}
+trap cleanup_restore_temp EXIT
+if [[ -f $override_file ]]; then
+    current_digest=$(sha256sum "$override_file" | cut -d ' ' -f 1)
+    current_identity=$(stat -c '%d:%i' "$override_file")
+fi
+owned_override=false
+if [[ $installed_identity != - && $current_identity == "$installed_identity" ]]; then
+    [[ $current_digest == "$expected_digest" ]] || {
+        printf '%s\n' 'The test override was modified during the run; refusing to overwrite it.' >&2
+        exit 1
+    }
+    owned_override=true
+fi
+if [[ $file_existed == true ]]; then
+    [[ -f $snapshot/original.conf && ! -L $snapshot/original.conf ]] || {
+        printf '%s\n' 'The pre-existing override backup is missing or unsafe; preserving snapshot.' >&2
+        exit 1
+    }
+    [[ $(sha256sum "$snapshot/original.conf" | cut -d ' ' -f 1) == "$original_digest" ]] || {
+        printf '%s\n' 'The pre-existing override backup failed its digest check; preserving snapshot.' >&2
+        exit 1
+    }
+    if [[ $owned_override == true || $current_digest == - ]]; then
+        if [[ ! -d $override_directory ]]; then
+            mkdir -m 0755 -- "$override_directory"
+        fi
+        [[ -d $override_directory && ! -L $override_directory ]] || {
+            printf '%s\n' 'The systemd drop-in directory changed during cleanup; preserving snapshot.' >&2
+            exit 1
+        }
+        temporary_restore=$(mktemp "$override_directory/.20-homekhelper-podman-migration-restore.XXXXXX")
+        cp -a -- "$snapshot/original.conf" "$temporary_restore"
+        mv -f -- "$temporary_restore" "$override_file"
+    elif [[ $current_digest != "$original_digest" ]]; then
+        printf '%s\n' 'The override was changed externally; refusing to overwrite it.' >&2
+        exit 1
+    fi
+else
+    if [[ $owned_override == true ]]; then
+        rm -- "$override_file"
+    elif [[ $current_digest != - ]]; then
+        printf '%s\n' 'A different override appeared during the test; refusing to delete it.' >&2
+        exit 1
+    fi
+fi
+systemctl daemon-reload
+systemctl restart homekhelperd.service
+systemctl is-active --quiet homekhelperd.service
+curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health >/dev/null
+if [[ $directory_existed == false && -d $override_directory && ! -L $override_directory ]]; then
+    rmdir -- "$override_directory" 2>/dev/null || true
+fi
+rm -rf -- "$snapshot"
+REMOTE
 }
 
 scp_vm() {
@@ -113,14 +304,29 @@ scp_vm "$project_root/tools/podman_compose_migration_ui_browser_e2e.py" \
 
 remote_started=false
 remote_completed=false
-cleanup_upload() {
+remote_override_prepared=false
+cleanup() {
+    local exit_status=$?
+    trap - EXIT INT TERM
+    if [[ $remote_override_prepared == true ]]; then
+        if restore_podman_runtime; then
+            remote_override_prepared=false
+        else
+            printf 'Failed to restore the Podman runtime override. Recovery snapshot retained at %s\n' \
+                "$remote_override_snapshot" >&2
+            [[ $exit_status -ne 0 ]] || exit_status=1
+        fi
+    fi
     if [[ $remote_started == false || $remote_completed == true ]]; then
         ssh_vm "test -d '$remote_root' && test ! -L '$remote_root' && rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
     else
         printf 'Preserving uploaded acceptance harness in guest: %s\n' "$remote_root" >&2
     fi
+    exit "$exit_status"
 }
-trap cleanup_upload EXIT
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 ensure_integration_admin() {
     local remote_script
