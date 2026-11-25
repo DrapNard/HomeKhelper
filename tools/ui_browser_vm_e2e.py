@@ -3604,6 +3604,134 @@ def main() -> None:
             "browser e2e reset password", expected_file_read=200, expected_app_open=200
         )
 
+        def create_equal_priority_app_open_deny() -> bool:
+            """Prove an independent deny wins while an equal-priority allow remains active."""
+            result = json.loads(
+                evaluate(
+                    devtools,
+                    """(async () => {
+                      const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                      const waitFor = async (predicate, description, timeout = 5000) => {
+                        const deadline = Date.now() + timeout;
+                        while (Date.now() < deadline) {
+                          const value = predicate();
+                          if (value) return value;
+                          await delay(50);
+                        }
+                        throw new Error(`Timed out waiting for ${description}`);
+                      };
+                      const csrf = sessionStorage.getItem('homekhelper.csrf');
+                      const request = (url, options = {}) => fetch(url, {
+                        ...options, credentials: 'same-origin',
+                        headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                      });
+                      const settings = document.querySelector('#server-settings-dialog');
+                      if (!settings.open) document.querySelector('[data-action="settings"]').click();
+                      await waitFor(() => settings.open, 'ACL rule creation settings dialog');
+                      document.querySelector('[data-settings-tab="access"]').click();
+                      const create = await waitFor(() => [...document.querySelectorAll('#server-acl button')]
+                        .find(button => button.textContent.trim() === '+ Create rule'),
+                        'ACL create rule action');
+                      create.click();
+                      const dialog = document.querySelector('#create-acl-rule-dialog');
+                      await waitFor(() => dialog.open, 'equal-priority deny rule dialog');
+                      const form = document.querySelector('#create-acl-rule-form');
+                      form.elements.id.value = 'browser-e2e-access-open-deny';
+                      form.elements.priority.value = '100';
+                      form.elements.subject_kind.value = 'group';
+                      form.elements.subject_value.value = 'browser-e2e-group';
+                      form.elements.resource.value = 'app:browser-e2e-access';
+                      form.elements.action.value = 'app.open';
+                      form.elements.effect.value = 'deny';
+                      form.requestSubmit();
+                      let simultaneousRules = false;
+                      for (let attempt = 0; attempt < 40; attempt += 1) {
+                        const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                        simultaneousRules = rules.some(rule => rule.id === 'browser-e2e-access-open'
+                          && rule.priority === 100 && rule.subject?.group === 'browser-e2e-group'
+                          && rule.resource === 'app:browser-e2e-access' && rule.action === 'app.open'
+                          && rule.effect === 'allow')
+                          && rules.some(rule => rule.id === 'browser-e2e-access-open-deny'
+                            && rule.priority === 100 && rule.subject?.group === 'browser-e2e-group'
+                            && rule.resource === 'app:browser-e2e-access' && rule.action === 'app.open'
+                            && rule.effect === 'deny');
+                        if (simultaneousRules) break;
+                        await delay(50);
+                      }
+                      settings.close();
+                      return JSON.stringify(simultaneousRules);
+                    })()""",
+                )
+            )
+            if result is not True:
+                raise RuntimeError(
+                    "The ACL browser flow did not persist simultaneous equal-priority app.open allow and deny rules"
+                )
+            return result
+
+        def remove_equal_priority_app_open_deny() -> bool:
+            """Remove only the fixture deny through the UI and verify the allow still exists."""
+            result = json.loads(
+                evaluate(
+                    devtools,
+                    """(async () => {
+                      const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                      const waitFor = async (predicate, description, timeout = 5000) => {
+                        const deadline = Date.now() + timeout;
+                        while (Date.now() < deadline) {
+                          const value = predicate();
+                          if (value) return value;
+                          await delay(50);
+                        }
+                        throw new Error(`Timed out waiting for ${description}`);
+                      };
+                      const csrf = sessionStorage.getItem('homekhelper.csrf');
+                      const request = (url, options = {}) => fetch(url, {
+                        ...options, credentials: 'same-origin',
+                        headers: {'x-csrf-token': csrf, ...(options.headers || {})}
+                      });
+                      const settings = document.querySelector('#server-settings-dialog');
+                      if (!settings.open) document.querySelector('[data-action="settings"]').click();
+                      await waitFor(() => settings.open, 'ACL removal settings dialog');
+                      document.querySelector('[data-settings-tab="access"]').click();
+                      const remove = await waitFor(
+                        () => [...document.querySelectorAll('#server-acl [aria-label]')]
+                          .find(button => button.getAttribute('aria-label')
+                            === 'Remove access rule browser-e2e-access-open-deny'),
+                        'equal-priority deny removal action');
+                      window.confirm = () => true;
+                      remove.click();
+                      let allowRemainsAndDenyRemoved = false;
+                      for (let attempt = 0; attempt < 40; attempt += 1) {
+                        const rules = await request('/api/v1/policy/rules').then(response => response.json());
+                        allowRemainsAndDenyRemoved = !rules.some(rule => rule.id === 'browser-e2e-access-open-deny')
+                          && rules.some(rule => rule.id === 'browser-e2e-access-open'
+                            && rule.priority === 100 && rule.effect === 'allow'
+                            && rule.resource === 'app:browser-e2e-access' && rule.action === 'app.open'
+                            && rule.subject?.group === 'browser-e2e-group');
+                        if (allowRemainsAndDenyRemoved) break;
+                        await delay(50);
+                      }
+                      settings.close();
+                      return JSON.stringify(allowRemainsAndDenyRemoved);
+                    })()""",
+                )
+            )
+            if result is not True:
+                raise RuntimeError(
+                    "Removing the competing deny did not preserve the original app.open allow rule"
+                )
+            return result
+
+        equal_priority_deny_rules_saved = create_equal_priority_app_open_deny()
+        restricted_competing_app_open_deny = verify_restricted_apps_workspace(
+            "browser e2e reset password", expected_file_read=200, expected_app_open=403
+        )
+        competing_deny_removed = remove_equal_priority_app_open_deny()
+        restricted_competing_app_open_restored = verify_restricted_apps_workspace(
+            "browser e2e reset password", expected_file_read=200, expected_app_open=200
+        )
+
         def edit_file_acl_effect(effect: str) -> bool:
             result = json.loads(
                 evaluate(
@@ -3686,6 +3814,12 @@ def main() -> None:
                 restricted_app_open_deny["appOpenAllowed"] == 403
                 and restricted_app_open_deny["appOpenDenied"] == 403
                 and restricted_app_open_allow_restored["appOpenAllowed"] == 200
+            ),
+            "independent_equal_priority_deny_wins_and_ui_removal_restores_allow": (
+                equal_priority_deny_rules_saved
+                and restricted_competing_app_open_deny["appOpenAllowed"] == 403
+                and competing_deny_removed
+                and restricted_competing_app_open_restored["appOpenAllowed"] == 200
             ),
             "file_explicit_deny_takes_effect": restricted_file_deny["fileRead"] == 403,
             "file_allow_restores_access": restricted_file_allow_restored["fileRead"] == 200,
