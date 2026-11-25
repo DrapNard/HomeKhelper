@@ -8,6 +8,21 @@ trap 'rm -rf -- "$temporary_directory"' EXIT
 # shellcheck source=../packaging/release-inputs.sh
 source "$root_directory/packaging/release-inputs.sh"
 
+# Fail with a package-specific message before copying files when minimal Debian is missing a verifier tool.
+readonly prerequisite_bin="$temporary_directory/prerequisite-bin"
+mkdir -- "$prerequisite_bin"
+for required_tool in openssl sha256sum stat tar; do
+    ln -s -- "$(command -v "$required_tool")" "$prerequisite_bin/$required_tool"
+done
+saved_path=$PATH
+PATH=$prerequisite_bin
+if homekhelper_require_release_tools > "$temporary_directory/missing-tool.out" 2>&1; then
+    printf '%s\n' 'release tool preflight accepted a missing Python 3 runtime' >&2
+    exit 1
+fi
+PATH=$saved_path
+grep -Fxq 'HomeKhelper release installer: required command python3 is missing (install Debian package python3)' "$temporary_directory/missing-tool.out"
+
 printf '1234567890' > "$temporary_directory/archive.tar"
 printf 'format homekhelper-release-v1\n' > "$temporary_directory/release.manifest"
 printf 'signature' > "$temporary_directory/release.sig"

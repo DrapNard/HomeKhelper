@@ -58,6 +58,8 @@ readonly input_validator="$script_directory/release-inputs.sh"
 # Signature verification still authenticates the copied bytes before extraction.
 # shellcheck source=packaging/release-inputs.sh
 source "$input_validator"
+homekhelper_require_release_tools \
+    || fail 'install the listed Debian packages before running the verified installer'
 homekhelper_validate_release_inputs "$archive" "$manifest" "$signature" \
     || fail 'release inputs failed type or size validation'
 

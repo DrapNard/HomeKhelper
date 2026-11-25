@@ -108,13 +108,16 @@ snapshot guarantee.
 
 Linux packages the remote builder service but leaves it disabled. To deploy one on a dedicated
 build host, use `sudo packaging/homekhelper-builder-setup.sh server` with a signed baseline, the
-generation signing key, and trusted registry public keys. The service runs as
-`homekhelper-builder`, has bounded CPU/memory/task use, accepts one build request at a time, and
-binds to `127.0.0.1:9444`; the operator places an HTTPS reverse proxy with an explicit client
-allowlist in front of it. The client setup is a separate opt-in command and verifies signed
-responses before a generation reaches installation. Full credentials, rollback, and proxy steps
-are in [`packaging/README.md`](../../packaging/README.md#optional-remote-plugin-builder). The
-signed Debian setup/rollback gate is `make builder-setup-vm-e2e`; it is included in the Linux V0
+generation signing key, and trusted registry public keys. The root-owned signing key and the
+separate response signer are encrypted with the host's `systemd-creds` key; only root-owned
+ciphertext remains in `/etc/credstore.encrypted`. systemd passes the decrypted keys through its
+private runtime credential directory to the service. The service runs as `homekhelper-builder`,
+has bounded CPU/memory/task use, accepts one build request at a time, and binds to
+`127.0.0.1:9444`; the operator places an HTTPS reverse proxy with an explicit client allowlist in
+front of it. The client setup is a separate opt-in command and verifies signed responses before a
+generation reaches installation. Full credentials, rollback, and proxy steps are in
+[`packaging/README.md`](../../packaging/README.md#optional-remote-plugin-builder). The signed
+Debian setup/rollback gate is `make builder-setup-vm-e2e`; it is included in the Linux V0
 acceptance run. None of these steps are run by the default installer.
 
 ## Generations

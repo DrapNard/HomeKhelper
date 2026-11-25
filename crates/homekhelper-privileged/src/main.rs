@@ -9881,13 +9881,10 @@ fn managed_volume_mount_identity(root: &Path, source: &Path) -> Result<(String, 
 }
 
 fn container_runtime_mounts_include_source(output: &str, expected_source: &Path) -> Result<bool> {
-    let mounts: Option<Vec<ContainerRuntimeMount>> =
-        serde_json::from_str(output).context("parse managed-volume workload mount inventory")?;
-    let expected_source = fs::canonicalize(expected_source)
-        .context("canonicalize managed-volume source subvolume")?;
-    Ok(mounts.unwrap_or_default().into_iter().any(|mount| {
-        fs::canonicalize(mount.source).is_ok_and(|actual_source| actual_source == expected_source)
-    }))
+    // A running workload may expose the volume through a bind mount of its parent directory.
+    // Exact path equality would miss that consumer and allow a shared-volume copy or retirement
+    // to race with writes through the parent mount.
+    container_runtime_mounts_overlap_source(output, expected_source)
 }
 
 fn container_runtime_mounts_overlap_source(output: &str, expected_source: &Path) -> Result<bool> {
@@ -17688,7 +17685,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_volume_source_mount_and_runtime_state_are_parsed_exactly() {
+    fn managed_volume_source_mount_and_runtime_state_detect_nested_bind_mounts() {
         let root = std::env::temp_dir().join(format!(
             "homekhelper-volume-mount-check-{}",
             SystemTime::now()
@@ -17704,9 +17701,20 @@ mod tests {
 
         let matching_mount = serde_json::json!([{"Source": expected.to_string_lossy()}]);
         let other_mount = serde_json::json!([{"Source": other.to_string_lossy()}]);
+        let parent_mount = serde_json::json!([{"Source": root.join("app").to_string_lossy()}]);
+        let child_mount =
+            serde_json::json!([{"Source": expected.join("nested").to_string_lossy()}]);
         assert!(
             container_runtime_mounts_include_source(&matching_mount.to_string(), &expected)
                 .unwrap()
+        );
+        assert!(
+            container_runtime_mounts_include_source(&parent_mount.to_string(), &expected).unwrap(),
+            "a parent bind mount can still write into the managed volume"
+        );
+        assert!(
+            container_runtime_mounts_include_source(&child_mount.to_string(), &expected).unwrap(),
+            "a child bind mount can still write into part of the managed volume"
         );
         assert!(
             !container_runtime_mounts_include_source(&other_mount.to_string(), &expected).unwrap()

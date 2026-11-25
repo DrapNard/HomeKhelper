@@ -5,6 +5,8 @@ use homekhelper_plugin_api::{
     InvocationAuthorizationRequest, OperationKind, Plugin, PluginMetadata, PluginOperation,
     PluginTier, UiContribution,
 };
+#[cfg(unix)]
+use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
@@ -14,6 +16,55 @@ use std::{
 
 const MAX_BINARY_TRANSFER_BYTES: usize = 12 * 1024 * 1024;
 const MAX_BINARY_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Move a managed path without replacing an entry that appeared after the caller's preflight.
+fn rename_no_replace(source: &Path, destination: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let source = CString::new(source.as_os_str().as_bytes())
+            .map_err(|_| anyhow!("source path contains a NUL byte"))?;
+        let destination = CString::new(destination.as_os_str().as_bytes())
+            .map_err(|_| anyhow!("destination path contains a NUL byte"))?;
+        #[cfg(target_os = "linux")]
+        let result = {
+            // SAFETY: both C strings are NUL-terminated and live across the syscall. The kernel
+            // atomically refuses replacement, including a target created after our preflight.
+            unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    source.as_ptr(),
+                    libc::AT_FDCWD,
+                    destination.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let result = {
+            // SAFETY: both C strings are NUL-terminated and live across the call. RENAME_EXCL
+            // gives the same no-replace guarantee on APFS.
+            unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let result = {
+            let _ = (source, destination);
+            anyhow::bail!("atomic managed-file rename is unsupported on this platform")
+        };
+        if result != 0 {
+            return Err(anyhow!(
+                "rename managed entry without replacement failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // On the only supported non-Unix target, std uses the platform rename primitive, which
+        // fails rather than replacing an existing destination.
+        fs::rename(source, destination).map_err(Into::into)
+    }
+}
 
 pub struct FilesPlugin {
     root: PathBuf,
@@ -344,7 +395,7 @@ impl Plugin for FilesPlugin {
                 if target.exists() {
                     return Err(anyhow!("destination already exists"));
                 }
-                fs::rename(source, target)?;
+                rename_no_replace(&source, &target)?;
                 Ok(serde_json::json!({"renamed":rel,"destination":destination}))
             }
             "remove" => {
@@ -569,6 +620,18 @@ mod tests {
             )
             .await
             .is_err());
+        assert!(
+            rename_no_replace(
+                &root.join("notes/second.txt"),
+                &root.join("notes/existing.txt")
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root.join("notes/second.txt")).unwrap(), b"first");
+        assert_eq!(
+            fs::read(root.join("notes/existing.txt")).unwrap(),
+            b"existing"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

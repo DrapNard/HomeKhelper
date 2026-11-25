@@ -611,6 +611,24 @@ class AcceptanceHarnessTests(unittest.TestCase):
         reuse_branch = INSTALL_VM_GATE[INSTALL_VM_GATE.index("if [[ $reuse_build_artifacts == 1 ]]; then") :]
         self.assertIn("cargo build --workspace --locked --jobs 1", reuse_branch)
 
+    def test_installer_vm_staging_uses_bounded_disk_space_and_owned_cleanup(self) -> None:
+        self.assertIn("remote_stage_max_bytes=4294967296", INSTALL_VM_GATE)
+        self.assertIn("remote_stage_reserve_bytes=268435456", INSTALL_VM_GATE)
+        self.assertIn("mktemp -d /var/tmp/homekhelper-installer-e2e.XXXXXXXX", INSTALL_VM_GATE)
+        self.assertIn("du --summarize --bytes", INSTALL_VM_GATE)
+        self.assertIn("stage_bytes <= remote_stage_max_bytes", INSTALL_VM_GATE)
+        self.assertIn("findmnt --noheadings --output FSTYPE --target /var/tmp", INSTALL_VM_GATE)
+        self.assertIn("df -B1 --output=avail", INSTALL_VM_GATE)
+        self.assertNotIn("df -P -B1 --output=avail", INSTALL_VM_GATE)
+        self.assertIn("insufficient free space under VM /var/tmp before artifact copy", INSTALL_VM_GATE)
+        cleanup = INSTALL_VM_GATE[
+            INSTALL_VM_GATE.index("cleanup() {") : INSTALL_VM_GATE.index("trap cleanup EXIT")
+        ]
+        owner_check = cleanup.index("stat -c '%u:%a' -- \"$stage\")")
+        removal = cleanup.index('rm -rf -- "$stage"')
+        self.assertLess(owner_check, removal)
+        self.assertIn("[ ! -L \"$stage\" ]", cleanup)
+
     def test_openvscode_handler_logs_only_outcome_and_elapsed_time(self) -> None:
         handler = API_SOURCE[
             API_SOURCE.index("async fn start_openvscode(") : API_SOURCE.index(
@@ -973,6 +991,30 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('"$release_attester" sign', VERIFIED_INSTALL_VM)
         self.assertIn('diagnostics-pending.log', VERIFIED_INSTALL_VM)
         self.assertIn('"$candidate_directory"', VERIFIED_INSTALL_VM)
+
+    def test_signed_installer_candidate_detects_optional_worker_from_archive_members(self) -> None:
+        self.assertIn('candidate_commit == "$source_commit"', INSTALL_VM_GATE)
+        self.assertIn(
+            "does not match installer test source",
+            INSTALL_VM_GATE,
+        )
+        self.assertIn("worker_member='target/debug/homekhelper-wasm-component-worker'", INSTALL_VM_GATE)
+        self.assertIn(
+            'grep --fixed-strings --line-regexp "$worker_member" > /dev/null',
+            INSTALL_VM_GATE,
+        )
+        self.assertNotIn(
+            'grep --fixed-strings --line-regexp --quiet "$worker_member"',
+            INSTALL_VM_GATE,
+        )
+        self.assertIn('worker_candidate_present=true', INSTALL_VM_GATE)
+        self.assertIn('if [[ $worker_candidate_present == true ]]; then', INSTALL_VM_GATE)
+        self.assertNotIn(
+            'if [[ -x $candidate_unpack_directory/target/debug/homekhelper-wasm-component-worker ]]',
+            INSTALL_VM_GATE,
+        )
+        self.assertIn("local staged worker package is incomplete", INSTALL_VM_GATE)
+        self.assertIn("guest received an incomplete component-worker package after SCP", INSTALL_VM_GATE)
 
     def test_compose_caddy_browser_gate_preserves_the_signed_candidate(self) -> None:
         self.assertNotIn("env -u HOMEKHELPER_SIGNED_CANDIDATE_DIR", OPENVSCODE_VM_DRIVER)

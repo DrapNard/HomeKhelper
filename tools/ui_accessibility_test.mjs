@@ -371,7 +371,8 @@ runTabSelection(
 const luksEditor = namedFunctionSource('renderLuksRecoveryManager');
 assert.ok(luksEditor.includes("pluginOperation('storage.core', 'list', {})"));
 assert.ok(luksEditor.includes("pluginOperation('storage.luks', flow.id"));
-assert.ok(luksEditor.includes('flow.confirmation(selected.value)'));
+assert.ok(luksEditor.includes('const devicePath = `/dev/${selected.value}`'));
+assert.ok(luksEditor.includes('flow.confirmation(devicePath)'));
 assert.ok(luksEditor.includes('confirmationInput.value !== confirmation'));
 assert.ok(luksEditor.includes('new Set(Object.values(references)).size'));
 assert.ok(luksEditor.includes("pattern = '[A-Za-z0-9._-]{1,128}'"));

@@ -48,6 +48,13 @@ const prepareOverride = runner.indexOf('prepare_podman_runtime() {');
 const restoreOverride = runner.indexOf('restore_podman_runtime() {');
 const cleanup = runner.indexOf('cleanup() {');
 assert.ok(prepareOverride >= 0 && restoreOverride > prepareOverride && cleanup > restoreOverride);
+const restoreRuntime = runner.slice(restoreOverride, runner.indexOf('\nscp_vm()', restoreOverride));
+assert.ok(
+  restoreRuntime.includes('for attempt in 1 2 3 4 5; do') &&
+    restoreRuntime.includes('curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null && break') &&
+    restoreRuntime.includes('curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health >/dev/null'),
+  'cleanup waits briefly for the daemon health endpoint after restarting the restored service',
+);
 assert.ok(
   runner.includes('[[ -L $override_file || ( -e $override_file && ! -f $override_file ) ]]'),
   'the runner fails closed for symlink and non-regular override targets',

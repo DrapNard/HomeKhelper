@@ -66,18 +66,19 @@ validate_token_file() {
 }
 validate_builder_server_configuration() {
     local directory=/etc/homekhelper-builder path name
+    local credential_store=/etc/credstore.encrypted generation_credential response_credential
     [[ -d $directory && ! -L $directory ]] \
         || fail 'builder server configuration directory is missing or is not a real directory'
     [[ $(stat --format='%U:%G:%a' -- "$directory") == root:homekhelper-builder:750 ]] \
         || fail 'builder server configuration directory ownership or permissions are unsafe'
-    for name in builder.env generation.key response.key auth.token generation.pub response.pub; do
+    for name in builder.env auth.token generation.pub response.pub; do
         path="$directory/$name"
         [[ -f $path && ! -L $path ]] \
             || fail "managed builder configuration file is missing or unsafe: $name"
         case "$name" in
-            generation.key|response.key|auth.token)
+            auth.token)
                 [[ $(stat --format='%U:%G:%a' -- "$path") == homekhelper-builder:homekhelper-builder:600 ]] \
-                    || fail "builder private file ownership or permissions are unsafe: $name"
+                    || fail "builder authentication token ownership or permissions are unsafe: $name"
                 ;;
             builder.env)
                 [[ $(stat --format='%U:%G:%a' -- "$path") == root:root:600 ]] \
@@ -89,6 +90,28 @@ validate_builder_server_configuration() {
                 ;;
         esac
     done
+    generation_credential=$credential_store/homekhelper-builder-generation.key
+    response_credential=$credential_store/homekhelper-builder-response.key
+    if [[ -e $generation_credential || -L $generation_credential \
+        || -e $response_credential || -L $response_credential ]]; then
+        [[ -d $credential_store && ! -L $credential_store ]] \
+            || fail 'systemd encrypted credential store must be a real directory'
+        for path in "$generation_credential" "$response_credential"; do
+            [[ -f $path && ! -L $path \
+                && $(stat --format='%U:%G:%a' -- "$path") == root:root:600 ]] \
+                || fail "encrypted builder credential ownership or permissions are unsafe: ${path##*/}"
+        done
+    else
+        # Compatibility for builder hosts provisioned by older package versions. Newly configured
+        # services never create these plaintext files; the explicit setup command can still
+        # restart a pre-existing service until its operator performs key migration.
+        for name in generation.key response.key; do
+            path=$directory/$name
+            [[ -f $path && ! -L $path \
+                && $(stat --format='%U:%G:%a' -- "$path") == homekhelper-builder:homekhelper-builder:600 ]] \
+                || fail 'builder signing credentials are incomplete or unsafe'
+        done
+    fi
     local registry_key_count=0
     shopt -s nullglob
     local registry_keys=("$directory"/registry-*.pub)
@@ -117,6 +140,75 @@ validate_builder_server_configuration() {
         [[ -f $path && ! -L $path ]] \
             || fail "refusing non-regular builder configuration entry: $name"
     done < <(find "$directory" -mindepth 1 -maxdepth 1 -print0)
+}
+ensure_builder_host_credential_key() {
+    local key=/var/lib/systemd/credential.secret owner mode
+    if [[ ! -e $key && ! -L $key ]]; then
+        systemd-creds setup >/dev/null \
+            || fail 'could not initialize the systemd host credential key'
+    fi
+    [[ -f $key && ! -L $key ]] \
+        || fail 'systemd host credential key is missing or is not a regular file'
+    owner=$(stat --format '%U:%G' -- "$key")
+    mode=$(stat --format '%a' -- "$key")
+    [[ $owner == root:root && $mode =~ ^[0-7]+$ && $((8#$mode & 077)) == 0 ]] \
+        || fail 'systemd host credential key must be root-owned and private'
+}
+migrate_legacy_builder_signing_credentials() {
+    local directory=/etc/homekhelper-builder credential_store=/etc/credstore.encrypted
+    local generation_key=$directory/generation.key response_key=$directory/response.key
+    local generation_credential=$credential_store/homekhelper-builder-generation.key
+    local response_credential=$credential_store/homekhelper-builder-response.key
+    local stage env_stage
+
+    if [[ ! -e $generation_credential && ! -L $generation_credential \
+        && ! -e $response_credential && ! -L $response_credential ]]; then
+        command -v systemd-creds >/dev/null \
+            || fail 'systemd-creds is required to migrate builder signing credentials'
+        ensure_builder_host_credential_key
+        stage=$(mktemp -d "$credential_store/.homekhelper-builder-migration.XXXXXXXX")
+        chmod 0700 "$stage"
+        chown root:root "$stage"
+        if ! systemd-creds encrypt --with-key=host --name=homekhelper-builder-generation.key \
+            "$generation_key" "$stage/generation.cred" >/dev/null \
+            || ! systemd-creds encrypt --with-key=host --name=homekhelper-builder-response.key \
+                "$response_key" "$stage/response.cred" >/dev/null; then
+            rm -rf -- "$stage"
+            fail 'could not encrypt the existing builder signing credentials; plaintext configuration was preserved'
+        fi
+        chmod 0600 "$stage/generation.cred" "$stage/response.cred"
+        # Hard-link publication is atomic and refuses to replace credentials planted by another
+        # privileged setup. If the second link fails, remove only the first link made here.
+        if ! ln -- "$stage/generation.cred" "$generation_credential"; then
+            rm -rf -- "$stage"
+            fail 'generation credential already exists or could not be published; inspect the credential store'
+        fi
+        if ! ln -- "$stage/response.cred" "$response_credential"; then
+            rm -f -- "$generation_credential"
+            rm -rf -- "$stage"
+            fail 'response credential could not be published; the incomplete migration was rolled back'
+        fi
+        rm -rf -- "$stage"
+    fi
+
+    # Old EnvironmentFile entries would override the credential-directory paths from the unit.
+    # Remove only those two managed variables and atomically publish the rest of the config.
+    if grep --extended-regexp --quiet \
+        '^(HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY|HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY)=' \
+        "$directory/builder.env"; then
+        env_stage=$(mktemp "$directory/.builder.env.migration.XXXXXXXX")
+        if ! grep --extended-regexp --invert-match \
+            '^(HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY|HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY)=' \
+            "$directory/builder.env" > "$env_stage"; then
+            rm -f -- "$env_stage"
+            fail 'could not remove legacy signing-key overrides from builder.env'
+        fi
+        chown root:root "$env_stage"
+        chmod 0600 "$env_stage"
+        sync -f "$env_stage"
+        mv -- "$env_stage" "$directory/builder.env"
+        sync -f "$directory"
+    fi
 }
 builder_service_health_check() {
     local attempt health_file
@@ -259,12 +351,23 @@ case "$mode" in
         validate_builder_server_configuration
         command -v systemctl >/dev/null || fail 'systemd is required'
         [[ -x /usr/bin/corec ]] || fail '/usr/bin/corec is not installed'
+        migrate_legacy_builder_signing_credentials
+        validate_builder_server_configuration
         was_active=0
         was_enabled=0
         if systemctl is-active --quiet homekhelper-builder.service; then was_active=1; fi
         if systemctl is-enabled --quiet homekhelper-builder.service; then was_enabled=1; fi
+        if ! systemctl daemon-reload; then
+            builder_enable_failure 'systemd could not reload the builder credential unit'
+        fi
         if ! systemctl enable --now homekhelper-builder.service; then
             builder_enable_failure 'systemctl enable --now failed'
+        fi
+        # `enable --now` does not restart a service that was already active. Restart it after
+        # reloading the unit so an upgraded legacy service actually consumes the encrypted
+        # credentials before its plaintext compatibility files are removed.
+        if ((was_active == 1)) && ! systemctl restart homekhelper-builder.service; then
+            builder_enable_failure 'builder service could not restart with encrypted credentials'
         fi
         if ! systemctl is-enabled --quiet homekhelper-builder.service; then
             builder_enable_failure 'builder service did not become enabled'
@@ -274,6 +377,16 @@ case "$mode" in
         fi
         if ! builder_service_health_check; then
             builder_enable_failure 'builder service did not return a ready loopback health response'
+        fi
+        # Once the service is running from systemd's private credential directory, discard the
+        # legacy plaintext files. A failed startup keeps them for recovery and a retry.
+        if [[ -f /etc/homekhelper-builder/generation.key \
+            && ! -L /etc/homekhelper-builder/generation.key \
+            && -f /etc/homekhelper-builder/response.key \
+            && ! -L /etc/homekhelper-builder/response.key ]]; then
+            rm -f -- /etc/homekhelper-builder/generation.key \
+                /etc/homekhelper-builder/response.key
+            sync -f /etc/homekhelper-builder
         fi
         printf '%s\n' 'Builder service: active and healthy (loopback 127.0.0.1:9444).'
         ;;
@@ -315,6 +428,8 @@ case "$mode" in
         validate_https_url "$registry_url"
         [[ ${#registry_keys[@]} -gt 0 ]] || usage
         require_private_file "$generation_key"
+        command -v systemd-creds >/dev/null \
+            || fail 'systemd-creds is required to protect builder signing keys at rest'
         if [[ -n $registry_ca_certificate ]]; then
             require_public_file "$registry_ca_certificate"
             registry_ca_owner=$(stat --format '%u' -- "$registry_ca_certificate")
@@ -343,6 +458,12 @@ case "$mode" in
         builder_directory=/etc/homekhelper-builder
         [[ ! -e $builder_directory && ! -L $builder_directory ]] \
             || fail 'builder is already configured; preserve the existing keys and use the documented rotation flow'
+        credential_store=/etc/credstore.encrypted
+        generation_credential=$credential_store/homekhelper-builder-generation.key
+        response_credential=$credential_store/homekhelper-builder-response.key
+        [[ ! -e $generation_credential && ! -L $generation_credential \
+            && ! -e $response_credential && ! -L $response_credential ]] \
+            || fail 'HomeKhelper builder credentials already exist in the system credential store'
         [[ ! -L /var/cache/homekhelper-builder \
             && ! -L /var/cache/homekhelper-builder/bases ]] \
             || fail 'builder cache paths must not be symbolic links'
@@ -351,6 +472,9 @@ case "$mode" in
         builder_directory_created=0
         builder_cache_root_created=0
         builder_base_cache_created=0
+        credential_store_created=0
+        generation_credential_created=0
+        response_credential_created=0
         builder_service_activation_attempted=0
         imported_base_id=''
         stage=''
@@ -382,6 +506,15 @@ case "$mode" in
                         rm -rf -- "$builder_directory" \
                             || printf 'HomeKhelper builder setup: could not remove configuration directory %s\n' "$builder_directory" >&2
                     fi
+                    if [[ ${generation_credential_created:-0} == 1 ]]; then
+                        rm -f -- "$generation_credential" || cleanup_safe=0
+                    fi
+                    if [[ ${response_credential_created:-0} == 1 ]]; then
+                        rm -f -- "$response_credential" || cleanup_safe=0
+                    fi
+                    if [[ ${credential_store_created:-0} == 1 ]]; then
+                        rmdir -- "$credential_store" 2>/dev/null || true
+                    fi
                     if [[ ${builder_service_activation_attempted:-0} == 1 \
                         && ${builder_state_directory_initially_absent:-0} == 1 ]]; then
                         rm -rf -- "$builder_state_directory" \
@@ -407,6 +540,16 @@ case "$mode" in
         }
         trap builder_setup_cleanup EXIT
 
+        if [[ ! -e $credential_store && ! -L $credential_store ]]; then
+            mkdir -- "$credential_store"
+            credential_store_created=1
+            chown root:root "$credential_store"
+            chmod 0755 "$credential_store"
+        else
+            [[ -d $credential_store && ! -L $credential_store \
+                && $(stat --format='%U:%G' -- "$credential_store") == root:root ]] \
+                || fail 'systemd encrypted credential store must be a root-owned real directory'
+        fi
         mkdir -- "$builder_directory"
         builder_directory_created=1
         chown root:homekhelper-builder "$builder_directory"
@@ -432,10 +575,8 @@ case "$mode" in
 
         stage=$(mktemp -d "$builder_directory/.setup.XXXXXXXX")
         chmod 0700 "$stage"
-        chown homekhelper-builder:homekhelper-builder "$stage"
-        install --owner homekhelper-builder --group homekhelper-builder --mode 0600 \
-            "$generation_key" "$stage/generation.key"
-        /usr/bin/corec builder-public-key --private-key "$stage/generation.key" \
+        chown root:root "$stage"
+        /usr/bin/corec builder-public-key --private-key "$generation_key" \
             --output "$stage/generation.pub"
         registry_paths=()
         for ((index=0; index<${#registry_keys[@]}; index++)); do
@@ -447,8 +588,14 @@ case "$mode" in
         done
         /usr/bin/corec builder-keygen --private-key "$stage/response.key" \
             --public-key "$stage/response.pub"
-        chown homekhelper-builder:homekhelper-builder "$stage/response.key"
-        chmod 0600 "$stage/response.key"
+        ensure_builder_host_credential_key
+        systemd-creds encrypt --with-key=host --name=homekhelper-builder-generation.key \
+            "$generation_key" "$stage/generation.cred" >/dev/null \
+            || fail 'could not encrypt the root-owned generation signing key with the systemd host credential key'
+        systemd-creds encrypt --with-key=host --name=homekhelper-builder-response.key \
+            "$stage/response.key" "$stage/response.cred" >/dev/null \
+            || fail 'could not encrypt the response signing key with the systemd host credential key'
+        chmod 0600 "$stage/generation.cred" "$stage/response.cred"
         chown root:root "$stage/response.pub" "$stage/generation.pub"
         chmod 0644 "$stage/response.pub" "$stage/generation.pub"
         token=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
@@ -462,15 +609,21 @@ case "$mode" in
             || fail 'base generation signature or target validation failed'
         base_id=${verified##* }
         [[ $base_id =~ ^[0-9a-fA-F-]{36}$ ]] || fail 'corec returned an invalid base generation ID'
+        bootstrap_public_key="$builder_directory/.bootstrap-generation.pub"
+        install --owner homekhelper-builder --group homekhelper-builder --mode 0400 \
+            "$stage/generation.pub" "$bootstrap_public_key"
         runuser --user homekhelper-builder -- /usr/bin/corec builder-import-base "$base_generation" \
             --base-cache /var/cache/homekhelper-builder/bases \
-            --trusted-public-key "$stage/generation.pub"
+            --trusted-public-key "$bootstrap_public_key"
+        rm -f -- "$bootstrap_public_key"
         imported_base_id=$base_id
 
-        install --owner homekhelper-builder --group homekhelper-builder --mode 0600 \
-            "$stage/generation.key" "$builder_directory/generation.key"
-        install --owner homekhelper-builder --group homekhelper-builder --mode 0600 \
-            "$stage/response.key" "$builder_directory/response.key"
+        generation_credential_created=1
+        install --owner root --group root --mode 0600 \
+            "$stage/generation.cred" "$generation_credential"
+        response_credential_created=1
+        install --owner root --group root --mode 0600 \
+            "$stage/response.cred" "$response_credential"
         install --owner homekhelper-builder --group homekhelper-builder --mode 0600 \
             "$stage/auth.token" "$builder_directory/auth.token"
         install --owner root --group root --mode 0644 "$stage/response.pub" "$builder_directory/response.pub"
@@ -497,8 +650,6 @@ case "$mode" in
         atomic_write "$builder_directory/builder.env" 0600 root root <<EOF
 HOMEKHELPER_BUILDER_REGISTRY_URL=$registry_url
 HOMEKHELPER_BUILDER_REGISTRY_PUBLIC_KEYS=$registry_value
-HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY=$builder_directory/generation.key
-HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY=$builder_directory/response.key
 HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=$builder_directory/auth.token
 $registry_ca_environment
 HOMEKHELPER_BUILDER_BOOTSTRAP_BASE_GENERATION_ID=$base_id

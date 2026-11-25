@@ -13,7 +13,11 @@ UMask=0077
 Environment=HOMEKHELPER_BUILDER_BASE_CACHE=/var/cache/homekhelper-builder/bases
 Environment=HOMEKHELPER_BUILDER_STATE_DIRECTORY=/var/lib/homekhelper-builder
 Environment=HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=/etc/homekhelper-builder/auth.token
+Environment=HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY=%d/homekhelper-builder-generation.key
+Environment=HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY=%d/homekhelper-builder-response.key
 EnvironmentFile=-/etc/homekhelper-builder/builder.env
+LoadCredentialEncrypted=homekhelper-builder-generation.key
+LoadCredentialEncrypted=homekhelper-builder-response.key
 ExecStart=/usr/bin/corec builder-serve
 Restart=on-failure
 RestartSec=3s

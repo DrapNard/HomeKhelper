@@ -794,6 +794,7 @@ fn verify_removable_mount_identity(
     Ok(mount)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn destination_directory(mount: &Path, relative: &str) -> Result<PathBuf> {
     validate_relative_path(relative, "removable-media backup destination")?;
     let mount = fs::canonicalize(mount).context("resolve removable-media mount")?;
@@ -819,6 +820,24 @@ fn destination_directory(mount: &Path, relative: &str) -> Result<PathBuf> {
         }
     }
     fs::canonicalize(destination).context("resolve removable-media backup destination")
+}
+
+#[cfg(target_os = "linux")]
+fn destination_directory_on_pinned_mount(
+    mount: &RetentionDirectory,
+    relative: &str,
+    expected_identity: &RemovableMountIdentity,
+) -> Result<RetentionDirectory> {
+    validate_relative_path(relative, "removable-media backup destination")?;
+    let mut current = None;
+    for component in Path::new(relative).components() {
+        let Component::Normal(name) = component else {
+            bail!("removable-media backup destination must be a portable relative path")
+        };
+        let parent = current.as_ref().unwrap_or(mount);
+        current = Some(parent.open_child_directory(name, expected_identity)?);
+    }
+    current.context("removable-media backup destination must be below its mount root")
 }
 
 /// Resolve a destination for a read-only operation without creating remote directories.
@@ -1242,6 +1261,54 @@ impl RetentionDirectory {
         &self.path
     }
 
+    #[cfg(target_os = "linux")]
+    fn open_child_directory(
+        &self,
+        component: &std::ffi::OsStr,
+        expected_identity: &RemovableMountIdentity,
+    ) -> Result<Self> {
+        let name = CString::new(component.as_bytes())
+            .context("removable-media destination contains a NUL byte")?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `self.file` is a live directory handle and `name` is one validated path
+        // component. openat resolves only that component relative to the pinned parent handle.
+        let mut raw_fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags) };
+        if raw_fd < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != ErrorKind::NotFound {
+                return Err(error).context("open removable destination component safely");
+            }
+            // Create relative to the pinned mount handle. If the media was unmounted, this still
+            // addresses its pinned filesystem, never the now-exposed mountpoint directory.
+            // SAFETY: `name` is one NUL-terminated component; mkdirat cannot escape `self.file`.
+            let result = unsafe { libc::mkdirat(self.file.as_raw_fd(), name.as_ptr(), 0o777) };
+            if result < 0 {
+                let create_error = io::Error::last_os_error();
+                if create_error.kind() != ErrorKind::AlreadyExists {
+                    return Err(create_error).context("create removable destination component");
+                }
+            }
+            // SAFETY: as above, this opens exactly one child component and refuses symlinks.
+            raw_fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags) };
+            if raw_fd < 0 {
+                return Err(io::Error::last_os_error())
+                    .context("open created removable destination component");
+            }
+        }
+        // SAFETY: openat returned a new descriptor owned by this function.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        let identity = statx_removable_mount_identity_for_fd(file.as_raw_fd())?;
+        if &identity != expected_identity {
+            bail!("removable-media destination crosses into a different mount")
+        }
+        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        Ok(Self {
+            path,
+            file,
+            identity,
+        })
+    }
+
     fn version_path(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
@@ -1292,11 +1359,7 @@ fn staging_entry_is_stale(modified: SystemTime, now: SystemTime) -> bool {
 /// conservative: only old, real directories in our private staging namespace qualify, and their
 /// tree is removed through a pinned descriptor for the same removable mount instance.
 #[cfg(target_os = "linux")]
-fn cleanup_stale_staging(
-    destination: &Path,
-    expected_identity: &RemovableMountIdentity,
-) -> Result<u32> {
-    let pinned_destination = RetentionDirectory::open(destination, Some(expected_identity))?;
+fn cleanup_stale_staging(pinned_destination: &RetentionDirectory) -> Result<u32> {
     let now = SystemTime::now();
     let mut stale = Vec::new();
     for entry in fs::read_dir(pinned_destination.path())? {
@@ -1767,19 +1830,27 @@ fn run_removable_backup_from_source(
     };
     let (mount, mount_identity) =
         removable_mount_with_identity(&mount_root, &plan.mount_id, inspector.as_ref())?;
+    #[cfg(target_os = "linux")]
+    let pinned_mount = RetentionDirectory::open(&mount, Some(&mount_identity))?;
+    #[cfg(target_os = "linux")]
+    let pinned_destination =
+        destination_directory_on_pinned_mount(&pinned_mount, &plan.destination, &mount_identity)?;
+    #[cfg(target_os = "linux")]
+    let destination = pinned_destination.path().to_path_buf();
+    #[cfg(target_os = "linux")]
+    let destination_path_for_retention = mount.join(&plan.destination);
+    #[cfg(not(target_os = "linux"))]
     let destination = destination_directory(&mount, &plan.destination)?;
+    #[cfg(not(target_os = "linux"))]
     let destination = fs::canonicalize(destination)?;
+    #[cfg(not(target_os = "linux"))]
     if !destination.starts_with(&mount) {
         bail!("removable-media backup destination escapes configured mount")
     }
     let recovered_staging = {
         #[cfg(target_os = "linux")]
         {
-            // `removable_mount_with_identity` already verified the current mount. Opening the
-            // destination through a pinned descriptor below confirms that same identity without
-            // consuming another inspector check before staging begins. That matters on hot-unplug:
-            // a later failure must leave the partial staging tree untouched for safe recovery.
-            cleanup_stale_staging(&destination, &mount_identity)?
+            cleanup_stale_staging(&pinned_destination)?
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1817,11 +1888,10 @@ fn run_removable_backup_from_source(
             return Err(error).context("stage removable-media backup");
         }
     };
-    // Hot-unplug or an explicit unmount can change what a pathname below the mountpoint refers
-    // to while a large backup is being copied. Recheck before writing metadata or publishing so
-    // a partially staged copy is never reported as a completed version on the underlying mount
-    // point directory. Leave staging untouched on this failure: after an unmount, deleting by
-    // pathname could remove data from a different filesystem now mounted at that location.
+    // The pinned destination descriptor keeps staging on the original removable filesystem even
+    // if its mountpoint is unmounted or replaced. Recheck the live identity before writing the
+    // manifest or publishing; on failure leave staging on that pinned filesystem for safe later
+    // recovery instead of following a path into the mountpoint's underlay or replacement device.
     verify_removable_mount_identity(
         &mount_root,
         &plan.mount_id,
@@ -1915,15 +1985,26 @@ fn run_removable_backup_from_source(
             .context(
                 "removable-media destination changed or became unavailable before retention",
             )?;
-            apply_retention_with_mount_check(&destination, keep, Some(&mount_identity), || {
-                verify_removable_mount_identity(
-                    &mount_root,
-                    &plan.mount_id,
-                    inspector.as_ref(),
-                    &mount_identity,
-                )
-                .map(|_| ())
-            })?
+            {
+                #[cfg(target_os = "linux")]
+                let retention_destination = destination_path_for_retention.as_path();
+                #[cfg(not(target_os = "linux"))]
+                let retention_destination = destination.as_path();
+                apply_retention_with_mount_check(
+                    retention_destination,
+                    keep,
+                    Some(&mount_identity),
+                    || {
+                        verify_removable_mount_identity(
+                            &mount_root,
+                            &plan.mount_id,
+                            inspector.as_ref(),
+                            &mount_identity,
+                        )
+                        .map(|_| ())
+                    },
+                )?
+            }
         }
         None => 0,
     };
@@ -1938,8 +2019,8 @@ fn run_removable_backup_from_source(
 }
 
 /// Remove an incomplete staging tree only while its original destination is still a verified
-/// removable mount. If the mount disappeared, a path-based cleanup could target the mountpoint's
-/// underlying filesystem or a different device mounted there after the operation began.
+/// removable mount. The staging path is rooted at a pinned directory descriptor, so a stale mount
+/// cannot redirect cleanup into the mountpoint's underlying filesystem or a replacement device.
 fn cleanup_staging_on_live_mount(
     mount_root: &Path,
     mount_id: &str,
@@ -2949,6 +3030,41 @@ mod tests {
                     .to_string_lossy()
                     .starts_with(".homekhelper-"))
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_backup_destination_writes_to_original_media_after_mountpoint_replacement() {
+        let root = root("pinned-backup-destination");
+        let mount = root.join("mounts/usb1");
+        let replaced_media = root.join("removed-media");
+        fs::create_dir_all(&mount).unwrap();
+        let identity = test_mount_identity(&mount).unwrap();
+        let pinned_mount = RetentionDirectory::open(&mount, Some(&identity)).unwrap();
+        let pinned_destination = destination_directory_on_pinned_mount(
+            &pinned_mount,
+            "homekhelper/documents",
+            &identity,
+        )
+        .unwrap();
+
+        // Model unmounting the removable device and exposing a different directory at its old
+        // mountpoint. Writes through the retained destination handle must stay on the old tree.
+        fs::rename(&mount, &replaced_media).unwrap();
+        fs::create_dir(&mount).unwrap();
+        let staging = pinned_destination.path().join(".homekhelper-staging");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("payload.txt"), b"pinned media").unwrap();
+
+        assert_eq!(
+            fs::read(replaced_media.join("homekhelper/documents/.homekhelper-staging/payload.txt"))
+                .unwrap(),
+            b"pinned media"
+        );
+        assert!(fs::read_dir(&mount).unwrap().next().is_none());
+        drop(pinned_destination);
+        drop(pinned_mount);
         fs::remove_dir_all(root).unwrap();
     }
 

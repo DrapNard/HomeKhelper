@@ -58,6 +58,8 @@ async function openProperties(rulesOrError) {
     filePolicyRuleApplies: () => true,
     displayBytes: () => '4 KiB',
     errorMessage: (error, fallback) => error.message || fallback,
+    subjectLabel: (subject) =>
+      subject.group ? `Group ${subject.group}` : subject.user ? `User ${subject.user}` : 'Everyone',
     openRuleDialog: (rule) => openedRuleDialogs.push(rule),
   });
   vm.runInContext(`${source.slice(start, end)}\nthis.open = openFileProperties`, context);
@@ -87,6 +89,27 @@ assert.equal(empty.openedRuleDialogs[0].resource, 'file:/photos/family.jpg');
 assert.equal(empty.openedRuleDialogs[0].action, 'files.read');
 assert.equal(empty.openedRuleDialogs[1].resource, 'file:/photos/family.jpg');
 assert.equal(empty.openedRuleDialogs[1].action, 'files.write');
+
+const rules = await openProperties([
+  {
+    id: 'family-photo-deny',
+    subject: { group: 'family' },
+    resource: 'file:/photos/family.jpg',
+    action: 'files.write',
+    effect: 'deny',
+  },
+]);
+const ruleRow = rules.root.children.find((child) => child.attributes.role === 'group');
+assert.ok(ruleRow, 'each file ACL rule is announced as a named group');
+assert.equal(
+  ruleRow.attributes['aria-label'],
+  'Access rule family-photo-deny: deny · Group family · files.write',
+);
+const removeRule = ruleRow.children.find((child) => child.textContent === 'Remove');
+assert.equal(
+  removeRule.attributes['aria-label'],
+  'Remove deny files.write rule for Group family on family.jpg',
+);
 
 const denied = await openProperties(
   Object.assign(new Error('Permission rules are available to administrators only.'), {

@@ -6042,12 +6042,21 @@ async function openFileProperties(path, entry) {
     for (const rule of applicable) {
       const row = document.createElement('div');
       row.className = 'setting-row';
+      row.setAttribute('role', 'group');
       const text = document.createElement('span');
       text.textContent = `${rule.effect} · ${subjectLabel(rule.subject)} · ${rule.action}`;
+      row.setAttribute(
+        'aria-label',
+        `Access rule ${rule.id}: ${rule.effect} · ${subjectLabel(rule.subject)} · ${rule.action}`,
+      );
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'link-button';
       remove.textContent = 'Remove';
+      remove.setAttribute(
+        'aria-label',
+        `Remove ${rule.effect} ${rule.action} rule for ${subjectLabel(rule.subject)} on ${entry.name}`,
+      );
       remove.onclick = async () => {
         remove.disabled = true;
         try {
@@ -7413,7 +7422,13 @@ async function renderComposeMigrationRecovery(shell) {
       (journal.recovery?.shared_copy_attempts?.length || 0);
     summary.textContent = `${journal.stack_id} · ${journal.runtime} · ${journal.phase.replaceAll('_', ' ')} · ${copyCount} volume copy attempt(s)`;
     row.append(summary);
-    if (['preparing', 'staging', 'needs_attention'].includes(journal.phase)) {
+    if (journal.phase === 'recovering') {
+      const detail = document.createElement('p');
+      detail.className = 'workspace-intro';
+      detail.textContent =
+        'The daemon is resuming safe migration recovery. Any published destination data is preserved for administrator review.';
+      row.append(detail);
+    } else if (['preparing', 'staging', 'needs_attention'].includes(journal.phase)) {
       const recover = document.createElement('button');
       recover.type = 'button';
       recover.className = 'ui-button ui-button--secondary';
@@ -8974,36 +8989,111 @@ function renderStackWorkloadRemovalEditor(root, stack, workloadId, catalog, runt
   } catch (error) {
     purgePlanError = error;
   }
+  const purgeVolumes = purgePlan.flatMap((workload) =>
+    workload.volumes.map((volume) => ({ workloadId: workload.id, volume })),
+  );
+  const selectedPurgeVolumes = new Set();
+  const retentionSummary = document.createElement('p');
+  retentionSummary.className = 'hint';
+  retentionSummary.textContent = purgePlanError
+    ? 'Declared managed volumes could not be verified; they will be retained.'
+    : purgeVolumes.length
+      ? `Default: retain ${purgeVolumes.map(({ volume }) => `${volume.name} at ${volume.mount_path}`).join(' · ')}.`
+      : 'This application has no declared managed volumes.';
   const purgeLabel = document.createElement('label');
   purgeLabel.className = 'field-label checkbox-field';
   const purge = document.createElement('input');
   purge.type = 'checkbox';
+  purge.name = 'purge-managed-data';
   purge.disabled =
     Boolean(purgePlanError) ||
     !['docker', 'podman'].includes(stack.runtime) ||
-    purgePlan.length === 0 ||
+    purgeVolumes.length === 0 ||
     !runtimeSupports(runtimeOperations, stack.runtime, 'purge_managed_volumes');
-  let purgeMessage = ' Also permanently purge this application’s declared managed data.';
+  let purgeMessage = ' Permanently delete selected managed volumes after removing the workload.';
   if (purgePlanError) {
     purgeMessage = ' Volume declarations could not be verified; data purge is unavailable.';
   } else if (!['docker', 'podman'].includes(stack.runtime)) {
     purgeMessage = ' This runtime does not expose a safe managed-data purge.';
-  } else if (purgePlan.length === 0) {
+  } else if (purgeVolumes.length === 0) {
     purgeMessage = ' This application has no declared managed volumes.';
   } else if (!runtimeSupports(runtimeOperations, stack.runtime, 'purge_managed_volumes')) {
     purgeMessage = ' This runtime does not expose a safe managed-data purge.';
   }
   purgeLabel.append(purge, document.createTextNode(purgeMessage));
+  const volumeReview = document.createElement('section');
+  volumeReview.className = 'manager-form';
+  volumeReview.hidden = true;
+  const volumeReviewTitle = document.createElement('h3');
+  volumeReviewTitle.textContent = 'Choose data to permanently delete';
+  const volumeReviewHint = document.createElement('p');
+  volumeReviewHint.className = 'hint';
+  volumeReviewHint.textContent = purgeVolumes.length
+    ? 'Each volume is kept by default. Select only the exact volumes you want removed.'
+    : 'No declared managed volumes are available.';
+  volumeReview.append(volumeReviewTitle, volumeReviewHint);
+  const purgeCheckboxes = new Map();
+  for (const { workloadId: ownerId, volume } of purgeVolumes) {
+    const targetLabel = document.createElement('label');
+    targetLabel.className = 'field-label checkbox-field';
+    const target = document.createElement('input');
+    target.type = 'checkbox';
+    target.name = 'purge-volume';
+    target.value = volume.name;
+    target.dataset.workloadId = ownerId;
+    purgeCheckboxes.set(volume.name, target);
+    const storageRoot = volume.storage_root ? ` · storage root ${volume.storage_root}` : '';
+    targetLabel.append(
+      target,
+      document.createTextNode(` ${volume.name} · ${volume.mount_path}${storageRoot}`),
+    );
+    volumeReview.append(targetLabel);
+  }
   const purgeConfirmation = managerTextField('Data purge confirmation', 'purge-confirmation', '', {
     required: false,
-    placeholder: `PURGE APPLICATION DATA ${workloadId}`,
+    placeholder: 'Select volumes to see the exact confirmation phrase',
     autocomplete: 'off',
   });
-  purgeConfirmation.hidden = true;
-  purge.addEventListener('change', () => {
-    purgeConfirmation.hidden = !purge.checked;
+  const purgeConfirmationHint = document.createElement('p');
+  purgeConfirmationHint.className = 'hint';
+  purgeConfirmationHint.hidden = true;
+  volumeReview.append(purgeConfirmationHint, purgeConfirmation);
+  const selectedVolumeNames = () =>
+    [...purgeCheckboxes.values()]
+      .filter((input) => input.checked)
+      .map((input) => input.value)
+      .sort((left, right) => left.localeCompare(right));
+  const expectedPurgeConfirmation = () =>
+    `PURGE VOLUMES ${selectedVolumeNames().join(', ')} FOR ${workloadId}`;
+  const updatePurgeReview = () => {
+    const selected = selectedVolumeNames();
+    selectedPurgeVolumes.clear();
+    for (const name of selected) selectedPurgeVolumes.add(name);
     const input = purgeConfirmation.querySelector('input');
-    if (input) input.required = purge.checked;
+    const hasSelection = selected.length > 0;
+    purgeConfirmation.hidden = !purge.checked || !hasSelection;
+    purgeConfirmationHint.hidden = !purge.checked || !hasSelection;
+    if (input) {
+      input.required = purge.checked && hasSelection;
+      input.placeholder = hasSelection
+        ? expectedPurgeConfirmation()
+        : 'Select at least one managed volume';
+    }
+    purgeConfirmationHint.textContent = hasSelection
+      ? `Type exactly: ${expectedPurgeConfirmation()}`
+      : 'Select at least one managed volume to enable its separate confirmation.';
+  };
+  for (const target of purgeCheckboxes.values()) {
+    target.addEventListener('change', updatePurgeReview);
+  }
+  purge.addEventListener('change', () => {
+    volumeReview.hidden = !purge.checked;
+    if (!purge.checked) {
+      for (const target of purgeCheckboxes.values()) target.checked = false;
+      const input = purgeConfirmation.querySelector('input');
+      if (input) input.value = '';
+    }
+    updatePurgeReview();
   });
   const feedback = document.createElement('p');
   feedback.className = 'ui-alert ui-alert--danger';
@@ -9026,10 +9116,13 @@ function renderStackWorkloadRemovalEditor(root, stack, workloadId, catalog, runt
       !acknowledged.checked ||
       confirmation.querySelector('input')?.value !== `REMOVE APPLICATION ${workloadId}` ||
       (purge.checked &&
-        purgeConfirmation.querySelector('input')?.value !== `PURGE APPLICATION DATA ${workloadId}`)
+        (selectedVolumeNames().length === 0 ||
+          purgeConfirmation.querySelector('input')?.value !== expectedPurgeConfirmation()))
     ) {
       feedback.textContent = purge.checked
-        ? `Confirm with REMOVE APPLICATION ${workloadId} and PURGE APPLICATION DATA ${workloadId}.`
+        ? selectedVolumeNames().length === 0
+          ? `Select at least one volume to purge, then confirm with REMOVE APPLICATION ${workloadId}.`
+          : `Confirm with REMOVE APPLICATION ${workloadId} and ${expectedPurgeConfirmation()}.`
         : `Confirm with REMOVE APPLICATION ${workloadId} and acknowledge the removal.`;
       feedback.hidden = false;
       return;
@@ -9053,7 +9146,13 @@ function renderStackWorkloadRemovalEditor(root, stack, workloadId, catalog, runt
       workloadStopped = runtimeRemoval.wasRunning && !runtimeRemoval.removed;
       workloadRemoved = true;
       if (purge.checked) {
-        purgedManagedVolumes = await purgeDeclaredManagedVolumes(runtimePlugin, purgePlan);
+        const selectedPlan = purgePlan
+          .map((workload) => ({
+            ...workload,
+            volumes: workload.volumes.filter((volume) => selectedPurgeVolumes.has(volume.name)),
+          }))
+          .filter((workload) => workload.volumes.length > 0);
+        purgedManagedVolumes = await purgeDeclaredManagedVolumes(runtimePlugin, selectedPlan);
         dataPurged = true;
       }
       try {
@@ -9119,8 +9218,9 @@ function renderStackWorkloadRemovalEditor(root, stack, workloadId, catalog, runt
     warning,
     acknowledge,
     confirmation,
+    retentionSummary,
     purgeLabel,
-    purgeConfirmation,
+    volumeReview,
     feedback,
     actions,
   );
@@ -11388,7 +11488,7 @@ async function planCatalogProxyRouteSync(
         upstream_port: nextPort.host_port,
       };
       if (JSON.stringify(previous) === JSON.stringify(next)) return null;
-      await pluginOperation('vpn.reverse-proxy', 'preflight_replace_if_unchanged', {
+      await invoke('vpn.reverse-proxy', 'preflight_replace_if_unchanged', {
         expected: previous,
         next,
       });
@@ -20996,7 +21096,7 @@ const luksRecoveryFlows = [
   {
     id: 'enroll_recovery_key',
     title: 'Add a recovery key',
-    confirmation: (device) => `ENROLL LUKS RECOVERY KEY ${device}`,
+    confirmation: (devicePath) => `ENROLL LUKS RECOVERY KEY ${devicePath}`,
     fields: [
       ['current_secret_key', 'Current key reference'],
       ['recovery_secret_key', 'Recovery key reference'],
@@ -21007,7 +21107,7 @@ const luksRecoveryFlows = [
   {
     id: 'rotate_recovery_key',
     title: 'Replace a recovery key',
-    confirmation: (device) => `ROTATE LUKS RECOVERY KEY ${device}`,
+    confirmation: (devicePath) => `ROTATE LUKS RECOVERY KEY ${devicePath}`,
     fields: [
       ['current_secret_key', 'Current key reference'],
       ['old_recovery_secret_key', 'Existing recovery key reference'],
@@ -21018,7 +21118,7 @@ const luksRecoveryFlows = [
   {
     id: 'remove_recovery_key',
     title: 'Remove a recovery key',
-    confirmation: (device) => `REMOVE LUKS RECOVERY KEY ${device}`,
+    confirmation: (devicePath) => `REMOVE LUKS RECOVERY KEY ${devicePath}`,
     fields: [
       ['current_secret_key', 'Current key reference'],
       ['recovery_secret_key', 'Recovery key reference to remove'],
@@ -21126,7 +21226,8 @@ async function renderLuksRecoveryManager(operations, target) {
       input.maxLength = 128;
       referenceFields.append(field);
     }
-    const expected = device.value ? flow.confirmation(device.value) : '';
+    const devicePath = device.value ? `/dev/${device.value}` : '';
+    const expected = devicePath ? flow.confirmation(devicePath) : '';
     confirmationHint.replaceChildren();
     if (expected) {
       confirmationHint.append(document.createTextNode('Type exactly: '));
@@ -21215,7 +21316,8 @@ async function renderLuksRecoveryManager(operations, target) {
       );
       return;
     }
-    const confirmation = flow.confirmation(selected.value);
+    const devicePath = `/dev/${selected.value}`;
+    const confirmation = flow.confirmation(devicePath);
     if (confirmationInput.value !== confirmation) {
       feedback.append(
         ui.alert('The confirmation text does not match the selected device and action.', {
@@ -21235,7 +21337,7 @@ async function renderLuksRecoveryManager(operations, target) {
     submit.disabled = true;
     try {
       const result = await pluginOperation('storage.luks', flow.id, {
-        device: `/dev/${selected.value}`,
+        device: devicePath,
         device_identity: selected.dataset.identity,
         ...references,
         confirmation,

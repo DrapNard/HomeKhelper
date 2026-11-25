@@ -33,6 +33,12 @@ const MINIMUM_STATE_HEADROOM_BYTES: u64 = 2 * RESPONSE_LIMIT as u64 + 256 * 1024
 const INSTALL_PROTOCOL_VERSION: u32 = 3;
 const REMOVE_PROTOCOL_VERSION: u32 = 4;
 const BUILDER_TOKEN_LENGTH: usize = 43;
+#[cfg(unix)]
+const BUILDER_CREDENTIALS_DIRECTORY: &str = "/run/credentials/homekhelper-builder.service";
+#[cfg(unix)]
+const BUILDER_GENERATION_CREDENTIAL: &str = "homekhelper-builder-generation.key";
+#[cfg(unix)]
+const BUILDER_RESPONSE_CREDENTIAL: &str = "homekhelper-builder-response.key";
 #[cfg(test)]
 const TEST_BUILDER_TOKEN: &str = "1234567890123456789012345678901234567890123";
 
@@ -990,12 +996,15 @@ fn secure_signing_key(path: &Path) -> Result<SigningKey> {
             .context("inspect opened builder signing key")?;
         // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
         let uid = unsafe { libc::geteuid() };
+        let service_owned_private = metadata.uid() == uid && metadata.mode() & 0o077 == 0;
+        let loaded_systemd_credential = uid != 0 && is_systemd_builder_credential(path, &metadata);
         if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.mode() & 0o077 != 0
+            || (!service_owned_private && !loaded_systemd_credential)
             || metadata.len() > MAX_SIGNING_KEY_FILE_BYTES
         {
-            bail!("builder signing key must be a bounded, service-owned private regular file")
+            bail!(
+                "builder signing key must be a bounded, private regular file owned by its service user or systemd"
+            )
         }
 
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -1035,6 +1044,69 @@ fn secure_signing_key(path: &Path) -> Result<SigningKey> {
         let _ = path;
         bail!("remote builder signing keys require Unix file ownership checks")
     }
+}
+
+#[cfg(unix)]
+fn is_systemd_builder_credential(path: &Path, file: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let credentials_directory = Path::new(BUILDER_CREDENTIALS_DIRECTORY);
+    let configured_directory = std::env::var_os("CREDENTIALS_DIRECTORY");
+    if configured_directory.as_deref() != Some(credentials_directory.as_os_str())
+        || !is_canonical_systemd_builder_credential_path(path, credentials_directory)
+    {
+        return false;
+    }
+
+    let Ok(directory) = fs::symlink_metadata(credentials_directory) else {
+        return false;
+    };
+    if !directory.is_dir()
+        || directory.file_type().is_symlink()
+        || !fs::canonicalize(credentials_directory)
+            .is_ok_and(|canonical| canonical == credentials_directory)
+    {
+        return false;
+    }
+
+    // LoadCredentialEncrypted creates root-owned, read-only files inside this root-owned,
+    // non-writable directory and grants the service UID read access with a named POSIX ACL. The
+    // no-follow open above must already have succeeded as this process, proving that ACL grants
+    // access to the service; these checks prevent widening that access through ordinary mode bits.
+    systemd_credential_metadata_is_private(
+        directory.uid(),
+        directory.gid(),
+        directory.mode() & 0o777,
+        file.uid(),
+        file.gid(),
+        file.mode() & 0o777,
+    )
+}
+
+#[cfg(unix)]
+fn is_canonical_systemd_builder_credential_path(path: &Path, directory: &Path) -> bool {
+    matches!(
+        path.file_name(),
+        Some(name)
+            if name == BUILDER_GENERATION_CREDENTIAL || name == BUILDER_RESPONSE_CREDENTIAL
+    ) && path.parent() == Some(directory)
+}
+
+#[cfg(unix)]
+fn systemd_credential_metadata_is_private(
+    directory_uid: u32,
+    directory_gid: u32,
+    directory_mode: u32,
+    file_uid: u32,
+    file_gid: u32,
+    file_mode: u32,
+) -> bool {
+    directory_uid == 0
+        && directory_gid == 0
+        && directory_mode == 0o550
+        && file_uid == 0
+        && file_gid == 0
+        && file_mode == 0o440
 }
 
 async fn handle_request(
@@ -1903,6 +1975,55 @@ mod tests {
 
         make_private_tree_removable(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_builder_credentials_are_limited_to_the_canonical_root_readonly_location() {
+        let directory = Path::new(BUILDER_CREDENTIALS_DIRECTORY);
+        for name in [BUILDER_GENERATION_CREDENTIAL, BUILDER_RESPONSE_CREDENTIAL] {
+            assert!(is_canonical_systemd_builder_credential_path(
+                &directory.join(name),
+                directory
+            ));
+        }
+        for path in [
+            PathBuf::from("/etc/credstore.encrypted/homekhelper-builder-generation.key"),
+            directory.join("unrelated.key"),
+            PathBuf::from("/run/credentials/homekhelper-builder.service/../secret.key"),
+        ] {
+            assert!(!is_canonical_systemd_builder_credential_path(
+                &path, directory
+            ));
+        }
+
+        assert!(systemd_credential_metadata_is_private(
+            0, 0, 0o550, 0, 0, 0o440
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            1000, 0, 0o550, 0, 0, 0o440
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            0, 1, 0o550, 0, 0, 0o440
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            0, 0, 0o570, 0, 0, 0o440
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            0, 0, 0o555, 0, 0, 0o440
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            0, 0, 0o550, 1000, 0, 0o440
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            0, 0, 0o550, 0, 1, 0o440
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            0, 0, 0o550, 0, 0, 0o444
+        ));
+        assert!(!systemd_credential_metadata_is_private(
+            0, 0, 0o550, 0, 0, 0o460
+        ));
     }
 
     #[test]

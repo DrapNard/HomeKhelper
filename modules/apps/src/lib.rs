@@ -56,6 +56,9 @@ fn compose_migration_transition_allowed(
             ComposeMigrationPhase::RolledBack
         ) | (
             ComposeMigrationPhase::Preparing,
+            ComposeMigrationPhase::Recovering
+        ) | (
+            ComposeMigrationPhase::Preparing,
             ComposeMigrationPhase::NeedsAttention
         ) | (
             ComposeMigrationPhase::Staging,
@@ -66,6 +69,9 @@ fn compose_migration_transition_allowed(
         ) | (
             ComposeMigrationPhase::Staging,
             ComposeMigrationPhase::RolledBack
+        ) | (
+            ComposeMigrationPhase::Staging,
+            ComposeMigrationPhase::Recovering
         ) | (
             ComposeMigrationPhase::Staging,
             ComposeMigrationPhase::NeedsAttention
@@ -84,6 +90,15 @@ fn compose_migration_transition_allowed(
         ) | (
             ComposeMigrationPhase::Applying,
             ComposeMigrationPhase::Superseded
+        ) | (
+            ComposeMigrationPhase::Recovering,
+            ComposeMigrationPhase::Recovering
+        ) | (
+            ComposeMigrationPhase::Recovering,
+            ComposeMigrationPhase::RolledBack
+        ) | (
+            ComposeMigrationPhase::Recovering,
+            ComposeMigrationPhase::NeedsAttention
         ) | (
             ComposeMigrationPhase::NeedsAttention,
             ComposeMigrationPhase::NeedsAttention
@@ -324,6 +339,8 @@ struct ComposeMigrationJournal {
     revision: u64,
     created_at: u64,
     updated_at: u64,
+    #[serde(default)]
+    initiated_by: Option<uuid::Uuid>,
     recovery: ComposeMigrationRecovery,
     #[serde(default)]
     parent_id: Option<uuid::Uuid>,
@@ -347,6 +364,7 @@ enum ComposeMigrationPhase {
     Preparing,
     Staging,
     Applying,
+    Recovering,
     Committed,
     RolledBack,
     NeedsAttention,
@@ -1282,6 +1300,14 @@ impl AppsPlugin {
     }
 
     fn begin_compose_migration(&self, input: serde_json::Value) -> Result<serde_json::Value> {
+        self.begin_compose_migration_for(input, None)
+    }
+
+    fn begin_compose_migration_for(
+        &self,
+        input: serde_json::Value,
+        initiated_by: Option<uuid::Uuid>,
+    ) -> Result<serde_json::Value> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Request {
@@ -1377,6 +1403,7 @@ impl AppsPlugin {
             revision: 0,
             created_at: now,
             updated_at: now,
+            initiated_by,
             recovery: ComposeMigrationRecovery::default(),
             parent_id: request.resume_of,
             resume,
@@ -2544,7 +2571,7 @@ impl Plugin for AppsPlugin {
             PluginOperation {
                 id: "list_compose_migrations".into(),
                 title: "List interrupted Compose volume migrations".into(),
-                description: "List durable, non-terminal Compose migration journals for stacks the caller may manage. A staging journal can be compensated by the UI; applying journals require review because app and proxy operations remain browser-orchestrated.".into(),
+                description: "List durable, non-terminal Compose migration journals for stacks the caller may manage. The daemon resumes safe staging recovery after restart; published volume data remains for fresh administrator-elevated cleanup, and applying journals require manual review.".into(),
                 kind: OperationKind::Query,
                 capability: "app.stack.manage".into(),
                 input_example: serde_json::json!({}),
@@ -2719,6 +2746,9 @@ impl Plugin for AppsPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "begin_compose_migration" {
+            return self.begin_compose_migration_for(input, Some(context.subject.id));
+        }
         if operation == "list_stacks" {
             if input != serde_json::json!({}) {
                 bail!("list_stacks does not accept input")
@@ -3155,6 +3185,50 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_compose_migrations_can_be_claimed_and_recovered_by_the_initiator() {
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        let owner = uuid::Uuid::new_v4();
+        let begun = plugin
+            .begin_compose_migration_for(
+                serde_json::json!({"stack_id":"media","runtime":"podman"}),
+                Some(owner),
+            )
+            .unwrap();
+        let id = begun["id"].as_str().unwrap();
+        assert_eq!(begun["initiated_by"], owner.to_string());
+
+        let staged = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":0,"phase":"staging","recovery":{}
+            }))
+            .unwrap();
+        let claimed = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":1,"phase":"recovering","recovery":{}
+            }))
+            .unwrap();
+        assert_eq!(claimed["phase"], "recovering");
+        assert_eq!(claimed["revision"], 2);
+        assert!(
+            plugin
+                .checkpoint_compose_migration(serde_json::json!({
+                    "id":id,"expected_revision":1,"phase":"recovering","recovery":{}
+                }))
+                .is_err()
+        );
+        let recovered = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":2,"phase":"rolled_back","recovery":{}
+            }))
+            .unwrap();
+        assert_eq!(recovered["phase"], "rolled_back");
+        assert!(plugin.list_compose_migrations().unwrap().is_empty());
+        assert_eq!(staged["initiated_by"], owner.to_string());
+    }
+
+    #[test]
     fn compose_migration_retention_only_prunes_old_terminal_records() {
         let store = StateStore::open(":memory:").unwrap();
         let plugin = AppsPlugin {
@@ -3169,6 +3243,7 @@ mod tests {
             revision: 3,
             created_at: 1,
             updated_at: 1,
+            initiated_by: None,
             recovery: ComposeMigrationRecovery::default(),
             parent_id: None,
             resume: None,

@@ -28,6 +28,26 @@ homekhelper_validate_release_inputs() {
     homekhelper_validate_release_input "$3" 'release signature' 4096
 }
 
+homekhelper_require_release_tools() {
+    local requirement command_name package
+    local -a requirements=(
+        'python3:python3'
+        'openssl:openssl'
+        'sha256sum:coreutils'
+        'stat:coreutils'
+        'tar:tar'
+    )
+    for requirement in "${requirements[@]}"; do
+        command_name=${requirement%%:*}
+        package=${requirement#*:}
+        command -v "$command_name" >/dev/null 2>&1 || {
+            printf 'HomeKhelper release installer: required command %s is missing (install Debian package %s)\n' \
+                "$command_name" "$package" >&2
+            return 1
+        }
+    done
+}
+
 homekhelper_copy_release_input() {
     (($# == 4)) || { printf '%s\n' 'expected source, destination, label and byte limit' >&2; return 2; }
     local source=$1 destination=$2 label=$3 maximum=$4

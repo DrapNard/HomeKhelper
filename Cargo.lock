@@ -1635,6 +1635,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "homekhelper-plugin-api",
+ "libc",
  "serde_json",
  "tokio",
 ]
@@ -2260,6 +2261,8 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "ed25519-dalek",
+ "homekhelper-plugin-api",
+ "homekhelper-wasm-runtime",
  "libc",
  "serde",
  "serde_json",

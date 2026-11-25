@@ -21,6 +21,8 @@ wasmtime = { version = "=50.0.2", default-features = false, features = ["anyhow"
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
+homekhelper-wasm-runtime = { path = "../homekhelper-wasm-runtime" }
 libc.workspace = true
 wat.workspace = true
 wit-component = "=0.247.0"

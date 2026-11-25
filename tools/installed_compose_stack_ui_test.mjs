@@ -1337,6 +1337,26 @@ const routeUpdate = await updateProxyContext.planCatalogProxyRouteSync(
 );
 assert.equal(routeUpdate.length, 1);
 assert.equal(routeUpdate[0].next.upstream_port, 8181);
+const proxyPreflightEvents = [];
+await updateProxyContext.planCatalogProxyRouteSync(
+  'media-web',
+  previousComposeEntry.package.deployment,
+  mergedComposeEntry.package.deployment,
+  async (plugin, operation, input) => {
+    proxyPreflightEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'vpn.reverse-proxy' && operation === 'list') return updateRoutes;
+    if (plugin === 'vpn.reverse-proxy' && operation === 'preflight_replace_if_unchanged') {
+      assert.deepEqual(input.expected, updateRoutes[0]);
+      assert.equal(input.next.upstream_port, 8181);
+      return { ready: true };
+    }
+    throw new Error(`Unexpected injected proxy preflight ${plugin}/${operation}`);
+  },
+);
+assert.deepEqual(proxyPreflightEvents, [
+  'vpn.reverse-proxy/list',
+  'vpn.reverse-proxy/preflight_replace_if_unchanged',
+]);
 await assert.rejects(
   updateProxyContext.applyCatalogProxyRoutePlan(routeUpdate),
   /Caddy reload failed during update/,

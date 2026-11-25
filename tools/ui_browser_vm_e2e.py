@@ -80,6 +80,70 @@ WEBSOCKET_CLOSE_MONITOR_SCRIPT = """(() => {
   };
 })();"""
 
+LUKS_UI_FIXTURE_SCRIPT = """(() => {
+  const originalFetch = window.fetch.bind(window);
+  const fixtureKey = '__homekhelperUiTestLuksFixture';
+  const operations = [
+    {
+      id: 'enroll_recovery_key', title: 'Enroll recovery key', kind: 'Command',
+      description: 'Enroll a recovery key.',
+      input_example: {device:'/dev/vdb',device_identity:'253:16',current_secret_key:'disk-key',recovery_secret_key:'disk-recovery-key',confirmation:'ENROLL LUKS RECOVERY KEY /dev/vdb'},
+    },
+    {
+      id: 'rotate_recovery_key', title: 'Replace recovery key', kind: 'Command',
+      description: 'Replace a recovery key.',
+      input_example: {device:'/dev/vdb',device_identity:'253:16',current_secret_key:'disk-key',old_recovery_secret_key:'disk-recovery-old',new_recovery_secret_key:'disk-recovery-new',confirmation:'ROTATE LUKS RECOVERY KEY /dev/vdb'},
+    },
+    {
+      id: 'remove_recovery_key', title: 'Remove recovery key', kind: 'Command',
+      description: 'Remove a recovery key.',
+      input_example: {device:'/dev/vdb',device_identity:'253:16',current_secret_key:'disk-key',recovery_secret_key:'disk-recovery-key',confirmation:'REMOVE LUKS RECOVERY KEY /dev/vdb'},
+    },
+  ];
+  const jsonResponse = (value) => new Response(JSON.stringify(value), {
+    status: 200, headers: {'content-type':'application/json'},
+  });
+  window.__homekhelperUiTestLuksCalls = [];
+  window.fetch = async (input, init = {}) => {
+    if (sessionStorage.getItem(fixtureKey) !== '1') return originalFetch(input, init);
+    const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+    const method = String(init.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (method === 'GET' && url.pathname === '/api/v1/ui/contributions') {
+      const response = await originalFetch(input, init);
+      const contributions = await response.json();
+      if (!contributions.some(([plugin, item]) => plugin === 'storage.luks' && item.title === 'LUKS browser fixture')) {
+        contributions.push(['storage.luks', {
+          type: 'workspace_page', workspace_id: 'storage', workspace_title: 'Storage',
+          workspace_icon: 'folder', route: '/plugins/storage.luks',
+          title: 'LUKS browser fixture', icon: 'key',
+        }]);
+      }
+      return jsonResponse(contributions);
+    }
+    if (method === 'GET' && url.pathname === '/api/v1/plugins/storage.luks/operations') {
+      return jsonResponse(operations);
+    }
+    if (method === 'POST' && url.pathname === '/api/v1/plugins/storage.core/operations/list') {
+      return jsonResponse([{id:'vdb',identity:'253:16',size_bytes:1024}]);
+    }
+    if (method === 'POST' && url.pathname.startsWith('/api/v1/plugins/storage.luks/operations/')) {
+      const operation = url.pathname.split('/').at(-1);
+      const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+      const body = JSON.parse(init.body || '{}');
+      window.__homekhelperUiTestLuksCalls.push({
+        operation, body, elevated: Boolean(headers.get('x-homekhelper-host-access-token')),
+      });
+      const resultName = {
+        enroll_recovery_key: 'recovery_key_enrolled',
+        rotate_recovery_key: 'recovery_key_rotated',
+        remove_recovery_key: 'recovery_key_removed',
+      }[operation];
+      return resultName ? jsonResponse({device:body.device,[resultName]:true}) : jsonResponse({});
+    }
+    return originalFetch(input, init);
+  };
+})();"""
+
 if CONTAINER_RUNTIME not in {"docker", "podman", "apple_container"}:
     raise RuntimeError("container UI test runtime must be docker, podman, or apple_container")
 
@@ -2700,127 +2764,168 @@ def main() -> None:
         }
         if any(external_exposure_ui.get(key) is not expected for key, expected in expected_external_exposure_ui.items()):
             raise RuntimeError(f"external exposure plan UI failed: {external_exposure_ui}")
-        luks_recovery_ui = json.loads(
-            evaluate(
-                devtools,
-                """(async () => {
-                    const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
-                    const waitFor = async (predicate, description, timeout = 7000) => {
-                      const deadline = Date.now() + timeout;
-                      while (Date.now() < deadline) {
-                        if (predicate()) return;
-                        await delay(50);
-                      }
-                      throw new Error(`${description} did not render in time`);
-                    };
-                    const contributions = await fetch('/api/v1/ui/contributions').then(response => response.json());
-                    const page = contributions.find(([plugin, item]) => plugin === 'storage.luks'
-                      && (item.type === 'page' || item.type === 'workspace_page'));
-                    if (!page) return JSON.stringify({available: false});
-                    const home = [...document.querySelectorAll('#nav button')]
-                      .find(button => button.getAttribute('aria-label') === 'Home');
-                    home?.click();
-                    const storageTab = [...document.querySelectorAll('#plugin-tools .plugin-tool-tab')]
-                      .find(tab => tab.textContent.includes('Storage'));
-                    storageTab?.click();
-                    await waitFor(() => [...document.querySelectorAll('#plugin-tools .plugin-tool-card h3')]
-                      .some(heading => heading.textContent.trim() === page[1].title), 'encrypted-volume tool');
-                    const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
-                      .find(candidate => candidate.querySelector('h3')?.textContent.trim() === page[1].title);
-                    [...card.querySelectorAll('button')].find(button => button.textContent.trim() === 'Open tool')?.click();
-                    await waitFor(() => document.querySelector('#plugin-page .luks-recovery-form'), 'recovery-key form');
-                    const form = document.querySelector('#plugin-page .luks-recovery-form');
-                    const device = form.elements.device;
-                    if (form.querySelector('input[type=password]')) {
-                      throw new Error('the recovery form must never collect raw key material');
-                    }
-                    if (!device.options.length || ![...device.options].some(option => option.value)) {
-                      return JSON.stringify({available: true, inventory: false});
-                    }
-                    device.value = [...device.options].find(option => option.value)?.value;
-                    device.dispatchEvent(new Event('change', {bubbles: true}));
-                    const expected = [...document.querySelectorAll('#plugin-page .luks-recovery-form code')]
-                      .find(code => code.textContent.startsWith('ENROLL LUKS RECOVERY KEY'))?.textContent;
-                    if (!expected) throw new Error('exact confirmation prompt was not displayed');
-                    const current = form.elements.current_secret_key;
-                    const recovery = form.elements.recovery_secret_key;
-                    current.value = 'invalid reference';
-                    recovery.value = 'recovery-key-reference';
-                    form.elements.confirmation.value = expected;
-                    if (form.checkValidity()) throw new Error('malformed SecretStore reference passed browser validation');
-                    current.value = 'current-key-reference';
-                    recovery.value = 'recovery-key-reference';
-                    form.elements.confirmation.value = 'wrong confirmation';
-                    form.requestSubmit();
-                    await delay(20);
-                    if (!document.querySelector('#plugin-page .luks-recovery-form [role=alert]')?.textContent
-                      .includes('confirmation text does not match')) {
-                      throw new Error('incorrect confirmation was not blocked with feedback');
-                    }
-                    const calls = [];
-                    const originalFetch = window.fetch;
-                    const originalConfirm = window.confirm;
-                    window.confirm = () => true;
-                    window.fetch = async (url, options = {}) => {
-                      if (String(url).includes('/api/v1/plugins/storage.luks/operations/enroll_recovery_key')) {
-                        const headers = new Headers(options.headers || {});
-                        calls.push({url: String(url), body: JSON.parse(options.body), elevation: headers.get('x-homekhelper-host-access-token')});
-                        return new Response(JSON.stringify({device: '/dev/test', recovery_key_enrolled: true}), {
-                          status: 200, headers: {'content-type': 'application/json'},
-                        });
-                      }
-                      return originalFetch(url, options);
-                    };
-                    try {
-                      form.elements.confirmation.value = expected;
-                      form.requestSubmit();
-                      await waitFor(() => document.querySelector('#host-access-dialog')?.open, 'administrator elevation prompt');
-                      const elevation = document.querySelector('#host-access-form');
-                      elevation.elements.password.value = __ADMIN_PASSWORD__;
-                      elevation.elements.acknowledged.checked = true;
-                      elevation.requestSubmit();
-                      await waitFor(() => calls.length === 1, 'typed recovery operation request');
-                      const call = calls[0];
-                      const body = call.body;
-                      if (body.device !== `/dev/${device.value}`
-                        || body.device_identity !== device.selectedOptions[0].dataset.identity
-                        || body.current_secret_key !== 'current-key-reference'
-                        || body.recovery_secret_key !== 'recovery-key-reference'
-                        || body.confirmation !== expected || !call.elevation
-                        || JSON.stringify(body).includes('raw-passphrase-fixture')) {
-                        throw new Error(`recovery operation request was not typed/elevated correctly: ${JSON.stringify(call)}`);
-                      }
-                      form.elements.flow.value = 'rotate_recovery_key';
-                      form.elements.flow.dispatchEvent(new Event('change', {bubbles: true}));
-                      const rotationFields = [...document.querySelectorAll('#plugin-page .luks-recovery-fields input')]
-                        .map(input => input.name);
-                      if (rotationFields.join(',') !== 'current_secret_key,old_recovery_secret_key,new_recovery_secret_key') {
-                        throw new Error('replacement SecretStore reference fields did not render');
-                      }
-                      return JSON.stringify({available: true, inventory: true, validation: true, confirmation: true,
-                        elevatedInvocation: true, rotationFields});
-                    } finally {
-                      window.fetch = originalFetch;
-                      window.confirm = originalConfirm;
-                    }
-                })()""".replace('__ADMIN_PASSWORD__', json.dumps(password)),
-            )
+        devtools.command(
+            "Page.addScriptToEvaluateOnNewDocument", source=LUKS_UI_FIXTURE_SCRIPT
         )
-        if luks_recovery_ui.get("available") and luks_recovery_ui.get("inventory"):
+        evaluate(
+            devtools,
+            "sessionStorage.setItem('__homekhelperUiTestLuksFixture', '1'); "
+            "sessionStorage.removeItem('homekhelper.host-access-token'); "
+            "sessionStorage.removeItem('homekhelper.host-access-expiry');",
+        )
+        navigate_browser(devtools, process, browser_stderr, BASE_URL)
+        try:
+            luks_recovery_ui = json.loads(
+                evaluate(
+                    devtools,
+                    f"""(async () => {{
+                      const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+                      const waitFor = async (predicate, description, timeout = 7000) => {{
+                        const deadline = Date.now() + timeout;
+                        while (Date.now() < deadline) {{
+                          if (predicate()) return;
+                          await delay(50);
+                        }}
+                        throw new Error(`${{description}} did not render in time`);
+                      }};
+                      const page = (await fetch('/api/v1/ui/contributions').then(response => response.json()))
+                        .find(([plugin, item]) => plugin === 'storage.luks' && item.title === 'LUKS browser fixture');
+                      if (!page) throw new Error('test-only LUKS contribution was not injected');
+                      const home = [...document.querySelectorAll('#nav button')]
+                        .find(button => button.getAttribute('aria-label') === 'Home');
+                      home?.click();
+                      const storageTab = [...document.querySelectorAll('#plugin-tools .plugin-tool-tab')]
+                        .find(tab => tab.textContent.includes('Storage'));
+                      storageTab?.click();
+                      await waitFor(() => [...document.querySelectorAll('#plugin-tools .plugin-tool-card h3')]
+                        .some(heading => heading.textContent.trim() === page[1].title), 'encrypted-volume tool');
+                      const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
+                        .find(candidate => candidate.querySelector('h3')?.textContent.trim() === page[1].title);
+                      [...card.querySelectorAll('button')].find(button => button.textContent.trim() === 'Open tool')?.click();
+                      await waitFor(() => document.querySelector('#plugin-page .luks-recovery-form'), 'recovery-key form');
+                      const form = document.querySelector('#plugin-page .luks-recovery-form');
+                      const device = form.elements.device;
+                      const flowSelect = form.elements.flow;
+                      const confirmation = form.elements.confirmation;
+                      const calls = window.__homekhelperUiTestLuksCalls;
+                      if (form.querySelector('input[type=password]')) throw new Error('raw key material was requested');
+                      if (![...device.options].some(option => option.value === 'vdb')) throw new Error('mock device inventory missing');
+                      const flowFields = {{
+                        enroll_recovery_key: ['current_secret_key','recovery_secret_key'],
+                        rotate_recovery_key: ['current_secret_key','old_recovery_secret_key','new_recovery_secret_key'],
+                        remove_recovery_key: ['current_secret_key','recovery_secret_key'],
+                      }};
+                      const confirmations = {{
+                        enroll_recovery_key: 'ENROLL LUKS RECOVERY KEY /dev/vdb',
+                        rotate_recovery_key: 'ROTATE LUKS RECOVERY KEY /dev/vdb',
+                        remove_recovery_key: 'REMOVE LUKS RECOVERY KEY /dev/vdb',
+                      }};
+                      const setFlow = async id => {{
+                        flowSelect.value = id;
+                        flowSelect.dispatchEvent(new Event('change', {{bubbles:true}}));
+                        device.value = 'vdb';
+                        device.dispatchEvent(new Event('change', {{bubbles:true}}));
+                        await delay(10);
+                        return new Set([...document.querySelectorAll('.luks-recovery-fields input')].map(input => input.name));
+                      }};
+                      const fill = async (id, refs, exact = confirmations[id]) => {{
+                        await setFlow(id);
+                        for (const [name, value] of Object.entries(refs)) form.elements[name].value = value;
+                        confirmation.value = exact;
+                      }};
+                      await fill('enroll_recovery_key', {{current_secret_key:'invalid reference', recovery_secret_key:'recovery-ref'}});
+                      if (form.checkValidity()) throw new Error('malformed SecretStore reference passed browser validation');
+                      await fill('enroll_recovery_key', {{current_secret_key:'current-ref', recovery_secret_key:'recovery-ref'}}, 'wrong confirmation');
+                      form.requestSubmit();
+                      await waitFor(() => document.querySelector('.luks-recovery-form [role=alert]')?.textContent.includes('confirmation text does not match'), 'confirmation refusal');
+                      const before = calls.length;
+                      await fill('rotate_recovery_key', {{current_secret_key:'same-ref', old_recovery_secret_key:'same-ref', new_recovery_secret_key:'new-ref'}});
+                      form.requestSubmit();
+                      await waitFor(() => document.querySelector('.luks-recovery-form [role=alert]')?.textContent.includes('different SecretStore reference'), 'duplicate reference refusal');
+                      if (calls.length !== before) throw new Error('invalid references invoked the provider');
+                      const originalConfirm = window.confirm;
+                      window.confirm = () => true;
+                      try {{
+                        await fill('enroll_recovery_key', {{current_secret_key:'current-ref', recovery_secret_key:'recovery-ref'}});
+                        sessionStorage.removeItem('homekhelper.host-access-token');
+                        sessionStorage.removeItem('homekhelper.host-access-expiry');
+                        form.requestSubmit();
+                        await waitFor(() => document.querySelector('#host-access-dialog')?.open, 'first administrator elevation prompt');
+                        document.querySelector('#host-access-dialog [data-action=close-host-access]').click();
+                        await waitFor(() => document.querySelector('.luks-recovery-form [role=alert]')?.textContent.includes('cancelled'), 'cancelled elevation feedback');
+                        if (calls.length !== before) throw new Error('cancelled elevation invoked the provider');
+                        const expectedBodies = {{
+                          enroll_recovery_key: {{device:'/dev/vdb',device_identity:'253:16',current_secret_key:'current-ref',recovery_secret_key:'recovery-ref',confirmation:confirmations.enroll_recovery_key}},
+                          rotate_recovery_key: {{device:'/dev/vdb',device_identity:'253:16',current_secret_key:'current-ref',old_recovery_secret_key:'old-ref',new_recovery_secret_key:'new-ref',confirmation:confirmations.rotate_recovery_key}},
+                          remove_recovery_key: {{device:'/dev/vdb',device_identity:'253:16',current_secret_key:'current-ref',recovery_secret_key:'old-ref',confirmation:confirmations.remove_recovery_key}},
+                        }};
+                        for (const [index, id] of ['enroll_recovery_key','rotate_recovery_key','remove_recovery_key'].entries()) {{
+                          const refs = id === 'enroll_recovery_key'
+                            ? {{current_secret_key:'current-ref',recovery_secret_key:'recovery-ref'}}
+                            : id === 'rotate_recovery_key'
+                              ? {{current_secret_key:'current-ref',old_recovery_secret_key:'old-ref',new_recovery_secret_key:'new-ref'}}
+                              : {{current_secret_key:'current-ref',recovery_secret_key:'old-ref'}};
+                          await fill(id, refs);
+                          const rendered = [...document.querySelectorAll('.luks-recovery-form code')].map(code => code.textContent);
+                          if (!rendered.includes(confirmations[id])) throw new Error(`exact confirmation path missing for ${{id}}`);
+                          const keys = [...document.querySelectorAll('.luks-recovery-fields input')].map(input => input.name);
+                          if (keys.join(',') !== flowFields[id].join(',')) throw new Error(`wrong reference fields for ${{id}}: ${{keys}}`);
+                          if (Object.values(refs).some(value => !/^[A-Za-z0-9._-]{{1,128}}$/.test(value))) throw new Error('test reference invalid');
+                          sessionStorage.removeItem('homekhelper.host-access-token');
+                          sessionStorage.removeItem('homekhelper.host-access-expiry');
+                          form.requestSubmit();
+                          await waitFor(() => document.querySelector('#host-access-dialog')?.open, `${{id}} elevation prompt`);
+                          const elevation = document.querySelector('#host-access-form');
+                          elevation.elements.password.value = {json.dumps(password)};
+                          elevation.elements.acknowledged.checked = true;
+                          elevation.requestSubmit();
+                          await waitFor(() => calls.length === before + index + 1, `${{id}} operation request`);
+                          const call = calls.at(-1);
+                          if (call.operation !== id || !call.elevated || JSON.stringify(call.body) !== JSON.stringify(expectedBodies[id])) {{
+                            throw new Error(`wrong elevated payload for ${{id}}: ${{JSON.stringify(call)}}`);
+                          }}
+                          await waitFor(() => !document.querySelector('#host-access-dialog')?.open, `${{id}} dialog close`);
+                          await waitFor(() => document.querySelector('.luks-recovery-form [role=alert]')?.textContent.includes('completed'), `${{id}} success feedback`);
+                        }}
+                      }} finally {{
+                        window.confirm = originalConfirm;
+                      }}
+                      return JSON.stringify({{
+                        fixtureContribution: true, inventory: true, secretReferencesOnly: true,
+                        invalidReferenceRejected: true, wrongConfirmationRejected: true,
+                        duplicateReferenceRejected: true, cancelledElevationRejected: true,
+                        allThreeActionsElevated: calls.length === before + 3,
+                        operationNames: calls.slice(before).map(call => call.operation),
+                        confirmations: calls.slice(before).map(call => call.body.confirmation),
+                      }});
+                    }})()""",
+                    timeout=30,
+                )
+            )
             expected_luks_recovery_ui = {
-                "available": True,
+                "fixtureContribution": True,
                 "inventory": True,
-                "validation": True,
-                "confirmation": True,
-                "elevatedInvocation": True,
-                "rotationFields": ["current_secret_key", "old_recovery_secret_key", "new_recovery_secret_key"],
+                "secretReferencesOnly": True,
+                "invalidReferenceRejected": True,
+                "wrongConfirmationRejected": True,
+                "duplicateReferenceRejected": True,
+                "cancelledElevationRejected": True,
+                "allThreeActionsElevated": True,
+                "operationNames": ["enroll_recovery_key", "rotate_recovery_key", "remove_recovery_key"],
+                "confirmations": [
+                    "ENROLL LUKS RECOVERY KEY /dev/vdb",
+                    "ROTATE LUKS RECOVERY KEY /dev/vdb",
+                    "REMOVE LUKS RECOVERY KEY /dev/vdb",
+                ],
             }
             if luks_recovery_ui != expected_luks_recovery_ui:
                 raise RuntimeError(f"guided LUKS recovery UI failed: {luks_recovery_ui}")
-        elif luks_recovery_ui.get("available"):
-            print("LUKS recovery UI rendered; skipped mutation request because no live device was available")
-        else:
-            print("LUKS recovery UI browser checks skipped because storage.luks is not installed")
+        finally:
+            evaluate(
+                devtools,
+                "sessionStorage.removeItem('__homekhelperUiTestLuksFixture');",
+            )
+            navigate_browser(devtools, process, browser_stderr, BASE_URL)
         management_workspaces = json.loads(
             evaluate(
                 devtools,

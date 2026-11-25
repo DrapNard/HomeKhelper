@@ -36,6 +36,82 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   checks. No host physical disk or macOS test was used. The VM remains available for inspection;
   its test state is clean.
 
+## Single-node Linux follow-up — 2026-11-25 (current development work)
+
+- The signed `43101d7` candidate passed Debian install/upgrade checks and the real two-service
+  Podman Compose volume-migration browser scenario. The guest verified both replacement runtime
+  IDs, the destination data and retained source volumes. The Btrfs test image was a loop file
+  inside the disposable guest; no host block device was touched. The migration itself passed, but
+  the runner initially returned failure because it probed daemon health immediately after restart.
+  Cleanup restored the original service configuration; services are healthy and the test containers,
+  override and recovery snapshot are absent. A bounded readiness retry is being added to the runner.
+- Interrupted Compose migrations in `Preparing`, `Staging` or `Recovering` now have a one-shot daemon
+  startup recovery path bound to the enabled initiating user, current ACL and journal revision.
+  It removes only helper-owned staging and restores only the exact recorded runtime identities.
+  Changes with published destinations, `Applying` state or proxy changes remain for fresh elevated
+  administrator review; they are not silently rolled back. Docker's newline-delimited `ps` JSON is
+  now parsed and covered by a multi-record test. Daemon check and focused journal/runtime tests pass.
+- Individual app removal now retains managed data by default and lets an administrator select the
+  exact volumes to purge, with a confirmation derived from that selection. The LUKS recovery page
+  now sends and confirms the same canonical `/dev/...` device path; its Chromium scenario exercises
+  enrollment, replacement, removal, cancellation, SecretStore references and elevation against a
+  mocked storage provider, without opening or formatting a device. ACL rule removal now exposes
+  meaningful accessible names. Focused UI tests, JavaScript syntax and Prettier pass.
+- Removable backup writes now stay attached to the original opened mount when a mountpoint is
+  replaced during a copy. Destination directories are opened without following symlinks and checked
+  against the expected mount ID. Its regression test and all 24 provider tests pass.
+- The WIT component-worker integration test now starts the real worker with a systemd-style socket
+  and calls it through the runtime client. It passes with one Cargo job. The installed service path
+  remains unverified.
+- The signed installer VM harness now stages under a unique directory on guest `/var/tmp`, checks
+  filesystem type and free space before copying, caps its payload and removes only an owned staging
+  directory. The acceptance harness passes 62 tests. Builder signing keys for new Linux deployments
+  are stored as root-owned encrypted systemd credentials. Systemd credential loading and migration
+  of legacy keys passed a disposable Debian builder-service E2E. Legacy installations keep their
+  prior keys until explicitly migrated.
+- At the time of this follow-up entry, a fresh signed-candidate installation and live Compose run
+  were still pending. Their results are recorded in the verification update immediately below.
+
+## Single-node Linux candidate verification update — 2026-11-25
+
+- The source changes above were assembled into the signed candidate at
+  `/var/tmp/homekhelper-v1-final-current`. Its manifest binds base commit
+  `b83daf25909ef3263c5d62202651c9e2d77ad4df` and worktree inventory
+  `d737f4d58ee6db4ca1ab5e162d044a1162c9cbee085202a558e1588ecabcc67b`; the candidate archive
+  SHA-256 is `d3969e69e0f08830f19d30d9141bf44fc26f59348b0f485b93dd825adbbe7456`.
+- That exact signed candidate passed the Debian installer E2E in the disposable Debian 13 guest.
+  The signed WASM worker binary and both systemd units were staged and installed; installed and
+  running daemon hashes matched the artifact. Diagnostics, daemon health, systemd boundaries and
+  privileged-helper root rejection passed. The guest uses ext4, so this run explicitly does not
+  validate SnapshotFS guarantees.
+- The same candidate passed the real Chromium Podman multi-service Compose volume-migration UI
+  scenario, including interrupted-copy rollback and successful migration. Both services received
+  new runtime IDs, original source data remained, and guest cleanup left no containers, temporary
+  migration state or systemd override. The API and both HomeKhelper services remained healthy.
+  Log: `/var/tmp/homekhelper-v1-acceptance-6d1cf8d/podman-compose-migration-b83daf2-final-run.log`.
+- After cache cleanup, the 62-case acceptance harness, documentation and packaging checks, Bash
+  syntax checks, JavaScript syntax, and focused UI/ACL/Compose tests passed. The full workspace
+  `make check` and `make test` had passed earlier against these source changes, before cache
+  cleanup; they have not been rebuilt after cleanup. No host physical disk or macOS test was used.
+
+## Linux builder credential migration acceptance — 2026-11-25
+
+- The final signed candidate at `/var/tmp/homekhelper-v1-final-credential-fix` includes the rebuilt
+  `corec` binary (SHA-256 `9e0d609287f7ef375674df1c31bd91e7c50e7356bf0728ca0b845c38022edabe`);
+  archive SHA-256 is `ae5d781e21c689cf2f4179381071dd6cf70706aaf3821274faf151b59e5113f9`.
+- `corec` accepts systemd's ACL-mediated encrypted credentials only from the canonical
+  `/run/credentials/homekhelper-builder.service` directory, with the two exact credential names,
+  expected root ownership and read-only modes, non-symlink directory/file handling, and a strict
+  size limit. A focused regression test rejects other paths, names, owners and modes.
+- The candidate passed signed installation and the builder setup/migration E2E in the disposable
+  Debian 13 guest. It covered bootstrap, health, migration of two legacy keys and environment
+  overrides, exact systemd credential reads, plaintext deletion only after health, incomplete-pair
+  fail-closed behavior, and disable/re-enable/rollback. Logs:
+  `/var/tmp/homekhelper-v1-acceptance-6d1cf8d/install-credential-fix-candidate.log` and
+  `/var/tmp/homekhelper-v1-acceptance-6d1cf8d/builder-secret-migration-final-credential-fix-2.log`.
+- The guest ended healthy with the daemon and privileged helper active, builder disabled and
+  inactive, and temporary builder data removed. No physical host disk or macOS test was used.
+
 ## Single-node Linux follow-up — 2026-11-21
 
 - The installed Compose editor's Apply path no longer references preview-local state. This fixed a

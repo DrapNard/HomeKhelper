@@ -1,4 +1,5 @@
 mod application_proxy;
+mod compose_recovery;
 mod external_exposure;
 mod openvscode;
 mod openvscode_gateway;
@@ -2884,6 +2885,12 @@ async fn main() -> Result<()> {
             error!(error = %error, "scheduled-operation dispatcher stopped");
         }
     });
+    let compose_recovery_core = Arc::clone(&core);
+    let compose_recovery_task = tokio::spawn(async move {
+        if let Err(error) = compose_recovery::recover_pending(compose_recovery_core).await {
+            error!(error = %error, "durable Compose recovery failed");
+        }
+    });
     let openvscode_reaper = openvscode_sessions
         .as_ref()
         .map(OpenVsCodeSessions::spawn_expiry_reaper);
@@ -2908,6 +2915,8 @@ async fn main() -> Result<()> {
     }
     scheduler_dispatch_task.abort();
     let _ = scheduler_dispatch_task.await;
+    compose_recovery_task.abort();
+    let _ = compose_recovery_task.await;
     if let Some(sessions) = openvscode_sessions.as_ref()
         && let Err(error) = sessions.shutdown_all().await
     {

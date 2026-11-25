@@ -206,7 +206,7 @@ assert.ok(
   imageUpdate.includes('planCatalogProxyRouteSync') &&
     imageUpdate.includes('applyCatalogProxyRoutePlan') &&
     imageUpdate.includes("pluginOperation('vpn.reverse-proxy', 'replace_if_unchanged'") &&
-    imageUpdate.includes("pluginOperation('vpn.reverse-proxy', 'preflight_replace_if_unchanged'") &&
+    imageUpdate.includes("invoke('vpn.reverse-proxy', 'preflight_replace_if_unchanged'") &&
     imageUpdate.includes('upstream_port: nextPort.host_port') &&
     imageUpdate.includes('catalogPublishedPorts(previousDeployment)'),
   'workload edits must update only proxy routes tied to changed, managed published ports',
@@ -333,13 +333,27 @@ assert.ok(
   'stack decommission must offer a separately confirmed managed-volume purge before removing retry metadata',
 );
 assert.ok(
-  workloadRemovalUi.includes('purgeDeclaredManagedVolumes(runtimePlugin, purgePlan)') &&
+  workloadRemovalUi.includes("purge.name = 'purge-managed-data'") &&
+    workloadRemovalUi.includes("target.name = 'purge-volume'") &&
+    workloadRemovalUi.includes('Default: retain') &&
+    workloadRemovalUi.includes('Each volume is kept by default') &&
+    workloadRemovalUi.includes('volumeReview.append(purgeConfirmationHint, purgeConfirmation)') &&
+    !workloadRemovalUi.includes('    volumeReview,\n    purgeConfirmation,') &&
+    workloadRemovalUi.includes('${volume.name} · ${volume.mount_path}') &&
+    workloadRemovalUi.includes('selectedPurgeVolumes.has(volume.name)') &&
+    workloadRemovalUi.includes('purgeDeclaredManagedVolumes(runtimePlugin, selectedPlan)') &&
     managedVolumePurgeUi.includes("invoke(runtimePlugin, 'purge_managed_volumes', request)") &&
     workloadRemovalUi.includes("pluginOperation('apps.core', 'retire_workload'") &&
     workloadRemovalUi.includes('REMOVE APPLICATION ${workloadId}') &&
-    workloadRemovalUi.includes('PURGE APPLICATION DATA ${workloadId}') &&
+    workloadRemovalUi.includes(
+      "PURGE VOLUMES ${selectedVolumeNames().join(', ')} FOR ${workloadId}",
+    ) &&
+    workloadRemovalUi.includes('selectedVolumeNames().length === 0') &&
+    workloadRemovalUi.includes(
+      'Confirm with REMOVE APPLICATION ${workloadId} and ${expectedPurgeConfirmation()}',
+    ) &&
     workloadRemovalUi.includes('managed data retained'),
-  'single workload removal must separate container removal, atomic stack metadata cleanup, and confirmed managed-data purge',
+  'single workload removal must retain by default, require a volume-specific confirmation, reject empty purge selections, and purge only the selected declared volumes',
 );
 const stackPurgeContext = vm.createContext({});
 vm.runInContext(runtimeParsers, stackPurgeContext);
@@ -2355,6 +2369,26 @@ assert.deepEqual(JSON.parse(JSON.stringify(proxyPlan)), [
     next: { ...proxyRoute, provider_id: 'vpn.reverse-proxy.caddy', upstream_port: 18096 },
     providerId: 'vpn.reverse-proxy.caddy',
   },
+]);
+const injectedProxyPreflightEvents = [];
+await proxyContext.planCatalogProxyRouteSync(
+  'media',
+  previousDeployment,
+  { ports: [{ host_port: 18096, container_port: 8096, protocol: 'tcp' }] },
+  async (plugin, operation, input) => {
+    injectedProxyPreflightEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'vpn.reverse-proxy' && operation === 'list') return [proxyRoute];
+    if (plugin === 'vpn.reverse-proxy' && operation === 'preflight_replace_if_unchanged') {
+      assert.deepEqual(input.expected, proxyRoute);
+      assert.equal(input.next.upstream_port, 18096);
+      return { ready: true };
+    }
+    throw new Error(`Unexpected injected proxy preflight ${plugin}/${operation}`);
+  },
+);
+assert.deepEqual(injectedProxyPreflightEvents, [
+  'vpn.reverse-proxy/list',
+  'vpn.reverse-proxy/preflight_replace_if_unchanged',
 ]);
 await assert.rejects(
   proxyContext.planCatalogProxyRouteSync('media', previousDeployment, {

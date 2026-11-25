@@ -22,6 +22,10 @@ development/test guests without Btrfs; it disables the managed-state filesystem 
 must not be used for production installations. The installer also requires `python3` for
 structured health checks and the installed diagnostic command, and Debian's `acl` package for
 managed Btrfs backup snapshots.
+Before signature verification, the signed wrapper checks for `python3`, `openssl`, `sha256sum`,
+`stat`, and `tar`; if one is missing it names the Debian package to install instead of failing later
+with a tool-specific error. The raw installer separately checks the systemd, Btrfs, and ACL tools
+needed by the selected host configuration.
 
 The lower-level `install-debian.sh` accepts an artifact directory for development and VM testing;
 calling it directly does not authenticate a release archive. It
@@ -145,13 +149,19 @@ file, not a symlink, at most 1 MiB, and not writable by group or other users. No
 and certificate-chain checks remain enabled. The separate client `--ca-certificate` option trusts
 the HTTPS endpoint in front of the builder.
 
-The command derives the generation public key from the supplied private key, then verifies that
-it authenticates the baseline before importing it. It creates distinct Ed25519 response-signing
-keys and a random bearer token, writes private configuration with restrictive ownership, and
-only then enables `homekhelper-builder.service`. It prints the response public-key path and the private
-token path to transfer securely to client hosts. The generation private key, response private
-key, and auth token are never put in command arguments or returned by diagnostics. Preserve them
-for service recovery; use an operator-managed key rotation before replacing any of them.
+The command derives the generation public key from the supplied root-owned private key, then
+verifies that it authenticates the baseline before importing it. It encrypts the generation key
+and a distinct Ed25519 response-signing key with the host credential key from `systemd-creds`,
+and stores only root-owned mode-`0600` ciphertext in `/etc/credstore.encrypted`. The systemd unit
+loads those encrypted credentials into its service-private runtime credential directory; the
+builder reads them from there while running. The temporary response private key is kept in a
+root-only setup directory and removed after provisioning. No private signing key is stored as a
+plaintext service-owned file, passed in command arguments, or returned by diagnostics. The setup
+also creates a random bearer token and enables `homekhelper-builder.service` only after the signed
+baseline has been verified and imported. It prints the response public-key path and the private
+token path to transfer securely to client hosts. Preserve the root-owned credential ciphertext and
+systemd host credential key for recovery; use an operator-managed signing-key rotation before
+replacing either signer.
 
 Pause or resume the optional builder service without discarding its credentials, request cache or
 imported base generations:
@@ -216,10 +226,18 @@ The required environment values are:
 ```text
 HOMEKHELPER_BUILDER_REGISTRY_URL=https://registry.example.net/index.json
 HOMEKHELPER_BUILDER_REGISTRY_PUBLIC_KEYS=/etc/homekhelper-builder/registry.pub
-HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY=/etc/homekhelper-builder/generation.key
-HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY=/etc/homekhelper-builder/response.key
 HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=/etc/homekhelper-builder/auth.token
 ```
+
+The signing-key paths are supplied by `LoadCredentialEncrypted=` in the systemd unit, not by the
+environment file. The ciphertext lives in `/etc/credstore.encrypted` as two root-owned mode-`0600`
+files. `systemd-creds` must be available; setup initializes the host credential key if needed and
+fails closed if it cannot encrypt the signing keys. On the first `server-enable` after upgrading
+an older builder installation, the setup command encrypts its legacy signing keys, removes any old
+environment overrides, reloads and restarts the service, and removes the plaintext files only
+after the service reports healthy. If startup fails, the plaintext files remain for recovery and
+the encrypted credentials remain available for a retry. New setups never create plaintext key
+files.
 
 Provision the matching daemon credential separately, for example
 `HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token`. Both files must contain

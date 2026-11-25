@@ -1,14 +1,13 @@
 #![cfg(target_os = "linux")]
 
-use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use homekhelper_plugin_api::Plugin;
+use homekhelper_wasm_runtime::{WasmLimits, WasmPlugin, WasmPluginOptions};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
     os::{fd::AsRawFd, unix::net::UnixListener},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const QUERY_RESULT: &str = r#"{"component_tree":{"type":"card","title":"process-activated"}}"#;
@@ -55,28 +54,6 @@ impl Drop for ChildGuard {
     }
 }
 
-#[derive(Serialize)]
-struct Request {
-    component_base64: String,
-    invocation_abi_version: u32,
-    input: serde_json::Value,
-    fuel: u64,
-    max_memory_bytes: usize,
-    max_tables: usize,
-    max_table_elements: usize,
-    max_instances: usize,
-    max_component_handles: usize,
-    max_hostcall_fuel: usize,
-    capabilities: Vec<i32>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Response {
-    result: Option<serde_json::Value>,
-    error: Option<String>,
-}
-
 fn valid_component() -> Vec<u8> {
     let escaped_result = QUERY_RESULT.replace('"', "\\\"");
     let source = format!(
@@ -111,8 +88,33 @@ fn valid_component() -> Vec<u8> {
     wat::parse_str(source).expect("valid WIT component test fixture")
 }
 
-#[test]
-fn systemd_activated_worker_process_executes_a_component_over_its_unix_socket() {
+struct ComponentSocketEnvironment(Option<std::ffi::OsString>);
+
+impl ComponentSocketEnvironment {
+    fn set(path: &std::path::Path) -> Self {
+        let previous = std::env::var_os("HOMEKHELPER_WASM_COMPONENT_SOCKET");
+        // SAFETY: this dedicated integration-test process has one test and the value is restored
+        // by the guard before it exits. The runtime reads the variable only for this invocation.
+        unsafe { std::env::set_var("HOMEKHELPER_WASM_COMPONENT_SOCKET", path) };
+        Self(previous)
+    }
+}
+
+impl Drop for ComponentSocketEnvironment {
+    fn drop(&mut self) {
+        // SAFETY: see `set`; restoring the inherited environment prevents test configuration from
+        // leaking into Cargo's next integration-test binary.
+        unsafe {
+            match &self.0 {
+                Some(value) => std::env::set_var("HOMEKHELPER_WASM_COMPONENT_SOCKET", value),
+                None => std::env::remove_var("HOMEKHELPER_WASM_COMPONENT_SOCKET"),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn systemd_activated_worker_process_serves_the_daemon_component_client() {
     let directory = TempDirectory::create();
     let socket_path = directory.0.join("worker.sock");
     let listener = UnixListener::bind(&socket_path).expect("bind private test activation socket");
@@ -148,42 +150,32 @@ fn systemd_activated_worker_process_executes_a_component_over_its_unix_socket() 
     let mut child = ChildGuard(command.spawn().expect("spawn socket-activated worker"));
     drop(inherited_listener);
 
-    let component = valid_component();
-    let request = Request {
-        component_base64: base64::engine::general_purpose::STANDARD.encode(component),
-        invocation_abi_version: 2,
-        input: serde_json::json!({"query":"status"}),
-        fuel: 100_000,
-        max_memory_bytes: 64 * 1024,
-        max_tables: 1,
-        max_table_elements: 10_000,
-        max_instances: 1,
-        max_component_handles: 1024,
-        max_hostcall_fuel: 64 * 1024,
-        capabilities: vec![1],
-    };
-    let mut frame = serde_json::to_vec(&request).unwrap();
-    frame.push(b'\n');
-    assert!(frame.len() <= homekhelper_wasm_component_worker::MAX_FRAME_BYTES);
-
-    let mut client = std::os::unix::net::UnixStream::connect(&socket_path)
-        .expect("connect through the inherited worker listener");
-    client
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .unwrap();
-    client.write_all(&frame).expect("send component invocation");
-    let mut response_frame = Vec::new();
-    BufReader::new(client)
-        .read_until(b'\n', &mut response_frame)
-        .expect("read bounded worker response");
-    assert!(response_frame.len() <= 68 * 1024);
-    assert_eq!(response_frame.last(), Some(&b'\n'));
-    let response: Response =
-        serde_json::from_slice(&response_frame[..response_frame.len() - 1]).unwrap();
-    assert_eq!(response.error, None, "worker returned an error");
+    let _socket_environment = ComponentSocketEnvironment::set(&socket_path);
+    let plugin = WasmPlugin::new_with_options(
+        "integration.component",
+        "Systemd activated integration component",
+        "1.0.0",
+        valid_component(),
+        "run",
+        WasmPluginOptions {
+            invocation_abi_version: 2,
+            limits: WasmLimits {
+                fuel: 100_000,
+                max_memory_bytes: 64 * 1024,
+                ..WasmLimits::default()
+            },
+            ..WasmPluginOptions::default()
+        },
+    )
+    .expect("construct signed-component equivalent plugin");
+    let response = plugin
+        .invoke("run", serde_json::json!({"query":"status"}))
+        .await
+        .expect("daemon-side component client invokes systemd worker");
     assert_eq!(
-        response.result,
-        Some(serde_json::from_str(QUERY_RESULT).unwrap())
+        response,
+        serde_json::from_str::<serde_json::Value>(QUERY_RESULT)
+            .expect("expected component result is valid JSON")
     );
 
     assert!(

@@ -247,6 +247,10 @@ fi
 systemctl daemon-reload
 systemctl restart homekhelperd.service
 systemctl is-active --quiet homekhelperd.service
+for attempt in 1 2 3 4 5; do
+    curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null && break
+    sleep 1
+done
 curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health >/dev/null
 if [[ $directory_existed == false && -d $override_directory && ! -L $override_directory ]]; then
     rmdir -- "$override_directory" 2>/dev/null || true

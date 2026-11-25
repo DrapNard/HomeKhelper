@@ -13,6 +13,9 @@ readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-0}"
 readonly build_component_worker="${HOMEKHELPER_BUILD_WASM_COMPONENT_WORKER:-0}"
 readonly reuse_build_artifacts="${HOMEKHELPER_VM_REUSE_BUILD_ARTIFACTS:-0}"
 readonly build_target_directory="${CARGO_TARGET_DIR:-target}"
+readonly remote_stage_max_bytes=4294967296
+readonly remote_stage_reserve_bytes=268435456
+remote_root=''
 
 [[ $offline_mode == 0 || $offline_mode == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_VM_OFFLINE must be 0 or 1' >&2
@@ -63,13 +66,32 @@ fi
 readonly artifact_root=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-install-artifacts.XXXXXX")
 readonly artifacts_directory="$artifact_root/artifacts"
 readonly packaging_directory="$artifact_root/packaging"
-readonly remote_root='/tmp/homekhelper-installer-e2e'
-
 cleanup() {
     rm -rf -- "$artifact_root"
-    ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
-        -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-        "rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
+    if [[ -n $remote_root ]]; then
+        if [[ $remote_root =~ ^/var/tmp/homekhelper-installer-e2e\.[A-Za-z0-9]{8}$ ]]; then
+            ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+                -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+                bash -s -- "$remote_root" > /dev/null 2>&1 <<'REMOTE_CLEANUP' || \
+                printf 'warning: left VM staging directory for manual cleanup: %s\n' "$remote_root" >&2
+set -eu
+stage=$1
+case "$stage" in
+    /var/tmp/homekhelper-installer-e2e.[A-Za-z0-9]*) ;;
+    *) echo 'refusing to clean an unexpected VM staging path' >&2; exit 1 ;;
+esac
+if [ -e "$stage" ] || [ -L "$stage" ]; then
+    [ -d "$stage" ] && [ ! -L "$stage" ] \
+        || { echo 'refusing to clean a non-directory or symlink VM staging path' >&2; exit 1; }
+    [ "$(stat -c '%u:%a' -- "$stage")" = 0:700 ] \
+        || { echo 'refusing to clean VM staging without root:root mode 0700 ownership' >&2; exit 1; }
+    rm -rf -- "$stage"
+fi
+REMOTE_CLEANUP
+        else
+            printf 'warning: refusing to clean unexpected VM staging path: %s\n' "$remote_root" >&2
+        fi
+    fi
 }
 trap cleanup EXIT
 
@@ -80,6 +102,13 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
     signed_candidate_mode=true
     readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd)
     tools/candidate_artifact.sh verify "$candidate_directory"
+    readonly candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
+    readonly source_commit=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")/.." rev-parse HEAD)
+    [[ $candidate_commit == "$source_commit" ]] || {
+        printf 'signed candidate commit %s does not match installer test source %s; run the gate from the candidate checkout\n' \
+            "$candidate_commit" "$source_commit" >&2
+        exit 1
+    }
     readonly candidate_unpack_directory="$artifact_root/candidate"
     mkdir -- "$candidate_unpack_directory"
     candidate_members=(packaging)
@@ -89,9 +118,13 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
         candidate_members+=("target/debug/$binary")
     done
     worker_member='target/debug/homekhelper-wasm-component-worker'
+    worker_candidate_present=false
+    # Do not use grep --quiet here: with pipefail, grep can close the pipe immediately after an
+    # early match and make tar exit with SIGPIPE, hiding a present optional binary.
     if tar --list --file "$candidate_directory/candidate-artifact.tar" \
-        | grep --fixed-strings --line-regexp --quiet "$worker_member"; then
+        | grep --fixed-strings --line-regexp "$worker_member" > /dev/null; then
         candidate_members+=("$worker_member")
+        worker_candidate_present=true
     fi
     # Candidate archives also carry release binaries and build metadata that this VM installer
     # path never uses. Extract only the signed package inputs so the E2E harness stays within the
@@ -101,7 +134,11 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
         "${candidate_members[@]}"
     daemon_source_binary="$candidate_unpack_directory/target/debug/homekhelperd"
     cp -a -- "$candidate_unpack_directory/packaging" "$packaging_directory"
-    if [[ -x $candidate_unpack_directory/target/debug/homekhelper-wasm-component-worker ]]; then
+    # The signed archive's member list determines whether this optional feature exists. Tar may
+    # mask executable bits while extracting under the caller's umask, so do not infer package
+    # membership from the temporary extraction mode; `install --mode 0755` below restores the
+    # packaged executable bit after the signed bytes have been extracted.
+    if [[ $worker_candidate_present == true ]]; then
         binaries+=(homekhelper-wasm-component-worker)
     fi
     for binary in "${binaries[@]}"; do
@@ -170,9 +207,58 @@ if [[ $signed_candidate_mode != true ]]; then
         "$packaging_directory/install-verified-debian.sh"
 fi
 
+# Catch an incomplete optional feature before copying it into the guest. A signed candidate may
+# contain both worker systemd units and the executable; the guest installer correctly rejects
+# a mismatched pair.
+worker_artifact="$artifacts_directory/homekhelper-wasm-component-worker"
+worker_service="$packaging_directory/systemd/homekhelper-wasm-component-worker.service"
+worker_socket="$packaging_directory/systemd/homekhelper-wasm-component-worker.socket"
+if [[ -e $worker_service || -e $worker_socket ]]; then
+    [[ -f $worker_service && ! -L $worker_service \
+        && -f $worker_socket && ! -L $worker_socket \
+        && -f $worker_artifact && ! -L $worker_artifact && -x $worker_artifact ]] || {
+        printf '%s\n' 'local staged worker package is incomplete; refusing to copy it to the VM' >&2
+        ls -l -- "$packaging_directory/systemd" "$artifacts_directory" >&2 || true
+        exit 1
+    }
+    printf 'Local signed package includes worker binary and units: %s bytes\n' \
+        "$(stat --format '%s' "$worker_artifact")"
+fi
+
+remote_root=$(ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
+    'umask 077; mktemp -d /var/tmp/homekhelper-installer-e2e.XXXXXXXX')
+[[ $remote_root =~ ^/var/tmp/homekhelper-installer-e2e\.[A-Za-z0-9]{8}$ ]] \
+    || { printf '%s\n' 'VM returned an unsafe installer staging path' >&2; exit 1; }
+
+stage_bytes=$(du --summarize --bytes -- "$packaging_directory" "$artifacts_directory" \
+    | awk '{ total += $1 } END { printf "%.0f\n", total }')
+[[ $stage_bytes =~ ^[0-9]+$ ]] \
+    || { printf '%s\n' 'could not determine the bounded VM staging size' >&2; exit 1; }
+(( stage_bytes <= remote_stage_max_bytes )) \
+    || { printf 'VM staging payload exceeds the %s-byte limit\n' "$remote_stage_max_bytes" >&2; exit 1; }
+required_stage_bytes=$((stage_bytes + remote_stage_reserve_bytes))
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "rm -rf -- '$remote_root' && install --directory --mode 0700 '$remote_root'"
+    bash -s -- "$remote_root" "$stage_bytes" "$required_stage_bytes" <<'REMOTE_SPACE_CHECK'
+set -eu
+stage=$1
+payload_bytes=$2
+required_bytes=$3
+[ -d "$stage" ] && [ ! -L "$stage" ]
+[ "$(stat -c '%u:%a' -- "$stage")" = 0:700 ]
+filesystem=$(findmnt --noheadings --output FSTYPE --target /var/tmp)
+[ -n "$filesystem" ] && [ "$filesystem" != tmpfs ] \
+    || { echo 'VM /var/tmp must be backed by disk, not tmpfs' >&2; exit 1; }
+available_bytes=$(df -B1 --output=avail -- "$stage" | tail -n 1 | tr -d '[:space:]')
+[[ $available_bytes =~ ^[0-9]+$ && $payload_bytes =~ ^[0-9]+$ \
+    && $required_bytes =~ ^[0-9]+$ ]] \
+    || { echo 'invalid VM staging capacity measurement' >&2; exit 1; }
+printf 'VM staging capacity: filesystem=%s available=%s payload=%s required=%s bytes\n' \
+    "$filesystem" "$available_bytes" "$payload_bytes" "$required_bytes"
+[ "$available_bytes" -ge "$required_bytes" ] \
+    || { echo 'insufficient free space under VM /var/tmp before artifact copy' >&2; exit 28; }
+REMOTE_SPACE_CHECK
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
     -r "$packaging_directory" "$artifacts_directory" "$ssh_target:$remote_root/"
@@ -184,6 +270,19 @@ set -Eeuo pipefail
 readonly root=$1
 readonly artifacts="$root/artifacts"
 readonly expected_daemon_sha256=$2
+if [[ -e $root/packaging/systemd/homekhelper-wasm-component-worker.service \
+    || -e $root/packaging/systemd/homekhelper-wasm-component-worker.socket ]]; then
+    remote_worker="$artifacts/homekhelper-wasm-component-worker"
+    if [[ ! -f $root/packaging/systemd/homekhelper-wasm-component-worker.service \
+        || ! -f $root/packaging/systemd/homekhelper-wasm-component-worker.socket \
+        || ! -f $remote_worker || -L $remote_worker || ! -x $remote_worker ]]; then
+        printf '%s\n' 'guest received an incomplete component-worker package after SCP' >&2
+        find "$root/packaging/systemd" "$artifacts" -maxdepth 1 -type f \
+            -printf '%m %s %p\n' >&2 || true
+        exit 1
+    fi
+    printf 'Guest received worker artifact: %s bytes\n' "$(stat --format '%s' "$remote_worker")"
+fi
 verify_installed_daemon_digest() {
     local installed_daemon_sha256 running_daemon_sha256 daemon_pid
     installed_daemon_sha256=$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)

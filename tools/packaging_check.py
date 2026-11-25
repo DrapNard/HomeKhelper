@@ -192,6 +192,10 @@ def check_optional_builder_deployment() -> None:
         "Environment=HOMEKHELPER_BUILDER_BASE_CACHE=/var/cache/homekhelper-builder/bases",
         "Environment=HOMEKHELPER_BUILDER_STATE_DIRECTORY=/var/lib/homekhelper-builder",
         "Environment=HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=/etc/homekhelper-builder/auth.token",
+        "Environment=HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY=%d/homekhelper-builder-generation.key",
+        "Environment=HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY=%d/homekhelper-builder-response.key",
+        "LoadCredentialEncrypted=homekhelper-builder-generation.key",
+        "LoadCredentialEncrypted=homekhelper-builder-response.key",
         "EnvironmentFile=-/etc/homekhelper-builder/builder.env",
     ):
         if expected not in builder_unit:
@@ -269,6 +273,11 @@ def check_optional_builder_deployment() -> None:
     setup = (ROOT / "packaging/homekhelper-builder-setup.sh").read_text()
     for required in (
         "corec builder-keygen", "corec builder-public-key", "corec builder-import-base",
+        'bootstrap_public_key="$builder_directory/.bootstrap-generation.pub"',
+        '--trusted-public-key "$bootstrap_public_key"',
+        "ensure_builder_host_credential_key", "systemd-creds encrypt --with-key=host",
+        "generation.cred", "response.cred",
+        "host credential key must be root-owned and private",
         "systemctl enable --now homekhelper-builder.service",
         "HOMEKHELPER_PLUGIN_BUILDER_URL", "HTTPS_URL",
         "trap builder_setup_cleanup EXIT",
@@ -312,12 +321,30 @@ def check_optional_builder_deployment() -> None:
         "server-enable)",
         "server-disable)",
         "validate_builder_server_configuration()",
+        "migrate_legacy_builder_signing_credentials()",
+        "systemd-creds encrypt --with-key=host --name=homekhelper-builder-generation.key",
+        "HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY|HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY",
+        "systemd could not reload the builder credential unit",
+        "builder service could not restart with encrypted credentials",
         "builder_service_health_check()",
         "Builder service: disabled and stopped; signing keys, state, and base cache were preserved.",
         "Builder service: active and healthy (loopback 127.0.0.1:9444).",
     ):
         if required not in setup:
             raise RuntimeError(f"optional builder service lifecycle is incomplete: {required}")
+    server_enable_flow = setup.split("    server-enable)", 1)[1].split("    server-disable)", 1)[0]
+    if server_enable_flow.index("migrate_legacy_builder_signing_credentials") > server_enable_flow.index(
+        "systemctl enable --now homekhelper-builder.service"
+    ):
+        raise RuntimeError("legacy builder signing keys must migrate before systemd activation")
+    if server_enable_flow.index("systemctl daemon-reload") > server_enable_flow.index(
+        "systemctl enable --now homekhelper-builder.service"
+    ):
+        raise RuntimeError("builder activation must reload its credential unit first")
+    if server_enable_flow.index("builder_service_health_check") > server_enable_flow.index(
+        'rm -f -- /etc/homekhelper-builder/generation.key'
+    ):
+        raise RuntimeError("legacy plaintext builder keys must remain until encrypted startup is healthy")
     server_disable_flow = setup.split("    server-disable)", 1)[1].split("    server)", 1)[0]
     if "validate_builder_server_configuration" in server_disable_flow:
         raise RuntimeError("builder server-disable must still stop a service with damaged credentials")
@@ -339,6 +366,12 @@ def check_optional_builder_deployment() -> None:
     if setup.index("imported_base_id=$base_id") < setup.index("corec builder-import-base"):
         raise RuntimeError("builder bootstrap must track the base only after a successful import")
     server_setup_flow = setup.split("    server)\n", 1)[1].split("    client)\n", 1)[0]
+    if not (
+        server_setup_flow.index('install --owner homekhelper-builder --group homekhelper-builder --mode 0400')
+        < server_setup_flow.index('runuser --user homekhelper-builder -- /usr/bin/corec builder-import-base')
+        < server_setup_flow.index('rm -f -- "$bootstrap_public_key"')
+    ):
+        raise RuntimeError("builder base import must use a temporary public key readable to its service account")
     if server_setup_flow.index("builder_service_activation_attempted=1") > server_setup_flow.index(
         "systemctl enable --now homekhelper-builder.service"
     ):
@@ -365,7 +398,7 @@ def check_optional_builder_deployment() -> None:
         "builder setup rollback",
         ".homekhelper-base-import.lock",
         "failed builder bootstrap retained an imported base alongside its persistent lock",
-        "homekhelper-builder:homekhelper-builder:600",
+        "root:root:600",
         '"$setup" server-disable',
         '"$setup" server-enable',
         "builder server-enable accepted an unsafe signing-key mode",

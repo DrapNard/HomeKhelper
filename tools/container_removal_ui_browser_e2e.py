@@ -305,7 +305,7 @@ def click_remove_from_ui(case: str, purge: bool) -> dict:
           const removeConfirmation = [...document.querySelectorAll('#plugin-page input')]
             .find(input => input.placeholder === {json.dumps(f"REMOVE APPLICATION {identifier}")});
           const purgeCheckbox = [...document.querySelectorAll('#plugin-page label.checkbox-field')]
-            .find(label => label.textContent.includes('Also permanently purge this application'))
+            .find(label => label.textContent.includes('Permanently delete selected managed volumes'))
             ?.querySelector('input[type="checkbox"]');
           if (!acknowledgement || !removeConfirmation || !purgeCheckbox)
             throw new Error('individual removal editor did not render both confirmation choices');
@@ -313,18 +313,35 @@ def click_remove_from_ui(case: str, purge: bool) -> dict:
           acknowledgement.dispatchEvent(new Event('change', {{bubbles:true}}));
           removeConfirmation.value = `REMOVE APPLICATION ${{{json.dumps(identifier)}}}`;
           removeConfirmation.dispatchEvent(new Event('input', {{bubbles:true}}));
+          const volumeCheckbox = [...document.querySelectorAll('#plugin-page input[name="purge-volume"]')]
+            .find(input => input.value === {json.dumps(VOLUME)});
+          if (!volumeCheckbox || volumeCheckbox.checked)
+            throw new Error('managed volume was not visible and retained by default');
           if ({str(purge).lower()}) {{
             if (purgeCheckbox.disabled) throw new Error('declared managed-volume purge was disabled');
             purgeCheckbox.checked = true;
             purgeCheckbox.dispatchEvent(new Event('change', {{bubbles:true}}));
+            const volumeSelection = [...document.querySelectorAll('#plugin-page section.manager-form')]
+              .find(section => section.textContent.includes('Choose data to permanently delete'));
+            if (!volumeSelection || volumeSelection.hidden)
+              throw new Error('purge target list did not appear after opting in');
+            volumeCheckbox.checked = true;
+            volumeCheckbox.dispatchEvent(new Event('change', {{bubbles:true}}));
+            const selectedVolumes = [...document.querySelectorAll('#plugin-page input[name="purge-volume"]')]
+              .filter(input => input.checked).map(input => input.value);
+            if (JSON.stringify(selectedVolumes) !== JSON.stringify([{json.dumps(VOLUME)}]))
+              throw new Error(`purge target selection was not exact: ${{JSON.stringify(selectedVolumes)}}`);
             const purgeConfirmation = [...document.querySelectorAll('#plugin-page input')]
-              .find(input => input.placeholder === {json.dumps(f"PURGE APPLICATION DATA {identifier}")});
+              .find(input => input.placeholder === {json.dumps(f"PURGE VOLUMES {VOLUME} FOR {identifier}")});
             if (!purgeConfirmation || !purgeConfirmation.required || purgeConfirmation.hidden)
               throw new Error('purge did not require a separate exact confirmation');
-            purgeConfirmation.value = `PURGE APPLICATION DATA ${{{json.dumps(identifier)}}}`;
+            purgeConfirmation.value = `PURGE VOLUMES ${{{json.dumps(VOLUME)}}} FOR ${{{json.dumps(identifier)}}}`;
             purgeConfirmation.dispatchEvent(new Event('input', {{bubbles:true}}));
           }} else if (purgeCheckbox.checked) {{
             throw new Error('managed-volume purge was selected by default');
+          }} else if ([...document.querySelectorAll('#plugin-page input[name="purge-volume"]')]
+            .some(input => input.checked)) {{
+            throw new Error('a managed volume was selected for deletion by default');
           }}
           const action = [...document.querySelectorAll('#plugin-page button')]
             .find(button => button.textContent.trim() === 'Remove application');
