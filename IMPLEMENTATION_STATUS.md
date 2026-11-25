@@ -18,8 +18,15 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - `files.core.rename` now requests central `files.write` authorization for the destination as well
   as the source. Focused API tests deny both existing and new protected destinations and allow a
   new destination when granted. Module and API tests, formatting, and focused UI/script checks
-  pass. This source change is newer than the signed candidate and still needs inclusion in a new
-  signed candidate before release evidence can cover it.
+  pass.
+- A fresh signed candidate for exact commit `1efbe6732cb83e7a04073f28d0f7456a07916182` was built
+  and verified. Its archive SHA-256 is
+  `5de761d18128172582b508c712f2d5f0230bb039e5f215d21969f4595f647fe2`; its debug daemon SHA-256 is
+  `5694d34d656738660b907f66dcb30ea877f575587490fe7f89d3ab6d3f20a09b`. The existing authenticated
+  Chromium suite passed against this candidate daemon in an isolated state directory inside the
+  Debian guest. The optional LUKS UI checks were skipped because `storage.luks` was not installed.
+  This validates the UI candidate path, not the full signed installer/upgrade gate for this exact
+  commit.
 - All VM-side work used the disposable Debian guest and at most one host logical CPU for heavy
   checks. No host physical disk or macOS test was used. The VM remains available for inspection;
   its test state is clean.

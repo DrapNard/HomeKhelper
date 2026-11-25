@@ -71,6 +71,9 @@ class AcceptanceHarnessTests(unittest.TestCase):
     def test_isolated_ui_browser_uses_the_temporary_daemon_backup_root(self) -> None:
         self.assertIn('HOMEKHELPER_STATE_PATH=str(root / "state.db")', ISOLATED_UI_DRIVER)
         self.assertIn('HOMEKHELPER_UI_BACKUP_ROOT=str(root / "data" / "backups")', ISOLATED_UI_DRIVER)
+        self.assertIn("previous_argv = sys.argv", ISOLATED_UI_DRIVER)
+        self.assertIn("sys.argv = [str(browser_test)]", ISOLATED_UI_DRIVER)
+        self.assertIn("sys.argv = previous_argv", ISOLATED_UI_DRIVER)
         self.assertIn(
             'os.environ.get("HOMEKHELPER_UI_BACKUP_ROOT", "/var/lib/homekhelper/data/backups")',
             UI_BROWSER,

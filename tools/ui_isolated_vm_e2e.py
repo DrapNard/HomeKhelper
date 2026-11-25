@@ -13,6 +13,7 @@ import runpy
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -71,6 +72,7 @@ def main():
                     if response.status != 201:
                         raise RuntimeError("isolated administrator bootstrap failed")
                 previous = os.environ.copy()
+                previous_argv = sys.argv
                 try:
                     for key in list(os.environ):
                         if key.startswith("HOMEKHELPER_"):
@@ -81,8 +83,12 @@ def main():
                         HOMEKHELPER_UI_PASSWORD=password,
                         HOMEKHELPER_UI_BACKUP_ROOT=str(root / "data" / "backups"),
                     )
+                    # `runpy` executes the browser script in-process. Do not leak this wrapper's
+                    # `--daemon` and `--browser-test` options into the browser script's CLI.
+                    sys.argv = [str(browser_test)]
                     runpy.run_path(str(browser_test), run_name="__main__")
                 finally:
+                    sys.argv = previous_argv
                     os.environ.clear()
                     os.environ.update(previous)
             finally:

@@ -115,16 +115,19 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
         exit 2
     }
     readonly candidate_directory="$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)"
-    readonly candidate_daemon="$candidate_directory/target/debug/homekhelperd"
+    readonly candidate_stage=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-ui-candidate.XXXXXXXX")
+    readonly candidate_daemon="$candidate_stage/homekhelperd"
     readonly remote_root="/tmp/homekhelper-ui-candidate-$(id -u)-$$"
     ssh_vm() {
         ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"
     }
     cleanup_candidate() {
+        rm -rf -- "$candidate_stage"
         ssh_vm "case '$remote_root' in /tmp/homekhelper-ui-candidate-*) rm -rf -- '$remote_root';; esac" \
             >/dev/null 2>&1 || true
     }
+    trap cleanup_candidate EXIT
     [[ $HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E == 1 ]] || {
         printf '%s\n' 'HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E must be 1' >&2
         exit 2
@@ -133,18 +136,33 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
         printf '%s\n' 'candidate UI E2E permits SSH only through the VM loopback forward' >&2
         exit 2
     }
-    [[ -f $candidate_daemon && ! -L $candidate_daemon && -x $candidate_daemon ]] || {
-        printf 'signed candidate has no executable daemon: %s\n' "$candidate_daemon" >&2
-        exit 2
-    }
-    trap cleanup_candidate EXIT
     cpu2 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"
     readonly candidate_commit="$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")"
     [[ -n $candidate_commit && $candidate_commit == "$(git -C "$source_root" rev-parse HEAD)" ]] || {
         printf '%s\n' 'signed candidate commit does not match the current checkout' >&2
         exit 2
     }
+    [[ -f $candidate_directory/candidate-artifact.tar \
+        && ! -L $candidate_directory/candidate-artifact.tar \
+        && -f $candidate_directory/artifacts.sha256 \
+        && ! -L $candidate_directory/artifacts.sha256 ]] || {
+        printf '%s\n' 'signed candidate archive or artifact inventory is missing or unsafe' >&2
+        exit 2
+    }
+    readonly candidate_artifact_sha256="$(awk '$2 == "target/debug/homekhelperd" { print $1 }' \
+        "$candidate_directory/artifacts.sha256")"
+    [[ $candidate_artifact_sha256 =~ ^[0-9a-f]{64}$ ]] || {
+        printf '%s\n' 'signed candidate artifact inventory omits the debug daemon digest' >&2
+        exit 2
+    }
+    tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
+        -- target/debug/homekhelperd > "$candidate_daemon"
+    chmod 0700 "$candidate_daemon"
     readonly candidate_sha256="$(sha256sum -- "$candidate_daemon" | cut -d ' ' -f 1)"
+    [[ $candidate_sha256 == "$candidate_artifact_sha256" ]] || {
+        printf '%s\n' 'extracted candidate daemon digest differs from the signed artifact inventory' >&2
+        exit 2
+    }
     ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13' \
         || { printf '%s\n' 'candidate browser E2E requires the loopback Debian 13 QEMU guest'; exit 1; }
     ssh_vm 'if ! command -v chromium >/dev/null; then export TMPDIR=/var/tmp; apt-get update >/dev/null && apt-get install --yes chromium >/dev/null; fi'

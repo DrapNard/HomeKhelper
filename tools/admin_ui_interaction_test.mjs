@@ -2145,6 +2145,14 @@ assert.ok(
 );
 assert.ok(makefile.includes('ui-candidate-vm-e2e:'));
 assert.ok(browserLauncher.includes('candidate_artifact.sh" verify'));
+assert.ok(
+  browserLauncher.includes(
+    'tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar"',
+  ) &&
+    browserLauncher.includes('candidate_artifact_sha256') &&
+    browserLauncher.includes('candidate_sha256 == "$candidate_artifact_sha256"'),
+  'candidate browser gate extracts the daemon from the verified archive and matches its signed digest',
+);
 assert.ok(browserLauncher.includes('ui_isolated_vm_e2e.py'));
 assert.ok(browserLauncher.includes('ui_browser_vm_e2e.py'));
 assert.ok(browserLauncher.includes('homekhelper-ui-candidate-*'));
