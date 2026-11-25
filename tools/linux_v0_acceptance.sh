@@ -258,6 +258,11 @@ run env HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e
 
 run make docker-vm-e2e
 run tools/podman_vm_e2e.sh
+run env HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
+    HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" \
+    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
+    HOMEKHELPER_VM_ADMIN_PASSWORD="$HOMEKHELPER_VM_ADMIN_PASSWORD" \
+    make compose-startup-recovery-vm-e2e
 readonly caddy_vm_root="/var/tmp/homekhelper-container-caddy-v0-${UID}-$$-$RANDOM"
 run env HOMEKHELPER_RUN_CONTAINER_CADDY_VM_E2E=1 \
     HOMEKHELPER_CONTAINER_CADDY_VM_ROOT="$caddy_vm_root" \

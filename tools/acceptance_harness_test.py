@@ -31,6 +31,12 @@ VERIFIED_INSTALL_VM = (Path(__file__).parent / "verified_install_vm_e2e.sh").rea
 CANDIDATE_GATE = (Path(__file__).parent / "verified_install_candidate_vm_e2e.sh").read_text()
 CANDIDATE_ARTIFACT_TEST = (Path(__file__).parent / "candidate_artifact_test.sh").read_text()
 CONTAINER_UI_GATE = (Path(__file__).parent / "container_ui_vm_e2e.sh").read_text()
+COMPOSE_STARTUP_RECOVERY_GATE = (
+    Path(__file__).parent / "compose_startup_recovery_vm_e2e.sh"
+).read_text()
+COMPOSE_STARTUP_RECOVERY_GUEST = (
+    Path(__file__).parent / "compose_startup_recovery_vm_e2e.py"
+).read_text()
 EXTERNAL_FIREWALL_GATE = (Path(__file__).parent / "external_firewall_vm_e2e.sh").read_text()
 CONTAINER_BROWSER_GATE = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
 PROVISION_VM_GATE = (Path(__file__).parent / "provision_debian13_vm.sh").read_text()
@@ -69,6 +75,36 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_compose_startup_recovery_gate_is_signed_offline_and_guest_local(self):
+        self.assertIn("HOMEKHELPER_RUN_COMPOSE_STARTUP_RECOVERY_VM_E2E", COMPOSE_STARTUP_RECOVERY_GATE)
+        self.assertIn('[[ $ssh_host == 127.0.0.1 && $ssh_target == root@127.0.0.1 ]]', COMPOSE_STARTUP_RECOVERY_GATE)
+        self.assertIn('HOMEKHELPER_VM_OFFLINE=1', COMPOSE_STARTUP_RECOVERY_GATE)
+        self.assertIn('candidate_artifact.sh" verify "$candidate_directory"', COMPOSE_STARTUP_RECOVERY_GATE)
+        self.assertIn('HOMEKHELPER_RUN_COMPOSE_STARTUP_RECOVERY_VM_E2E=1', COMPOSE_STARTUP_RECOVERY_GATE)
+        self.assertIn("homekhelperd.service", COMPOSE_STARTUP_RECOVERY_GATE)
+
+        guest = COMPOSE_STARTUP_RECOVERY_GUEST
+        self.assertIn('"qemu", "kvm"', guest)
+        self.assertIn('"--network", "none"', guest)
+        self.assertIn('"podman", "image", "inspect"', guest)
+        self.assertNotRegex(guest, r'(?m)^\s*command\(\["podman", "pull"')
+        self.assertIn('"phase": "staging"', guest)
+        self.assertIn('"--signal=SIGKILL"', guest)
+        self.assertIn('"--kill-whom=main"', guest)
+        self.assertIn('"homekhelper-privileged.service"', guest)
+        self.assertIn('current_id != fixture_ids[name] or running != "true"', guest)
+        self.assertIn("status < 200 or status >= 300", guest)
+        self.assertIn('if runtime_id(name) == expected_id', guest)
+        self.assertIn('Failure artifacts preserved for review', guest)
+
+        makefile = (Path(__file__).parents[1] / "Makefile").read_text()
+        self.assertIn("compose-startup-recovery-vm-e2e:", makefile)
+        acceptance = (Path(__file__).parent / "linux_v0_acceptance.sh").read_text()
+        self.assertIn("make compose-startup-recovery-vm-e2e", acceptance)
+        docs = (Path(__file__).parents[1] / "docs/operations/linux-v0-acceptance.md").read_text()
+        self.assertIn("Compose daemon-crash recovery", docs)
+        self.assertIn("published volume copies", docs)
+
     def _create_signed_archive_only_candidate(self, candidate: Path) -> bytes:
         payloads = {
             "target/debug/homekhelperd": b"signed archive-only daemon fixture\n",
