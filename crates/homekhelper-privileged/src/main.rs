@@ -4049,7 +4049,7 @@ impl SystemActions for LinuxActions {
                     }
                     if exists
                         && let Some(mount_units) =
-                            managed_container_supervisor_mount_units(binary, &runtime, id)?
+                            managed_container_supervisor_mount_units(binary, runtime, id)?
                     {
                         start_supervised_container(id, runtime, runtime_id, &mount_units)?;
                         return Ok(String::new());
@@ -4103,7 +4103,7 @@ impl SystemActions for LinuxActions {
                     if container_runtime_has_id(binary, id)? {
                         let runtime_id = container_runtime_full_id(binary, runtime, id)?;
                         if let Some(mount_units) =
-                            managed_container_supervisor_mount_units(binary, &runtime, id)?
+                            managed_container_supervisor_mount_units(binary, runtime, id)?
                         {
                             start_supervised_container(id, runtime, &runtime_id, &mount_units)?;
                             return Ok(String::new());
@@ -9900,15 +9900,15 @@ fn supervised_runtime_target<'a>(
     let mut start_target = None;
     let mut stop_target = None;
     for line in content.lines() {
-        if let Some(target) = line.strip_prefix(&format!("ExecStart={binary} start ")) {
-            if start_target.replace(target).is_some() {
-                return None;
-            }
+        if let Some(target) = line.strip_prefix(&format!("ExecStart={binary} start "))
+            && start_target.replace(target).is_some()
+        {
+            return None;
         }
-        if let Some(target) = line.strip_prefix(&format!("ExecStop={binary} stop --time 10 ")) {
-            if stop_target.replace(target).is_some() {
-                return None;
-            }
+        if let Some(target) = line.strip_prefix(&format!("ExecStop={binary} stop --time 10 "))
+            && stop_target.replace(target).is_some()
+        {
+            return None;
         }
     }
     let target = start_target?;
