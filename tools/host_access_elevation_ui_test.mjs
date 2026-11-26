@@ -309,4 +309,49 @@ const fileBrowserSource = source.slice(fileBrowserStart, fileBrowserEnd);
 assert.match(fileBrowserSource, /hostFilesystemElevationRejected\(error\)/);
 assert.match(fileBrowserSource, /await renderHostFileBrowser\(root\);/);
 
-console.log('Browser protected-access password+passkey and server lock UI flows passed.');
+const lockedBrowserContext = vm.createContext({
+  document: {
+    createElement: (tagName) => ({
+      tagName,
+      children: [],
+      append(...children) {
+        this.children.push(...children);
+      },
+    }),
+  },
+  hostFileBrowserPath: '/',
+  hostFilesystemElevationActive: () => false,
+  hostFileBreadcrumb: () => ({ tagName: 'nav', children: [] }),
+  ui: {
+    button: (text) => ({ tagName: 'button', textContent: text }),
+    card: () => ({
+      tagName: 'section',
+      children: [],
+      append(...children) {
+        this.children.push(...children);
+      },
+    }),
+  },
+});
+vm.runInContext(`${fileBrowserSource}\nthis.render = renderHostFileBrowser`, lockedBrowserContext);
+const lockedBrowserRoot = {
+  children: [],
+  replaceChildren(...children) { this.children = children; },
+  append(...children) { this.children.push(...children); },
+};
+await lockedBrowserContext.render(lockedBrowserRoot);
+const findText = (node, text) => {
+  if (node?.textContent === text) return node;
+  for (const child of node?.children || []) {
+    const match = findText(child, text);
+    if (match) return match;
+  }
+  return null;
+};
+assert.equal(
+  findText(lockedBrowserRoot, 'Create file'),
+  null,
+  'the locked host-files page does not offer a write action before elevation',
+);
+
+console.log('Browser protected-access, locked host-files actions, and server lock UI flows passed.');

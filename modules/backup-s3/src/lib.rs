@@ -22,11 +22,13 @@ use quick_xml::events::Event;
 use reqwest::{Client, Method, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::BTreeSet,
     ffi::CString,
-    fs::{self, File},
-    io::Read,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -50,6 +52,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MANIFEST_NAME: &str = ".homekhelper-manifest.json";
 const MAX_CA_CERTIFICATE_BYTES: usize = 1024 * 1024;
+const RESTORE_STAGING_PREFIX: &str = ".homekhelper-s3-staging-";
+const RESTORE_RECEIPT_SUFFIX: &str = ".owner.json";
+const MAX_RESTORE_RECEIPT_BYTES: u64 = 16 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -105,6 +110,32 @@ struct ManifestFile {
     path: String,
     size: u64,
     sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct S3RestoreStagingReceipt {
+    schema_version: u32,
+    staging_id: String,
+    plan_id: String,
+    version: String,
+    destination: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct S3RestoreStagingSummary {
+    staging_id: String,
+    version: String,
+    destination: String,
+    state: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct S3RestoreStagingCleanup {
+    id: String,
+    staging_id: String,
+    confirmation: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -651,14 +682,20 @@ impl BackupS3Plugin {
         if fs::symlink_metadata(&target).is_ok() {
             bail!("restore destination already exists; S3 restore never overwrites data")
         }
-        let staging = root.join(format!(
-            ".homekhelper-s3-staging-{}",
-            Uuid::new_v4().simple()
-        ));
-        let staging_for_create = staging.clone();
-        tokio::task::spawn_blocking(move || create_private_directory(&staging_for_create))
-            .await
-            .map_err(|_| anyhow!("S3 staging directory worker terminated unexpectedly"))??;
+        let receipt = S3RestoreStagingReceipt {
+            schema_version: 1,
+            staging_id: Uuid::new_v4().simple().to_string(),
+            plan_id: id.to_owned(),
+            version: version.to_owned(),
+            destination: destination.to_owned(),
+        };
+        let root_for_create = root.clone();
+        let receipt_for_create = receipt.clone();
+        let staging = tokio::task::spawn_blocking(move || {
+            begin_restore_staging(&root_for_create, &receipt_for_create)
+        })
+        .await
+        .map_err(|_| anyhow!("S3 staging directory worker terminated unexpectedly"))??;
         let result = async {
             for entry in &manifest.files {
                 validate_object_key(&entry.path)?;
@@ -704,11 +741,45 @@ impl BackupS3Plugin {
             }))
         }
         .await;
-        if result.is_err() {
-            // The staging path is generated below the managed root and never caller-selected.
-            let _ = tokio::fs::remove_dir_all(&staging).await;
+        match result {
+            Ok(value) => {
+                let root = root.clone();
+                let receipt = receipt.clone();
+                tokio::task::spawn_blocking(move || finish_published_restore(&root, &receipt))
+                    .await
+                    .map_err(|_| {
+                        anyhow!("S3 restore receipt cleanup worker terminated unexpectedly")
+                    })?
+                    .context("S3 restore was published, but its recovery receipt needs cleanup")?;
+                Ok(value)
+            }
+            Err(operation) => {
+                let root_for_cleanup = root.clone();
+                let receipt_for_cleanup = receipt.clone();
+                let cleanup = tokio::task::spawn_blocking(move || {
+                    if validate_staging_directory(&root_for_cleanup, &receipt_for_cleanup.staging_id)?
+                        .is_some()
+                    {
+                        discard_restore_staging_at(&root_for_cleanup, &receipt_for_cleanup)?;
+                        Ok(())
+                    } else {
+                        // Publication may have completed before a later durability check failed.
+                        // Keep the receipt so the UI can tell the administrator to inspect the
+                        // destination instead of silently erasing evidence of an ambiguous result.
+                        bail!("staging is absent; keep its recovery receipt and inspect the destination")
+                    }
+                })
+                .await
+                .map_err(|_| anyhow!("S3 restore cleanup worker terminated unexpectedly"))?;
+                match cleanup {
+                    Ok(()) => Err(operation),
+                    Err(cleanup) => Err(operation).context(format!(
+                        "S3 restore recovery record {} retained: {cleanup:#}",
+                        receipt.staging_id
+                    )),
+                }
+            }
         }
-        result
     }
 }
 
@@ -1126,6 +1197,13 @@ fn inspect_directory(
     for entry in fs::read_dir(directory).context("read S3 backup directory")? {
         let entry = entry?;
         let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(RESTORE_STAGING_PREFIX))
+        {
+            bail!("S3 source contains an interrupted-restore staging entry")
+        }
         let metadata = fs::symlink_metadata(&path).context("inspect S3 backup entry")?;
         if metadata.file_type().is_symlink() {
             bail!("S3 backup source contains a symlink")
@@ -1243,6 +1321,270 @@ fn create_private_directory(path: &Path) -> Result<()> {
         fs::create_dir(path).context("create S3 restore staging directory")?;
     }
     Ok(())
+}
+
+fn valid_staging_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn daemon_user_id() -> libc::uid_t {
+    // SAFETY: geteuid reads the current process credentials and takes no pointers or handles.
+    unsafe { libc::geteuid() }
+}
+
+fn staging_names(staging_id: &str) -> Result<(String, String)> {
+    if !valid_staging_id(staging_id) {
+        bail!("S3 restore staging id is invalid")
+    }
+    let staging = format!("{RESTORE_STAGING_PREFIX}{staging_id}");
+    let receipt = format!("{staging}{RESTORE_RECEIPT_SUFFIX}");
+    Ok((staging, receipt))
+}
+
+fn validate_staging_receipt(receipt: &S3RestoreStagingReceipt) -> Result<()> {
+    if receipt.schema_version != 1
+        || !valid_staging_id(&receipt.staging_id)
+        || !portable_identifier(&receipt.plan_id)
+        || !valid_version(&receipt.version)
+    {
+        bail!("S3 restore staging receipt contains invalid identity data")
+    }
+    let destination = receipt
+        .destination
+        .strip_prefix("files/")
+        .unwrap_or(&receipt.destination);
+    validate_restore_name(destination)
+}
+
+fn staging_receipt_path(root: &Path, staging_id: &str) -> Result<PathBuf> {
+    let (_, receipt) = staging_names(staging_id)?;
+    Ok(root.join(receipt))
+}
+
+fn write_staging_receipt(root: &Path, receipt: &S3RestoreStagingReceipt) -> Result<()> {
+    validate_staging_receipt(receipt)?;
+    let path = staging_receipt_path(root, &receipt.staging_id)?;
+    let bytes = serde_json::to_vec(receipt)?;
+    if bytes.len() as u64 > MAX_RESTORE_RECEIPT_BYTES {
+        bail!("S3 restore staging receipt exceeds its size limit")
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
+        .open(&path)
+        .context("create S3 restore staging ownership receipt")?;
+    file.write_all(&bytes)?;
+    file.sync_all().context("synchronize S3 staging receipt")?;
+    sync_s3_restore_entry(root).context("synchronize S3 staging receipt directory")
+}
+
+fn read_staging_receipt(root: &Path, staging_id: &str) -> Result<S3RestoreStagingReceipt> {
+    let path = staging_receipt_path(root, staging_id)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options
+        .open(&path)
+        .context("open S3 restore staging ownership receipt")?;
+    let metadata = file
+        .metadata()
+        .context("inspect S3 restore staging ownership receipt")?;
+    if !metadata.is_file()
+        || metadata.len() > MAX_RESTORE_RECEIPT_BYTES
+        || metadata.nlink() != 1
+        || metadata.uid() != daemon_user_id()
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("S3 restore staging ownership receipt is not a private daemon-owned regular file")
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_RESTORE_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RESTORE_RECEIPT_BYTES {
+        bail!("S3 restore staging ownership receipt exceeds its size limit")
+    }
+    let receipt: S3RestoreStagingReceipt =
+        serde_json::from_slice(&bytes).context("decode S3 restore staging ownership receipt")?;
+    validate_staging_receipt(&receipt)?;
+    if receipt.staging_id != staging_id {
+        bail!("S3 restore staging receipt id does not match its filename")
+    }
+    Ok(receipt)
+}
+
+fn staging_directory(root: &Path, staging_id: &str) -> Result<PathBuf> {
+    let (staging, _) = staging_names(staging_id)?;
+    Ok(root.join(staging))
+}
+
+fn existing_restore_root(root: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!("managed S3 restore root is not a real directory")
+        }
+        Ok(_) => Ok(Some(
+            fs::canonicalize(root).context("resolve managed S3 restore root")?,
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("inspect managed S3 restore root"),
+    }
+}
+
+fn validate_staging_directory(root: &Path, staging_id: &str) -> Result<Option<PathBuf>> {
+    let canonical_root = fs::canonicalize(root).context("resolve S3 staging root")?;
+    let path = staging_directory(&canonical_root, staging_id)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink()
+                || !metadata.is_dir()
+                || metadata.uid() != daemon_user_id()
+                || metadata.mode() & 0o077 != 0
+            {
+                bail!("owned S3 restore staging path is not a private daemon-owned real directory")
+            }
+            let canonical = fs::canonicalize(&path)?;
+            if canonical != path || canonical.parent() != Some(canonical_root.as_path()) {
+                bail!("owned S3 restore staging directory escaped its managed root")
+            }
+            Ok(Some(canonical))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("inspect S3 restore staging directory"),
+    }
+}
+
+fn begin_restore_staging(root: &Path, receipt: &S3RestoreStagingReceipt) -> Result<PathBuf> {
+    let root = fs::canonicalize(root).context("resolve managed S3 restore root")?;
+    write_staging_receipt(&root, receipt)?;
+    let staging = staging_directory(&root, &receipt.staging_id)?;
+    if let Err(error) = create_private_directory(&staging) {
+        let _ = fs::remove_file(staging_receipt_path(&root, &receipt.staging_id)?);
+        return Err(error);
+    }
+    sync_s3_restore_entry(&root).context("synchronize new S3 restore staging directory")?;
+    Ok(staging)
+}
+
+fn discard_restore_staging_at(root: &Path, receipt: &S3RestoreStagingReceipt) -> Result<bool> {
+    validate_staging_receipt(receipt)?;
+    let registered = read_staging_receipt(root, &receipt.staging_id)?;
+    if registered != *receipt {
+        bail!("S3 restore staging receipt changed before cleanup")
+    }
+    if let Some(staging) = validate_staging_directory(root, &receipt.staging_id)? {
+        fs::remove_dir_all(&staging).context("remove owned S3 restore staging directory")?;
+        sync_s3_restore_entry(root).context("synchronize removed S3 restore staging directory")?;
+    }
+    fs::remove_file(staging_receipt_path(root, &receipt.staging_id)?)
+        .context("remove S3 restore staging receipt")?;
+    sync_s3_restore_entry(root).context("synchronize removed S3 staging receipt")?;
+    Ok(true)
+}
+
+fn finish_published_restore(root: &Path, receipt: &S3RestoreStagingReceipt) -> Result<()> {
+    let registered = read_staging_receipt(root, &receipt.staging_id)?;
+    if registered != *receipt {
+        bail!("S3 restore staging receipt changed before publication cleanup")
+    }
+    if validate_staging_directory(root, &receipt.staging_id)?.is_some() {
+        bail!("S3 restore staging directory still exists after publication")
+    }
+    fs::remove_file(staging_receipt_path(root, &receipt.staging_id)?)
+        .context("remove completed S3 restore receipt")?;
+    sync_s3_restore_entry(root).context("synchronize completed S3 restore receipt removal")
+}
+
+fn list_restore_staging(
+    data_root: &Path,
+    files_root: Option<&Path>,
+    plan_id: &str,
+) -> Result<Vec<S3RestoreStagingSummary>> {
+    if !portable_identifier(plan_id) {
+        bail!("S3 backup plan id is invalid")
+    }
+    let mut roots = existing_restore_root(data_root)?
+        .into_iter()
+        .collect::<Vec<_>>();
+    if let Some(files_root) = files_root
+        && let Some(files_root) = existing_restore_root(files_root)?
+        && !roots.contains(&files_root)
+    {
+        roots.push(files_root);
+    }
+    let mut summaries = Vec::new();
+    for root in roots {
+        for entry in fs::read_dir(&root).context("list S3 restore staging receipts")? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(staging_id) = name
+                .strip_prefix(RESTORE_STAGING_PREFIX)
+                .and_then(|name| name.strip_suffix(RESTORE_RECEIPT_SUFFIX))
+            else {
+                continue;
+            };
+            let receipt = read_staging_receipt(&root, staging_id)?;
+            if receipt.plan_id != plan_id {
+                continue;
+            }
+            let present = validate_staging_directory(&root, staging_id)?.is_some();
+            summaries.push(S3RestoreStagingSummary {
+                staging_id: staging_id.to_owned(),
+                version: receipt.version,
+                destination: receipt.destination,
+                state: if present { "staged" } else { "missing" }.into(),
+            });
+        }
+    }
+    summaries.sort_by(|left, right| left.staging_id.cmp(&right.staging_id));
+    Ok(summaries)
+}
+
+fn discard_restore_staging(
+    data_root: &Path,
+    files_root: Option<&Path>,
+    plan_id: &str,
+    staging_id: &str,
+    confirmation: &str,
+) -> Result<bool> {
+    if !portable_identifier(plan_id) || !valid_staging_id(staging_id) {
+        bail!("S3 backup plan or staging id is invalid")
+    }
+    if confirmation != format!("DISCARD S3 RESTORE STAGING {staging_id}") {
+        bail!("S3 restore staging discard confirmation does not match")
+    }
+    let mut roots = existing_restore_root(data_root)?
+        .into_iter()
+        .collect::<Vec<_>>();
+    if let Some(files_root) = files_root
+        && let Some(files_root) = existing_restore_root(files_root)?
+        && !roots.contains(&files_root)
+    {
+        roots.push(files_root);
+    }
+    let mut found = None;
+    for root in roots {
+        let path = staging_receipt_path(&root, staging_id)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) if found.is_some() => bail!("duplicate S3 restore staging receipts were found"),
+            Ok(_) => found = Some(root),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect S3 restore staging receipt"),
+        }
+    }
+    let root = found.context("S3 restore staging record was not found")?;
+    let receipt = read_staging_receipt(&root, staging_id)?;
+    if receipt.plan_id != plan_id {
+        bail!("S3 restore staging record belongs to another plan")
+    }
+    discard_restore_staging_at(&root, &receipt)
 }
 
 /// Atomically publish a verified restore only if the destination is absent. Unsupported
@@ -2302,13 +2644,16 @@ impl Plugin for BackupS3Plugin {
             PluginOperation { id: "versions".into(), title: "List S3 backup versions".into(), description: "List completed HomeKhelper S3 versions; incomplete multipart uploads are not returned.".into(), kind: OperationKind::Query, capability: "backup.s3.view".into(), input_example: serde_json::json!({"id":"offsite"}) },
             PluginOperation { id: "verify".into(), title: "Verify S3 backup version".into(), description: "Download each object and verify its size and SHA-256 against the version manifest.".into(), kind: OperationKind::Query, capability: "backup.s3.verify".into(), input_example: serde_json::json!({"id":"offsite","version":"0123456789abcdef0123456789abcdef"}) },
             PluginOperation { id: "restore".into(), title: "Restore S3 backup version".into(), description: "Check file.write ACLs for the destination and every manifest file, download into a new managed-root staging directory, verify every object, and publish only after complete verification. Prefix the destination with files/ to restore into the file-explorer root. Existing destinations are never overwritten.".into(), kind: OperationKind::Command, capability: "backup.s3.restore".into(), input_example: serde_json::json!({"id":"offsite","version":"0123456789abcdef0123456789abcdef","destination":"files/restore-2026-10-27"}) },
+            PluginOperation { id: "staging_status".into(), title: "Inspect interrupted S3 restores".into(), description: "List only restore staging directories recorded by HomeKhelper. A missing staging directory indicates publication may already have completed; inspect the destination before removing its receipt.".into(), kind: OperationKind::Query, capability: "backup.s3.view".into(), input_example: serde_json::json!({"id":"offsite"}) },
+            PluginOperation { id: "discard_staging".into(), title: "Discard interrupted S3 restore".into(), description: "Remove one HomeKhelper-owned partial restore after exact confirmation. This never removes a published destination or remote backup version.".into(), kind: OperationKind::Command, capability: "backup.s3.restore".into(), input_example: serde_json::json!({"id":"offsite","staging_id":"0123456789abcdef0123456789abcdef","confirmation":"DISCARD S3 RESTORE STAGING 0123456789abcdef0123456789abcdef"}) },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:backup.s3".into()),
-            "upsert" | "remove" | "run" | "versions" | "verify" | "restore" => input
+            "upsert" | "remove" | "run" | "versions" | "verify" | "restore" | "staging_status"
+            | "discard_staging" => input
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .filter(|id| portable_identifier(id))
@@ -2337,6 +2682,11 @@ impl Plugin for BackupS3Plugin {
                     .and_then(serde_json::Value::as_str)
                     .filter(|id| portable_identifier(id))
                     .context("S3 backup plan id is required")?;
+                if !list_restore_staging(&self.source_root, self.files_root.as_deref(), id)?
+                    .is_empty()
+                {
+                    bail!("discard interrupted S3 restores before removing this destination")
+                }
                 self.store()?.delete(PLANS_NAMESPACE, id)?;
                 Ok(serde_json::json!({"removed": id}))
             }
@@ -2368,6 +2718,45 @@ impl Plugin for BackupS3Plugin {
                     .and_then(serde_json::Value::as_str)
                     .context("S3 backup version is required")?;
                 self.verify(id, version).await
+            }
+            "staging_status" => {
+                let _operation = self.operation_gate.enter()?;
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("S3 backup plan id is required")?;
+                let data_root = self.source_root.clone();
+                let files_root = self.files_root.clone();
+                let plan_id = id.to_owned();
+                let staging = tokio::task::spawn_blocking(move || {
+                    list_restore_staging(&data_root, files_root.as_deref(), &plan_id)
+                })
+                .await
+                .map_err(|_| {
+                    anyhow!("S3 restore staging inventory worker terminated unexpectedly")
+                })??;
+                Ok(serde_json::to_value(staging)?)
+            }
+            "discard_staging" => {
+                let _operation = self.operation_gate.enter()?;
+                let cleanup: S3RestoreStagingCleanup = serde_json::from_value(input)?;
+                let data_root = self.source_root.clone();
+                let files_root = self.files_root.clone();
+                let staging_id = cleanup.staging_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    discard_restore_staging(
+                        &data_root,
+                        files_root.as_deref(),
+                        &cleanup.id,
+                        &cleanup.staging_id,
+                        &cleanup.confirmation,
+                    )
+                })
+                .await
+                .map_err(|_| {
+                    anyhow!("S3 restore staging cleanup worker terminated unexpectedly")
+                })??;
+                Ok(serde_json::json!({"discarded":true,"staging_id":staging_id}))
             }
             "restore" => bail!("S3 backup restore requires an invocation authorization context"),
             _ => bail!("unknown S3 backup operation {operation}"),
@@ -2418,6 +2807,129 @@ mod tests {
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             keep_versions: None,
         }
+    }
+
+    fn temporary_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-s3-{label}-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn staging_receipt(plan_id: &str) -> S3RestoreStagingReceipt {
+        S3RestoreStagingReceipt {
+            schema_version: 1,
+            staging_id: Uuid::new_v4().simple().to_string(),
+            plan_id: plan_id.into(),
+            version: "0123456789abcdef0123456789abcdef".into(),
+            destination: "files/restored-copy".into(),
+        }
+    }
+
+    #[test]
+    fn interrupted_restore_is_visible_and_requires_explicit_discard_confirmation() {
+        let root = temporary_root("restore-recovery");
+        let data = root.join("data");
+        let files = root.join("files");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&files).unwrap();
+        let receipt = staging_receipt("offsite");
+        let staging = begin_restore_staging(&files, &receipt).unwrap();
+        fs::write(staging.join("partial.bin"), b"incomplete restore").unwrap();
+
+        let inventory = list_restore_staging(&data, Some(&files), "offsite").unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].staging_id, receipt.staging_id);
+        assert_eq!(inventory[0].state, "staged");
+
+        let confirmation = format!("DISCARD S3 RESTORE STAGING {}", receipt.staging_id);
+        assert!(
+            discard_restore_staging(
+                &data,
+                Some(&files),
+                "offsite",
+                &receipt.staging_id,
+                "wrong confirmation"
+            )
+            .is_err()
+        );
+        assert!(staging.join("partial.bin").is_file());
+
+        assert!(
+            discard_restore_staging(
+                &data,
+                Some(&files),
+                "offsite",
+                &receipt.staging_id,
+                &confirmation
+            )
+            .unwrap()
+        );
+        assert!(!staging.exists());
+        assert!(
+            list_restore_staging(&data, Some(&files), "offsite")
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_recovery_refuses_a_symlinked_staging_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_root("restore-recovery-symlink");
+        let outside = root.join("outside");
+        let managed = root.join("managed");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(outside.join("keep.txt"), b"preserve").unwrap();
+        let receipt = staging_receipt("offsite");
+        let unmarked = staging_directory(&managed, &receipt.staging_id).unwrap();
+        fs::create_dir(&unmarked).unwrap();
+        fs::write(unmarked.join("user.txt"), b"not ours").unwrap();
+        assert!(
+            discard_restore_staging(
+                &managed,
+                None,
+                "offsite",
+                &receipt.staging_id,
+                &format!("DISCARD S3 RESTORE STAGING {}", receipt.staging_id)
+            )
+            .is_err()
+        );
+        assert!(unmarked.join("user.txt").is_file());
+        fs::remove_dir_all(&unmarked).unwrap();
+        write_staging_receipt(&managed, &receipt).unwrap();
+        symlink(
+            &outside,
+            staging_directory(&managed, &receipt.staging_id).unwrap(),
+        )
+        .unwrap();
+
+        assert!(discard_restore_staging_at(&managed, &receipt).is_err());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"preserve");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_restore_staging_keeps_a_receipt_until_operator_acknowledges_it() {
+        let root = temporary_root("restore-recovery-missing");
+        let receipt = staging_receipt("offsite");
+        write_staging_receipt(&root, &receipt).unwrap();
+        let inventory = list_restore_staging(&root, None, "offsite").unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].state, "missing");
+        assert!(discard_restore_staging_at(&root, &receipt).unwrap());
+        assert!(
+            list_restore_staging(&root, None, "offsite")
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2791,6 +3303,14 @@ mod tests {
         fs::write(root.join("source").join(MANIFEST_NAME), b"reserved").unwrap();
         assert!(inspect_source(&root, "source", 32).is_err());
         fs::remove_file(root.join("source").join(MANIFEST_NAME)).unwrap();
+        let staging = root.join("source").join(format!(
+            "{RESTORE_STAGING_PREFIX}{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("partial.bin"), b"must not be uploaded").unwrap();
+        assert!(inspect_source(&root, "source", 32).is_err());
+        fs::remove_dir_all(staging).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(

@@ -47,6 +47,12 @@ change remote bucket policy; prepare a bucket and least-privilege credentials se
   atomically without replacing an existing target.
   Existing destinations are never overwritten. Restore preserves file contents and paths, not
   original ownership, ACLs, timestamps, or special filesystem metadata.
+- **Versions** also shows interrupted local restores. A restore writes a private ownership receipt
+  before downloading; **Discard partial restore** removes only the matching recorded staging
+  directory after confirmation. If the directory is missing, the UI asks the administrator to
+  inspect the destination before clearing the receipt, because publication may have completed
+  before a crash. The destination plan cannot be removed while one of its restore receipts remains.
+  S3 backup source inspection refuses to upload these internal staging entries.
 
 All operations are capability-checked by the normal plugin/API authorization boundary. The
 implementation has focused signing, path-safety, and manifest tests plus the `s3_loopback`

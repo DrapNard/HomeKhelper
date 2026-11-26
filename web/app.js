@@ -5441,6 +5441,7 @@ function hostFileBreadcrumb(root, path) {
 }
 
 async function renderHostFileBrowser(root) {
+  const elevated = hostFilesystemElevationActive();
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'file-browser';
@@ -5464,10 +5465,10 @@ async function renderHostFileBrowser(root) {
     icon: 'file',
     onClick: () => actions.after(hostTextFileCreationForm(root)),
   });
-  actions.append(file);
+  if (elevated) actions.append(file);
   heading.append(title, actions);
   shell.append(heading, hostFileBreadcrumb(root, hostFileBrowserPath));
-  if (!hostFilesystemElevationActive()) {
+  if (!elevated) {
     const locked = ui.card([], { className: 'file-access-card ui-animate-in' });
     const heading = document.createElement('h3');
     heading.textContent = 'Protected system files are locked';
@@ -19626,6 +19627,67 @@ async function renderS3BackupDestinations(shell, root) {
           actions.append(verify, restore);
           row.append(label, actions);
           versions.append(row);
+        }
+        try {
+          const interrupted = await pluginOperation('backup.s3', 'staging_status', {
+            id: destination.id,
+          });
+          if (interrupted.length) {
+            const recovery = ui.card([], {
+              className: 'backup-version-card backup-s3-staging-recovery',
+            });
+            const recoveryTitle = document.createElement('strong');
+            recoveryTitle.textContent = 'Interrupted restores';
+            recovery.append(recoveryTitle);
+            for (const entry of interrupted) {
+              const row = document.createElement('div');
+              row.className = 'backup-s3-staging-row';
+              const summary = document.createElement('p');
+              summary.className = 'hint';
+              summary.textContent =
+                entry.state === 'staged'
+                  ? `Partial restore · ${entry.version} · ${entry.destination}`
+                  : `Staging data is missing · ${entry.version} · inspect ${entry.destination} before clearing this notice`;
+              const discard = ui.button(
+                entry.state === 'staged' ? 'Discard partial restore' : 'Clear recovery notice',
+                { variant: 'ghost', icon: 'trash' },
+              );
+              discard.onclick = async () => {
+                const prompt =
+                  entry.state === 'staged'
+                    ? `Discard the incomplete restore to “${entry.destination}”? Published data is never removed.`
+                    : `The staging folder is gone. Inspect “${entry.destination}” first; clear only its recovery notice?`;
+                if (!window.confirm(prompt)) return;
+                discard.disabled = true;
+                try {
+                  await pluginOperation('backup.s3', 'discard_staging', {
+                    id: destination.id,
+                    staging_id: entry.staging_id,
+                    confirmation: `DISCARD S3 RESTORE STAGING ${entry.staging_id}`,
+                  });
+                  row.remove();
+                  toast(
+                    entry.state === 'staged'
+                      ? 'Partial restore discarded'
+                      : 'Recovery notice cleared',
+                  );
+                } catch (error) {
+                  toast(errorMessage(error, 'The interrupted restore could not be cleared.'));
+                  discard.disabled = false;
+                }
+              };
+              row.append(summary, discard);
+              recovery.append(row);
+            }
+            versions.append(recovery);
+          }
+        } catch (error) {
+          versions.append(
+            ui.alert(errorMessage(error, 'Interrupted restore status could not be loaded.'), {
+              variant: 'warning',
+              icon: 'warning',
+            }),
+          );
         }
       } catch (error) {
         versions.replaceChildren(

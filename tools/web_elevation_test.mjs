@@ -269,7 +269,15 @@ assert.ok(
 assert.ok(!hostFileOpenerRenderer.includes('.innerHTML'));
 assert.ok(fileAcl.includes('function filePolicyRuleApplies('));
 assert.ok(s3RestoreDestination.includes('function validS3RestoreDestination('));
-for (const operation of ['list', 'run', 'versions', 'verify', 'restore']) {
+for (const operation of [
+  'list',
+  'run',
+  'versions',
+  'verify',
+  'restore',
+  'staging_status',
+  'discard_staging',
+]) {
   assert.ok(
     s3BackupUi.includes(`pluginOperation('backup.s3', '${operation}'`),
     `S3 backup workspace must expose the ${operation} operation`,

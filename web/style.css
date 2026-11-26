@@ -1721,6 +1721,21 @@ dialog form {
   margin-top: 10px;
   padding: 13px 15px;
 }
+.backup-s3-staging-recovery {
+  display: grid;
+  justify-content: stretch;
+  align-items: start;
+}
+.backup-s3-staging-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-top: 10px;
+}
+.backup-s3-staging-row .hint {
+  margin: 0;
+}
 .backup-restore-form {
   flex: 1;
   grid-template-columns: minmax(0, 1fr) auto;
