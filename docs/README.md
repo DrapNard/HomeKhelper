@@ -22,6 +22,15 @@
 -   [Secrets](security/secrets.md)
 -   [Security model](security/security-model.md)
 
+## Operations
+
+-   [Linux storage](operations/storage.md)
+-   [SFTP backups](operations/sftp-backup.md)
+-   [S3-compatible backups](operations/s3-backup.md)
+-   [Removable backups](operations/removable-backup.md)
+-   [Backup integrity](operations/backup-integrity.md)
+-   [Release readiness](operations/release-readiness.md)
+
 ## Platforms
 
 -   [Linux](platforms/linux.md)

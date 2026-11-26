@@ -13,6 +13,21 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   DNS. The full API E2E now passes too: its stale group-deletion source assertion was updated to
   verify the shared user/group deletion helper and encoded request behavior.
 
+## Single-node administration and backup UI follow-up — 2026-11-26
+
+- User creation and password reset now ask for a second password entry. A mismatch is rejected
+  in the browser before a request is sent; the confirmation value is never included in API
+  payloads. The focused admin interaction and Chromium-fixture checks pass.
+- The SFTP backup workspace now lets an authorized user create, edit, and remove destinations.
+  It captures only a SecretStore key reference and a pinned SSH fingerprint; removing a plan
+  explicitly leaves remote versions and secrets intact. Its focused UI test covers all three
+  actions and confirms no password/private-key input is rendered.
+- `npm run check` passes the complete web test suite, including the new controls. The pass fixed
+  a stale container-device UI test selector that still expected an older network-helper
+  signature. Formatting, JavaScript syntax, documentation checks, the isolated Cloudflare API
+  lifecycle E2E, and the complete API E2E all pass. The daemon build and the 22 Cloudflare module
+  tests passed with Cargo limited to one core.
+
 ## Single-node Linux acceptance update — 2026-11-25
 
 - Signed candidate `ac1cb3a11e224d2971fc066e1c1ec5d6b5f75851` was verified and installed in the
