@@ -22,6 +22,7 @@ check:
 	node tools/media_preview_accessibility_test.mjs
 	node tools/docker_hub_store_ui_test.mjs
 	node tools/compose_runtime_capability_ui_test.mjs
+	node tools/container_device_access_ui_test.mjs
 	node tools/apps_admin_acl_ui_test.mjs
 	node tools/podman_compose_migration_orchestration_test.mjs
 	node tools/file_context_menu_mobile_ui_test.mjs
@@ -43,6 +44,7 @@ packaging-check:
 	bash tools/reproducible_archive_test.sh
 	bash tools/installer_buildd_upgrade_test.sh
 	bash tools/installer_recovery_test.sh
+	bash tools/fedora_installer_entrypoint_test.sh
 	python3 tools/installer_health_test.py
 	bash tools/installed_diagnostics_test.sh
 	bash tools/release_inputs_test.sh
