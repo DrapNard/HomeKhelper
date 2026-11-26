@@ -7586,96 +7586,9 @@ async function recoverComposeMigrationJournal(journal) {
   return result;
 }
 
-function assertComposeResumeTargets(plan, savedEntries) {
-  if (!Array.isArray(savedEntries) || plan.actions.length !== savedEntries.length) {
-    throw new Error('The saved Compose target no longer matches this recovery plan.');
-  }
-  const canonical = (value) => {
-    if (Array.isArray(value)) return value.map(canonical);
-    if (!value || typeof value !== 'object') return value;
-    return Object.fromEntries(
-      Object.keys(value)
-        .sort()
-        .map((key) => [key, canonical(value[key])]),
-    );
-  };
-  const sameCatalogEntry = (left, right) =>
-    JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
-  const expectedById = new Map(savedEntries.map((entry) => [entry.id, entry]));
-  for (const action of plan.actions) {
-    const expected = expectedById.get(action.id);
-    const actual = action.next;
-    if (!expected || !sameCatalogEntry(actual, expected)) {
-      throw new Error(
-        'Saved Compose target for ' +
-          action.id +
-          ' differs from the complete revalidated catalog entry. No changes were made.',
-      );
-    }
-  }
-}
-
-async function resumeComposeApplyingJournal(journal) {
-  if (journal.phase !== 'applying' || !journal.resume?.entries?.length) {
-    throw new Error('This interrupted transaction has no validated Compose resume target.');
-  }
-  await confirmAdministratorElevation();
-  const prefix = journal.stack_id;
-  const runtime = journal.runtime;
-  const runtimePlugin = runtimePluginId(runtime);
-  const [catalog, apps, stacks, inventory, networks] = await Promise.all([
-    pluginOperation('apps.core', 'list_catalog', {}),
-    pluginOperation('apps.core', 'list', {}),
-    pluginOperation('apps.core', 'list_stacks', {}),
-    pluginOperation(runtimePlugin, 'list', {}),
-    pluginOperation(runtimePlugin, 'list_networks', {}),
-  ]);
-  const entries = journal.resume.entries.map((entry) => structuredClone(entry));
-  const plan = planComposeWorkloadChanges(
-    entries,
-    runtime,
-    catalog,
-    apps,
-    inventory,
-    stacks,
-    prefix,
-    networks,
-  );
-  assertComposeResumeTargets(plan, entries);
-  const selectedRemovals = new Set(journal.resume.selected_removals || []);
-  const candidates = new Set(plan.removalCandidates.map((candidate) => candidate.id));
-  for (const id of selectedRemovals) {
-    if (!portableIdentifier(id)) throw new Error('Saved Compose removal ID is invalid.');
-  }
-  const availableRemovals = new Set([...selectedRemovals].filter((id) => candidates.has(id)));
-  if ([...availableRemovals].some((id) => !id.startsWith(prefix + '-'))) {
-    throw new Error('Saved removal target is outside this Compose stack. No changes were made.');
-  }
-  let removalConfirmation = '';
-  if (availableRemovals.size) {
-    const expected = 'REMOVE COMPOSE WORKLOADS ' + prefix;
-    removalConfirmation = window.prompt('Reconfirm removals by entering: ' + expected) || '';
-    if (removalConfirmation !== expected) {
-      throw new Error('Compose resume was cancelled before any changes were made.');
-    }
-  }
-  const launcherUrls = new Map(Object.entries(journal.resume.launcher_urls || {}));
-  return reconcileComposeWorkloads(
-    plan,
-    launcherUrls,
-    availableRemovals,
-    removalConfirmation,
-    new Map(),
-    () => {},
-    { resume_of: journal.id },
-  );
-}
-
 async function closeUnreplayableComposeReview(journal) {
-  if (journal.phase !== 'applying' || journal.resume) {
-    throw new Error(
-      'Only an applying migration without a safe replay target can be reviewed here.',
-    );
+  if (journal.phase !== 'applying') {
+    throw new Error('Only an applying migration can be closed after manual review.');
   }
   await confirmAdministratorElevation();
   const confirmation = `ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION ${journal.stack_id}`;
@@ -7768,34 +7681,6 @@ async function renderComposeMigrationRecovery(shell) {
         }
       };
       row.append(recover);
-    } else if (journal.phase === 'applying' && journal.resume?.entries?.length) {
-      const resume = document.createElement('button');
-      resume.type = 'button';
-      resume.className = 'ui-button ui-button--primary';
-      resume.textContent = 'Rebuild plan and resume';
-      resume.onclick = async () => {
-        resume.disabled = true;
-        try {
-          const result = await resumeComposeApplyingJournal(journal);
-          toast(
-            'Compose resumed: ' +
-              result.created +
-              ' created, ' +
-              result.updated +
-              ' updated, ' +
-              result.unchanged +
-              ' unchanged.',
-          );
-          await renderAppsManager(shell);
-        } catch (error) {
-          resume.disabled = false;
-          const failure = document.createElement('p');
-          failure.className = 'ui-alert ui-alert--warning';
-          failure.textContent = errorMessage(error, 'Compose resume stopped safely.');
-          row.append(failure);
-        }
-      };
-      row.append(resume);
     } else if (journal.phase === 'applying') {
       const detail = document.createElement('p');
       detail.className = 'workspace-intro';
@@ -13801,7 +13686,7 @@ async function reconcileComposeWorkloads(
   removalConfirmation = '',
   proxyConfigurations = new Map(),
   onMigrationProgress = () => {},
-  resumeOptions = null,
+  composeDocument = null,
 ) {
   const runtimePlugin = runtimePluginId(plan.runtime);
   for (const item of plan.actions) {
@@ -13940,6 +13825,9 @@ async function reconcileComposeWorkloads(
   );
   const hasProxyConfigurations =
     proxyConfigurations.size > 0 || proxyPlans.length > 0 || exposurePlans.length > 0;
+  const hasRuntimeMutations =
+    plan.actions.some((item) => item.action === 'create' || item.action === 'update') ||
+    selectedRemovals.size > 0;
   const hasMutations =
     plan.actions.some((item) => item.action !== 'unchanged') ||
     selectedRemovals.size > 0 ||
@@ -14002,38 +13890,34 @@ async function reconcileComposeWorkloads(
       durableJournal = committed;
     }
   };
-  if (hasMutations || migrations.length || sharedMigrations.length || resumeOptions?.resume_of) {
+  if (hasMutations || migrations.length || sharedMigrations.length) {
     durableJournal = await pluginOperation('apps.core', 'begin_compose_migration', {
       stack_id: nextStack?.id || plan.prefix,
       runtime: plan.runtime,
-      resume_of: resumeOptions?.resume_of || undefined,
-      document: resumeOptions?.resume_of ? undefined : resumeOptions?.document,
-      launcher_urls: resumeOptions?.resume_of ? undefined : Object.fromEntries(launcherUrls),
-      display_names: resumeOptions?.resume_of
-        ? undefined
-        : Object.fromEntries(plan.actions.map((item) => [item.id, item.next.name])),
-      selected_removals: resumeOptions?.resume_of ? undefined : [...selectedRemovals].sort(),
-      removal_confirmation: resumeOptions?.resume_of ? undefined : removalConfirmation,
+      document: composeDocument || undefined,
+      launcher_urls: Object.fromEntries(launcherUrls),
+      display_names: Object.fromEntries(plan.actions.map((item) => [item.id, item.next.name])),
+      selected_removals: [...selectedRemovals].sort(),
+      removal_confirmation: removalConfirmation,
       has_proxy_configurations: hasProxyConfigurations,
-      expected_stack_checked: !resumeOptions?.resume_of,
-      expected_stack: resumeOptions?.resume_of ? undefined : plan.previousStack || null,
-      review_state: resumeOptions?.resume_of
-        ? undefined
-        : {
-            base_stack: plan.previousStack || null,
-            target_stack: nextStack || null,
-            catalog_entries_before: [
-              ...plan.actions.map((item) => item.previous).filter(Boolean),
-              ...plan.removalCandidates
-                .filter((item) => selectedRemovals.has(item.id))
-                .map((item) => item.previous),
-            ],
-            catalog_entries_after: plan.actions.map((item) => item.next).filter(Boolean),
-            proxy_routes_before: proxyRoutesBefore,
-            proxy_routes_after: proxyRoutesAfter,
-            proxy_exposures_before: proxyExposuresBefore,
-            proxy_exposures_after: proxyExposuresAfter,
-          },
+      has_runtime_mutations: hasRuntimeMutations,
+      expected_stack_checked: true,
+      expected_stack: plan.previousStack || null,
+      review_state: {
+        base_stack: plan.previousStack || null,
+        target_stack: nextStack || null,
+        catalog_entries_before: [
+          ...plan.actions.map((item) => item.previous).filter(Boolean),
+          ...plan.removalCandidates
+            .filter((item) => selectedRemovals.has(item.id))
+            .map((item) => item.previous),
+        ],
+        catalog_entries_after: plan.actions.map((item) => item.next).filter(Boolean),
+        proxy_routes_before: proxyRoutesBefore,
+        proxy_routes_after: proxyRoutesAfter,
+        proxy_exposures_before: proxyExposuresBefore,
+        proxy_exposures_after: proxyExposuresAfter,
+      },
     });
   }
   try {
@@ -15524,7 +15408,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
           migrationStatus.textContent = message;
           migrationStatus.hidden = false;
         },
-        { document: composeInput.value },
+        composeInput.value,
       );
       toast(`Compose stack ${stack.name} updated and verified.`);
       await renderAppsManager(root);
@@ -15816,7 +15700,7 @@ function renderComposeImportEditor(root, runtimeOperations) {
             confirmation,
             proxyConfigurations,
             () => {},
-            { document: await file.text() },
+            await file.text(),
           );
           toast(
             `Compose reconciled: ${result.created} created, ${result.updated} updated, ${result.unchanged} unchanged.`,

@@ -82,91 +82,28 @@ assert.ok(
   recoverySource.includes("'rollback_managed_volume_copy'"),
   'shared copies use receipt-bound rollback',
 );
-const resumeTargetStart = source.indexOf('function assertComposeResumeTargets(');
-const resumeTargetEnd = source.indexOf(
-  '\nasync function resumeComposeApplyingJournal(',
-  resumeTargetStart,
-);
-assert.ok(
-  resumeTargetStart >= 0 && resumeTargetEnd > resumeTargetStart,
-  'resume target validation exists',
-);
-const resumeTargetSource = source.slice(resumeTargetStart, resumeTargetEnd);
-const resumeTargetContext = vm.createContext({});
-vm.runInContext(resumeTargetSource, resumeTargetContext);
-const safeEntry = {
-  id: 'media-web',
-  runtime: 'docker',
-  name: 'Web',
-  package: {
-    image: `example.invalid/web@sha256:${'a'.repeat(64)}`,
-    deployment: {
-      ports: [{ host_port: 8080, container_port: 80, protocol: 'tcp' }],
-      volumes: [
-        { name: 'data', mount_path: '/data', storage_root: 'fast', btrfs_compression: 'zstd' },
-      ],
-      networks: [{ name: 'media-default', exposure: 'internal' }],
-      secret_environment: [{ environment: 'API_KEY', secret_ref: 'web-api' }],
-      devices: [],
-      requested_capabilities: [],
-      privileged_access: [],
-    },
-  },
-};
-resumeTargetContext.assertComposeResumeTargets(
-  { actions: [{ id: safeEntry.id, next: safeEntry }] },
-  [safeEntry],
-);
-for (const change of [
-  (entry) => (entry.package.deployment.devices = [{ host_path: '/dev/sda' }]),
-  (entry) => (entry.package.deployment.volumes[0].owner_uid = 0),
-  (entry) => (entry.package.deployment.launcher = { url: 'https://unexpected.invalid' }),
-]) {
-  const changed = structuredClone(safeEntry);
-  change(changed);
-  assert.throws(
-    () =>
-      resumeTargetContext.assertComposeResumeTargets(
-        { actions: [{ id: safeEntry.id, next: changed }] },
-        [safeEntry],
-      ),
-    /complete revalidated catalog entry/,
-    'resume rejects any changed catalog/deployment field before reconcile mutations',
-  );
-}
-const resumeStart = source.indexOf('async function resumeComposeApplyingJournal(');
-const resumeEnd = source.indexOf('\nasync function renderComposeMigrationRecovery(', resumeStart);
-const resumeSource = source.slice(resumeStart, resumeEnd);
-assert.ok(resumeSource.includes('journal.resume.entries.map((entry) => structuredClone(entry))'));
-assert.ok(
-  resumeSource.indexOf('assertComposeResumeTargets(plan, entries)') <
-    resumeSource.indexOf('return reconcileComposeWorkloads('),
-);
-assert.ok(
-  resumeSource.includes("!id.startsWith(prefix + '-')"),
-  'saved removals cannot escape their stack prefix',
-);
-assert.ok(
-  resumeSource.indexOf('await confirmAdministratorElevation();') <
-    resumeSource.indexOf("pluginOperation('apps.core', 'list_catalog'"),
-  'resuming after a daemon interruption requires fresh administrator elevation',
-);
-const recoveryUiResumeSource = source.slice(
+assert.ok(!source.includes('async function resumeComposeApplyingJournal('));
+assert.ok(!source.includes('Rebuild plan and resume'));
+const recoverySectionSource = source.slice(
   recoveryEnd,
   source.indexOf('\nasync function renderAppsManager(', recoveryEnd),
 );
 assert.ok(
-  recoveryUiResumeSource.includes(
-    "journal.phase === 'applying' && journal.resume?.entries?.length",
-  ),
+  !recoverySectionSource.includes('resumeComposeApplyingJournal'),
+  'the Apps UI never executes a client-supplied Compose recovery target',
 );
-assert.ok(
-  recoveryUiResumeSource.includes('resumeComposeApplyingJournal(journal)'),
-  'Apps UI exposes explicit validated resume',
-);
-const applyingJournal = {
-  id: '10000000-0000-4000-8000-000000000001',
-  stack_id: 'media',
+const uiElement = (tagName) => ({
+  tagName,
+  children: [],
+  append(...children) {
+    this.children.push(...children);
+  },
+  setAttribute() {},
+});
+const unreplayableJournal = {
+  version: 1,
+  id: '10000000-0000-4000-8000-000000000002',
+  stack_id: 'proxy-media',
   runtime: 'podman',
   phase: 'applying',
   revision: 7,
@@ -177,65 +114,13 @@ const applyingJournal = {
     ],
     shared_copy_attempts: [],
   },
+  review_state: {},
   resume: {
     entries: [{ id: 'media-web' }, { id: 'media-db' }],
     selected_removals: [],
     launcher_urls: {},
     display_names: {},
   },
-};
-const uiElement = (tagName) => ({
-  tagName,
-  children: [],
-  append(...children) {
-    this.children.push(...children);
-  },
-  setAttribute() {},
-});
-const recoveredResumeCalls = [];
-const recoveryUiContext = vm.createContext({
-  document: { createElement: uiElement },
-  pluginOperation: async (plugin, operation) => {
-    assert.equal(plugin, 'apps.core');
-    assert.equal(operation, 'list_compose_migrations');
-    return [applyingJournal];
-  },
-  resumeComposeApplyingJournal: async (journal) => {
-    recoveredResumeCalls.push(journal);
-    return { created: 0, updated: 2, unchanged: 0 };
-  },
-  toast: () => {},
-  renderAppsManager: async () => {},
-  errorMessage: () => 'resume failed',
-});
-vm.runInContext(
-  `${recoveryUiResumeSource}; globalThis.renderComposeMigrationRecovery = renderComposeMigrationRecovery;`,
-  recoveryUiContext,
-);
-const recoveryShell = uiElement('main');
-await recoveryUiContext.renderComposeMigrationRecovery(recoveryShell);
-const resumeButton = recoveryShell.children[0]?.children[1]?.children.find(
-  (child) => child.tagName === 'button',
-);
-assert.ok(
-  resumeButton,
-  'a fresh Apps page offers explicit resume for a persisted applying journal',
-);
-assert.equal(resumeButton.textContent, 'Rebuild plan and resume');
-assert.match(
-  recoveryShell.children[0].children[1].children[0].textContent,
-  /2 volume copy attempt\(s\)/,
-  'the interrupted transaction still exposes both services after a daemon restart',
-);
-await resumeButton.onclick();
-assert.equal(recoveredResumeCalls.length, 1, 'resume runs only after the administrator clicks');
-assert.equal(recoveredResumeCalls[0].id, applyingJournal.id);
-assert.equal(recoveredResumeCalls[0].resume.entries.length, 2);
-const unreplayableJournal = {
-  ...applyingJournal,
-  id: '10000000-0000-4000-8000-000000000002',
-  stack_id: 'proxy-media',
-  resume: null,
 };
 const reviewPromptAnswers = [
   'ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION proxy-media',
@@ -304,8 +189,10 @@ assert.ok(beginStart >= 0);
 const beginEnd = source.indexOf('\n    });', beginStart);
 const beginRequest = source.slice(beginStart, beginEnd);
 assert.ok(
-  beginRequest.includes('document: resumeOptions?.resume_of ? undefined : resumeOptions?.document'),
+  beginRequest.includes('document: composeDocument || undefined'),
+  'the validated source document is recorded for recovery review',
 );
+assert.ok(!beginRequest.includes('resume_of'), 'new operations cannot request automatic replay');
 assert.ok(beginRequest.includes('has_proxy_configurations:'));
 const recoveryUiStart = recoveryEnd;
 const recoveryUiEnd = source.indexOf('\nasync function renderAppsManager(', recoveryUiStart);
@@ -2124,6 +2011,7 @@ assert.ok(
 );
 assert.equal(createStackJournalInput.expected_stack_checked, true);
 assert.equal(createStackJournalInput.expected_stack, null);
+assert.equal(createStackJournalInput.has_runtime_mutations, true);
 assert.equal(createStackJournalInput.review_state.base_stack, null);
 assert.equal(createStackJournalInput.review_state.target_stack.id, 'media');
 assert.equal(createStackJournalInput.review_state.catalog_entries_after[0].id, 'media-new');

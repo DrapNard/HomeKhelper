@@ -16,7 +16,7 @@ const APPS_NAMESPACE: &str = "apps";
 const CATALOG_NAMESPACE: &str = "apps.catalog";
 const STACKS_NAMESPACE: &str = "apps.stacks";
 const COMPOSE_MIGRATIONS_NAMESPACE: &str = "apps.compose_migrations";
-const COMPOSE_MIGRATION_VERSION: u32 = 1;
+const COMPOSE_MIGRATION_VERSION: u32 = 2;
 const MAX_COMPOSE_MIGRATION_RECORD_BYTES: usize = 512 * 1024;
 pub const APP_MANIFEST_VERSION: u32 = 1;
 pub const APP_PACKAGE_FORMAT_VERSION: u32 = 1;
@@ -121,6 +121,7 @@ fn serialize_compose_migration(journal: &ComposeMigrationJournal) -> Result<Stri
     Ok(serialized)
 }
 
+#[cfg(test)]
 fn validate_compose_migration_resume(
     resume: &ComposeMigrationResume,
     stack_id: &str,
@@ -257,14 +258,19 @@ fn validate_compose_migration_review_state(
     {
         bail!("Compose review state exceeds its workload item limit")
     }
-    for entry in review_state
-        .catalog_entries_before
-        .iter()
-        .chain(&review_state.catalog_entries_after)
-    {
-        AppsPlugin::validate_catalog(entry)?;
-        if entry.runtime != runtime || !entry.id.starts_with(&format!("{stack_id}-")) {
-            bail!("Compose review state contains a workload from another transaction")
+    for entries in [
+        &review_state.catalog_entries_before,
+        &review_state.catalog_entries_after,
+    ] {
+        let mut catalog_ids = BTreeSet::new();
+        for entry in entries {
+            AppsPlugin::validate_catalog(entry)?;
+            if entry.runtime != runtime
+                || !entry.id.starts_with(&format!("{stack_id}-"))
+                || !catalog_ids.insert(entry.id.as_str())
+            {
+                bail!("Compose review state contains a workload from another transaction")
+            }
         }
     }
     let proxy_items = review_state
@@ -1523,6 +1529,10 @@ impl AppsPlugin {
             removal_confirmation: String,
             #[serde(default)]
             has_proxy_configurations: bool,
+            /// Legacy informational hint. This value never authorizes replay: all interrupted
+            /// Compose operations that include a document require manual review.
+            #[serde(default)]
+            has_runtime_mutations: Option<bool>,
             /// When supplied by the Compose UI, atomically compare the stack read in preflight
             /// with the live row before opening the write-ahead journal.
             #[serde(default)]
@@ -1553,6 +1563,7 @@ impl AppsPlugin {
                 || !request.selected_removals.is_empty()
                 || !request.removal_confirmation.is_empty()
                 || request.has_proxy_configurations
+                || request.has_runtime_mutations.is_some()
                 || request.expected_stack_checked
                 || request.expected_stack.is_some()
                 || request.review_state.is_some()
@@ -1570,33 +1581,18 @@ impl AppsPlugin {
             {
                 bail!("Compose transaction is no longer eligible for explicit resume")
             }
-            Some(parent.resume.ok_or_else(|| {
-                anyhow!("Compose transaction has no safe replayable target; review it manually")
-            })?)
+            bail!("automatic Compose replay is disabled; review the interrupted operation manually")
         } else if let Some(document) = request.document.as_deref() {
             if document.is_empty() || document.len() > 256 * 1024 {
                 bail!("Compose resume input must be between 1 byte and 256 KiB")
             }
-            if request.has_proxy_configurations {
-                None
-            } else {
-                let mut entries =
-                    compose_catalog_entries(&request.runtime, &request.stack_id, document)?;
-                for entry in &mut entries {
-                    if let Some(name) = request.display_names.get(&entry.id) {
-                        entry.name = name.clone();
-                    }
-                }
-                let resume = ComposeMigrationResume {
-                    entries,
-                    launcher_urls: request.launcher_urls.clone(),
-                    display_names: request.display_names.clone(),
-                    selected_removals: request.selected_removals.clone(),
-                    removal_confirmation: request.removal_confirmation.clone(),
-                };
-                validate_compose_migration_resume(&resume, &request.stack_id, &request.runtime)?;
-                Some(resume)
-            }
+            // Compose changes can replace runtime objects and affect launcher/proxy state. The
+            // journal's review snapshots originate in the client request, so they cannot prove
+            // that replay is safe after a crash. Validate the document now, but keep recovery
+            // manual until the server owns and authenticates every before/after snapshot.
+            let _validated_entries =
+                compose_catalog_entries(&request.runtime, &request.stack_id, document)?;
+            None
         } else {
             None
         };
@@ -1849,8 +1845,8 @@ impl AppsPlugin {
                     journal.revision
                 )
             }
-            if journal.phase != ComposeMigrationPhase::Applying || journal.resume.is_some() {
-                bail!("only an unreplayable applying journal can be closed after manual review")
+            if journal.phase != ComposeMigrationPhase::Applying {
+                bail!("only an applying journal can be closed after manual review")
             }
             let expected = format!("ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION {}", journal.stack_id);
             if request.confirmation != expected {
@@ -2960,8 +2956,8 @@ impl Plugin for AppsPlugin {
             },
             PluginOperation {
                 id: "list_compose_migrations".into(),
-                title: "List interrupted Compose volume migrations".into(),
-                description: "List active Compose migration recovery journals and recently reviewed records for stacks the caller may manage. Applying journals without a replayable target can be acknowledged after administrator step-up; the journal explicitly records uncertainty and that no rollback was performed.".into(),
+                title: "List interrupted Compose operations".into(),
+                description: "List active Compose recovery journals and recently reviewed records for stacks the caller may manage. Applying operations with runtime replacements or proxy changes are kept for manual review instead of unsafe automatic replay.".into(),
                 kind: OperationKind::Query,
                 capability: "app.stack.manage".into(),
                 input_example: serde_json::json!({}),
@@ -2976,11 +2972,11 @@ impl Plugin for AppsPlugin {
             },
             PluginOperation {
                 id: "begin_compose_migration".into(),
-                title: "Begin durable Compose migration journal".into(),
-                description: "Persist a write-ahead recovery journal before a Compose volume migration mutates workloads or storage.".into(),
+                title: "Begin durable Compose operation journal".into(),
+                description: "Persist stack, workload, and proxy snapshots before Compose changes. Interrupted apply operations are never replayed automatically and require manual review.".into(),
                 kind: OperationKind::Command,
                 capability: "app.stack.manage".into(),
-                input_example: serde_json::json!({"stack_id":"media","runtime":"podman"}),
+                input_example: serde_json::json!({"stack_id":"media","runtime":"podman","expected_stack_checked":true,"expected_stack":null,"has_runtime_mutations":true}),
             },
             PluginOperation {
                 id: "checkpoint_compose_migration".into(),
@@ -3490,20 +3486,51 @@ mod tests {
     }
 
     #[test]
-    fn compose_migration_resume_persists_only_canonical_intent_and_requires_safe_targets() {
+    fn compose_migration_journal_never_replays_client_supplied_compose_targets() {
+        let store = StateStore::open(":memory:").unwrap();
         let plugin = AppsPlugin {
-            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+            state: RwLock::new(Some(store.clone())),
         };
         let document = format!(
             "# COMMENT_SECRET_DO_NOT_PERSIST\nservices:\n  web:\n    image: example.invalid/web@sha256:{}\n",
             "a".repeat(64)
         );
+        let safe_stack = AppStack {
+            manifest_version: 1,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["media-web".into()],
+            networks: vec!["media-default".into()],
+            enabled: true,
+        };
+        let safe_entries = compose_catalog_entries("docker", "media", &document).unwrap();
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &safe_stack.id,
+                &serde_json::to_string(&safe_stack).unwrap(),
+            )
+            .unwrap();
         let begun = plugin
             .begin_compose_migration(serde_json::json!({
                 "stack_id":"media",
                 "runtime":"docker",
                 "document":document,
-                "has_proxy_configurations":false
+                "has_proxy_configurations":false,
+                "has_runtime_mutations":false,
+                "expected_stack_checked":true,
+                "expected_stack":safe_stack.clone(),
+                "review_state":{
+                    "base_stack":safe_stack.clone(),
+                    "target_stack":safe_stack,
+                    "catalog_entries_before":safe_entries.clone(),
+                    "catalog_entries_after":safe_entries,
+                    "proxy_routes_before":[],
+                    "proxy_routes_after":[],
+                    "proxy_exposures_before":[],
+                    "proxy_exposures_after":[]
+                }
             }))
             .unwrap();
         let id = begun["id"].as_str().unwrap();
@@ -3515,7 +3542,112 @@ mod tests {
             .unwrap();
         assert!(!stored.contains("COMMENT_SECRET_DO_NOT_PERSIST"));
         assert!(!stored.contains("\"document\""));
-        assert_eq!(begun["resume"]["entries"][0]["id"], "media-web");
+        assert!(begun["resume"].is_null());
+
+        let replacement = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"media-update",
+                "runtime":"docker",
+                "document":format!(
+                    "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+                    "c".repeat(64)
+                ),
+                "has_proxy_configurations":false,
+                "has_runtime_mutations":true
+            }))
+            .unwrap();
+        assert!(replacement["resume"].is_null());
+
+        let falsified_document = format!(
+            "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+            "d".repeat(64)
+        );
+        let falsified_entries =
+            compose_catalog_entries("docker", "media-falsified", &falsified_document).unwrap();
+        let falsified_target_stack = AppStack {
+            manifest_version: 1,
+            id: "media-falsified".into(),
+            name: "Media falsified".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["media-falsified-web".into()],
+            networks: vec!["media-falsified-default".into()],
+            enabled: true,
+        };
+        let falsified = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"media-falsified",
+                "runtime":"docker",
+                "document":falsified_document,
+                "has_proxy_configurations":false,
+                "has_runtime_mutations":false,
+                "expected_stack_checked":true,
+                "expected_stack":null,
+                "review_state":{
+                    "base_stack":null,
+                    "target_stack":falsified_target_stack,
+                    "catalog_entries_before":[],
+                    "catalog_entries_after":falsified_entries,
+                    "proxy_routes_before":[],
+                    "proxy_routes_after":[],
+                    "proxy_exposures_before":[],
+                    "proxy_exposures_after":[]
+                }
+            }))
+            .unwrap();
+        assert!(
+            falsified["resume"].is_null(),
+            "client-supplied snapshots cannot authorize automatic runtime replay"
+        );
+
+        let stack_change_id = "media-stack-change";
+        let stack_change_entries =
+            compose_catalog_entries("docker", stack_change_id, &falsified_document).unwrap();
+        let base_stack = AppStack {
+            manifest_version: 1,
+            id: stack_change_id.into(),
+            name: "Media stack".into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec![format!("{stack_change_id}-web")],
+            networks: vec![format!("{stack_change_id}-default")],
+            enabled: true,
+        };
+        let target_stack = AppStack {
+            name: "Disabled media stack".into(),
+            enabled: false,
+            ..base_stack.clone()
+        };
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &base_stack.id,
+                &serde_json::to_string(&base_stack).unwrap(),
+            )
+            .unwrap();
+        let stack_changed = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":stack_change_id,
+                "runtime":"docker",
+                "document":falsified_document,
+                "has_proxy_configurations":false,
+                "has_runtime_mutations":false,
+                "expected_stack_checked":true,
+                "expected_stack":base_stack.clone(),
+                "review_state":{
+                    "base_stack":base_stack,
+                    "target_stack":target_stack,
+                    "catalog_entries_before":stack_change_entries.clone(),
+                    "catalog_entries_after":stack_change_entries,
+                    "proxy_routes_before":[],
+                    "proxy_routes_after":[],
+                    "proxy_exposures_before":[],
+                    "proxy_exposures_after":[]
+                }
+            }))
+            .unwrap();
+        assert!(
+            stack_changed["resume"].is_null(),
+            "a client-provided stack snapshot cannot authorize automatic replay"
+        );
 
         let proxy_parent = plugin
             .begin_compose_migration(serde_json::json!({
@@ -3525,7 +3657,8 @@ mod tests {
                     "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
                     "b".repeat(64)
                 ),
-                "has_proxy_configurations":true
+                "has_proxy_configurations":true,
+                "has_runtime_mutations":false
             }))
             .unwrap();
         let proxy_id = proxy_parent["id"].as_str().unwrap();
@@ -3546,7 +3679,7 @@ mod tests {
             retry
                 .unwrap_err()
                 .to_string()
-                .contains("no safe replayable target")
+                .contains("automatic Compose replay is disabled")
         );
 
         let entries = compose_catalog_entries(
@@ -3712,9 +3845,10 @@ mod tests {
     }
 
     #[test]
-    fn only_unreplayable_applying_migrations_can_be_closed_as_reviewed() {
+    fn applying_compose_migrations_can_be_closed_only_after_manual_review() {
+        let store = StateStore::open(":memory:").unwrap();
         let plugin = AppsPlugin {
-            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+            state: RwLock::new(Some(store.clone())),
         };
         let uncertain = plugin
             .begin_compose_migration(serde_json::json!({
@@ -3815,35 +3949,102 @@ mod tests {
                 .is_ok()
         );
 
-        let replayable = plugin
+        let replayable_document = format!(
+            "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+            "b".repeat(64)
+        );
+        let replayable_entries =
+            compose_catalog_entries("podman", "replayable-stack", &replayable_document).unwrap();
+        let replayable_stack = AppStack {
+            manifest_version: 1,
+            id: "replayable-stack".into(),
+            name: "Replayable stack".into(),
+            runtime: AppStackRuntime::Podman,
+            app_ids: vec!["replayable-stack-web".into()],
+            networks: vec!["replayable-stack-default".into()],
+            enabled: true,
+        };
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &replayable_stack.id,
+                &serde_json::to_string(&replayable_stack).unwrap(),
+            )
+            .unwrap();
+        let manual_review = plugin
             .begin_compose_migration(serde_json::json!({
                 "stack_id":"replayable-stack",
                 "runtime":"podman",
-                "document":format!(
-                    "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
-                    "b".repeat(64)
-                )
-            }))
-            .unwrap();
-        plugin
-            .checkpoint_compose_migration(serde_json::json!({
-                "id":replayable["id"],"expected_revision":0,"phase":"applying","recovery":{}
+                "document":replayable_document,
+                "has_proxy_configurations":false,
+                "has_runtime_mutations":false,
+                "expected_stack_checked":true,
+                "expected_stack":replayable_stack.clone(),
+                "review_state":{
+                    "base_stack":replayable_stack.clone(),
+                    "target_stack":replayable_stack,
+                    "catalog_entries_before":replayable_entries.clone(),
+                    "catalog_entries_after":replayable_entries,
+                    "proxy_routes_before":[],
+                    "proxy_routes_after":[],
+                    "proxy_exposures_before":[],
+                    "proxy_exposures_after":[]
+                }
             }))
             .unwrap();
         assert!(
+            manual_review["resume"].is_null(),
+            "even matching client snapshots cannot authorize a saved runtime target"
+        );
+        plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":manual_review["id"],"expected_revision":0,"phase":"applying","recovery":{}
+            }))
+            .unwrap();
+        let journal_id = manual_review["id"].as_str().unwrap();
+        let mut legacy_journal: ComposeMigrationJournal = serde_json::from_str(
+            &store
+                .get(COMPOSE_MIGRATIONS_NAMESPACE, journal_id)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        legacy_journal.version = 1;
+        legacy_journal.resume = Some(ComposeMigrationResume {
+            entries: compose_catalog_entries(
+                "podman",
+                "replayable-stack",
+                &format!(
+                    "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+                    "b".repeat(64)
+                ),
+            )
+            .unwrap(),
+            launcher_urls: BTreeMap::new(),
+            display_names: BTreeMap::new(),
+            selected_removals: Vec::new(),
+            removal_confirmation: String::new(),
+        });
+        store
+            .put(
+                COMPOSE_MIGRATIONS_NAMESPACE,
+                journal_id,
+                &serde_json::to_string(&legacy_journal).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
             plugin
                 .resolve_compose_migration_review(
                     serde_json::json!({
-                        "id":replayable["id"],
+                        "id":manual_review["id"],
                         "expected_revision":1,
                         "confirmation":"ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION replayable-stack",
                         "note":"Inspected the workloads, volumes, and proxy state manually."
                     }),
                     reviewed_by,
                 )
-                .unwrap_err()
-                .to_string()
-                .contains("unreplayable")
+                .unwrap()["phase"],
+            "reviewed"
         );
 
         let not_applying = plugin
@@ -3864,7 +4065,7 @@ mod tests {
                 )
                 .unwrap_err()
                 .to_string()
-                .contains("unreplayable")
+                .contains("only an applying journal")
         );
     }
 
