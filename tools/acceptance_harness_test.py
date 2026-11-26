@@ -109,6 +109,68 @@ class AcceptanceHarnessTests(unittest.TestCase):
         )
         self.assertIn("step 'backup and restore one shared Docker volume", DOCKER_VM_GATE)
 
+    def test_luks_recovery_browser_assertion_is_scoped_to_its_form(self):
+        self.assertIn(
+            "form.querySelectorAll('.luks-recovery-fields input')",
+            CONTAINER_BROWSER_GATE,
+        )
+        self.assertNotIn(
+            "document.querySelectorAll('.luks-recovery-fields input')",
+            CONTAINER_BROWSER_GATE,
+        )
+
+    def test_invalid_boot_secret_reference_uses_native_constraint_validation(self):
+        scenario = CONTAINER_BROWSER_GATE.split(
+            "secretKey.value = 'invalid reference';", 1
+        )[1].split("await setBootEnable();", 1)[0]
+        self.assertIn("secretKey.validity.patternMismatch", scenario)
+        self.assertIn("|| bootForm.checkValidity()", scenario)
+        self.assertIn("bootForm.requestSubmit()", scenario)
+        self.assertIn("calls.length !== bootCallsBefore", scenario)
+        self.assertNotIn("invalid boot SecretStore reference rejection did not render", scenario)
+
+    def test_luks_recovery_count_excludes_later_boot_unlock_calls(self):
+        self.assertIn(
+            "allThreeActionsElevated: calls.slice(before, before + 3).length === 3",
+            CONTAINER_BROWSER_GATE,
+        )
+
+    def test_luks_recovery_expected_confirmations_include_boot_unlock_actions(self):
+        self.assertIn(
+            '"enable_boot_unlock",\n                    "disable_boot_unlock",',
+            CONTAINER_BROWSER_GATE,
+        )
+        self.assertIn(
+            '"ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media",',
+            CONTAINER_BROWSER_GATE,
+        )
+        self.assertIn(
+            '"DISABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media",',
+            CONTAINER_BROWSER_GATE,
+        )
+
+    def test_browser_fixture_cleanup_requires_csrf_and_confirms_absence(self):
+        self.assertIn(
+            "sessionStorage.getItem('homekhelper.csrf') || activeSession.csrf_token",
+            CONTAINER_BROWSER_GATE,
+        )
+        self.assertIn("could not remove old browser-e2e user fixture", CONTAINER_BROWSER_GATE)
+        self.assertIn("could not remove old browser-e2e group fixture", CONTAINER_BROWSER_GATE)
+        self.assertIn(
+            "browser-e2e user/group fixtures remained after pre-run cleanup",
+            CONTAINER_BROWSER_GATE,
+        )
+
+    def test_management_workspace_gate_waits_for_all_contribution_cards(self):
+        self.assertIn(
+            "await waitFor(() => pages.every(([, item]) =>",
+            CONTAINER_BROWSER_GATE,
+        )
+        self.assertIn(
+            "management workspace cards to finish rendering",
+            CONTAINER_BROWSER_GATE,
+        )
+
     def test_sftp_gate_covers_committed_rename_ack_loss_and_process_restart(self):
         scenario = SFTP_VM_GATE.split(
             "# Suppress the successful STATUS response to the final atomic rename", 1
@@ -464,6 +526,16 @@ class AcceptanceHarnessTests(unittest.TestCase):
             "Boolean(restoredId && restoredId === beforeRollbackId)",
             CONTAINER_BROWSER_GATE,
         )
+
+    def test_container_stack_browser_uses_current_networks_form_control(self) -> None:
+        app = (Path(__file__).parents[1] / "web/app.js").read_text()
+        self.assertIn("managerTextField('Network names', 'networks'", app)
+        self.assertIn("stackForm.elements.networks.value", CONTAINER_BROWSER_GATE)
+        self.assertIn("editStackForm.elements.networks.value", CONTAINER_BROWSER_GATE)
+        self.assertIn("stackForm.elements.networks.value = editedNetwork", CONTAINER_BROWSER_GATE)
+        self.assertIn("editedStackRecord?.networks?.length === 1", CONTAINER_BROWSER_GATE)
+        self.assertIn("REMOVE NETWORKS ${{editedNetwork}}", CONTAINER_BROWSER_GATE)
+        self.assertNotIn(".elements.network.value", CONTAINER_BROWSER_GATE)
 
     def test_provisioner_ssh_probes_do_not_consume_caller_stdin(self) -> None:
         self.assertIn("root@127.0.0.1 true 2>/dev/null </dev/null; then", PROVISION_VM_GATE)

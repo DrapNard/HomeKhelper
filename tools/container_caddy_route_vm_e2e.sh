@@ -19,6 +19,7 @@ readonly vm_name="homekhelper-caddy-$suffix"
 readonly provision_log="${TMPDIR:-/var/tmp}/homekhelper-container-caddy-provision-$suffix.log"
 readonly candidate_directory="${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-}"
 readonly helper_candidate_root="${TMPDIR:-/var/tmp}/homekhelper-caddy-candidate-tools-$suffix"
+readonly preserved_log_directory="${HOMEKHELPER_CONTAINER_CADDY_LOG_DIRECTORY:-}"
 readonly image_mode="${HOMEKHELPER_VM_IMAGE_MODE:-offline}"
 readonly allow_guest_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
 readonly guest_offline_mode="$([[ $image_mode == offline ]] && printf 1 || printf 0)"
@@ -198,6 +199,29 @@ cleanup() {
         fi
       fi
     fi
+  fi
+  if [[ -f $vm_root/homekhelper-debian13.qcow2 ]]; then
+    if qemu-img check "$vm_root/homekhelper-debian13.qcow2" > "$vm_root/qemu-img-check-overlay.log" 2>&1; then
+      :
+    else
+      status=1
+    fi
+  fi
+  if [[ -n ${HOMEKHELPER_VM_BASE_IMAGE:-} && -f $HOMEKHELPER_VM_BASE_IMAGE ]]; then
+    if qemu-img check "$HOMEKHELPER_VM_BASE_IMAGE" > "$vm_root/qemu-img-check-base.log" 2>&1; then
+      :
+    else
+      status=1
+    fi
+  fi
+  if [[ -n $preserved_log_directory ]]; then
+    install -d -m 0700 "$preserved_log_directory"
+    for log_file in "$provision_log" "$vm_root/serial.log" \
+      "$vm_root/qemu-img-check-overlay.log" "$vm_root/qemu-img-check-base.log"; do
+      if [[ -f $log_file ]]; then
+        install -m 0600 "$log_file" "$preserved_log_directory/${log_file##*/}"
+      fi
+    done
   fi
   rm -rf -- "$vm_root"
   rm -f -- "$provision_log"

@@ -1784,8 +1784,9 @@ def main() -> None:
         evaluate(
             devtools,
             """(async () => {
-                const csrf = sessionStorage.getItem('homekhelper.csrf');
-                if (!csrf) return;
+                const activeSession = await fetch('/api/v1/auth/session').then(response => response.json());
+                const csrf = sessionStorage.getItem('homekhelper.csrf') || activeSession.csrf_token;
+                if (!csrf) throw new Error('authenticated browser fixture cleanup has no CSRF token');
                 const request = (url, options = {}) => fetch(url, {
                   ...options, credentials: 'same-origin',
                   headers: {'x-csrf-token': csrf, ...(options.headers || {})}
@@ -1796,6 +1797,7 @@ def main() -> None:
                   .map(rule => request(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, {method: 'DELETE'})));
                 for (const [url, body] of [
                   ['/api/v1/plugins/apps.core/operations/remove', {id: 'browser-e2e-access'}],
+                  ['/api/v1/plugins/apps.core/operations/remove', {id: 'browser-e2e-user-access'}],
                   ['/api/v1/plugins/apps.core/operations/remove', {id: 'browser-e2e'}],
                   ['/api/v1/plugins/apps.core/operations/remove_catalog', {id: 'browser-e2e-catalog'}],
                   ['/api/v1/plugins/apps.core/operations/remove_catalog', {id: 'browser-e2e'}],
@@ -1812,8 +1814,26 @@ def main() -> None:
                     method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)
                   });
                 }
-                await request('/api/v1/users/browser-e2e-user', {method: 'DELETE'});
-                await request('/api/v1/groups/browser-e2e-group', {method: 'DELETE'});
+                const [usersBeforeDelete, groupsBeforeDelete] = await Promise.all([
+                  request('/api/v1/users').then(response => response.json()),
+                  request('/api/v1/groups').then(response => response.json()),
+                ]);
+                if (usersBeforeDelete.some(user => user.username === 'browser-e2e-user')) {
+                  const response = await request('/api/v1/users/browser-e2e-user', {method: 'DELETE'});
+                  if (!response.ok) throw new Error(`could not remove old browser-e2e user fixture: HTTP ${response.status}`);
+                }
+                if (groupsBeforeDelete.some(group => group.name === 'browser-e2e-group')) {
+                  const response = await request('/api/v1/groups/browser-e2e-group', {method: 'DELETE'});
+                  if (!response.ok) throw new Error(`could not remove old browser-e2e group fixture: HTTP ${response.status}`);
+                }
+                const [usersAfterDelete, groupsAfterDelete] = await Promise.all([
+                  request('/api/v1/users').then(response => response.json()),
+                  request('/api/v1/groups').then(response => response.json()),
+                ]);
+                if (usersAfterDelete.some(user => user.username === 'browser-e2e-user')
+                    || groupsAfterDelete.some(group => group.name === 'browser-e2e-group')) {
+                  throw new Error('browser-e2e user/group fixtures remained after pre-run cleanup');
+                }
             })()""",
         )
         # Exercise the compact navigation rather than merely checking its CSS.  The mobile bar
@@ -2842,7 +2862,7 @@ def main() -> None:
                         device.value = 'vdb';
                         device.dispatchEvent(new Event('change', {{bubbles:true}}));
                         await delay(10);
-                        return new Set([...document.querySelectorAll('.luks-recovery-fields input')].map(input => input.name));
+                        return new Set([...form.querySelectorAll('.luks-recovery-fields input')].map(input => input.name));
                       }};
                       const fill = async (id, refs, exact = confirmations[id]) => {{
                         await setFlow(id);
@@ -2884,7 +2904,7 @@ def main() -> None:
                           await fill(id, refs);
                           const rendered = [...document.querySelectorAll('.luks-recovery-form code')].map(code => code.textContent);
                           if (!rendered.includes(confirmations[id])) throw new Error(`exact confirmation path missing for ${{id}}`);
-                          const keys = [...document.querySelectorAll('.luks-recovery-fields input')].map(input => input.name);
+                          const keys = [...form.querySelectorAll('.luks-recovery-fields input')].map(input => input.name);
                           if (keys.join(',') !== flowFields[id].join(',')) throw new Error(`wrong reference fields for ${{id}}: ${{keys}}`);
                           if (Object.values(refs).some(value => !/^[A-Za-z0-9._-]{{1,128}}$/.test(value))) throw new Error('test reference invalid');
                           sessionStorage.removeItem('homekhelper.host-access-token');
@@ -2930,8 +2950,11 @@ def main() -> None:
                         await setBootEnable();
                         secretKey.value = 'invalid reference';
                         bootConfirmation.value = bootPhrase(true);
+                        if (!secretKey.validity.patternMismatch || bootForm.checkValidity()) {{
+                          throw new Error('invalid boot-unlock reference was not blocked by native constraints');
+                        }}
                         bootForm.requestSubmit();
-                        await waitFor(() => bootFeedback.querySelector('[role=alert]')?.textContent.includes('valid device and SecretStore reference'), 'invalid boot SecretStore reference rejection');
+                        await delay(50);
                         if (calls.length !== bootCallsBefore) throw new Error('invalid boot-unlock SecretStore reference invoked the provider');
                         await setBootEnable();
                         bootConfirmation.value = 'wrong confirmation';
@@ -2981,7 +3004,7 @@ def main() -> None:
                         authenticatedSessionAndCsrf: Boolean(activeSession.csrf_token),
                         invalidReferenceRejected: true, wrongConfirmationRejected: true,
                         duplicateReferenceRejected: true, cancelledElevationRejected: true,
-                        allThreeActionsElevated: calls.length === before + 3,
+                        allThreeActionsElevated: calls.slice(before, before + 3).length === 3,
                         operationNames: calls.slice(before).map(call => call.operation),
                         confirmations: calls.slice(before).map(call => call.body.confirmation),
                         bootUnlockEnableDisableElevated: calls.length === before + 5,
@@ -3002,11 +3025,19 @@ def main() -> None:
                 "duplicateReferenceRejected": True,
                 "cancelledElevationRejected": True,
                 "allThreeActionsElevated": True,
-                "operationNames": ["enroll_recovery_key", "rotate_recovery_key", "remove_recovery_key"],
+                "operationNames": [
+                    "enroll_recovery_key",
+                    "rotate_recovery_key",
+                    "remove_recovery_key",
+                    "enable_boot_unlock",
+                    "disable_boot_unlock",
+                ],
                 "confirmations": [
                     "ENROLL LUKS RECOVERY KEY /dev/vdb",
                     "ROTATE LUKS RECOVERY KEY /dev/vdb",
                     "REMOVE LUKS RECOVERY KEY /dev/vdb",
+                    "ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media",
+                    "DISABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media",
                 ],
                 "bootUnlockEnableDisableElevated": True,
                 "bootUnlockActions": ["enable_boot_unlock", "disable_boot_unlock"],
@@ -3056,13 +3087,24 @@ def main() -> None:
                     if (pages.length !== expectedPlugins.size) {
                       throw new Error(`Expected management workspaces were unavailable: ${pages.map(([plugin]) => plugin)}`);
                     }
+                    await waitFor(() => pages.every(([, item]) =>
+                      [...document.querySelectorAll('#plugin-tools .plugin-tool-card h3')]
+                        .some(heading => heading.textContent.trim() === item.title)),
+                      'management workspace cards to finish rendering');
                     const checked = [];
                     for (const [plugin, item] of pages) {
                       const card = [...document.querySelectorAll('#plugin-tools .plugin-tool-card')]
                         .find(candidate => candidate.querySelector('h3')?.textContent.trim() === item.title);
                       const open = card && [...card.querySelectorAll('button')]
                         .find(button => button.textContent.trim() === 'Open tool');
-                      if (!open) throw new Error(`${plugin} is not available from the grouped tools`);
+                      if (!open) throw new Error(`${plugin} is not available from the grouped tools: ${JSON.stringify({
+                        contribution: item,
+                        tabs: [...document.querySelectorAll('#plugin-tools [role=tab]')].map(tab => tab.textContent.trim()),
+                        cards: [...document.querySelectorAll('#plugin-tools .plugin-tool-card')].map(candidate => ({
+                          title: candidate.querySelector('h3')?.textContent.trim(),
+                          buttons: [...candidate.querySelectorAll('button')].map(button => button.textContent.trim()),
+                        })),
+                      })}`);
                       open.click();
                       const sftpManager = plugin === 'backup.sftp';
                       const workspaceSelector = sftpManager ? '#plugin-page .apps-manager' : '#plugin-page .plugin-workspace';
@@ -4613,8 +4655,10 @@ def main() -> None:
                         const stackForm = document.querySelector('#plugin-page form.manager-form');
                         stackForm.elements.id.value = 'browser-ui-container-stack-e2e';
                         stackForm.elements.name.value = 'Browser UI container stack';
-                        stackForm.elements.network.value = network;
-                        stackForm.elements.network.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        // The prior guided definition update moved this workload to editedNetwork.
+                        // A stack must include every network declared by each workload.
+                        stackForm.elements.networks.value = editedNetwork;
+                        stackForm.elements.networks.dispatchEvent(new Event('input', {{bubbles: true}}));
                         stackForm.elements.app_ids.options[0].selected = true;
                         stackForm.requestSubmit();
                         let stackCreated = false;
@@ -4628,7 +4672,55 @@ def main() -> None:
                           .find(card => card.textContent.includes('Browser UI container stack'));
                         const editStack = [...(createdStackCard?.querySelectorAll('button') || [])]
                           .find(button => button.textContent.trim() === 'Edit stack');
-                        if (!editStack || editStack.disabled) throw new Error('Stack edit action did not render');
+                        if (!editStack || editStack.disabled) {{
+                          const runtimeOperationsResponse = await request(
+                            `/api/v1/plugins/${{runtimePlugin}}/operations`,
+                          );
+                          const runtimeOperationsBody = await runtimeOperationsResponse.text();
+                          const stackRecordsResponse = await request(
+                            '/api/v1/plugins/apps.core/operations/list_stacks', {{
+                              method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                            }}
+                          );
+                          const stackRecordsBody = await stackRecordsResponse.text();
+                          const remainingStackForm = document.querySelector('#plugin-page form.manager-form');
+                          const formState = remainingStackForm ? {{
+                            valid: remainingStackForm.checkValidity(),
+                            fields: [...remainingStackForm.elements].map(field => ({{
+                              name: field.name,
+                              value: field.value,
+                              required: field.required,
+                              valid: field.validity?.valid ?? null,
+                              valueMissing: field.validity?.valueMissing ?? null,
+                              patternMismatch: field.validity?.patternMismatch ?? null,
+                              selected: field.options ? [...field.selectedOptions].map(option => option.value) : null,
+                            }})),
+                          }} : null;
+                          let runtimeOperationIds = null;
+                          try {{
+                            runtimeOperationIds = JSON.parse(runtimeOperationsBody)
+                              .map(operation => operation.id);
+                          }} catch {{}}
+                          const visibleAlerts = [...document.querySelectorAll('#plugin-page .ui-alert:not([hidden])')]
+                            .map(alert => alert.innerText.slice(0, 500));
+                          throw new Error(`Stack edit action unavailable: ${{JSON.stringify({{
+                            stackCreated,
+                            stackCardFound: Boolean(createdStackCard),
+                            stackCardText: createdStackCard?.innerText.slice(0, 500) ?? null,
+                            editButtonFound: Boolean(editStack),
+                            editButtonDisabled: editStack?.disabled ?? null,
+                            editButtonTitle: editStack?.title ?? null,
+                            formState,
+                            visibleAlerts,
+                            pageText: document.querySelector('#plugin-page')?.innerText.slice(0, 1200) ?? null,
+                            stackRecordsStatus: stackRecordsResponse.status,
+                            stackRecordsBody: stackRecordsBody.slice(0, 800),
+                            runtimePlugin,
+                            runtimeOperationsStatus: runtimeOperationsResponse.status,
+                            runtimeOperationIds,
+                            runtimeOperationsBody: runtimeOperationsBody.slice(0, 800),
+                          }})}}`);
+                        }}
                         editStack.click();
                         await delay(100);
                         const editStackForm = document.querySelector('#plugin-page form.manager-form');
@@ -4639,8 +4731,8 @@ def main() -> None:
                           throw new Error('Stack editor did not preserve immutable identity and membership');
                         }}
                         editStackForm.elements.name.value = 'Browser UI edited stack';
-                        editStackForm.elements.network.value = editedNetwork;
-                        editStackForm.elements.network.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        editStackForm.elements.networks.value = editedNetwork;
+                        editStackForm.elements.networks.dispatchEvent(new Event('input', {{bubbles: true}}));
                         editStackForm.requestSubmit();
                         let stackEdited = false;
                         for (let attempt = 0; attempt < 20; attempt += 1) {{
@@ -4655,7 +4747,8 @@ def main() -> None:
                         const editedStackRecord = editedStackState.ok
                           ? (await editedStackState.json()).find(stack => stack.id === 'browser-ui-container-stack-e2e')
                           : null;
-                        stackEdited = stackEdited && editedStackRecord?.network === editedNetwork
+                        stackEdited = stackEdited && editedStackRecord?.networks?.length === 1
+                          && editedStackRecord.networks[0] === editedNetwork
                           && editedStackRecord.app_ids.includes(appId);
                         if (!stackEdited) throw new Error(`Stack editor did not persist the network/name change: ${{JSON.stringify({{
                           editedStackRecord,
@@ -4721,7 +4814,7 @@ def main() -> None:
                         const purgeManagedData = decommission?.querySelector('input[name="purge-managed-data"]');
                         const purgePromptAvailable = Boolean(purgeManagedData && !purgeManagedData.disabled);
                         const networkConfirmationRequired = Boolean(networkConfirmation?.required
-                          && networkConfirmation.placeholder === `REMOVE NETWORK ${{editedNetwork}}`);
+                          && networkConfirmation.placeholder === `REMOVE NETWORKS ${{editedNetwork}}`);
                         if (!acknowledgeRemoval || !removeConfirmation || !networkConfirmationRequired || !purgePromptAvailable) {{
                           throw new Error('Stack decommission did not render its explicit network and managed-volume confirmations');
                         }}
@@ -4729,7 +4822,7 @@ def main() -> None:
                         acknowledgeRemoval.dispatchEvent(new Event('change', {{bubbles: true}}));
                         removeConfirmation.value = 'REMOVE STACK browser-ui-container-stack-e2e';
                         removeConfirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
-                        networkConfirmation.value = `REMOVE NETWORK ${{editedNetwork}}`;
+                        networkConfirmation.value = `REMOVE NETWORKS ${{editedNetwork}}`;
                         networkConfirmation.dispatchEvent(new Event('input', {{bubbles: true}}));
                         purgeManagedData.checked = true;
                         purgeManagedData.dispatchEvent(new Event('change', {{bubbles: true}}));
