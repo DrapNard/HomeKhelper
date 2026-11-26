@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install pre-built HomeKhelper artifacts on Debian 13. It never builds software,
+# Install pre-built HomeKhelper artifacts on Debian 13 or Fedora. It never builds software,
 # formats disks, installs providers, or exposes a network listener.
 set -euo pipefail
 umask 022
@@ -170,16 +170,34 @@ for directory in /mnt /mnt/homekhelper "$storage_mount_directory"; do
     [[ ! -L $directory ]] || fail "storage mount path must not contain symbolic links: $directory"
     [[ ! -e $directory || -d $directory ]] || fail "storage mount path component is not a directory: $directory"
 done
-if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    [[ ${ID:-} == debian && ${VERSION_ID:-} == 13* ]] || fail 'this installer supports Debian 13 only'
-fi
+[[ -r /etc/os-release ]] || fail 'cannot determine the Linux distribution'
+# shellcheck disable=SC1091
+. /etc/os-release
+case "${ID:-}" in
+    debian) [[ ${VERSION_ID:-} == 13* ]] || fail 'this installer supports Debian 13 only' ;;
+    fedora) [[ ${VERSION_ID:-} =~ ^[0-9]+$ ]] || fail 'could not determine Fedora release version' ;;
+    *) fail 'this installer supports Debian 13 and Fedora only' ;;
+esac
 command -v systemctl >/dev/null || fail 'systemd is required'
 command -v systemd-analyze >/dev/null || fail 'systemd-analyze is required'
 command -v findmnt >/dev/null || fail 'findmnt is required'
 command -v timeout >/dev/null || fail 'coreutils timeout is required for bounded daemon health checks'
-command -v setfacl >/dev/null || fail 'the Debian acl package is required for managed Btrfs backup snapshots (install acl)'
+command -v setfacl >/dev/null || fail 'the ACL tools are required for managed Btrfs backup snapshots (install acl on Debian or acl on Fedora)'
+
+# Fedora normally runs SELinux in enforcing mode. HomeKhelper does not yet ship a reviewed,
+# versioned SELinux policy module; never disable or weaken SELinux as an installer side effect.
+# A Fedora release is supported only where SELinux is absent or explicitly non-enforcing until
+# that policy is part of a signed release.
+if [[ ${ID:-} == fedora ]]; then
+    command -v selinuxenabled >/dev/null \
+        || fail 'policycoreutils is required to check Fedora SELinux state'
+    if selinuxenabled; then
+        command -v getenforce >/dev/null \
+            || fail 'could not determine Fedora SELinux mode; refusing installation'
+        [[ $(getenforce) != Enforcing ]] \
+            || fail 'Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy, which this release does not provide; SELinux was left unchanged'
+    fi
+fi
 
 filesystem=$(findmnt --noheadings --output FSTYPE --target "$(dirname "$state_directory")" | tr -d '[:space:]')
 if [[ $filesystem != btrfs && $allow_unsupported_filesystem != true ]]; then

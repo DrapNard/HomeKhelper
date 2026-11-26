@@ -41,7 +41,7 @@ homekhelper_require_release_tools() {
         command_name=${requirement%%:*}
         package=${requirement#*:}
         command -v "$command_name" >/dev/null 2>&1 || {
-            printf 'HomeKhelper release installer: required command %s is missing (install Debian package %s)\n' \
+            printf 'HomeKhelper release installer: required command %s is missing (install package %s)\n' \
                 "$command_name" "$package" >&2
             return 1
         }

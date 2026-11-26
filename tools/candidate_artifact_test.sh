@@ -137,6 +137,7 @@ grep -Fxq 'packaging/homekhelper-reproducible-archive.sh' "$temporary_root/archi
 grep -Fxq 'packaging/release-inputs.sh' "$temporary_root/archive.list"
 for payload in \
     packaging/install-debian.sh \
+    packaging/install-fedora.sh \
     packaging/install-verified-debian.sh \
     packaging/recover-debian-install.sh \
     packaging/verify-release.sh \
@@ -168,6 +169,7 @@ for override in \
 done
 for payload in \
     packaging/install-debian.sh \
+    packaging/install-fedora.sh \
     packaging/install-verified-debian.sh \
     packaging/recover-debian-install.sh \
     packaging/homekhelper-diagnostics.sh; do

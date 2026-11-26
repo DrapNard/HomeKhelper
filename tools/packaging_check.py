@@ -637,7 +637,10 @@ def check_debian_installer() -> None:
         'btrfs subvolume create "$state_directory"',
         "exists but is not a Btrfs subvolume",
         "btrfs-progs is required for a Btrfs installation",
-        "the Debian acl package is required for managed Btrfs backup snapshots (install acl)",
+        "the ACL tools are required for managed Btrfs backup snapshots",
+        "this installer supports Debian 13 only",
+        "this installer supports Debian 13 and Fedora only",
+        "Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy",
         "python3 is required for structured health checks and installation diagnostics",
         "--artifacts must be a non-symbolic-link directory",
         "missing executable artifact",
@@ -1032,6 +1035,7 @@ def check_verified_debian_release_path() -> None:
         '"$work_directory/release.manifest"',
         '"$work_directory/release.sig"',
         "--allow-unsupported-filesystem)",
+        'fedora) installer="$package_root/packaging/install-fedora.sh" ;;',
     ):
         if expected not in wrapper:
             raise RuntimeError(f"verified Debian release wrapper is missing: {expected}")

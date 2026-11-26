@@ -91,7 +91,7 @@ readonly candidate_packaging="$candidate_root/packaging"
 readonly release_attester="$candidate_packaging/homekhelper-release-attest.sh"
 [[ -f $candidate_root/LICENSE && -f $release_attester && -x $release_attester ]] \
     || fail 'signed candidate omits the license or release attester'
-for relative_path in packaging/install-debian.sh packaging/install-verified-debian.sh \
+for relative_path in packaging/install-debian.sh packaging/install-fedora.sh packaging/install-verified-debian.sh \
     packaging/release-inputs.sh packaging/recover-debian-install.sh \
     packaging/verify-release.sh packaging/installer-health.sh packaging/README.md; do
     cmp --silent -- "$source_root/$relative_path" "$candidate_root/$relative_path" \
@@ -122,6 +122,7 @@ cmp --silent -- "$source_root/LICENSE" "$candidate_root/LICENSE" \
 mkdir -p -- "$package_root/artifacts" "$package_root/packaging/systemd"
 cp -- "$candidate_root/LICENSE" "$package_root/"
 cp -- "$candidate_packaging/install-debian.sh" \
+    "$candidate_packaging/install-fedora.sh" \
     "$candidate_packaging/install-verified-debian.sh" \
     "$candidate_packaging/release-inputs.sh" \
     "$candidate_packaging/recover-debian-install.sh" \

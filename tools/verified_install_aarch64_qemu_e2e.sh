@@ -170,7 +170,7 @@ signing_key=$temporary_root/operator-test-key.pem
 release_attester=$source_root/tools/release_attest.sh
 mkdir -p -- "$package_root/artifacts" "$package_root/packaging/systemd" "$broken_root"
 cp -- "$source_root/LICENSE" "$package_root/"
-cp -- "$source_root/packaging/install-debian.sh" \
+cp -- "$source_root/packaging/install-debian.sh" "$source_root/packaging/install-fedora.sh" \
     "$source_root/packaging/install-verified-debian.sh" \
     "$source_root/packaging/release-inputs.sh" "$source_root/packaging/recover-debian-install.sh" \
     "$source_root/packaging/verify-release.sh" "$source_root/packaging/README.md" \

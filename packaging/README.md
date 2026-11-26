@@ -1,6 +1,6 @@
 # Service installation templates
 
-For a production Debian 13 installation, use the signed release wrapper. It verifies the detached
+For a production Debian 13 or Fedora installation, use the signed release wrapper. It verifies the detached
 Ed25519 signature and archive digest against the operator-provisioned trust root before extraction,
 checks the signed target/metadata and artifact digest inventory, extracts into a private temporary
 directory, and only then invokes the raw installer:
@@ -13,21 +13,26 @@ sudo packaging/install-verified-debian.sh \
   --trust-directory /etc/homekhelper/release-trust --enable
 ```
 
-The wrapper and its verifier must themselves come from a trusted bootstrap source or a previously
+The same wrapper dispatches to the signed Debian or Fedora installer selected from `/etc/os-release`.
+The signed Linux bundle must contain both installer entry points and target-matching Linux binaries.
+Fedora's enforcing SELinux mode is refused until a reviewed policy is shipped in a signed release;
+the installer never disables or weakens SELinux. Fedora hosts need `policycoreutils` so the installer
+can determine SELinux state. The wrapper and its verifier must themselves come from a trusted bootstrap source or a previously
 verified release. Never execute them from an unverified archive. Provision the trust directory and
 public key through a separate trusted channel, and confirm its fingerprint before importing it;
 see the [release trust procedure](../operations/release-readiness.md#release-archive-trust-and-key-rotation).
 `--allow-unsupported-filesystem` is available only to explicitly exercise installs on disposable
 development/test guests without Btrfs; it disables the managed-state filesystem guarantee and
 must not be used for production installations. The installer also requires `python3` for
-structured health checks and the installed diagnostic command, and Debian's `acl` package for
+structured health checks and the distribution's `acl` package for
 managed Btrfs backup snapshots.
 Before signature verification, the signed wrapper checks for `python3`, `openssl`, `sha256sum`,
-`stat`, and `tar`; if one is missing it names the Debian package to install instead of failing later
+`stat`, and `tar`; if one is missing it names the package to install instead of failing later
 with a tool-specific error. The raw installer separately checks the systemd, Btrfs, and ACL tools
 needed by the selected host configuration.
 
-The lower-level `install-debian.sh` accepts an artifact directory for development and VM testing;
+The lower-level `install-debian.sh` accepts an artifact directory for development and VM testing on
+Debian 13 or Fedora (`install-fedora.sh` is the Fedora entry point);
 calling it directly does not authenticate a release archive. It
 creates the dedicated `homekhelper` service account, private Btrfs state subvolume, and service units;
 `homekhelperd` never runs as root. The installer refuses non-Btrfs managed state by default. Its
@@ -63,7 +68,9 @@ paths untouched and preserves snapshots whose manifest is missing or invalid for
 
 ## Linux / systemd
 
-On Debian 13, the production path is the signed release wrapper above. For isolated development
+On Debian 13 and Fedora, the production path is the signed release wrapper above. Fedora's default
+SELinux enforcing configuration remains unsupported until a signed HomeKhelper policy is published.
+For isolated development
 or VM integration tests only, the raw installer can accept local build artifacts:
 
 ```bash

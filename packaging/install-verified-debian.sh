@@ -14,6 +14,8 @@ Usage: sudo packaging/install-verified-debian.sh \
   [--allow-unsupported-filesystem]
 
 The public trust root must be provisioned out of band. The archive is verified before extraction.
+The verified package must contain a Debian or Fedora installer. Fedora support requires a release
+that includes a reviewed SELinux policy; until then this installer fails closed under enforcing SELinux.
 The filesystem override is only for disposable integration tests and development systems.
 EOF
     )
@@ -59,7 +61,7 @@ readonly input_validator="$script_directory/release-inputs.sh"
 # shellcheck source=packaging/release-inputs.sh
 source "$input_validator"
 homekhelper_require_release_tools \
-    || fail 'install the listed Debian packages before running the verified installer'
+    || fail 'install the listed release-verification tools before running the verified installer'
 homekhelper_validate_release_inputs "$archive" "$manifest" "$signature" \
     || fail 'release inputs failed type or size validation'
 
@@ -87,9 +89,19 @@ package_root=$("$verify_helper" \
     "$work_directory/release.sig" \
     "$trust_directory" \
     "$work_directory/extracted")
-installer="$package_root/packaging/install-debian.sh"
+if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+else
+    fail 'cannot determine the Linux distribution'
+fi
+case "${ID:-}" in
+    debian) installer="$package_root/packaging/install-debian.sh" ;;
+    fedora) installer="$package_root/packaging/install-fedora.sh" ;;
+    *) fail "unsupported Linux distribution: ${ID:-unknown}; supported distributions are Debian 13 and Fedora" ;;
+esac
 artifacts="$package_root/artifacts"
-[[ -f $installer && ! -L $installer && -x $installer ]] || fail 'verified Debian installer is missing'
+[[ -f $installer && ! -L $installer && -x $installer ]] || fail 'verified installer for this distribution is missing'
 [[ -d $artifacts && ! -L $artifacts ]] || fail 'verified artifact directory is missing'
 
 if [[ $enable_services == true ]]; then

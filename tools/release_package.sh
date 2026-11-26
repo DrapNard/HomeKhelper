@@ -59,6 +59,7 @@ case "$target" in
         fi
         mkdir -p -- "$package_root/packaging/systemd"
         cp -- "$source_root/packaging/install-debian.sh" \
+            "$source_root/packaging/install-fedora.sh" \
             "$source_root/packaging/install-verified-debian.sh" \
             "$source_root/packaging/installer-health.sh" \
             "$source_root/packaging/release-inputs.sh" \

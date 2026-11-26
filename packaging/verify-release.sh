@@ -150,7 +150,11 @@ fi
     sha256sum --check --strict ARTIFACTS.sha256 >/dev/null
 ) || fail 'an extracted release artifact does not match its signed digest inventory'
 [[ -f $package_root/packaging/install-debian.sh && ! -L $package_root/packaging/install-debian.sh ]] \
-    || fail 'Debian installer is missing from the signed package'
+    || fail 'shared Debian/Fedora systemd installer is missing from the signed package'
+[[ -f $package_root/packaging/install-fedora.sh \
+    && ! -L $package_root/packaging/install-fedora.sh \
+    && -x $package_root/packaging/install-fedora.sh ]] \
+    || fail 'Fedora installer entry point is missing or not executable in the signed package'
 [[ -f $package_root/packaging/recover-debian-install.sh \
     && ! -L $package_root/packaging/recover-debian-install.sh \
     && -x $package_root/packaging/recover-debian-install.sh ]] \
