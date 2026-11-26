@@ -377,6 +377,17 @@ def main() -> None:
                     if (logoutBeforeRecovery.status !== 200) {{
                       throw new Error(`logout before browser recovery ${{logoutBeforeRecovery.status}}`);
                     }}
+                    const recoveryCode = {json.dumps(RECOVERY_CODE)};
+                    const invalidRecoveryCode = recoveryCode.split('').map(
+                      character => character === '0' ? '1' : '0',
+                    ).join('');
+                    const invalidRecovery = await fetch('/api/v1/auth/recovery/challenge', {{
+                      method: 'POST', headers: {{'content-type': 'application/json'}},
+                      body: JSON.stringify({{username: 'passkey-test', recovery_code: invalidRecoveryCode}}),
+                    }});
+                    if (invalidRecovery.status !== 401) {{
+                      throw new Error(`invalid browser recovery code returned ${{invalidRecovery.status}}`);
+                    }}
                     const recoveryButton = document.querySelector('#browser-recovery-open');
                     if (!recoveryButton) throw new Error('browser recovery action did not render');
                     recoveryButton.click();
@@ -386,7 +397,7 @@ def main() -> None:
                       throw new Error('browser recovery form did not open');
                     }}
                     recoveryForm.elements.username.value = 'passkey-test';
-                    recoveryForm.elements.recovery_code.value = {json.dumps(RECOVERY_CODE)};
+                    recoveryForm.elements.recovery_code.value = recoveryCode;
                     const recoveredPassword = {json.dumps(RECOVERED_PASSWORD)};
                     recoveryForm.elements.new_password.value = recoveredPassword;
                     recoveryForm.elements.password_confirmation.value = recoveredPassword;
@@ -446,6 +457,7 @@ def main() -> None:
                       browserElevation: uiElevationRequests.map(item => item.status),
                       tokenExpiresAt: elevated.body.expires_at_unix,
                       browserRecovery: recoveryDialog.open === false,
+                      wrongRecoveryToken: invalidRecovery.status,
                       rejectedRecoveryCsrf,
                       recoveryLogin: recoveredSession.status,
                     }});
@@ -461,6 +473,7 @@ def main() -> None:
             or result.get("elevationReplay") != 401
             or result.get("browserElevation") != [200, 200]
             or result.get("browserRecovery") is not True
+            or result.get("wrongRecoveryToken") != 401
             or result.get("rejectedRecoveryCsrf") != 401
             or result.get("recoveryLogin") != 200
             or not isinstance(result.get("tokenExpiresAt"), int)
@@ -532,7 +545,7 @@ def main() -> None:
         devtools.command("WebAuthn.removeVirtualAuthenticator", authenticatorId=authenticator)
         print(
             "Passkey and browser recovery HTTPS integration passed "
-            "(invalid CSRF rejected, prior sessions revoked, recovery code single-use, "
+            "(wrong recovery code and invalid CSRF rejected, prior sessions revoked, recovery code single-use, "
             "replacement password accepted)."
         )
     finally:
