@@ -162,7 +162,7 @@ assert.ok(
 );
 const lockSource = source.slice(lockStart, lockEnd);
 
-function lockFixture({ status = 200, failureMessage } = {}) {
+function lockFixture({ status = 200, failureMessage, activeRoute = 'home' } = {}) {
   const now = Math.floor(Date.now() / 1000);
   const storage = new Map([
     ['homekhelper.host-access-token', 'active-elevation-token'],
@@ -170,6 +170,8 @@ function lockFixture({ status = 200, failureMessage } = {}) {
   ]);
   const requests = [];
   const notices = [];
+  let hostBrowserRenders = 0;
+  const hostPage = { hidden: false };
   const makeElement = (tagName) => ({
     tagName,
     children: [],
@@ -206,6 +208,7 @@ function lockFixture({ status = 200, failureMessage } = {}) {
       if (selector === '#host-access-error') return { hidden: true };
       if (selector === '#host-access-form') return form;
       if (selector === '#host-access-dialog') return dialog;
+      if (selector === '#plugin-page') return hostPage;
       throw new Error(`unexpected selector ${selector}`);
     },
   };
@@ -219,6 +222,10 @@ function lockFixture({ status = 200, failureMessage } = {}) {
     },
     hostAccessTokenKey: 'homekhelper.host-access-token',
     hostAccessExpiryKey: 'homekhelper.host-access-expiry',
+    activeWorkspaceRoute: () => activeRoute,
+    renderHostFileBrowser: async () => {
+      hostBrowserRenders += 1;
+    },
     Date,
     Number,
     errorMessage: (error) => String(error?.message || error),
@@ -237,7 +244,7 @@ function lockFixture({ status = 200, failureMessage } = {}) {
   });
   vm.runInContext(lockSource, context);
   context.renderHostFilesystemElevation(root);
-  return { root, requests, storage, notices };
+  return { root, requests, storage, notices, get hostBrowserRenders() { return hostBrowserRenders; } };
 }
 
 const locked = lockFixture();
@@ -255,6 +262,14 @@ assert.equal(locked.storage.has('homekhelper.host-access-token'), false);
 assert.equal(locked.storage.has('homekhelper.host-access-expiry'), false);
 assert.match(locked.notices.at(-1), /access is locked/i);
 assert.equal(locked.root.children[0].children[1].textContent, 'Unlock protected files');
+
+const lockedHostWorkspace = lockFixture({ activeRoute: 'plugin:files.host' });
+await lockedHostWorkspace.root.children[0].children[1].onclick();
+assert.equal(
+  lockedHostWorkspace.hostBrowserRenders,
+  1,
+  'locking from Server settings immediately rerenders an open protected-files page',
+);
 
 const expiredLock = lockFixture({
   status: 403,

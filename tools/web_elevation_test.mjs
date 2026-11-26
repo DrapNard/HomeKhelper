@@ -149,6 +149,10 @@ const generationManagementUi = source.slice(
   source.indexOf('function renderGenerationJobs('),
   source.indexOf('function settingsLaunchButton('),
 );
+const generationSubmissionRefreshUi = source.slice(
+  source.indexOf('async function refreshGenerationJobsAfterSubmission('),
+  source.indexOf('function renderGenerationJobs('),
+);
 const shareUi = source.slice(
   source.indexOf('function shareEditor('),
   source.indexOf('function backupEditor('),
@@ -358,6 +362,11 @@ assert.ok(
   'manual signed system deployments must report pending health checks and refresh while the settings view is open',
 );
 assert.ok(
+  generationManagementUi.includes('refreshGenerationJobsAfterSubmission(') &&
+    pluginBuilderUi.includes('refreshGenerationJobsAfterSubmission('),
+  'accepted system and plugin requests must refresh status outside the mutation failure path',
+);
+assert.ok(
   stackDecommissionUi.includes("'purge_managed_volumes'") &&
     stackDecommissionUi.includes('PURGE STACK DATA ${stack.id}') &&
     stackDecommissionUi.includes('PURGE MANAGED VOLUMES ${workload.id}') &&
@@ -496,6 +505,28 @@ for (const invalid of [
 }
 const generationJobContext = vm.createContext({});
 vm.runInContext(generationJobUi, generationJobContext);
+const generationSubmissionRefreshEffects = { rendered: false, toasts: [] };
+const generationSubmissionRefreshContext = vm.createContext({
+  json: async () => {
+    throw new Error('job list unavailable');
+  },
+  errorMessage: (error, fallback) => error?.message || fallback,
+  toast: (message) => generationSubmissionRefreshEffects.toasts.push(message),
+  renderGenerationJobs: () => {
+    generationSubmissionRefreshEffects.rendered = true;
+  },
+});
+vm.runInContext(generationSubmissionRefreshUi, generationSubmissionRefreshContext);
+assert.equal(
+  await generationSubmissionRefreshContext.refreshGenerationJobsAfterSubmission(
+    {},
+    'The deployment was accepted, but its status could not be refreshed.',
+  ),
+  false,
+);
+assert.equal(generationSubmissionRefreshEffects.rendered, false);
+assert.match(generationSubmissionRefreshEffects.toasts[0], /deployment was accepted/);
+assert.match(generationSubmissionRefreshEffects.toasts[0], /job list unavailable/);
 assert.equal(generationJobContext.isTerminalGenerationJob({ state: 'completed' }), true);
 assert.equal(generationJobContext.isTerminalGenerationJob({ state: 'failed' }), true);
 assert.equal(generationJobContext.isTerminalGenerationJob({ state: 'building' }), false);

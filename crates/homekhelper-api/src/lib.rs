@@ -10221,6 +10221,7 @@ mod tests {
 
     struct NestedContextCheckPlugin;
     struct SchemaGuardTestPlugin(Arc<AtomicBool>);
+    struct S3StagingAuthorizationTestPlugin(Arc<AtomicUsize>);
     struct AppOpenTestPlugin;
     struct NodeRoutingTestPlugin;
     struct OpenVsCodeControllerTestDouble {
@@ -10473,6 +10474,67 @@ mod tests {
                 Ok(input)
             } else {
                 anyhow::bail!("unknown operation")
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Plugin for S3StagingAuthorizationTestPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "backup.s3".into(),
+                name: "S3 staging authorization test".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![
+                PluginOperation {
+                    id: "staging_status".into(),
+                    title: "Inspect interrupted restores".into(),
+                    description: "Read staging status for one backup destination.".into(),
+                    kind: OperationKind::Query,
+                    capability: "backup.s3.view".into(),
+                    input_example: serde_json::json!({"id":"offsite"}),
+                },
+                PluginOperation {
+                    id: "discard_staging".into(),
+                    title: "Discard interrupted restore".into(),
+                    description: "Remove one confirmed restore staging directory.".into(),
+                    kind: OperationKind::Command,
+                    capability: "backup.s3.restore".into(),
+                    input_example: serde_json::json!({"id":"offsite","staging_id":"0123456789abcdef0123456789abcdef","confirmation":"DISCARD S3 RESTORE STAGING 0123456789abcdef0123456789abcdef"}),
+                },
+            ]
+        }
+
+        fn operation_resource(
+            &self,
+            operation: &str,
+            input: &serde_json::Value,
+        ) -> anyhow::Result<String> {
+            if !matches!(operation, "staging_status" | "discard_staging")
+                || input.get("id").and_then(serde_json::Value::as_str) != Some("offsite")
+            {
+                anyhow::bail!("invalid S3 recovery operation resource")
+            }
+            Ok("backup.s3:offsite".into())
+        }
+
+        async fn invoke(
+            &self,
+            operation: &str,
+            _input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            match operation {
+                "staging_status" => Ok(serde_json::json!([])),
+                "discard_staging" => Ok(serde_json::json!({"discarded":true})),
+                _ => anyhow::bail!("unknown S3 recovery operation"),
             }
         }
     }
@@ -12375,6 +12437,126 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn s3_restore_recovery_http_enforces_browser_csrf_and_plan_acl() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let user = core
+            .auth
+            .create_user(
+                "s3-recovery-browser",
+                "S3 Recovery Browser",
+                "s3-recovery-browser-password-is-long-enough",
+                false,
+            )
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password(
+                "s3-recovery-browser",
+                "s3-recovery-browser-password-is-long-enough",
+            )
+            .unwrap();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        core.plugins
+            .register(Arc::new(S3StagingAuthorizationTestPlugin(Arc::clone(
+                &invocations,
+            ))))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = router(ApiState::new(Arc::clone(&core), false, false));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let url = |operation: &str| {
+            format!("http://{address}/api/v1/plugins/backup.s3/operations/{operation}")
+        };
+        let request = |operation: &str, include_csrf: bool| {
+            let request = client
+                .post(url(operation))
+                .header(
+                    reqwest::header::COOKIE,
+                    format!("homekhelper_session={}", session.token),
+                )
+                .json(&serde_json::json!({
+                    "id":"offsite",
+                    "staging_id":"0123456789abcdef0123456789abcdef",
+                    "confirmation":"DISCARD S3 RESTORE STAGING 0123456789abcdef0123456789abcdef"
+                }));
+            if include_csrf {
+                request.header("x-csrf-token", &session.csrf_token)
+            } else {
+                request
+            }
+        };
+
+        let missing_csrf = request("staging_status", false).send().await.unwrap();
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        let no_acl = request("staging_status", true).send().await.unwrap();
+        assert_eq!(no_acl.status(), StatusCode::FORBIDDEN);
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "s3-recovery-view-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User(user.username.clone()),
+                resource: "backup.s3:offsite".into(),
+                action: "backup.s3.view".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let status = request("staging_status", true).send().await.unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        assert_eq!(
+            status.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!([])
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        let view_only = request("discard_staging", true).send().await.unwrap();
+        assert_eq!(view_only.status(), StatusCode::FORBIDDEN);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "s3-recovery-restore-allow".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User(user.username.clone()),
+                resource: "backup.s3:offsite".into(),
+                action: "backup.s3.restore".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "s3-recovery-restore-deny".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User(user.username.clone()),
+                resource: "backup.s3:offsite".into(),
+                action: "backup.s3.restore".into(),
+                effect: homekhelper_core::AclEffect::Deny,
+            })
+            .unwrap();
+        let denied_by_policy = request("discard_staging", true).send().await.unwrap();
+        assert_eq!(denied_by_policy.status(), StatusCode::FORBIDDEN);
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
+
+        core.policy.remove_rule("s3-recovery-restore-deny").unwrap();
+        let discarded = request("discard_staging", true).send().await.unwrap();
+        assert_eq!(discarded.status(), StatusCode::OK);
+        assert_eq!(
+            discarded.json::<serde_json::Value>().await.unwrap(),
+            serde_json::json!({"discarded":true})
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 
     #[tokio::test]

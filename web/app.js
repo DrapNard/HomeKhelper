@@ -2076,6 +2076,16 @@ function watchPluginInstallStatus(root, notice, jobId) {
   window.setTimeout(poll, delayMs);
 }
 
+async function refreshGenerationJobsAfterSubmission(root, acceptedMessage) {
+  try {
+    renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+    return true;
+  } catch (error) {
+    toast(`${acceptedMessage} ${errorMessage(error, 'The status list is unavailable.')}`.trim());
+    return false;
+  }
+}
+
 function renderGenerationJobs(root, jobs) {
   root.replaceChildren();
   const heading = document.createElement('div');
@@ -2167,7 +2177,10 @@ function renderGenerationJobs(root, jobs) {
           ? 'Signed generation deployment completed.'
           : `Signed generation deployment ${started.state || 'started'}; checking its health status.`,
       );
-      renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+      await refreshGenerationJobsAfterSubmission(
+        root,
+        'The deployment was accepted, but its status could not be refreshed.',
+      );
     } catch (error) {
       toast(errorMessage(error, 'Signed generation deployment failed.'));
       try {
@@ -2341,7 +2354,10 @@ function renderPluginBuilderInstall(root) {
           toast(
             `Plugin ${installedPluginIds.has(installRequest.plugin_id) ? 'update' : 'installation'} ${job.state}: ${job.generation_id || ''}`.trim(),
           );
-          renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+          await refreshGenerationJobsAfterSubmission(
+            root,
+            'The plugin request was accepted, but its status could not be refreshed.',
+          );
         } catch (error) {
           toast(errorMessage(error, 'Plugin installation failed.'));
           try {
@@ -2434,7 +2450,10 @@ function renderPluginBuilderInstall(root) {
               }),
             });
             toast(`Plugin removal ${job.state}: ${job.generation_id || ''}`.trim());
-            renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+            await refreshGenerationJobsAfterSubmission(
+              root,
+              'The plugin removal was accepted, but its status could not be refreshed.',
+            );
           } catch (error) {
             toast(errorMessage(error, 'Plugin removal failed.'));
             try {
@@ -3014,6 +3033,10 @@ function renderHostFilesystemElevation(root) {
         });
         clearHostFilesystemElevation();
         renderHostFilesystemElevation(root);
+        if (activeWorkspaceRoute() === 'plugin:files.host') {
+          const page = document.querySelector('#plugin-page');
+          if (!page.hidden) await renderHostFileBrowser(page);
+        }
         toast('Protected host filesystem access is locked.');
       } catch (error) {
         if (
@@ -19558,75 +19581,84 @@ async function renderS3BackupDestinations(shell, root) {
       versions.replaceChildren(loading);
       versionsButton.disabled = true;
       try {
-        const records = await pluginOperation('backup.s3', 'versions', { id: destination.id });
-        versions.replaceChildren();
-        if (!records.length) {
-          versions.append(
-            ui.emptyState('No completed versions', 'Run a backup to create the first version.', {
-              icon: 'archive',
+        try {
+          const records = await pluginOperation('backup.s3', 'versions', { id: destination.id });
+          versions.replaceChildren();
+          if (!records.length) {
+            versions.append(
+              ui.emptyState('No completed versions', 'Run a backup to create the first version.', {
+                icon: 'archive',
+              }),
+            );
+          }
+          for (const record of records) {
+            const row = ui.card([], { className: 'backup-version-card' });
+            const label = document.createElement('strong');
+            label.textContent = `Version ${record.version}`;
+            const actions = document.createElement('div');
+            actions.className = 'app-manager-controls';
+            const verify = ui.button('Verify', { variant: 'ghost' });
+            verify.onclick = async () => {
+              verify.disabled = true;
+              try {
+                const result = await pluginOperation('backup.s3', 'verify', {
+                  id: destination.id,
+                  version: record.version,
+                });
+                toast(
+                  `Verified ${result.files_verified} file(s) · ${displayBytes(result.bytes_verified)}`,
+                );
+              } catch (error) {
+                toast(errorMessage(error, 'The remote version failed verification.'));
+              } finally {
+                verify.disabled = false;
+              }
+            };
+            const restore = ui.button('Restore', { variant: 'primary' });
+            restore.onclick = async () => {
+              const proposed = `files/restore-${destination.id}-${record.version.slice(0, 8)}`;
+              const target = window
+                .prompt(
+                  'Restore into a new managed folder. Prefix with files/ to restore into Files:',
+                  proposed,
+                )
+                ?.trim();
+              if (!target) return;
+              if (!validS3RestoreDestination(target)) {
+                toast('Choose one folder name; use files/<name> to restore into Files.');
+                return;
+              }
+              if (
+                !window.confirm(
+                  `Verify and restore this version into “${target}”? Existing files will not be overwritten.`,
+                )
+              )
+                return;
+              restore.disabled = true;
+              try {
+                const result = await pluginOperation('backup.s3', 'restore', {
+                  id: destination.id,
+                  version: record.version,
+                  destination: target,
+                });
+                toast(`Restored ${result.files_restored} file(s) into ${target}`);
+              } catch (error) {
+                toast(errorMessage(error, 'The remote version could not be restored.'));
+              } finally {
+                restore.disabled = false;
+              }
+            };
+            actions.append(verify, restore);
+            row.append(label, actions);
+            versions.append(row);
+          }
+        } catch (error) {
+          versions.replaceChildren(
+            ui.alert(errorMessage(error, 'Remote versions could not be loaded.'), {
+              variant: 'warning',
+              icon: 'warning',
             }),
           );
-        }
-        for (const record of records) {
-          const row = ui.card([], { className: 'backup-version-card' });
-          const label = document.createElement('strong');
-          label.textContent = `Version ${record.version}`;
-          const actions = document.createElement('div');
-          actions.className = 'app-manager-controls';
-          const verify = ui.button('Verify', { variant: 'ghost' });
-          verify.onclick = async () => {
-            verify.disabled = true;
-            try {
-              const result = await pluginOperation('backup.s3', 'verify', {
-                id: destination.id,
-                version: record.version,
-              });
-              toast(
-                `Verified ${result.files_verified} file(s) · ${displayBytes(result.bytes_verified)}`,
-              );
-            } catch (error) {
-              toast(errorMessage(error, 'The remote version failed verification.'));
-            } finally {
-              verify.disabled = false;
-            }
-          };
-          const restore = ui.button('Restore', { variant: 'primary' });
-          restore.onclick = async () => {
-            const proposed = `files/restore-${destination.id}-${record.version.slice(0, 8)}`;
-            const target = window
-              .prompt(
-                'Restore into a new managed folder. Prefix with files/ to restore into Files:',
-                proposed,
-              )
-              ?.trim();
-            if (!target) return;
-            if (!validS3RestoreDestination(target)) {
-              toast('Choose one folder name; use files/<name> to restore into Files.');
-              return;
-            }
-            if (
-              !window.confirm(
-                `Verify and restore this version into “${target}”? Existing files will not be overwritten.`,
-              )
-            )
-              return;
-            restore.disabled = true;
-            try {
-              const result = await pluginOperation('backup.s3', 'restore', {
-                id: destination.id,
-                version: record.version,
-                destination: target,
-              });
-              toast(`Restored ${result.files_restored} file(s) into ${target}`);
-            } catch (error) {
-              toast(errorMessage(error, 'The remote version could not be restored.'));
-            } finally {
-              restore.disabled = false;
-            }
-          };
-          actions.append(verify, restore);
-          row.append(label, actions);
-          versions.append(row);
         }
         try {
           const interrupted = await pluginOperation('backup.s3', 'staging_status', {
@@ -19689,13 +19721,6 @@ async function renderS3BackupDestinations(shell, root) {
             }),
           );
         }
-      } catch (error) {
-        versions.replaceChildren(
-          ui.alert(errorMessage(error, 'Remote versions could not be loaded.'), {
-            variant: 'danger',
-            icon: 'warning',
-          }),
-        );
       } finally {
         versionsButton.disabled = false;
       }

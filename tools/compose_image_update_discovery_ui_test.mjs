@@ -33,8 +33,9 @@ const snapshotMatchHelper = functionSource(
   'catalogImageUpdateSnapshotMatches',
   'renderCatalogImageUpdateEditor',
 );
+const stackNetworksHelper = functionSource('stackNetworkIds', 'parseStackNetworkField');
 const snapshotsMatch = vm.runInNewContext(
-  `${snapshotMatchHelper}; catalogImageUpdateSnapshotMatches`,
+  `${stackNetworksHelper}; ${snapshotMatchHelper}; catalogImageUpdateSnapshotMatches`,
 );
 const before = {
   catalogEntry: { id: 'media', package: { image: 'nginx@sha256:old' } },
