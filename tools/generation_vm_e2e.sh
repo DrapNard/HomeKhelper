@@ -71,17 +71,28 @@ import sys
 pid, vm_root = sys.argv[1], os.path.realpath(sys.argv[2])
 argv = open(f"/proc/{pid}/cmdline", "rb").read().decode().rstrip("\0").split("\0")
 drives = [argv[index + 1] for index, value in enumerate(argv[:-1]) if value == "-drive"]
-expected = {
+expected_qcow = {
     os.path.realpath(os.path.join(vm_root, "homekhelper-debian13.qcow2")),
     os.path.realpath(os.path.join(vm_root, "btrfs-test.qcow2")),
 }
-actual = set()
+expected_seed = os.path.realpath(os.path.join(vm_root, "seed.iso"))
+actual_qcow = set()
+seed_drives = 0
 for drive in drives:
     fields = dict(part.split("=", 1) for part in drive.split(",") if "=" in part)
-    if fields.get("format") != "qcow2" or "file" not in fields:
-        raise SystemExit("refusing disk operations: QEMU has a non-QCOW or implicit block drive")
-    actual.add(os.path.realpath(fields["file"]))
-if len(drives) != 2 or actual != expected:
+    file_path = os.path.realpath(fields["file"]) if "file" in fields else None
+    if fields.get("format") == "qcow2" and file_path is not None:
+        actual_qcow.add(file_path)
+    elif (
+        file_path == expected_seed
+        and fields.get("media") == "cdrom"
+        and fields.get("readonly") == "on"
+        and "format" not in fields
+    ):
+        seed_drives += 1
+    else:
+        raise SystemExit("refusing disk operations: QEMU has an unexpected or writable block drive")
+if len(drives) != 3 or actual_qcow != expected_qcow or seed_drives != 1:
     raise SystemExit("refusing disk operations: QEMU must attach exactly the disposable system and Btrfs QCOW2 images")
 
 image_path = os.path.join(vm_root, "btrfs-test.qcow2")
@@ -264,16 +275,28 @@ printf '%s\n' 'verified and unpacked immutable release archive without source or
 
 test "$(lsblk --nodeps --noheadings --output TYPE "$device" | tr -d '[:space:]')" = disk
 test -z "$(lsblk --noheadings --output MOUNTPOINT "$device" | tr -d '[:space:]')"
-test "$(blkid --output value --match-tag TYPE "$device")" = btrfs
-root_source=$(findmnt --noheadings --output SOURCE --target / | tr -d '[:space:]')
-root_disk=$(lsblk --noheadings --output PKNAME "$root_source" | tr -d '[:space:]')
-test "$(basename "$device")" != "$root_disk"
 command -v btrfs >/dev/null || {
   export DEBIAN_FRONTEND=noninteractive
   apt-get update --quiet
   apt-get install --yes --quiet btrfs-progs
 }
 command -v btrfs >/dev/null
+root_source=$(findmnt --noheadings --output SOURCE --target / | tr -d '[:space:]')
+root_disk=$(lsblk --noheadings --output PKNAME "$root_source" | tr -d '[:space:]')
+test "$(basename "$device")" != "$root_disk"
+filesystem_type=$(blkid --output value --match-tag TYPE "$device" 2>/dev/null || true)
+if [ -z "$filesystem_type" ]; then
+  # The provisioner attaches an empty, standalone QCOW2 exclusively for this test. Format it
+  # inside the disposable guest only after verifying it is not the guest's root disk and is
+  # unmounted and has no filesystem, partition-table, or other detectable signatures. Existing
+  # non-Btrfs signatures are never overwritten.
+  test -z "$(wipefs --noheadings --output TYPE "$device" | tr -d '[:space:]')"
+  test -z "$(lsblk --noheadings --output NAME "$device" | tail -n +2 | tr -d '[:space:]')"
+  mkfs.btrfs --force --quiet "$device"
+else
+  test "$filesystem_type" = btrfs
+fi
+test "$(blkid --output value --match-tag TYPE "$device")" = btrfs
 
 install --directory --mode 0755 "$mount_root"
 chmod 0755 "$mount_root"

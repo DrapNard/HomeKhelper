@@ -321,7 +321,10 @@ VM rejects a deliberately tampered received archive before extraction. It confir
 source nor the generation signing key reaches the guest, then activates a generation and verifies
 that a candidate failing its health gate restores both Btrfs state and the earlier generation. Keep
 the candidate digest and gate output with the release record; production upgrades must use a
-recorded artifact, never an arbitrary checkout.
+recorded artifact, never an arbitrary checkout. The gate formats only its separately attached,
+standalone `btrfs-test.qcow2` when the guest reports that disk is blank and unmounted; an existing
+filesystem signature is accepted only when it is already Btrfs. The test disk is never selected
+from a host device path.
 
 ## Installation and incident diagnostics
 
