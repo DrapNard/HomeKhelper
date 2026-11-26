@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+/// Published after a managed storage mount, unmount, or recovery operation succeeds.
+/// Consumers should re-query state through their normal ACL-checked APIs.
+pub const STORAGE_MOUNT_CHANGED_TOPIC: &str = "storage.mount.changed";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub id: Uuid,

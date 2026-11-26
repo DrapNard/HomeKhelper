@@ -398,6 +398,18 @@ assert.equal(mountListRequests, 5, 'a removable-media event reloads the plan and
 
 eventSocket = eventSockets.at(-1);
 eventSocket.open();
+eventSocket.sendEvent({ topic: 'storage.mount.changed' });
+assert.equal(
+  [...scheduledTimers.values()].some((timer) => timer.delay === 250),
+  true,
+  'managed storage operations schedule the same coalesced ACL-checked refresh',
+);
+runTimerWithDelay(250);
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(mountListRequests, 6, 'managed mount changes refresh availability without polling');
+
+eventSocket = eventSockets.at(-1);
+eventSocket.open();
 eventSocket.close();
 assert.equal([...scheduledTimers.values()][0]?.delay, 1000, 'reconnect starts with one second');
 runTimerWithDelay(1000);
@@ -412,7 +424,7 @@ runTimerWithDelay(0);
 await new Promise((resolve) => setImmediate(resolve));
 assert.equal(
   mountListRequests,
-  6,
+  7,
   'successful reconnect reloads state that may have changed offline',
 );
 

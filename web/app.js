@@ -271,7 +271,10 @@ function startRemovableBackupEventStream(root) {
       } catch {
         return;
       }
-      if (event?.topic !== 'backup.removable.media.changed') return;
+      if (
+        event?.topic !== 'backup.removable.media.changed' &&
+        event?.topic !== 'storage.mount.changed'
+      ) return;
       window.clearTimeout(removableBackupEventRefreshTimer);
       removableBackupEventRefreshTimer = window.setTimeout(() => {
         if (

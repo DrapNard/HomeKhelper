@@ -3,9 +3,10 @@
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use homekhelper_events::{Event, EventBus, STORAGE_MOUNT_CHANGED_TOPIC};
 use homekhelper_plugin_api::{
-    InvocationContext, OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier,
-    UiContribution,
+    InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
 use homekhelper_privileged::{
     ManagedStorageMount, PrivilegedRequest, PrivilegedResponse, StorageMountCommand,
@@ -114,11 +115,30 @@ impl StorageMountManager for UnixSocketStorageMountManager {
 
 pub struct StorageMountPlugin {
     manager: Arc<dyn StorageMountManager>,
+    events: std::sync::RwLock<Option<EventBus>>,
 }
 
 impl StorageMountPlugin {
     pub fn new(manager: Arc<dyn StorageMountManager>) -> Self {
-        Self { manager }
+        Self {
+            manager,
+            events: std::sync::RwLock::new(None),
+        }
+    }
+
+    fn publish_mount_change(&self) {
+        let Ok(events) = self.events.read() else {
+            return;
+        };
+        if let Some(events) = events.as_ref() {
+            // Do not expose volume identifiers or host paths. Clients must re-query through
+            // their ACL-filtered list operation after receiving this invalidation event.
+            events.publish(Event::new(
+                STORAGE_MOUNT_CHANGED_TOPIC,
+                "storage.mount",
+                serde_json::json!({"state":"changed"}),
+            ));
+        }
     }
 
     fn mount_command(input: &serde_json::Value) -> Result<StorageMountCommand> {
@@ -175,6 +195,15 @@ impl Plugin for StorageMountPlugin {
             tier: PluginTier::CompileTime,
             platforms: vec!["linux".into()],
         }
+    }
+
+    async fn init(&self, context: PluginContext) -> Result<()> {
+        *self
+            .events
+            .write()
+            .map_err(|_| anyhow::anyhow!("storage mount event lock is poisoned"))? =
+            Some(context.events);
+        Ok(())
     }
 
     fn ui(&self) -> Vec<UiContribution> {
@@ -274,6 +303,7 @@ impl Plugin for StorageMountPlugin {
                 let id = command.id.clone();
                 let filesystem = command.filesystem.systemd_type();
                 let mount_path = self.manager.mount(command).await?;
+                self.publish_mount_change();
                 Ok(serde_json::json!({
                     "id": id,
                     "filesystem": filesystem,
@@ -285,6 +315,7 @@ impl Plugin for StorageMountPlugin {
                 let command = Self::unmount_command(&input)?;
                 let id = command.id.clone();
                 let already_unmounted = self.manager.unmount(command).await?;
+                self.publish_mount_change();
                 Ok(serde_json::json!({
                     "id": id,
                     "unmounted": true,
@@ -295,6 +326,7 @@ impl Plugin for StorageMountPlugin {
                 let command = Self::recovery_command(&input)?;
                 let id = command.id.clone();
                 let (mount_path, already_mounted) = self.manager.recover(command).await?;
+                self.publish_mount_change();
                 Ok(serde_json::json!({
                     "id": id,
                     "mount_path": mount_path,
@@ -437,6 +469,80 @@ mod tests {
         assert_eq!(result["mount_path"], "/mnt/homekhelper/storage/media-disk");
         let calls = manager.0.lock().unwrap();
         assert_eq!(calls.as_slice(), ["mount:media-disk"]);
+    }
+
+    #[tokio::test]
+    async fn successful_mount_lifecycle_publishes_path_free_refresh_events() {
+        let events = EventBus::default();
+        let mut receiver = events.subscribe();
+        let plugin = StorageMountPlugin::new(Arc::new(MockManager(Mutex::new(Vec::new()))));
+        *plugin.events.write().unwrap() = Some(events);
+
+        let mount = serde_json::json!({
+            "id":"media-disk",
+            "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+            "filesystem":"btrfs"
+        });
+        plugin.invoke("mount", mount).await.unwrap();
+        plugin
+            .invoke("unmount", serde_json::json!({"id":"media-disk"}))
+            .await
+            .unwrap();
+        plugin
+            .invoke("recover", serde_json::json!({"id":"media-disk"}))
+            .await
+            .unwrap();
+
+        for _ in 0..3 {
+            let event = receiver.try_recv().unwrap();
+            assert_eq!(event.topic, STORAGE_MOUNT_CHANGED_TOPIC);
+            assert_eq!(event.source, "storage.mount");
+            assert_eq!(event.payload, serde_json::json!({"state":"changed"}));
+            assert!(!event.payload.to_string().contains("media-disk"));
+            assert!(!event.payload.to_string().contains("/mnt/"));
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_mount_does_not_publish_refresh_event() {
+        struct FailingManager;
+        #[async_trait]
+        impl StorageMountManager for FailingManager {
+            async fn mount(&self, _: StorageMountCommand) -> Result<PathBuf> {
+                bail!("simulated mount failure")
+            }
+
+            async fn unmount(&self, _: StorageUnmountCommand) -> Result<bool> {
+                bail!("not used")
+            }
+
+            async fn recover(&self, _: StorageMountRecoveryCommand) -> Result<(PathBuf, bool)> {
+                bail!("not used")
+            }
+
+            async fn list(&self) -> Result<Vec<ManagedStorageMount>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let events = EventBus::default();
+        let mut receiver = events.subscribe();
+        let plugin = StorageMountPlugin::new(Arc::new(FailingManager));
+        *plugin.events.write().unwrap() = Some(events);
+        let result = plugin
+            .invoke(
+                "mount",
+                serde_json::json!({
+                    "id":"media-disk",
+                    "filesystem_uuid":"12345678-abcd-90ef-1234-567890abcdef",
+                    "filesystem":"btrfs"
+                }),
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]
