@@ -1998,6 +1998,44 @@ function isTerminalGenerationJob(job) {
   return Boolean(job && ['completed', 'failed'].includes(job.state));
 }
 
+function isActiveGenerationJob(job) {
+  return Boolean(job && ['building', 'installing'].includes(job.state));
+}
+
+function watchGenerationJobStatus(root, notice, jobId) {
+  const dialog = document.querySelector('#server-settings-dialog');
+  let delayMs = 2000;
+
+  const poll = async () => {
+    if (!notice.isConnected || !dialog?.open) return;
+
+    try {
+      const jobs = await json('/api/v1/generations/jobs');
+      if (!notice.isConnected || !dialog.open) return;
+
+      const job = jobs.find((candidate) => candidate.id === jobId);
+      if (isTerminalGenerationJob(job)) {
+        renderGenerationJobs(root, jobs);
+        return;
+      }
+
+      notice.textContent = job
+        ? `System generation deployment is ${job.state}${job.message ? `: ${job.message}` : '.'}`
+        : 'System generation deployment status is not available yet; checking again.';
+      delayMs = job ? 2000 : Math.min(delayMs * 2, 30_000);
+    } catch (error) {
+      if (!notice.isConnected || !dialog.open) return;
+      notice.textContent =
+        `Deployment status check failed; retrying. ${errorMessage(error, '')}`.trim();
+      delayMs = Math.min(delayMs * 2, 30_000);
+    }
+
+    if (notice.isConnected && dialog.open) window.setTimeout(poll, delayMs);
+  };
+
+  window.setTimeout(poll, delayMs);
+}
+
 function watchPluginInstallStatus(root, notice, jobId) {
   const dialog = document.querySelector('#server-settings-dialog');
   let delayMs = 2000;
@@ -2117,10 +2155,14 @@ function renderGenerationJobs(root, jobs) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ files }),
       });
-      await json(`/api/v1/generations/jobs/${encodeURIComponent(job.id)}/start`, {
+      const started = await json(`/api/v1/generations/jobs/${encodeURIComponent(job.id)}/start`, {
         method: 'POST',
       });
-      toast('Signed generation deployment completed.');
+      toast(
+        started.state === 'completed'
+          ? 'Signed generation deployment completed.'
+          : `Signed generation deployment ${started.state || 'started'}; checking its health status.`,
+      );
       renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
     } catch (error) {
       toast(errorMessage(error, 'Signed generation deployment failed.'));
@@ -2152,6 +2194,14 @@ function renderGenerationJobs(root, jobs) {
     const status = document.createElement('span');
     status.textContent = `${job.state}${job.activate ? ' · activation requested' : ' · install only'}${job.message ? ` · ${job.message}` : ''}`;
     details.append(id, status);
+    if (job.plugin_operation == null && isActiveGenerationJob(job)) {
+      const progress = document.createElement('span');
+      progress.className = 'muted-copy';
+      progress.setAttribute('role', 'status');
+      progress.textContent = 'Waiting for signed deployment and health verification…';
+      details.append(progress);
+      watchGenerationJobStatus(root, progress, job.id);
+    }
     row.append(details);
     if (job.state === 'installing') {
       const resume = settingsLaunchButton('Resume deployment', async () => {
@@ -3025,7 +3075,7 @@ document.querySelector('#host-access-form').onsubmit = async (event) => {
     sessionStorage.setItem(hostAccessTokenKey, result.token);
     sessionStorage.setItem(hostAccessExpiryKey, String(result.expires_at_unix));
     document.querySelector('#host-access-dialog').close();
-    toast('Protected host filesystem access is unlocked for five minutes.');
+    toast('Protected host filesystem access is unlocked for the duration set by server policy.');
     if (activeWorkspaceRoute() === 'plugin:files.host') {
       renderHostFileBrowser(document.querySelector('#plugin-page')).catch((reason) =>
         renderPluginError(document.querySelector('#plugin-page'), reason),
@@ -5342,7 +5392,7 @@ function hostFileBreadcrumb(root, path) {
     input.type = 'text';
     input.value = path;
     input.placeholder = 'Folder path, e.g. documents/projects';
-    input.setAttribute('aria-label', 'Managed folder path');
+    input.setAttribute('aria-label', 'Host folder path');
     const apply = () => {
       const target = input.value.trim().replace(/^\/+|\/+$/g, '');
       if (target.split('/').some((part) => part === '..')) {
@@ -5373,13 +5423,13 @@ async function renderHostFileBrowser(root) {
   const title = document.createElement('div');
   const eyebrow = document.createElement('div');
   eyebrow.className = 'eyebrow';
-  eyebrow.textContent = 'Privileged provider · elevated writes';
+  eyebrow.textContent = 'Protected host filesystem · administrator elevation';
   const h2 = document.createElement('h2');
   h2.textContent = 'System files';
   const warning = document.createElement('p');
   warning.className = 'hint';
   warning.textContent =
-    'Only directories authorized by the server ACL are visible. Text-file writes require administrator elevation; kernel pseudo-filesystems are intentionally unavailable.';
+    'Server ACLs control which paths are visible. Every operation requires administrator elevation; kernel pseudo-filesystems are intentionally unavailable.';
   title.append(eyebrow, h2, warning);
   const actions = document.createElement('div');
   actions.className = 'file-browser-actions';
@@ -5397,7 +5447,7 @@ async function renderHostFileBrowser(root) {
     heading.textContent = 'Protected system files are locked';
     const detail = document.createElement('p');
     detail.textContent =
-      'Confirm your administrator password to browse the host filesystem for five minutes.';
+      'Confirm your administrator password and, if required by server policy, a passkey to browse protected host files.';
     const unlock = ui.button('Unlock system files', {
       variant: 'primary',
       icon: 'warning',

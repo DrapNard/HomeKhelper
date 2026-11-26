@@ -6,8 +6,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    InvocationAuthorizationRequest, MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, Plugin,
-    PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationAuthorizationRequest, InvocationContext, MAX_INVOCATION_AUTHORIZATION_REQUESTS,
+    OperationKind, Plugin, PluginMetadata, PluginOperation, PluginTier, UiContribution,
 };
 use homekhelper_privileged::{HostFilesystemEntry, PrivilegedRequest, PrivilegedResponse};
 use std::{
@@ -409,6 +409,49 @@ impl Plugin for HostFilesPlugin {
         let request = archive_input(input)?;
         archive_authorization_requirements(self.applier.as_ref(), &request).await
     }
+    async fn invoke_with_context(
+        &self,
+        operation: &str,
+        input: serde_json::Value,
+        context: InvocationContext,
+    ) -> Result<serde_json::Value> {
+        if operation != "list" {
+            return self.invoke(operation, input).await;
+        }
+
+        let requested_path = input
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("path is required"))?;
+        let requested_resource = host_resource(requested_path)?;
+        let directory = PathBuf::from(
+            requested_resource
+                .strip_prefix("host-file:")
+                .expect("constructed host resource"),
+        );
+        let entries = self.applier.list(directory.clone()).await?;
+        let mut visible = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.name.is_empty()
+                || matches!(entry.name.as_str(), "." | "..")
+                || entry.name.contains('/')
+                || entry.name.chars().any(char::is_control)
+                || entry.path != directory.join(&entry.name)
+            {
+                bail!("host filesystem provider returned an invalid child entry")
+            }
+            let Some(path) = entry.path.to_str() else {
+                // The browser cannot safely navigate non-UTF-8 paths, so do not reveal an entry
+                // that no later API request can address unambiguously.
+                continue;
+            };
+            let resource = host_resource(path)?;
+            if context.can(&resource, "filesystem.host.read").await? {
+                visible.push(entry);
+            }
+        }
+        Ok(serde_json::json!({"entries": visible}))
+    }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         if operation == "create_archive" {
             let (entries, bytes) = self.applier.create_archive(archive_input(&input)?).await?;
@@ -446,6 +489,8 @@ impl Plugin for HostFilesPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_plugin_api::InvocationAuthorizer;
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
 
     struct TestApplier {
@@ -511,6 +556,88 @@ mod tests {
                 .invoke("list", serde_json::json!({"path":"/srv/../etc"}))
                 .await
                 .is_err()
+        );
+    }
+
+    struct AclListingApplier;
+
+    #[async_trait]
+    impl HostFilesystemApplier for AclListingApplier {
+        async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>> {
+            assert_eq!(path, Path::new("/srv"));
+            Ok(vec![
+                HostFilesystemEntry {
+                    name: "public.txt".into(),
+                    path: PathBuf::from("/srv/public.txt"),
+                    kind: homekhelper_privileged::HostFilesystemEntryKind::File,
+                },
+                HostFilesystemEntry {
+                    name: "private".into(),
+                    path: PathBuf::from("/srv/private"),
+                    kind: homekhelper_privileged::HostFilesystemEntryKind::Directory,
+                },
+            ])
+        }
+
+        async fn write_text(&self, _: PathBuf, _: String) -> Result<usize> {
+            unreachable!("this test only lists a directory")
+        }
+
+        async fn create_archive(
+            &self,
+            _: homekhelper_privileged::HostFilesystemArchiveRequest,
+        ) -> Result<(usize, u64)> {
+            unreachable!("this test only lists a directory")
+        }
+    }
+
+    struct PathAuthorizer {
+        allowed: BTreeSet<String>,
+        checked: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for PathAuthorizer {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            self.checked
+                .lock()
+                .unwrap()
+                .push((resource.to_owned(), action.to_owned()));
+            Ok(self.allowed.contains(resource))
+        }
+    }
+
+    #[tokio::test]
+    async fn list_filters_children_using_the_central_acl() {
+        let plugin = HostFilesPlugin::with_applier(Arc::new(AclListingApplier));
+        let authorizer = Arc::new(PathAuthorizer {
+            allowed: BTreeSet::from(["host-file:/srv/public.txt".to_owned()]),
+            checked: Mutex::new(Vec::new()),
+        });
+        let context = InvocationContext::new(
+            homekhelper_auth::Subject::bootstrap_admin(),
+            authorizer.clone(),
+        );
+
+        let output = plugin
+            .invoke_with_context("list", serde_json::json!({"path":"/srv"}), context)
+            .await
+            .unwrap();
+
+        assert_eq!(output["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(output["entries"][0]["name"], "public.txt");
+        assert_eq!(
+            *authorizer.checked.lock().unwrap(),
+            vec![
+                (
+                    "host-file:/srv/public.txt".into(),
+                    "filesystem.host.read".into()
+                ),
+                (
+                    "host-file:/srv/private".into(),
+                    "filesystem.host.read".into()
+                ),
+            ]
         );
     }
 

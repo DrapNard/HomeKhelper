@@ -502,8 +502,9 @@
           container devices. Changes can stop the server or operating system.
         </p>
         <p>
-          The unlock is limited to this browser session and expires after five minutes. When
-          passkeys are configured, a passkey is also required after your password.
+          The unlock is limited to this browser session and expires after the duration set in
+          server security settings. If a passkey verifier is configured, you must complete that
+          check after your password.
         </p>
         <p id="host-access-error" class="login-error" hidden></p>
         <label class="field-label"
@@ -520,7 +521,7 @@
         >
         <div class="dialog-actions">
           <button class="link-button" type="button" data-action="close-host-access">Cancel</button>
-          <button class="soft-button" type="submit">Unlock for 5 minutes</button>
+          <button class="soft-button" type="submit">Unlock protected access</button>
         </div>
       </form>
     </dialog>

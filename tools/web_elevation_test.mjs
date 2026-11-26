@@ -137,6 +137,10 @@ const generationJobUi = source.slice(
   source.indexOf('function pendingPluginInstallJobs('),
   source.indexOf('function renderGenerationJobs('),
 );
+const generationManagementUi = source.slice(
+  source.indexOf('function renderGenerationJobs('),
+  source.indexOf('function settingsLaunchButton('),
+);
 const shareUi = source.slice(
   source.indexOf('function shareEditor('),
   source.indexOf('function backupEditor('),
@@ -323,6 +327,13 @@ assert.ok(
     generationJobUi.includes('window.setTimeout(poll, delayMs)') &&
     generationJobUi.includes('!notice.isConnected || !dialog?.open'),
   'plugin installation status must poll only while its settings view remains open',
+);
+assert.ok(
+  generationJobUi.includes('function isActiveGenerationJob(') &&
+    generationManagementUi.includes('watchGenerationJobStatus(root, progress, job.id)') &&
+    generationManagementUi.includes("started.state === 'completed'") &&
+    generationManagementUi.includes('checking its health status.'),
+  'manual signed system deployments must report pending health checks and refresh while the settings view is open',
 );
 assert.ok(
   stackDecommissionUi.includes("'purge_managed_volumes'") &&
@@ -512,6 +523,43 @@ assert.deepEqual(
   'completing one plugin job must preserve other pending jobs',
 );
 assert.equal(generationPollTimers.length, 0, 'terminal job status stops future polling');
+assert.equal(
+  generationPollContext.isActiveGenerationJob({ state: 'installing' }),
+  true,
+  'installing generation jobs are monitored',
+);
+assert.equal(
+  generationPollContext.isActiveGenerationJob({ state: 'completed' }),
+  false,
+  'completed generation jobs do not start polling',
+);
+const systemDeploymentTimers = [];
+const systemDeploymentNotice = { isConnected: true, textContent: '' };
+const systemDeploymentEffects = { requests: 0, rendered: false };
+let systemDeploymentState = 'installing';
+const systemDeploymentContext = vm.createContext({
+  document: { querySelector: () => generationPollDialog },
+  window: { setTimeout: (callback) => systemDeploymentTimers.push(callback) },
+  json: async () => {
+    systemDeploymentEffects.requests += 1;
+    return [{ id: 'system-job', state: systemDeploymentState }];
+  },
+  renderGenerationJobs: () => {
+    systemDeploymentEffects.rendered = true;
+  },
+  errorMessage: () => 'status unavailable',
+});
+vm.runInContext(generationJobUi, systemDeploymentContext);
+systemDeploymentContext.watchGenerationJobStatus({}, systemDeploymentNotice, 'system-job');
+assert.equal(systemDeploymentTimers.length, 1, 'system deployment status starts on demand');
+await systemDeploymentTimers.shift()();
+assert.match(systemDeploymentNotice.textContent, /is installing/);
+assert.equal(systemDeploymentTimers.length, 1, 'active deployment gets one next status check');
+systemDeploymentState = 'completed';
+await systemDeploymentTimers.shift()();
+assert.equal(systemDeploymentEffects.requests, 2);
+assert.equal(systemDeploymentEffects.rendered, true, 'completion refreshes the deployment list');
+assert.equal(systemDeploymentTimers.length, 0, 'completed deployment stops polling');
 generationPollContext.rememberPendingPluginInstall({ id: 'job-3', plugin_id: 'example.backup' });
 assert.deepEqual(
   JSON.parse(generationPollStorage.get('homekhelper.pendingPluginInstall')).map((job) => job.id),
