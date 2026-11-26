@@ -9,15 +9,19 @@ use core::{
     ptr::addr_of_mut,
 };
 use homekhelper_wasm_sdk::{
-    Capability, GUEST_API_VERSION, INVOCATION_ABI_VERSION, MAX_INVOCATION_BYTES, has_capability,
-    host_api_version, invocation_abi_version, pack_result,
+    Capability, GUEST_API_VERSION, HostStateError, INVOCATION_ABI_VERSION, LogLevel,
+    MAX_INVOCATION_BYTES, has_capability, host_api_version, invocation_abi_version, log,
+    pack_result, state_set,
 };
 
 // Fixed input storage matches the host's bounded JSON operation ABI without allocating requests.
 // The small allocator below only satisfies the linked SDK/serde alloc surface; this example does
 // not allocate while processing an invocation.
 static mut INPUT: [u8; MAX_INVOCATION_BYTES] = [0; MAX_INVOCATION_BYTES];
-static RESULT_OK: &[u8] = b"{\"ok\":true,\"plugin_state_available\":false}";
+static RESULT_OK_STATE_SAVED: &[u8] = b"{\"ok\":true,\"plugin_state\":\"saved\"}";
+static RESULT_OK_STATE_NOT_GRANTED: &[u8] = b"{\"ok\":true,\"plugin_state\":\"not_granted\"}";
+static RESULT_STATE_DENIED: &[u8] = b"{\"error\":\"plugin_state_denied\"}";
+static RESULT_STATE_UNAVAILABLE: &[u8] = b"{\"error\":\"plugin_state_unavailable\"}";
 static RESULT_INCOMPATIBLE: &[u8] = b"{\"error\":\"incompatible_host\"}";
 static RESULT_INVALID_INPUT: &[u8] = b"{\"error\":\"invalid_input\"}";
 
@@ -94,9 +98,23 @@ pub extern "C" fn run(input_pointer: i32, input_length: i32) -> i64 {
     let compatible = host_api_version() == GUEST_API_VERSION
         && invocation_abi_version() == INVOCATION_ABI_VERSION;
     let result = if compatible {
-        // Capability discovery is informational only; no state service is provided by the host.
-        let _plugin_state_is_granted = has_capability(Capability::PluginState);
-        RESULT_OK
+        // Capability discovery is only a hint. `state_set` still goes through the host's signed
+        // capability and ACL checks; the example reports denial without pretending the write
+        // succeeded. The key is namespaced by the active plugin and authenticated user.
+        let state_result = if has_capability(Capability::PluginState) {
+            match state_set("example.status", "ready") {
+                Ok(()) => RESULT_OK_STATE_SAVED,
+                Err(HostStateError::CapabilityDenied) => RESULT_STATE_DENIED,
+                Err(_) => RESULT_STATE_UNAVAILABLE,
+            }
+        } else {
+            RESULT_OK_STATE_NOT_GRANTED
+        };
+
+        // Logging is optional and independently capability checked by the host. A logging
+        // failure must not turn a successful state operation into a failed plugin operation.
+        let _ = log(LogLevel::Info, "minimal WASM plugin invoked");
+        state_result
     } else {
         RESULT_INCOMPATIBLE
     };
