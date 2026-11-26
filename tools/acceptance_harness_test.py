@@ -31,6 +31,7 @@ VERIFIED_INSTALL_VM = (Path(__file__).parent / "verified_install_vm_e2e.sh").rea
 CANDIDATE_GATE = (Path(__file__).parent / "verified_install_candidate_vm_e2e.sh").read_text()
 CANDIDATE_ARTIFACT_TEST = (Path(__file__).parent / "candidate_artifact_test.sh").read_text()
 CONTAINER_UI_GATE = (Path(__file__).parent / "container_ui_vm_e2e.sh").read_text()
+DOCKER_VM_GATE = (Path(__file__).parent / "docker_vm_e2e.sh").read_text()
 COMPOSE_STARTUP_RECOVERY_GATE = (
     Path(__file__).parent / "compose_startup_recovery_vm_e2e.sh"
 ).read_text()
@@ -76,6 +77,38 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_docker_gate_reuses_only_preformatted_btrfs_device_or_guest_loop_image(self):
+        setup = DOCKER_VM_GATE.split(
+            "# Use the already-mounted, explicitly provisioned QCOW2 Btrfs scratch disk", 1
+        )[1].split(
+            "# This image and container live only in the disposable test VM.", 1
+        )[0]
+        device_branch = setup.split('if [ -n "$btrfs_vm_device" ]; then', 1)[1].split(
+            "elif findmnt --mountpoint", 1
+        )[0]
+        self.assertIn('test "$btrfs_vm_device" = /dev/vdb', device_branch)
+        self.assertIn('test -b "$btrfs_vm_device"', device_branch)
+        self.assertIn(
+            '$(blkid --match-tag TYPE --output value "$btrfs_vm_device")" = btrfs',
+            device_branch,
+        )
+        self.assertIn(
+            'mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"',
+            device_branch,
+        )
+        self.assertNotIn("mkfs.btrfs", device_branch)
+
+        loop_fallback = setup.split("else\n", 1)[1]
+        self.assertIn('managed_volume_image_owned=true', loop_fallback)
+        self.assertIn('mkfs.btrfs --force "$btrfs_image"', loop_fallback)
+        self.assertIn('mount -o loop "$btrfs_image" "$managed_volume_root"', loop_fallback)
+        self.assertIn("runtime_id=$(docker inspect --format '{{.Id}}' \"$id\")", DOCKER_VM_GATE)
+        self.assertIn('"ExecStop=/usr/bin/docker stop --time 10 $runtime_id"', DOCKER_VM_GATE)
+        self.assertIn(
+            "step() {\n  printf 'Docker VM E2E: %s\\n' \"$*\"\n}", DOCKER_VM_GATE
+        )
+        self.assertIn("step 'backup and restore one shared Docker volume", DOCKER_VM_GATE)
+
     def test_sftp_gate_covers_committed_rename_ack_loss_and_process_restart(self):
         scenario = SFTP_VM_GATE.split(
             "# Suppress the successful STATUS response to the final atomic rename", 1

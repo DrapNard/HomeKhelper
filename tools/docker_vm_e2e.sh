@@ -30,6 +30,9 @@ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
     "HOMEKHELPER_E2E_PASSWORD_BASE64='$admin_password_base64' HOMEKHELPER_E2E_PASSWORD_SHA256='$admin_password_sha256' HOMEKHELPER_E2E_TEST_IMAGE_BASE64='$test_image_base64' HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64='$btrfs_vm_device_base64' HOMEKHELPER_VM_SKIP_APT_UPDATE='$skip_apt_update' bash -s" <<'REMOTE'
 set -euo pipefail
+step() {
+  printf 'Docker VM E2E: %s\n' "$*"
+}
 
 readonly admin_password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test password}"
 readonly admin_password_sha256="${HOMEKHELPER_E2E_PASSWORD_SHA256:?missing test password digest}"
@@ -76,6 +79,7 @@ workload_storage_root_register_attempted=false
 workload_storage_root_state_verified=false
 workload_storage_mount_owned=false
 managed_volume_mount_owned=false
+managed_volume_image_owned=false
 managed_volume_mount_temporarily_removed=false
 shared_backup_job_created=false
 
@@ -180,7 +184,7 @@ cleanup() {
       && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
     umount "$managed_volume_root" || true
   fi
-  if [ "$managed_volume_mount_owned" = true ]; then
+  if [ "$managed_volume_image_owned" = true ]; then
     rm -f -- "$btrfs_image"
   fi
   rmdir "$override_directory" 2>/dev/null || true
@@ -205,10 +209,23 @@ docker info >/dev/null
 # Use the already-mounted, explicitly provisioned QCOW2 Btrfs scratch disk when the parent
 # container Btrfs gate is running. Standalone runs create a guest-local loop image instead.
 install --directory --mode 0700 "$managed_volume_root"
-if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
+if [ -n "$btrfs_vm_device" ]; then
+  # Explicit-device mode is only for a preformatted Btrfs disk attached to this disposable VM.
+  # Never format or otherwise initialize a device in this acceptance harness.
+  test "$btrfs_vm_device" = /dev/vdb
+  test -b "$btrfs_vm_device"
+  test "$(findmnt --target / --noheadings --output SOURCE)" != "$btrfs_vm_device"
+  test "$(blkid --match-tag TYPE --output value "$btrfs_vm_device")" = btrfs
+  ! findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1
+  test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
+  test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
+  managed_volume_mount_owned=true
+  mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+elif findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
 else
   test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
+  managed_volume_image_owned=true
   managed_volume_mount_owned=true
   truncate --size=768M "$btrfs_image"
   mkfs.btrfs --force "$btrfs_image" >/dev/null
@@ -298,6 +315,7 @@ assert_supervised_container_state() {
   local expected=$2
   local unit="homekhelper-container-${id}.service"
   local actual
+  local runtime_id
   actual=$(systemctl show --property=ActiveState --value "$unit")
   if [ "$actual" != "$expected" ]; then
     printf 'Expected %s to be %s, found %s\n' "$unit" "$expected" "$actual" >&2
@@ -305,10 +323,12 @@ assert_supervised_container_state() {
     return 1
   fi
   if [ "$expected" = active ]; then
+    runtime_id=$(docker inspect --format '{{.Id}}' "$id")
+    [[ $runtime_id =~ ^[0-9a-f]{64}$ ]]
     systemctl cat "$unit" | grep --fixed-strings --quiet \
-      "ExecStart=/usr/bin/docker start $id"
+      "ExecStart=/usr/bin/docker start $runtime_id"
     systemctl cat "$unit" | grep --fixed-strings --quiet \
-      "ExecStop=/usr/bin/docker stop --time 10 $id"
+      "ExecStop=/usr/bin/docker stop --time 10 $runtime_id"
   fi
 }
 
