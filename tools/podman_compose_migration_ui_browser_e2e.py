@@ -205,6 +205,7 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
             return response;
           }};
           const applyButton=[...form.querySelectorAll('button')].find(x=>x.textContent.trim()==='Apply stack changes');
+          const composeEditor=form.closest('.manager-editor');
           const wasApplyDisabled=applyButton?.disabled??true;
           clickText(form,'Apply stack changes');
           if(wasApplyDisabled) return JSON.stringify({{copyCount,receiptLookupCount,lostCommittedCopy,wasApplyDisabled,formText:form.innerText}});
@@ -225,7 +226,7 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
               const entries=await catalogResponse.json(), runtimeOutput=String((await runtimeResponse.json()).output||'');let rows=[];
               try{{const decoded=JSON.parse(runtimeOutput);rows=Array.isArray(decoded)?decoded:[];}}catch{{rows=runtimeOutput.split('\\n').filter(Boolean).map(x=>{{try{{return JSON.parse(x)}}catch{{return null}}}}).flat().filter(Boolean);}}
               const ready={json.dumps(APP_IDS)}.every(id=>{{const e=entries.find(x=>x.id===id),v=e?.package?.deployment?.volumes?.[0];const w=rows.find(x=>String(x.Names||x.names||x.Name||x.name||'').includes(id));return v?.storage_root==={json.dumps(target_root)}&&w&&/^(up|running)/i.test(String(w.State||w.state||''))&&String(w.ID||w.Id||w.id)!=={json.dumps('')}}});
-              editorStillRunning=Boolean(document.querySelector('#plugin-page .manager-editor form.manager-form'));
+              editorStillRunning=Boolean(composeEditor?.isConnected);
               lastMigrationStatus=preview.querySelector('[role="status"]')?.innerText||'';
               lastToast=document.querySelector('#toast')?.innerText||'';
               if(ready&&!editorStillRunning){{migrationReady=true;return JSON.stringify({{copyCount,ready:true,editorStillRunning,migrationStatus:lastMigrationStatus,toast:lastToast}});}}
