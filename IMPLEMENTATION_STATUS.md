@@ -2,6 +2,34 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node Linux follow-up — 2026-11-26 (continued)
+
+- `homekhelper-buildd` is already packaged as a per-job systemd worker. The admin generation
+  settings page routes plugin install/update and signed generation deployment through the daemon;
+  the root worker only verifies and installs signed payloads. It is intentionally not a resident
+  root network service. `node --check web/app.js`, `cargo test -p homekhelper-buildd` (12/12),
+  and `tools/packaging_check.py` pass.
+- Browser account recovery now proves that an incorrect or missing CSRF token leaves the old
+  password and session intact before a valid one-use recovery challenge succeeds. The focused API
+  and browser confirmation tests pass. A new signed-WASM runtime test verifies a manifest-bound
+  `app:media` authorization through the central authorizer: higher-priority deny returns false,
+  then removing it lets the same guest receive allow. Its focused daemon test passes (1/1).
+- The installed Compose UI/API checks pass for stack editing, runtime capability and guided proxy
+  configuration. They cover Docker and Podman behavior already present in the implementation; no
+  additional Compose semantics were introduced in this pass.
+- A verified Fedora 45 Cloud QCOW was tested with one vCPU and SELinux Enforcing. The stock
+  installer correctly refused to proceed because HomeKhelper has no reviewed SELinux confinement
+  policy. A disposable guest-only copy with that single guard bypassed proved that the services
+  start and health returns `ok` after installing Fedora's `openssl3-libs`; both processes were
+  `unconfined_service_t` and no AVCs occurred, so this is not evidence of HomeKhelper SELinux
+  confinement and the production refusal remains. The installer now checks for the required
+  `libssl.so.3` ABI before mutating state; the Fedora guest verified that a missing library causes
+  a pre-mutation refusal. QCOW and logs are preserved under
+  `/var/tmp/homekhelper-fedora-selinux-20261126/`.
+- `bash -n packaging/install-debian.sh`, `tools/packaging_check.py`, `node --check web/app.js`,
+  Rust formatting, and `git diff --check` pass. No host disk, host firewall, external service,
+  or macOS test was used.
+
 ## Single-node hardening follow-up — 2026-11-26
 
 - Firewall rollback now sends an empty managed-rule set to the privileged helper instead of

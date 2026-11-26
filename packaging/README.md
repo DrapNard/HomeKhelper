@@ -21,6 +21,13 @@ can determine SELinux state. The wrapper and its verifier must themselves come f
 verified release. Never execute them from an unverified archive. Provision the trust directory and
 public key through a separate trusted channel, and confirm its fingerprint before importing it;
 see the [release trust procedure](../operations/release-readiness.md#release-archive-trust-and-key-rotation).
+The shipped Linux binaries require the OpenSSL 3 runtime (`libssl.so.3`). Fedora 45 packages this
+ABI as `openssl3-libs`; earlier Fedora releases may provide it through `openssl-libs`. The installer
+checks for the library before changing the system and reports the missing runtime package.
+Current Fedora 45 validation found no AVCs with the stock targeted policy because systemd runs
+these services as `unconfined_service_t`. That verifies startup under enforcing mode only; it is
+not evidence of an application-specific SELinux confinement policy, so enforcing installs remain
+blocked until a reviewed policy is shipped.
 `--allow-unsupported-filesystem` is available only to explicitly exercise installs on disposable
 development/test guests without Btrfs; it disables the managed-state filesystem guarantee and
 must not be used for production installations. The installer also requires `python3` for

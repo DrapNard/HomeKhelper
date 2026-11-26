@@ -184,6 +184,17 @@ command -v findmnt >/dev/null || fail 'findmnt is required'
 command -v timeout >/dev/null || fail 'coreutils timeout is required for bounded daemon health checks'
 command -v setfacl >/dev/null || fail 'the ACL tools are required for managed Btrfs backup snapshots (install acl on Debian or acl on Fedora)'
 
+# The packaged Linux binaries link against OpenSSL 3. Fedora 45 has moved its default OpenSSL
+# runtime to 4 and ships the ABI-compatible OpenSSL 3 libraries as `openssl3-libs`; older Fedora
+# releases commonly provide libssl.so.3 through `openssl-libs`. Check the actual ABI before any
+# installation changes, rather than relying on a package name that differs by Fedora release.
+if [[ ${ID:-} == fedora ]]; then
+    command -v ldconfig >/dev/null || fail 'ldconfig is required to check the Fedora OpenSSL runtime'
+    if ! ldconfig -p 2>/dev/null | awk '$1 == "libssl.so.3" { found = 1 } END { exit !found }'; then
+        fail 'Fedora OpenSSL 3 runtime is missing; install openssl-libs (Fedora 45 provides it as openssl3-libs)'
+    fi
+fi
+
 # Fedora normally runs SELinux in enforcing mode. HomeKhelper does not yet ship a reviewed,
 # versioned SELinux policy module; never disable or weaken SELinux as an installer side effect.
 # A Fedora release is supported only where SELinux is absent or explicitly non-enforcing until

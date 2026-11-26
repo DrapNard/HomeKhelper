@@ -638,6 +638,8 @@ def check_debian_installer() -> None:
         "exists but is not a Btrfs subvolume",
         "btrfs-progs is required for a Btrfs installation",
         "the ACL tools are required for managed Btrfs backup snapshots",
+        "libssl.so.3",
+        "Fedora OpenSSL 3 runtime is missing; install openssl-libs (Fedora 45 provides it as openssl3-libs)",
         "this installer supports Debian 13 only",
         "this installer supports Debian 13 and Fedora only",
         "Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy",
@@ -730,6 +732,27 @@ def check_debian_installer() -> None:
     for unsafe in forbidden:
         if unsafe in installer:
             raise RuntimeError(f"Debian installer must not contain destructive command: {unsafe}")
+
+
+def check_fedora_selinux_and_runtime_preflight() -> None:
+    """Keep Fedora preflight fail-closed and free of guessed SELinux grants."""
+    installer = (ROOT / "packaging/install-debian.sh").read_text()
+    runtime_check = 'if ! ldconfig -p 2>/dev/null | awk \'$1 == "libssl.so.3"'
+    first_system_mutation = 'install --directory --owner root --group root --mode 0755 "$generation_directory"'
+    if runtime_check not in installer:
+        raise RuntimeError("Fedora installer must check the OpenSSL 3 runtime ABI")
+    if installer.index(runtime_check) > installer.index(first_system_mutation):
+        raise RuntimeError("Fedora OpenSSL runtime check must precede system changes")
+    for required in (
+        "if selinuxenabled; then",
+        "$(getenforce) != Enforcing",
+        "Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy",
+    ):
+        if required not in installer:
+            raise RuntimeError(f"Fedora enforcing-mode guard is missing: {required}")
+    for forbidden in ("setenforce 0", "setenforce Permissive", "audit2allow", "semanage permissive"):
+        if forbidden in installer:
+            raise RuntimeError(f"Fedora installer must not weaken SELinux or infer grants: {forbidden}")
 
 
 def check_privileged_state_boundary() -> None:
@@ -1296,6 +1319,7 @@ def main() -> None:
     check_privileged_systemd()
     check_webdav_systemd()
     check_debian_installer()
+    check_fedora_selinux_and_runtime_preflight()
     check_privileged_state_boundary()
     check_daemon_storage_mountpoint()
     check_removable_backup_hotplug_listener()
