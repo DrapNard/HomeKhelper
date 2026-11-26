@@ -168,6 +168,8 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
         | PrivilegedResponse::ManagedVolumeCopiesRecovered { .. }
         | PrivilegedResponse::ManagedVolumeCopyRolledBack { .. }
         | PrivilegedResponse::ManagedVolumeRetired { .. }
+        | PrivilegedResponse::ManagedStateBackupSnapshotCreated { .. }
+        | PrivilegedResponse::ManagedStateBackupSnapshotReleased { .. }
         | PrivilegedResponse::ManagedBackupSnapshotCreated { .. }
         | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }
         | PrivilegedResponse::ManagedBackupSnapshots { .. }

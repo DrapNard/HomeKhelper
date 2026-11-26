@@ -412,6 +412,16 @@ pub struct ManagedBackupVolumeSource {
     pub quiesce_runtime: Option<ContainerRuntime>,
 }
 
+/// Fixed data/files tree selector for a Btrfs snapshot of `/var/lib/homekhelper`.
+/// The protocol intentionally has no path field, so untrusted callers cannot select other
+/// host directories or snapshot arbitrary subtrees.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedTreeBackupRoot {
+    Data,
+    Files,
+}
+
 /// Exact target for a direct restore. The storage root and volume identities are resolved from
 /// the helper's registry; no filesystem path crosses the protocol.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1998,6 +2008,15 @@ pub enum PrivilegedRequest {
         lease_id: String,
         source: ManagedBackupVolumeSource,
     },
+    /// Snapshot the fixed daemon state subvolume for a tree-consistent data/files backup.
+    CreateManagedStateBackupSnapshot {
+        lease_id: String,
+        root: ManagedTreeBackupRoot,
+    },
+    /// Idempotently release a state-tree snapshot lease.
+    ReleaseManagedStateBackupSnapshot {
+        lease_id: String,
+    },
     /// Release only the helper-owned snapshot selected by its opaque lease identifier.
     ReleaseManagedBackupSnapshot {
         lease_id: String,
@@ -2200,6 +2219,13 @@ pub enum PrivilegedResponse {
     },
     ManagedBackupSnapshotCreated {
         lease: ManagedBackupSnapshotLease,
+    },
+    ManagedStateBackupSnapshotCreated {
+        lease: ManagedBackupSnapshotLease,
+    },
+    ManagedStateBackupSnapshotReleased {
+        lease_id: String,
+        already_released: bool,
     },
     ManagedBackupSnapshotReleased {
         lease_id: String,
@@ -2683,6 +2709,16 @@ pub trait SystemActions {
         _: &str,
     ) -> Result<ManagedBackupSnapshotLease> {
         bail!("managed app-volume backup snapshots are unavailable")
+    }
+    fn create_managed_state_backup_snapshot(
+        &self,
+        _: ManagedTreeBackupRoot,
+        _: &str,
+    ) -> Result<ManagedBackupSnapshotLease> {
+        bail!("managed state-tree backup snapshots are unavailable")
+    }
+    fn release_managed_state_backup_snapshot(&self, _: &str) -> Result<bool> {
+        bail!("managed state-tree backup snapshot release is unavailable")
     }
     fn release_managed_backup_snapshot(&self, _: &str) -> Result<bool> {
         bail!("managed app-volume backup snapshot release is unavailable")
@@ -3433,6 +3469,44 @@ pub fn handle_request(
                     }
                     Ok(_) => PrivilegedResponse::Rejected {
                         message: "helper returned an invalid managed backup snapshot lease".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::CreateManagedStateBackupSnapshot { lease_id, root } => {
+            match validate_managed_backup_snapshot_lease_id(lease_id) {
+                Ok(()) => match actions.create_managed_state_backup_snapshot(*root, lease_id) {
+                    Ok(lease)
+                        if lease.lease_id == *lease_id
+                            && lease.snapshot_path.is_absolute()
+                            && lease.snapshot_path.to_str().is_some() =>
+                    {
+                        PrivilegedResponse::ManagedStateBackupSnapshotCreated { lease }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "helper returned an invalid managed state snapshot lease".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ReleaseManagedStateBackupSnapshot { lease_id } => {
+            match validate_managed_backup_snapshot_lease_id(lease_id) {
+                Ok(()) => match actions.release_managed_state_backup_snapshot(lease_id) {
+                    Ok(already_released) => PrivilegedResponse::ManagedStateBackupSnapshotReleased {
+                        lease_id: lease_id.clone(),
+                        already_released,
                     },
                     Err(error) => PrivilegedResponse::Rejected {
                         message: bounded_response_message(error.to_string()),

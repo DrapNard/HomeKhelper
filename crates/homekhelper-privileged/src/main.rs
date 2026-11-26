@@ -22,7 +22,7 @@ use homekhelper_privileged::{
     ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeRestore,
     ManagedBackupVolumeRestoreConsumer, ManagedBackupVolumeRestoreLease,
     ManagedBackupVolumeRestoreSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
-    ManagedStorageMount, ManagedVolumeCopy, ManagedVolumeCopyReceiptSummary,
+    ManagedStorageMount, ManagedTreeBackupRoot, ManagedVolumeCopy, ManagedVolumeCopyReceiptSummary,
     ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
     ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand, MdRaidMemberIdentity,
     OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply, OpenVpnClientDnsApply,
@@ -66,6 +66,11 @@ const LIBVIRT_FENCING_LOCK_FILE: &str = "/var/lib/homekhelper-privileged/libvirt
 const LIBVIRT_VIRSH_PATH: &str = "/usr/bin/virsh";
 const WIREGUARD_OWNERSHIP_FILE: &str = "/var/lib/homekhelper-privileged/wireguard-interfaces";
 const TAILNET_DNS_STATE_FILE: &str = "/var/lib/homekhelper-privileged/tailnet-dns.json";
+const MANAGED_STATE_BACKUP_ROOT: &str = "/var/lib/homekhelper";
+const MANAGED_STATE_BACKUP_SNAPSHOT_ROOT: &str =
+    "/var/lib/homekhelper-privileged/state-backup-snapshots";
+const MANAGED_STATE_BACKUP_LEASES_FILE: &str =
+    "/var/lib/homekhelper-privileged/state-backup-snapshots.json";
 const LEGACY_WIREGUARD_OWNERSHIP_FILE: &str =
     "/var/lib/homekhelper/privileged-wireguard-interfaces";
 /// Administrator-owned registry of named managed container storage roots. The daemon can select
@@ -304,6 +309,24 @@ struct BackupSnapshotLeaseRegistry {
 #[derive(serde::Serialize)]
 struct BackupSnapshotLeaseRegistryWrite<'a> {
     leases: BTreeMap<&'a str, &'a BackupSnapshotLeaseRecord>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManagedStateBackupLeaseRecord {
+    root: ManagedTreeBackupRoot,
+    created_at_unix_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedStateBackupLeaseRegistry {
+    leases: BTreeMap<String, ManagedStateBackupLeaseRecord>,
+}
+
+#[derive(Serialize)]
+struct ManagedStateBackupLeaseRegistryWrite<'a> {
+    leases: BTreeMap<&'a str, &'a ManagedStateBackupLeaseRecord>,
 }
 
 struct BoundedCapture {
@@ -4609,11 +4632,14 @@ impl SystemActions for LinuxActions {
     fn run_generation_job(&self, job_id: uuid::Uuid) -> Result<()> {
         let unit = format!("homekhelper-buildd@{job_id}.service");
         let status = system_command("/usr/bin/systemctl")
-            .args(["start", "--wait", &unit])
+            // The generation worker can hash and publish a large signed payload. Queue the
+            // oneshot and let the daemon report its durable job state instead of holding the
+            // privileged socket request open until the entire installation finishes.
+            .args(["start", "--no-block", &unit])
             .status()
-            .context("run signed generation deployment job")?;
+            .context("queue signed generation deployment job")?;
         if !status.success() {
-            bail!("signed generation deployment job failed")
+            bail!("signed generation deployment job could not be queued")
         }
         Ok(())
     }
@@ -4667,6 +4693,18 @@ impl SystemActions for LinuxActions {
         lease_id: &str,
     ) -> Result<ManagedBackupSnapshotLease> {
         create_managed_backup_snapshot(source, lease_id)
+    }
+
+    fn create_managed_state_backup_snapshot(
+        &self,
+        root: ManagedTreeBackupRoot,
+        lease_id: &str,
+    ) -> Result<ManagedBackupSnapshotLease> {
+        create_managed_state_backup_snapshot(root, lease_id)
+    }
+
+    fn release_managed_state_backup_snapshot(&self, lease_id: &str) -> Result<bool> {
+        release_managed_state_backup_snapshot(lease_id)
     }
 
     fn release_managed_backup_snapshot(&self, lease_id: &str) -> Result<bool> {
@@ -14326,6 +14364,359 @@ fn create_managed_backup_snapshot(
     }
 }
 
+/// Snapshot the installer's fixed Btrfs state subvolume. Only `data/` or `files/` is made
+/// readable by the daemon; database, credentials, and other state remain inaccessible.
+fn create_managed_state_backup_snapshot(
+    root: ManagedTreeBackupRoot,
+    lease_id: &str,
+) -> Result<ManagedBackupSnapshotLease> {
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+    with_container_volume_registry_lock(|| {
+        let state_root = Path::new(MANAGED_STATE_BACKUP_ROOT);
+        validate_managed_state_backup_source(state_root, root)?;
+        if !filesystem_is_btrfs(state_root)? {
+            bail!("tree-consistent managed data backups require the Btrfs state subvolume")
+        }
+        ensure_btrfs_subvolume(state_root)?;
+        ensure_no_nested_btrfs_subvolumes(state_root)
+            .context("tree-consistent state backups cannot omit nested Btrfs subvolumes")?;
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+            .context("read mount inventory for managed state snapshot")?;
+        let canonical_state_root = fs::canonicalize(state_root)?;
+        validate_managed_volume_root_mount_layout(
+            &canonical_state_root,
+            None,
+            &parse_mountinfo_mounts(&mountinfo),
+        )
+        .context("tree-consistent state backups cannot cross nested mounts")?;
+
+        let snapshot_root = Path::new(MANAGED_STATE_BACKUP_SNAPSHOT_ROOT);
+        ensure_backup_snapshot_root(snapshot_root)?;
+        if btrfs_filesystem_id(state_root)? != btrfs_filesystem_id(snapshot_root)? {
+            bail!("managed state snapshot destination is not on the source Btrfs filesystem")
+        }
+        grant_daemon_traversal_to_privileged_state()?;
+
+        let mut leases = read_managed_state_backup_lease_registry()?;
+        let already_registered = if let Some(record) = leases.get(lease_id) {
+            if record.root != root {
+                bail!("managed state snapshot lease identifier is bound to another root")
+            }
+            let snapshot = snapshot_root.join(lease_id);
+            match fs::symlink_metadata(&snapshot) {
+                Ok(_) => {
+                    validate_existing_managed_subvolume(&snapshot, snapshot_root)?;
+                    // Reconcile interrupted or pre-hardening leases before returning a path to
+                    // the daemon. The exported snapshot contains only the selected tree, and its
+                    // subvolume root is root-owned so an owner ACL cannot override traversal-only.
+                    set_btrfs_readonly(&snapshot, false)?;
+                    retain_managed_state_backup_tree(&snapshot, root)?;
+                    secure_managed_state_backup_root(&snapshot)?;
+                    grant_managed_state_snapshot_read_access(&snapshot, root)?;
+                    set_btrfs_readonly(&snapshot, true)?;
+                    verify_backup_snapshot_readonly(&snapshot)?;
+                    return Ok(ManagedBackupSnapshotLease {
+                        lease_id: lease_id.to_owned(),
+                        snapshot_path: managed_state_snapshot_source(&snapshot, root),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => return Err(error).context("inspect managed state snapshot retry"),
+            }
+        } else {
+            false
+        };
+
+        let snapshot = snapshot_root.join(lease_id);
+        if !already_registered && fs::symlink_metadata(&snapshot).is_ok() {
+            bail!("managed state snapshot path exists without a matching lease")
+        }
+        // Persist the intent before creating the snapshot. If the helper is killed after
+        // `btrfs subvolume snapshot`, retrying the same lease ID can reconcile it safely.
+        if !already_registered {
+            leases.insert(
+                lease_id.to_owned(),
+                ManagedStateBackupLeaseRecord {
+                    root,
+                    created_at_unix_seconds: current_unix_seconds()?,
+                },
+            );
+            write_managed_state_backup_lease_registry(&leases)?;
+        }
+
+        let creation = (|| -> Result<()> {
+            run_btrfs([
+                "subvolume",
+                "snapshot",
+                state_root
+                    .to_str()
+                    .context("managed state subvolume path")?,
+                snapshot.to_str().context("managed state snapshot path")?,
+            ])?;
+            validate_existing_managed_subvolume(&snapshot, snapshot_root)?;
+            retain_managed_state_backup_tree(&snapshot, root)?;
+            secure_managed_state_backup_root(&snapshot)?;
+            grant_managed_state_snapshot_read_access(&snapshot, root)?;
+            set_btrfs_readonly(&snapshot, true)?;
+            verify_backup_snapshot_readonly(&snapshot)?;
+            sync_directory(snapshot_root)
+        })();
+        if let Err(error) = creation {
+            // Retain the intent if cleanup fails; a retry or explicit release can reconcile it.
+            if delete_managed_subvolume(&snapshot).is_ok() {
+                leases.remove(lease_id);
+                let _ = write_managed_state_backup_lease_registry(&leases);
+            }
+            return Err(error);
+        }
+        Ok(ManagedBackupSnapshotLease {
+            lease_id: lease_id.to_owned(),
+            snapshot_path: managed_state_snapshot_source(&snapshot, root),
+        })
+    })
+}
+
+/// Remove unrelated top-level state from the writable Btrfs snapshot before exposing it to the
+/// daemon. A traversal-only ACL on the snapshot root alone is not a privacy boundary when that
+/// root is owned by the daemon: owner ACL entries take precedence over named-user entries.
+fn retain_managed_state_backup_tree(snapshot: &Path, root: ManagedTreeBackupRoot) -> Result<()> {
+    let selected_name = match root {
+        ManagedTreeBackupRoot::Data => "data",
+        ManagedTreeBackupRoot::Files => "files",
+    };
+    let selected = snapshot.join(selected_name);
+    for entry in fs::read_dir(snapshot).context("list writable managed state snapshot")? {
+        let entry = entry?;
+        if entry.file_name() == selected_name {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            fs::remove_dir_all(&path).with_context(|| {
+                format!(
+                    "remove unrelated state subtree from snapshot {}",
+                    path.display()
+                )
+            })?;
+        } else {
+            fs::remove_file(&path).with_context(|| {
+                format!(
+                    "remove unrelated state entry from snapshot {}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+    let metadata = fs::symlink_metadata(&selected)
+        .context("inspect selected state tree in backup snapshot")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("selected managed state backup tree is not a real directory")
+    }
+    if fs::canonicalize(&selected)?.parent() != Some(fs::canonicalize(snapshot)?.as_path()) {
+        bail!("selected managed state backup tree escaped its snapshot")
+    }
+    Ok(())
+}
+
+/// The snapshot root is not itself part of the backup. Make it root-owned and searchable only so
+/// the daemon can reach the selected child by its known name without enumerating state entries.
+fn secure_managed_state_backup_root(snapshot: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(snapshot).context("inspect managed state snapshot root")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed state snapshot root is not a real directory")
+    }
+    let status = system_command("/usr/bin/chown")
+        .args(["root:root", "--"])
+        .arg(snapshot)
+        .status()
+        .context("make managed state snapshot root root-owned")?;
+    if !status.success() {
+        bail!("could not make managed state snapshot root root-owned")
+    }
+    fs::set_permissions(snapshot, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn release_managed_state_backup_snapshot(lease_id: &str) -> Result<bool> {
+    homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+    with_container_volume_registry_lock(|| {
+        let mut leases = read_managed_state_backup_lease_registry()?;
+        let Some(_record) = leases.get(lease_id) else {
+            return Ok(true);
+        };
+        let snapshot_root = Path::new(MANAGED_STATE_BACKUP_SNAPSHOT_ROOT);
+        validate_backup_snapshot_root(snapshot_root)?;
+        let snapshot = snapshot_root.join(lease_id);
+        match fs::symlink_metadata(&snapshot) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    bail!("managed state snapshot is not a real directory")
+                }
+                let canonical = fs::canonicalize(&snapshot)?;
+                if canonical != snapshot || canonical.parent() != Some(snapshot_root) {
+                    bail!("managed state snapshot escaped its dedicated root")
+                }
+                ensure_btrfs_subvolume(&canonical)?;
+                delete_managed_subvolume(&canonical)?;
+                sync_directory(snapshot_root)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect managed state backup snapshot"),
+        }
+        leases.remove(lease_id);
+        write_managed_state_backup_lease_registry(&leases)?;
+        Ok(false)
+    })
+}
+
+fn managed_state_snapshot_source(snapshot: &Path, root: ManagedTreeBackupRoot) -> PathBuf {
+    snapshot.join(match root {
+        ManagedTreeBackupRoot::Data => "data",
+        ManagedTreeBackupRoot::Files => "files",
+    })
+}
+
+fn validate_managed_state_backup_source(
+    state_root: &Path,
+    root: ManagedTreeBackupRoot,
+) -> Result<()> {
+    let metadata = fs::symlink_metadata(state_root).context("inspect managed state directory")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed state root is not a real directory")
+    }
+    let path = state_root.join(match root {
+        ManagedTreeBackupRoot::Data => "data",
+        ManagedTreeBackupRoot::Files => "files",
+    });
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("managed backup source {} is unavailable", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed backup source root is not a real directory")
+    }
+    let canonical_root = fs::canonicalize(state_root)?;
+    if fs::canonicalize(&path)?.parent() != Some(canonical_root.as_path()) {
+        bail!("managed backup source root escaped the HomeKhelper state directory")
+    }
+    Ok(())
+}
+
+/// Read the Btrfs filesystem UUID, which is stable across sibling subvolumes. `st_dev` is not
+/// suitable here: Linux exposes a different device number for different Btrfs subvolume mounts
+/// even when they belong to the same filesystem.
+#[cfg(target_os = "linux")]
+fn btrfs_filesystem_id(path: &Path) -> Result<uuid::Uuid> {
+    #[repr(C)]
+    struct BtrfsIoctlFsInfoArgs {
+        max_id: u64,
+        num_devices: u64,
+        fsid: [u8; 16],
+        nodesize: u32,
+        sectorsize: u32,
+        clone_alignment: u32,
+        csum_type: u16,
+        csum_size: u16,
+        flags: u64,
+        generation: u64,
+        metadata_uuid: [u8; 16],
+        reserved: [u8; 944],
+    }
+
+    // Linux UAPI: _IOR(BTRFS_IOCTL_MAGIC, 31, struct btrfs_ioctl_fs_info_args).
+    // The request encodes the complete 1 KiB structure size, including its reserved padding.
+    const BTRFS_IOCTL_FS_INFO: libc::c_ulong = 0x8400_941f;
+    const _: () = assert!(std::mem::size_of::<BtrfsIoctlFsInfoArgs>() == 1024);
+
+    let file = fs::File::open(path).with_context(|| {
+        format!(
+            "open Btrfs path {} to inspect filesystem identity",
+            path.display()
+        )
+    })?;
+    let mut info = std::mem::MaybeUninit::<BtrfsIoctlFsInfoArgs>::zeroed();
+    // SAFETY: BTRFS_IOC_FS_INFO is the Linux Btrfs read-only ioctl. `file` is an open descriptor
+    // for the selected directory, and `info` points to a correctly laid out, writable 1,024-byte
+    // UAPI structure. The kernel initializes the structure before this call returns success.
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOCTL_FS_INFO, info.as_mut_ptr()) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("read Btrfs filesystem UUID from filesystem info ioctl");
+    }
+    // SAFETY: the successful ioctl above initialized the complete UAPI structure.
+    let info = unsafe { info.assume_init() };
+    let id = uuid::Uuid::from_bytes(info.fsid);
+    if id.is_nil() {
+        bail!("Btrfs filesystem returned a nil filesystem UUID")
+    }
+    Ok(id)
+}
+
+fn grant_managed_state_snapshot_read_access(
+    snapshot: &Path,
+    root: ManagedTreeBackupRoot,
+) -> Result<()> {
+    grant_backup_snapshot_directory_access(snapshot)?;
+    let selected = managed_state_snapshot_source(snapshot, root);
+    let selected_metadata =
+        fs::symlink_metadata(&selected).context("inspect selected managed state snapshot tree")?;
+    if selected_metadata.file_type().is_symlink() || !selected_metadata.is_dir() {
+        bail!("selected managed state snapshot root is not a real directory")
+    }
+    let canonical_snapshot = fs::canonicalize(snapshot)?;
+    if fs::canonicalize(&selected)?.parent() != Some(canonical_snapshot.as_path()) {
+        bail!("selected managed state snapshot escaped its immutable snapshot")
+    }
+    let status = system_command("/usr/bin/setfacl")
+        .args(["-R", "-m", "u:homekhelper:rX", "--"])
+        .arg(&selected)
+        .status()
+        .context("grant daemon read access to selected managed state snapshot tree")?;
+    if !status.success() {
+        bail!("could not grant daemon read access to managed state snapshot tree")
+    }
+    Ok(())
+}
+
+fn read_managed_state_backup_lease_registry()
+-> Result<BTreeMap<String, ManagedStateBackupLeaseRecord>> {
+    let path = Path::new(MANAGED_STATE_BACKUP_LEASES_FILE);
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error).context("inspect managed state backup lease registry"),
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > 64 * 1024
+    {
+        bail!("managed state backup lease registry is not securely owned")
+    }
+    let registry: ManagedStateBackupLeaseRegistry = serde_json::from_slice(&fs::read(path)?)?;
+    if registry.leases.len() > 4096 {
+        bail!("managed state backup lease registry exceeds its entry limit")
+    }
+    for lease_id in registry.leases.keys() {
+        homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+    }
+    Ok(registry.leases)
+}
+
+fn write_managed_state_backup_lease_registry(
+    leases: &BTreeMap<String, ManagedStateBackupLeaseRecord>,
+) -> Result<()> {
+    let borrowed = leases
+        .iter()
+        .map(|(id, lease)| (id.as_str(), lease))
+        .collect();
+    let bytes = serde_json::to_vec(&ManagedStateBackupLeaseRegistryWrite { leases: borrowed })?;
+    if bytes.len() > 64 * 1024 {
+        bail!("managed state backup lease registry exceeds its size limit")
+    }
+    publish_privileged_state(Path::new(MANAGED_STATE_BACKUP_LEASES_FILE), &bytes, true)
+}
+
 fn validate_managed_backup_snapshot_source(source: &ManagedBackupVolumeSource) -> Result<()> {
     let root = managed_volume_root(Some(&source.storage_root_id))?;
     if !filesystem_is_btrfs(&root)? {
@@ -14883,6 +15274,47 @@ fn backup_snapshot_root_stays_on_the_btrfs_volume() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn managed_state_snapshot_selector_never_accepts_a_caller_path() {
+    let snapshot = Path::new(
+        "/var/lib/homekhelper-privileged/state-backup-snapshots/123e4567-e89b-42d3-a456-426614174000",
+    );
+    assert_eq!(
+        managed_state_snapshot_source(snapshot, ManagedTreeBackupRoot::Data),
+        snapshot.join("data")
+    );
+    assert_eq!(
+        managed_state_snapshot_source(snapshot, ManagedTreeBackupRoot::Files),
+        snapshot.join("files")
+    );
+    let encoded = serde_json::to_string(&ManagedTreeBackupRoot::Files).unwrap();
+    assert_eq!(encoded, "\"files\"");
+    assert!(serde_json::from_str::<ManagedTreeBackupRoot>("\"/etc\"").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn managed_state_snapshot_source_rejects_symlinked_roots() {
+    let temp = std::env::temp_dir().join(format!(
+        "homekhelper-state-snapshot-source-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let state = temp.join("state");
+    let outside = temp.join("outside");
+    fs::create_dir_all(state.join("data")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    validate_managed_state_backup_source(&state, ManagedTreeBackupRoot::Data).unwrap();
+    fs::remove_dir(state.join("data")).unwrap();
+    std::os::unix::fs::symlink(&outside, state.join("data")).unwrap();
+    assert!(validate_managed_state_backup_source(&state, ManagedTreeBackupRoot::Data).is_err());
+    fs::remove_dir_all(temp).unwrap();
+}
+
 fn backup_snapshot_cleanup_age_allowed(created_at: u64, now: u64) -> bool {
     now.saturating_sub(created_at) >= 24 * 60 * 60
 }
@@ -14982,23 +15414,35 @@ fn grant_backup_snapshot_read_access(snapshot: &Path, root: &Path) -> Result<()>
 }
 
 fn verify_backup_snapshot_readonly(path: &Path) -> Result<()> {
+    if !backup_snapshot_is_readonly(path)? {
+        bail!("managed backup snapshot is not verified read-only")
+    }
+    Ok(())
+}
+
+fn backup_snapshot_is_readonly(path: &Path) -> Result<bool> {
     let output = system_command("/usr/bin/btrfs")
         .args(["property", "get"])
         .arg(path)
         .arg("ro")
         .output()
         .context("inspect leased Btrfs backup snapshot read-only state")?;
-    if !output.status.success()
-        || std::str::from_utf8(&output.stdout)
-            .context("Btrfs read-only state is not UTF-8")?
-            .lines()
-            .filter(|line| line.trim() == "ro=true")
-            .count()
-            != 1
-    {
-        bail!("managed backup snapshot is not verified read-only")
+    if !output.status.success() {
+        bail!("managed backup snapshot read-only state could not be queried")
     }
-    Ok(())
+    let output =
+        std::str::from_utf8(&output.stdout).context("Btrfs read-only state is not UTF-8")?;
+    match output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["ro=true"] => Ok(true),
+        ["ro=false"] => Ok(false),
+        _ => bail!("managed backup snapshot read-only state is invalid"),
+    }
 }
 
 fn read_backup_snapshot_lease_registry() -> Result<BTreeMap<String, BackupSnapshotLeaseRecord>> {
@@ -15983,7 +16427,9 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 response @ (PrivilegedResponse::ManagedBackupSnapshotCreated { .. }
-                | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }) => {
+                | PrivilegedResponse::ManagedBackupSnapshotReleased { .. }
+                | PrivilegedResponse::ManagedStateBackupSnapshotCreated { .. }
+                | PrivilegedResponse::ManagedStateBackupSnapshotReleased { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 PrivilegedResponse::PowerScheduled { action } => {
@@ -16062,6 +16508,35 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_state_backup_export_keeps_only_the_selected_tree() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-managed-state-export-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let snapshot = root.join("snapshot");
+        fs::create_dir_all(snapshot.join("data")).unwrap();
+        fs::create_dir_all(snapshot.join("files")).unwrap();
+        fs::write(snapshot.join("homekhelper.db"), b"state must stay private").unwrap();
+        fs::write(snapshot.join("data/document.txt"), b"selected data").unwrap();
+
+        retain_managed_state_backup_tree(&snapshot, ManagedTreeBackupRoot::Data).unwrap();
+
+        assert_eq!(
+            fs::read_dir(&snapshot)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            vec![std::ffi::OsString::from("data")]
+        );
+        assert_eq!(
+            fs::read(snapshot.join("data/document.txt")).unwrap(),
+            b"selected data"
+        );
+        assert!(!snapshot.join("homekhelper.db").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

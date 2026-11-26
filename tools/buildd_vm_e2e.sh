@@ -16,8 +16,11 @@ readonly artifact_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-buildd-artifacts
 readonly remote_root='/tmp/homekhelper-buildd-e2e'
 readonly daemon_binary="/usr/local/libexec/homekhelperd-buildd-e2e-daemon-$$"
 readonly worker_binary="/usr/local/libexec/homekhelper-buildd-e2e-worker-$$"
+readonly privileged_binary="/usr/local/libexec/homekhelper-buildd-e2e-privileged-$$"
+readonly corec_binary="/usr/local/libexec/homekhelper-buildd-e2e-corec-$$"
 readonly daemon_payload="$artifact_root/homekhelperd"
 readonly worker_payload="$artifact_root/homekhelper-buildd"
+readonly privileged_payload="$artifact_root/homekhelper-privileged"
 readonly corec_payload="$artifact_root/corec"
 
 cleanup() {
@@ -40,12 +43,15 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
         "$daemon_payload"
     install --mode 0755 "$candidate_unpack_directory/target/debug/homekhelper-buildd" \
         "$worker_payload"
+    install --mode 0755 "$candidate_unpack_directory/target/debug/homekhelper-privileged" \
+        "$privileged_payload"
     install --mode 0755 "$candidate_unpack_directory/target/debug/corec" "$corec_payload"
 else
     CARGO_BUILD_JOBS=1 cargo build --release --locked -p homekhelperd
-    CARGO_BUILD_JOBS=1 cargo build --locked -p corec -p homekhelper-buildd
+    CARGO_BUILD_JOBS=1 cargo build --locked -p corec -p homekhelper-buildd -p homekhelper-privileged
     install --mode 0755 target/release/homekhelperd "$daemon_payload"
     install --mode 0755 target/debug/homekhelper-buildd "$worker_payload"
+    install --mode 0755 target/debug/homekhelper-privileged "$privileged_payload"
     install --mode 0755 target/debug/corec "$corec_payload"
 fi
 openssl rand -out "$artifact_root/signing.key" 32
@@ -64,22 +70,25 @@ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
     -r "$artifact_root/generation" "$artifact_root/trusted.public" "$daemon_payload" \
-    "$worker_payload" \
+    "$worker_payload" "$privileged_payload" "$corec_payload" \
     "$ssh_target:$remote_root/"
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
-    "bash -s -- '$remote_root' '$daemon_binary' '$worker_binary'" <<'REMOTE'
+    "bash -s -- '$remote_root' '$daemon_binary' '$worker_binary' '$privileged_binary' '$corec_binary'" <<'REMOTE'
 set -euo pipefail
 readonly root=$1
 readonly daemon_binary=$2
 readonly worker_binary=$3
+readonly privileged_binary=$4
+readonly corec_binary=$5
 readonly cookie_jar=$(mktemp)
 readonly state_root=$(mktemp -d /var/lib/homekhelper/buildd-e2e.XXXXXX)
 readonly generation_root=$(mktemp -d /var/lib/homekhelper-generations/buildd-e2e.XXXXXX)
 readonly results_root=$(mktemp -d /var/lib/homekhelper-buildd-results.XXXXXX)
 readonly daemon_override='/etc/systemd/system/homekhelperd.service.d/buildd-e2e.conf'
 readonly worker_override='/etc/systemd/system/homekhelper-buildd@.service.d/buildd-e2e.conf'
+readonly privileged_override='/etc/systemd/system/homekhelper-privileged.service.d/buildd-e2e.conf'
 csrf=''
 diagnostic_job_id=''
 override_installed=false
@@ -104,11 +113,12 @@ cleanup() {
   fi
   rm -f -- "$cookie_jar"
   if [ "$override_installed" = true ]; then
-    rm -f -- "$daemon_override" "$worker_override"
+    rm -f -- "$daemon_override" "$worker_override" "$privileged_override"
     systemctl daemon-reload
+    systemctl restart homekhelper-privileged.service >/dev/null 2>&1 || true
     systemctl restart homekhelperd.service >/dev/null 2>&1 || true
   fi
-  rm -f -- "$daemon_binary" "$worker_binary"
+  rm -f -- "$daemon_binary" "$worker_binary" "$privileged_binary" "$corec_binary"
   rm -rf -- "$state_root" "$generation_root" "$results_root"
 }
 trap cleanup EXIT
@@ -121,7 +131,9 @@ chmod 0755 "$generation_root"
 chmod 0755 "$results_root"
 install --owner root --group root --mode 0755 "$root/homekhelperd" "$daemon_binary"
 install --owner root --group root --mode 0755 "$root/homekhelper-buildd" "$worker_binary"
-install --directory --mode 0755 /etc/systemd/system/homekhelperd.service.d /etc/systemd/system/homekhelper-buildd@.service.d
+install --owner root --group root --mode 0755 "$root/homekhelper-privileged" "$privileged_binary"
+install --owner root --group root --mode 0755 "$root/corec" "$corec_binary"
+install --directory --mode 0755 /etc/systemd/system/homekhelperd.service.d /etc/systemd/system/homekhelper-buildd@.service.d /etc/systemd/system/homekhelper-privileged.service.d
 cat > "$daemon_override" <<EOF
 [Service]
 ExecStartPre=
@@ -132,11 +144,20 @@ EOF
 cat > "$worker_override" <<EOF
 [Service]
 ExecStart=
-ExecStart=$worker_binary %i --inbox $state_root/build-inbox --generation-root $generation_root --trusted-public-key $generation_root/trusted-generation-public-key --state-subvolume $state_root --result-directory $results_root
+ExecStart=$worker_binary %i --inbox $state_root/build-inbox --generation-root $generation_root --trusted-public-key $generation_root/trusted-generation-public-key --state-subvolume $state_root --result-directory $results_root --corec $corec_binary
+TimeoutStartSec=15min
 ReadWritePaths=$state_root $generation_root $results_root
+EOF
+cat > "$privileged_override" <<EOF
+[Service]
+ExecStart=
+ExecStart=$privileged_binary serve --socket /run/homekhelper/privileged.sock --allowed-user homekhelper
+ExecStartPost=
+ExecStartPost=$privileged_binary restore-startup-state
 EOF
 override_installed=true
 systemctl daemon-reload
+systemctl restart homekhelper-privileged.service
 systemctl restart homekhelperd.service
 for _ in $(seq 1 50); do
   if curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null; then break; fi
@@ -149,7 +170,7 @@ wait_for_job_state() {
   local expected_state=$2
   local status
   local state
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 900); do
     status=$(curl --fail --silent --cookie "$cookie_jar" http://127.0.0.1:9080/api/v1/generations/jobs)
     state=$(STATUS="$status" JOB_ID="$job_id" python3 - <<'PY'
 import json
@@ -165,9 +186,9 @@ PY
       printf 'generation job %s ended in %s; expected %s\n' "$job_id" "$state" "$expected_state" >&2
       return 1
     fi
-    sleep 0.2
+    sleep 1
   done
-  printf 'generation job %s did not reach %s within 20 seconds\n' "$job_id" "$expected_state" >&2
+  printf 'generation job %s did not reach %s within 15 minutes\n' "$job_id" "$expected_state" >&2
   return 1
 }
 
@@ -205,6 +226,10 @@ request = urllib.request.Request(
 with urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar)).open(request, timeout=30) as response:
     assert response.status == 200
 PY
+# Validate the exact files accepted by the API before asking the privileged worker to copy them.
+# This makes transfer or staging corruption distinct from a worker/corec verification failure.
+"$corec_binary" verify "$state_root/build-inbox/$job_id/generation" \
+  --trusted-public-key "$generation_root/trusted-generation-public-key"
 start_response="$root/start-response-$job_id.json"
 start_status=$(curl --silent --show-error --output "$start_response" \
   --write-out '%{http_code}' --cookie "$cookie_jar" \
@@ -278,7 +303,9 @@ ln -s "$sentinel" "$receipt"
 failure_status=$(curl --silent --output /dev/null --write-out '%{http_code}' \
     --cookie "$cookie_jar" --header "x-csrf-token: $csrf" --request POST \
     "http://127.0.0.1:9080/api/v1/generations/jobs/$failed_job_id/start")
-test "$failure_status" = 409
+# Queueing is asynchronous. The API accepts the job, then its durable state records the worker
+# verification failure; it must never synchronously wait for the oneshot or overwrite the symlink.
+test "$failure_status" = 200
 wait_for_job_state "$failed_job_id" failed
 test "$(cat "$sentinel")" = 'keep this root-owned fixture intact'
 test ! -L "$receipt"

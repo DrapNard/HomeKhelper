@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_backup_source::{
     AppVolumeRestoreManager, AppVolumeRestoreTarget, AppVolumeSnapshotManager, BackupSource,
+    ManagedTreeSnapshotManager,
 };
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
@@ -101,6 +102,7 @@ pub struct BackupPlugin {
     state: RwLock<Option<StateStore>>,
     operation_active: Arc<AtomicBool>,
     snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>>,
+    tree_snapshot_manager: Option<Arc<dyn ManagedTreeSnapshotManager>>,
     restore_manager: Option<Arc<dyn AppVolumeRestoreManager>>,
 }
 
@@ -168,6 +170,7 @@ impl BackupPlugin {
             state: RwLock::new(None),
             operation_active: Arc::new(AtomicBool::new(false)),
             snapshot_manager: None,
+            tree_snapshot_manager: None,
             restore_manager: None,
         }
     }
@@ -181,6 +184,14 @@ impl BackupPlugin {
 
     pub fn with_snapshot_manager(mut self, manager: Arc<dyn AppVolumeSnapshotManager>) -> Self {
         self.snapshot_manager = Some(manager);
+        self
+    }
+
+    pub fn with_tree_snapshot_manager(
+        mut self,
+        manager: Arc<dyn ManagedTreeSnapshotManager>,
+    ) -> Self {
+        self.tree_snapshot_manager = Some(manager);
         self
     }
 
@@ -1716,9 +1727,21 @@ impl Plugin for BackupPlugin {
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
-        let (source_description, source_example) = if self.snapshot_manager.is_some() {
+        let (source_description, source_example) = if self.snapshot_manager.is_some()
+            && self.tree_snapshot_manager.is_some()
+        {
             (
-                "Persist a managed local backup job. Prefix a source with files/ to select the file-explorer root; use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent Btrfs snapshot, or shared-volumes/<root-id>/<stack-id>/<volume-id> for a stack-shared volume snapshot. Shared volumes are crash-consistent only. The volumes-graceful-docker/… and volumes-graceful-podman/… forms stop one selected private-volume container gracefully; leave a source unprefixed for managed application data.",
+                "Persist a managed local backup job. Use snapshot-data/<path> or snapshot-files/<path> for a point-in-time Btrfs snapshot of the selected managed tree. Prefix files/<path> for a live file-explorer source. Use volumes/<root-id>/<container-id>/<volume-id> for a crash-consistent app-volume snapshot, or shared-volumes/<root-id>/<stack-id>/<volume-id> for a stack-shared volume snapshot. Graceful-stop volume forms stop one private-volume container before snapshotting. Snapshot requests fail when the required Btrfs helper is unavailable.",
+                serde_json::json!({"id":"documents","name":"Documents","source":"volumes/default/media-server/config","destination":"documents","enabled":true,"keep_versions":7}),
+            )
+        } else if self.tree_snapshot_manager.is_some() {
+            (
+                "Persist a managed local backup job. Use snapshot-data/<path> or snapshot-files/<path> for a point-in-time Btrfs snapshot of the selected managed tree. Prefix files/<path> for a live file-explorer source. Snapshot requests fail when the required Btrfs helper is unavailable.",
+                serde_json::json!({"id":"documents","name":"Documents","source":"snapshot-data/documents","destination":"documents","enabled":true,"keep_versions":7}),
+            )
+        } else if self.snapshot_manager.is_some() {
+            (
+                "Persist a managed local backup job. Prefix files/<path> to select the live file-explorer root. Use volumes/<root-id>/<container-id>/<volume-id> for a Btrfs app-volume snapshot; snapshot requests fail if the privileged Btrfs provider is unavailable.",
                 serde_json::json!({"id":"documents","name":"Documents","source":"volumes/default/media-server/config","destination":"documents","enabled":true,"keep_versions":7}),
             )
         } else {
@@ -1907,33 +1930,49 @@ impl Plugin for BackupPlugin {
                 if !job.enabled {
                     bail!("backup job is disabled")
                 }
-                let prepared = BackupSource::prepare(
+                let prepared = BackupSource::prepare_with_tree_snapshot(
                     &job.source,
                     &self.source_root,
                     self.files_root.as_deref(),
                     self.snapshot_manager.clone(),
+                    self.tree_snapshot_manager.clone(),
                 )
                 .await?;
-                let app_volume = matches!(prepared.source(), BackupSource::AppVolume(_));
-                let source = if app_volume {
-                    prepared.path().to_path_buf()
-                } else {
-                    resolve_managed_source(
+                let backup_root = self.backup_root.clone();
+                let source = match prepared.source() {
+                    BackupSource::AppVolume(_) => Ok(prepared.path().to_path_buf()),
+                    BackupSource::SnapshotData { relative }
+                    | BackupSource::SnapshotFiles { relative } => relative
+                        .to_str()
+                        .context("snapshot backup source path is not UTF-8")
+                        .and_then(|relative| {
+                            resolve_managed_source(
+                                prepared.path(),
+                                None,
+                                relative,
+                                "snapshot backup source",
+                            )
+                        }),
+                    _ => resolve_managed_source(
                         &self.source_root,
                         self.files_root.as_deref(),
                         &job.source,
                         "backup source",
-                    )?
+                    ),
                 };
-                let backup_root = self.backup_root.clone();
-                let operation_lease = lease;
-                let operation = tokio::task::spawn_blocking(move || {
-                    let _operation_lease = operation_lease;
-                    run_local_backup_from_source(source, backup_root, job)
-                })
-                .await
-                .map_err(|_| anyhow!("backup worker terminated unexpectedly"))
-                .and_then(|result| result);
+                let operation = match source {
+                    Ok(source) => {
+                        let operation_lease = lease;
+                        tokio::task::spawn_blocking(move || {
+                            let _operation_lease = operation_lease;
+                            run_local_backup_from_source(source, backup_root, job)
+                        })
+                        .await
+                        .map_err(|_| anyhow!("backup worker terminated unexpectedly"))
+                        .and_then(|result| result)
+                    }
+                    Err(error) => Err(error),
+                };
                 prepared.finish(operation).await
             }
             "list_versions" => {
@@ -2605,6 +2644,41 @@ mod tests {
         published_at_release: std::sync::atomic::AtomicBool,
     }
 
+    struct ManagedTreeSnapshotFixture {
+        path: PathBuf,
+        released: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ManagedTreeSnapshotManager for ManagedTreeSnapshotFixture {
+        async fn create(
+            &self,
+            root: homekhelper_backup_source::ManagedTreeRoot,
+        ) -> Result<homekhelper_backup_source::BackupSnapshotLease> {
+            let selected = match root {
+                homekhelper_backup_source::ManagedTreeRoot::Data => "data",
+                homekhelper_backup_source::ManagedTreeRoot::Files => "files",
+            };
+            fs::create_dir_all(&self.path)?;
+            let read_only_path = self.path.join(selected);
+            create_private_directory(&read_only_path)?;
+            Ok(homekhelper_backup_source::BackupSnapshotLease {
+                lease_id: "123e4567-e89b-42d3-a456-426614174000".into(),
+                read_only_path,
+            })
+        }
+
+        async fn release(&self, lease_id: &str) -> Result<()> {
+            anyhow::ensure!(
+                lease_id == "123e4567-e89b-42d3-a456-426614174000",
+                "unexpected managed-tree snapshot lease id"
+            );
+            self.released.fetch_add(1, Ordering::AcqRel);
+            fs::remove_dir_all(&self.path).context("remove test managed-tree snapshot lease")?;
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl AppVolumeSnapshotManager for SnapshotFixture {
         async fn create(
@@ -2651,6 +2725,46 @@ mod tests {
             enabled: true,
             keep_versions: None,
         }
+    }
+
+    #[tokio::test]
+    async fn managed_tree_snapshot_is_released_when_source_resolution_fails() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-tree-snapshot-cleanup-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(&source_root)?;
+        let lease_path = root
+            .join("state-backup-snapshots")
+            .join("123e4567-e89b-42d3-a456-426614174000");
+        let manager = Arc::new(ManagedTreeSnapshotFixture {
+            path: lease_path.clone(),
+            released: AtomicUsize::new(0),
+        });
+        let plugin = BackupPlugin::new(&source_root, &backup_root)
+            .with_tree_snapshot_manager(manager.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        let mut backup_job = job();
+        backup_job.source = "snapshot-data/missing".into();
+        plugin
+            .invoke("upsert", serde_json::to_value(backup_job)?)
+            .await?;
+
+        let result = plugin
+            .invoke("run", serde_json::json!({"id":"documents"}))
+            .await;
+        assert!(result.is_err());
+        assert_eq!(manager.released.load(Ordering::Acquire), 1);
+        assert!(!lease_path.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

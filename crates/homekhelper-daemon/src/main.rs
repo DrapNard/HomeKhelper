@@ -18,8 +18,12 @@ use homekhelper_api::{
 };
 use homekhelper_auth::HostAccessPolicy;
 #[cfg(target_os = "linux")]
-use homekhelper_backup_source::unix_helper::UnixSocketAppVolumeSnapshotManager;
-use homekhelper_backup_source::{AppVolumeRestoreManager, AppVolumeSnapshotManager};
+use homekhelper_backup_source::unix_helper::{
+    UnixSocketAppVolumeSnapshotManager, UnixSocketManagedTreeSnapshotManager,
+};
+use homekhelper_backup_source::{
+    AppVolumeRestoreManager, AppVolumeSnapshotManager, ManagedTreeSnapshotManager,
+};
 use homekhelper_config::Config;
 use homekhelper_core::Core;
 #[cfg(target_os = "macos")]
@@ -133,6 +137,8 @@ use openvscode::{
 use openvscode_gateway::{OpenVsCodeGateway, OpenVsCodeGatewaySessions};
 use plugin_builder::PluginBuilderClient;
 use sha2::Digest;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileTypeExt;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -1246,10 +1252,9 @@ impl UnixSocketGenerationJobController {
     }
 
     fn status(&self, id: uuid::Uuid, job: &GenerationJobFile) -> GenerationJobStatus {
-        if let Some(result) = self
-            .read_result(id)
-            .filter(|result| result.generation_id == job.generation_id)
-        {
+        if let Some(result) = self.read_result(id).filter(|result| {
+            result.state.as_deref() == Some("failed") || result.generation_id == job.generation_id
+        }) {
             let generation_id = result
                 .generation_id
                 .or(job.generation_id)
@@ -2442,6 +2447,23 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    #[cfg(target_os = "linux")]
+    let managed_tree_snapshot_manager: Option<Arc<dyn ManagedTreeSnapshotManager>> =
+        match config.privileged_socket.as_ref() {
+            Some(socket)
+                if managed_data_root == std::path::Path::new("/var/lib/homekhelper/data")
+                    && managed_files_root == std::path::Path::new("/var/lib/homekhelper/files")
+                    && std::fs::symlink_metadata(socket)
+                        .is_ok_and(|metadata| metadata.file_type().is_socket()) =>
+            {
+                Some(Arc::new(UnixSocketManagedTreeSnapshotManager::new(
+                    socket.clone(),
+                )))
+            }
+            _ => None,
+        };
+    #[cfg(not(target_os = "linux"))]
+    let managed_tree_snapshot_manager: Option<Arc<dyn ManagedTreeSnapshotManager>> = None;
     #[cfg(not(target_os = "linux"))]
     let app_volume_snapshot_manager: Option<Arc<dyn AppVolumeSnapshotManager>> = None;
 
@@ -2468,6 +2490,9 @@ async fn main() -> Result<()> {
 
     let mut backup = BackupPlugin::new(&managed_data_root, &backup_data_root)
         .with_files_root(&managed_files_root);
+    if let Some(manager) = managed_tree_snapshot_manager {
+        backup = backup.with_tree_snapshot_manager(manager);
+    }
     if let Some(manager) = app_volume_snapshot_manager.clone() {
         backup = backup.with_snapshot_manager(manager);
     }
@@ -3779,6 +3804,54 @@ mod tests {
             Some(generation_id.as_str())
         );
         assert!(failed.message.unwrap().contains("server journal"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_worker_receipt_without_generation_id_updates_the_durable_job_status() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            root.join("unused.sock"),
+        );
+        fs::create_dir_all(&controller.inbox).unwrap();
+        fs::create_dir_all(&controller.results).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let generation_id = uuid::Uuid::new_v4();
+        let job = GenerationJobFile {
+            format_version: GENERATION_JOB_FORMAT_VERSION,
+            activate: false,
+            plugin_operation: None,
+            plugin_id: None,
+            version_requirement: None,
+            builder_base_generation_id: None,
+            builder_base_generation_pinned: false,
+            state: Some("installing".into()),
+            generation_id: Some(generation_id),
+            message: None,
+        };
+        controller.persist_job(id, &job).unwrap();
+        fs::write(
+            controller.results.join(format!("{id}.json")),
+            serde_json::to_vec(&GenerationJobResultFile {
+                job_id: id,
+                state: Some("failed".into()),
+                generation_id: None,
+                message: Some("Deployment failed; inspect the server journal.".into()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let status = controller.status(id, &job);
+        assert_eq!(status.state, "failed");
+        let generation_id = generation_id.to_string();
+        assert_eq!(
+            status.generation_id.as_deref(),
+            Some(generation_id.as_str())
+        );
+        assert!(status.message.unwrap().contains("server journal"));
         fs::remove_dir_all(root).unwrap();
     }
 

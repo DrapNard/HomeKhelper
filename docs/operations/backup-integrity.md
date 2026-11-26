@@ -33,6 +33,17 @@ rejects a force-kill exit, snapshots, then restores the prior running state. It 
 multiple containers or guarantee application consistency when an application does not flush on
 stop.
 
+The local provider also accepts `snapshot-data/<path>` and `snapshot-files/<path>` on the standard
+Linux install. For each run, the helper snapshots the fixed `/var/lib/homekhelper` Btrfs state
+subvolume and exposes only the selected `data/` or `files/` subtree to the daemon during the copy.
+Each run is point-in-time consistent for its selected tree; separate jobs do not share one
+cross-job snapshot moment. The snapshot is crash-consistent rather than application-consistent.
+The helper refuses the request if the state root is not the expected Btrfs
+subvolume, if nested Btrfs subvolumes or mounts could be omitted, or if the privileged helper is
+unavailable. The source syntax is not enabled for SFTP, SMB, S3, or removable-media providers, and
+custom state-directory layouts do not receive this capability. Ordinary `files/<path>` and
+unprefixed sources continue to read the live tree and make no tree-consistency claim.
+
 The original volume is never modified. The snapshot lease remains active through the provider's
 verification and publication step, then is released whether the operation succeeds or fails. If
 publication succeeds but lease cleanup fails, HomeKhelper preserves the completed backup and

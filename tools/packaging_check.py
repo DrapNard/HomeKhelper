@@ -69,7 +69,7 @@ def check_systemd() -> None:
         "User": "root",
         "Group": "root",
         "ExecStart": "/usr/bin/homekhelper-buildd %i",
-        "TimeoutStartSec": "5min",
+        "TimeoutStartSec": "15min",
         "Restart": "on-abnormal",
         "RestartSec": "3s",
     }
