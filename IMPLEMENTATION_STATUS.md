@@ -151,6 +151,16 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   block-device kernel events without polling and the active Backups workspace refreshes over the
   authorized event stream. Focused source checks exist; testing with a real removable device is
   still pending.
+- A fresh signed candidate for exact commit `1b7f404cdcfa7df95bf21d9e5ad6b037b1af6b61` now
+  includes this catalog UI and was installed through the production path in the Debian 13 Btrfs
+  guest. Its archive SHA-256 is
+  `66c8f0d681154aa2aba52742b620d586e65853abece090b15a075856b3264640`. The installed and running
+  daemon hashes matched; artifact diagnostics, service boundaries, helper root rejection, API
+  health, and the real two-container Compose daemon-crash recovery all passed. Recovery restored
+  both exact Podman IDs, preserved the helper PID, and left no test containers or systemd override.
+- This validates the signed UI bundle and internal startup recovery, but not a live public route
+  against configured DNS/firewall/NAT providers. That scenario was not run and no external network
+  was touched.
 
 ## Exact signed single-node Linux candidate on Btrfs — 2026-11-26
 
