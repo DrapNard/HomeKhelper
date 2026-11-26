@@ -9906,29 +9906,33 @@ fn container_runtime_mounts_overlap_source(output: &str, expected_source: &Path)
 }
 
 /// Resolve an absolute path even when its final bind-mount components have not been created.
-/// Canonicalizing the deepest existing ancestor resolves symlinks before the missing suffix is
-/// appended, so path-overlap checks cannot be tricked by a symlinked parent.
+/// Canonicalize each existing prefix to resolve symlinks, while normalizing `.` and `..` as the
+/// path is walked. This also handles stopped containers whose missing bind source contains a
+/// parent component that would resolve back into a managed subvolume if the runtime recreates it.
 fn canonicalize_allow_missing_suffix(path: &Path) -> Result<PathBuf> {
-    let mut ancestor = path;
-    let mut suffix = Vec::new();
-    loop {
-        match fs::symlink_metadata(ancestor) {
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let name = ancestor
-                    .file_name()
-                    .context("bind-mount path has no existing ancestor")?;
-                suffix.push(name.to_os_string());
-                ancestor = ancestor
-                    .parent()
-                    .context("bind-mount path has no existing ancestor")?;
-            }
-            Err(error) => return Err(error).context("inspect bind-mount path ancestor"),
-        }
+    if !path.is_absolute() {
+        bail!("bind-mount path is not absolute")
     }
-    let mut resolved = fs::canonicalize(ancestor).context("canonicalize bind-mount ancestor")?;
-    for component in suffix.iter().rev() {
-        resolved.push(component);
+
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => resolved.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    resolved.push(Path::new("/"));
+                }
+            }
+            Component::Normal(name) => resolved.push(name),
+            Component::Prefix(_) => bail!("bind-mount path has an unsupported prefix"),
+        }
+
+        match fs::canonicalize(&resolved) {
+            Ok(canonical) => resolved = canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("canonicalize bind-mount path prefix"),
+        }
     }
     Ok(resolved)
 }
@@ -17763,6 +17767,46 @@ mod tests {
             !container_runtime_mounts_overlap_source(&sibling_mount.to_string(), &volume).unwrap()
         );
         assert!(container_runtime_mounts_overlap_source("not-json", &volume).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_mount_inventory_normalizes_missing_dotdot_suffix() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-volume-mount-dotdot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let expected = root.join("managed/app/config");
+        fs::create_dir_all(&expected).unwrap();
+
+        // A stopped runtime can retain a bind source whose directory was removed. The path is
+        // syntactically `.../missing/../managed/...`, so appending a missing suffix without
+        // normalization makes it appear unrelated even though recreating it resolves into the
+        // selected managed volume.
+        let stale_source = root.join("missing/../managed/app/config/recreated");
+        assert!(
+            container_runtime_mounts_overlap_source(
+                &serde_json::json!([{"Source": stale_source.to_string_lossy()}]).to_string(),
+                &expected,
+            )
+            .unwrap(),
+            "a missing runtime source that normalizes into the managed volume must block purge"
+        );
+
+        let unrelated = root.join("unrelated");
+        assert!(
+            !container_runtime_mounts_overlap_source(
+                &serde_json::json!([{"Source": unrelated.to_string_lossy()}]).to_string(),
+                &expected,
+            )
+            .unwrap(),
+            "normalizing a missing bind source must not claim an unrelated path"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
