@@ -512,20 +512,7 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_and_publish_restore(source: &Path, destination: &Path) -> Result<()> {
-    sync_and_publish_restore_with(source, destination, &mut |entry| {
-        fs::File::open(entry)
-            .with_context(|| {
-                format!(
-                    "open restored backup entry {} for synchronization",
-                    entry.display()
-                )
-            })?
-            .sync_all()
-            .with_context(|| format!("synchronize restored backup entry {}", entry.display()))
-    })
-}
-
+#[cfg(test)]
 fn sync_and_publish_restore_with(
     source: &Path,
     destination: &Path,
@@ -1590,6 +1577,7 @@ fn restore_local_backup_with_files(
     )
 }
 
+#[cfg(test)]
 fn restore_local_backup_with_authorized_resources(
     source_root: PathBuf,
     files_root: Option<PathBuf>,
@@ -1599,6 +1587,38 @@ fn restore_local_backup_with_authorized_resources(
     destination: &str,
     authorized_resources: Option<&[String]>,
 ) -> Result<serde_json::Value> {
+    let prepared = prepare_local_backup_restore(
+        source_root,
+        files_root,
+        backup_root,
+        job,
+        version,
+        destination,
+        authorized_resources,
+    )?;
+    publish_prepared_local_restore(prepared)
+}
+
+struct PreparedLocalRestore {
+    parent: PathBuf,
+    staging: PathBuf,
+    target: PathBuf,
+    restore_id: String,
+    job_id: String,
+    version: String,
+    destination: String,
+    files: u64,
+}
+
+fn prepare_local_backup_restore(
+    source_root: PathBuf,
+    files_root: Option<PathBuf>,
+    backup_root: PathBuf,
+    job: BackupJob,
+    version: &str,
+    destination: &str,
+    authorized_resources: Option<&[String]>,
+) -> Result<PreparedLocalRestore> {
     let backup = backup_version_directory(&backup_root, &job, version)?;
     let manifest = verify_backup(&backup).context("verify backup before restore")?;
     if let Some(authorized_resources) = authorized_resources
@@ -1633,7 +1653,7 @@ fn restore_local_backup_with_authorized_resources(
         let _ = remove_restore_staging_receipt(parent, &restore_id);
         return Err(error).context("create private restore staging directory");
     }
-    let staged_files = (|| -> Result<u64> {
+    let staged_restore = (|| -> Result<PreparedLocalRestore> {
         let mut ignored_manifest = Vec::new();
         let files = copy_tree(
             &backup,
@@ -1643,54 +1663,108 @@ fn restore_local_backup_with_authorized_resources(
             true,
         )?;
         verify_payload(&staging, &manifest).context("verify staged restore before publish")?;
-        sync_and_publish_restore(&staging, &target)
-            .context("synchronize and publish restored backup without replacement")?;
-        Ok(files)
+        sync_regular_tree_with(&staging, &mut |entry| {
+            fs::File::open(entry)
+                .with_context(|| {
+                    format!(
+                        "open restored backup entry {} for synchronization",
+                        entry.display()
+                    )
+                })?
+                .sync_all()
+                .with_context(|| format!("synchronize restored backup entry {}", entry.display()))
+        })
+        .context("synchronize verified restore staging before ACL recheck")?;
+        Ok(PreparedLocalRestore {
+            parent: parent.to_path_buf(),
+            staging: staging.clone(),
+            target: target.clone(),
+            restore_id: restore_id.clone(),
+            job_id: job.id.clone(),
+            version: version.to_owned(),
+            destination: destination.to_owned(),
+            files,
+        })
     })();
-    let files = match staged_files {
-        Ok(files) => files,
-        Err(error) => {
-            let staging_exists = match fs::symlink_metadata(&staging) {
-                Ok(_) => true,
-                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => {
-                    false
-                }
-                Err(metadata_error) => {
-                    return Err(error.context(format!(
-                        "inspect restore state after failure; ownership receipt {restore_id} retained: {metadata_error}"
-                    )));
-                }
-            };
-            if staging_exists {
-                cleanup_backup_staging(parent, &staging).context(format!(
-                    "restore failed; ownership receipt {restore_id} retained because staging cleanup failed"
-                ))?;
-                remove_restore_staging_receipt(parent, &restore_id).context(format!(
-                    "restore staging was removed but ownership receipt {restore_id} could not be cleared"
-                ))?;
-                return Err(error);
-            }
-            let destination_present = fs::symlink_metadata(&target).is_ok();
-            if destination_present {
-                return Err(error.context(format!(
-                    "restore destination may already be published; ownership receipt {restore_id} retained for recovery"
-                )));
-            }
+    match staged_restore {
+        Ok(prepared) => Ok(prepared),
+        Err(error) => cleanup_failed_local_restore(parent, &staging, &target, &restore_id, error),
+    }
+}
+
+fn publish_prepared_local_restore(prepared: PreparedLocalRestore) -> Result<serde_json::Value> {
+    if let Err(error) = publish_no_replace(&prepared.staging, &prepared.target)
+        .context("publish restored backup without replacement")
+    {
+        return cleanup_failed_local_restore(
+            &prepared.parent,
+            &prepared.staging,
+            &prepared.target,
+            &prepared.restore_id,
+            error,
+        );
+    }
+    sync_directory(&prepared.parent).context(format!(
+        "restore was published, but its parent could not be synchronized; ownership receipt {} retained",
+        prepared.restore_id
+    ))?;
+    remove_restore_staging_receipt(&prepared.parent, &prepared.restore_id).context(format!(
+        "restore was published, but ownership receipt {} could not be cleared",
+        prepared.restore_id
+    ))?;
+    Ok(serde_json::json!({
+        "job_id": prepared.job_id,
+        "version": prepared.version,
+        "destination": prepared.destination,
+        "files": prepared.files,
+        "restore_id": prepared.restore_id,
+    }))
+}
+
+fn cleanup_failed_local_restore<T>(
+    parent: &Path,
+    staging: &Path,
+    target: &Path,
+    restore_id: &str,
+    error: anyhow::Error,
+) -> Result<T> {
+    let staging_exists = match fs::symlink_metadata(staging) {
+        Ok(_) => true,
+        Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(metadata_error) => {
             return Err(error.context(format!(
-                "restore staging disappeared before publication; ownership receipt {restore_id} retained for inspection"
+                "inspect restore state after failure; ownership receipt {restore_id} retained: {metadata_error}"
             )));
         }
     };
-    remove_restore_staging_receipt(parent, &restore_id).context(format!(
-        "restore was published, but ownership receipt {restore_id} could not be cleared"
+    if staging_exists {
+        cleanup_backup_staging(parent, staging).context(format!(
+            "restore failed; ownership receipt {restore_id} retained because staging cleanup failed"
+        ))?;
+        remove_restore_staging_receipt(parent, restore_id).context(format!(
+            "restore staging was removed but ownership receipt {restore_id} could not be cleared"
+        ))?;
+        return Err(error);
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(error.context(format!(
+            "restore destination may already be published; ownership receipt {restore_id} retained for recovery"
+        )));
+    }
+    Err(error.context(format!(
+        "restore staging disappeared before publication; ownership receipt {restore_id} retained for inspection"
+    )))
+}
+
+fn discard_prepared_local_restore(prepared: PreparedLocalRestore) -> Result<()> {
+    cleanup_backup_staging(&prepared.parent, &prepared.staging).context(format!(
+        "authorization was revoked; restore staging {} could not be removed",
+        prepared.restore_id
     ))?;
-    Ok(serde_json::json!({
-        "job_id": job.id,
-        "version": version,
-        "destination": destination,
-        "files": files,
-        "restore_id": restore_id,
-    }))
+    remove_restore_staging_receipt(&prepared.parent, &prepared.restore_id).context(format!(
+        "restore staging was removed after authorization was revoked, but receipt {} could not be cleared",
+        prepared.restore_id
+    ))
 }
 
 #[async_trait]
@@ -2473,19 +2547,79 @@ impl Plugin for BackupPlugin {
                 )
             }
         }
-        tokio::task::spawn_blocking(move || {
-            restore_local_backup_with_authorized_resources(
-                source_root,
-                files_root,
-                backup_root,
-                job,
-                &version,
-                &destination,
-                Some(&resources),
+        let prepare_resources = resources.clone();
+        let prepare_root = source_root.clone();
+        let prepare_files = files_root.clone();
+        let prepare_backup = backup_root.clone();
+        let prepare_job = job.clone();
+        let prepare_version = version.clone();
+        let prepare_destination = destination.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_local_backup_restore(
+                prepare_root,
+                prepare_files,
+                prepare_backup,
+                prepare_job,
+                &prepare_version,
+                &prepare_destination,
+                Some(&prepare_resources),
             )
         })
         .await
-        .map_err(|_| anyhow!("backup restore worker terminated unexpectedly"))?
+        .map_err(|_| anyhow!("backup restore staging worker terminated unexpectedly"))??;
+
+        let backup_resource = format!("backup:{}", job.id);
+        let mut authorization_error = match context
+            .revalidate(&backup_resource, "backup.restore")
+            .await
+            .with_context(|| format!("revalidate backup restore permission for {backup_resource}"))
+        {
+            Ok(true) => None,
+            Ok(false) => Some(anyhow!(
+                "backup.restore permission was revoked before publication"
+            )),
+            Err(error) => Some(error),
+        };
+        for resource in &resources {
+            if authorization_error.is_some() {
+                break;
+            }
+            match context
+                .revalidate(resource, "file.write")
+                .await
+                .with_context(|| format!("revalidate backup restore authorization for {resource}"))
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    authorization_error = Some(anyhow!(
+                        "backup restore file.write permission was revoked before publication"
+                    ));
+                    break;
+                }
+                Err(error) => {
+                    authorization_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = authorization_error {
+            let cleanup =
+                tokio::task::spawn_blocking(move || discard_prepared_local_restore(prepared))
+                    .await
+                    .map_err(|_| {
+                        anyhow!("backup restore cleanup worker terminated unexpectedly")
+                    })?;
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup_error) => Err(error.context(format!(
+                    "backup restore authorization failed and staging cleanup also failed: {cleanup_error:#}"
+                ))),
+            };
+        }
+
+        tokio::task::spawn_blocking(move || publish_prepared_local_restore(prepared))
+            .await
+            .map_err(|_| anyhow!("backup restore publish worker terminated unexpectedly"))?
     }
 }
 
@@ -2501,10 +2635,33 @@ mod tests {
         denied_resource: Option<String>,
     }
 
+    struct RevokingFileWritePolicy {
+        calls: AtomicUsize,
+        allowed_calls: usize,
+    }
+
     #[async_trait]
     impl InvocationAuthorizer for FileWritePolicy {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
-            Ok(action == "file.write" && self.denied_resource.as_deref() != Some(resource))
+            Ok(match action {
+                "backup.restore" => true,
+                "file.write" => self.denied_resource.as_deref() != Some(resource),
+                _ => false,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for RevokingFileWritePolicy {
+        async fn can(&self, _: &str, action: &str) -> Result<bool> {
+            match action {
+                "backup.restore" => Ok(true),
+                "file.write" => {
+                    let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(call < self.allowed_calls)
+                }
+                _ => Ok(false),
+            }
         }
     }
 
@@ -2995,6 +3152,58 @@ mod tests {
             fs::read(files_root.join("restored/nested/note.txt"))?,
             b"safe"
         );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_restore_cleans_staging_when_file_acl_is_revoked_before_publish() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-restore-acl-revocation-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let files_root = root.join("files");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(source_root.join("documents/nested"))?;
+        fs::create_dir_all(&files_root)?;
+        fs::write(source_root.join("documents/nested/note.txt"), b"safe")?;
+        let result = run_local_backup(source_root.clone(), backup_root.clone(), job())?;
+        let version = result["version"]
+            .as_str()
+            .context("backup version missing")?;
+        let plugin = BackupPlugin::new(&source_root, &backup_root).with_files_root(&files_root);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        plugin
+            .invoke("upsert", serde_json::to_value(job())?)
+            .await?;
+        let policy = Arc::new(RevokingFileWritePolicy {
+            calls: AtomicUsize::new(0),
+            // Destination, nested directory, and file checks pass during preflight. The first
+            // publication recheck is denied after the restore has been staged and synchronized.
+            allowed_calls: 3,
+        });
+        let error = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"documents",
+                    "version":version,
+                    "destination":"files/revoked-restore"
+                }),
+                InvocationContext::new(Subject::bootstrap_admin(), policy.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("permission was revoked before publication"));
+        assert_eq!(policy.calls.load(Ordering::SeqCst), 4);
+        assert!(!files_root.join("revoked-restore").exists());
+        assert!(fs::read_dir(&files_root)?.next().is_none());
         fs::remove_dir_all(root)?;
         Ok(())
     }
