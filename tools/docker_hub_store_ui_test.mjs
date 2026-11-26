@@ -235,7 +235,7 @@ async function exercisePodmanDeployment({ denyPreflight = false } = {}) {
     refresh: async () => {},
   });
   vm.runInContext(
-    `${body('renderCatalogDeploymentEditor')}\nthis.render = renderCatalogDeploymentEditor;`,
+    `async ${body('preflightCatalogWorkload')}\n${body('renderCatalogDeploymentEditor')}\nthis.render = renderCatalogDeploymentEditor;`,
     context,
   );
   context.render(root, entry);
@@ -248,6 +248,7 @@ async function exercisePodmanDeployment({ denyPreflight = false } = {}) {
 const discovery = body('renderDockerHubDiscovery');
 const runtimeOptionsSource = body('dockerHubRuntimeOptions');
 const deployment = body('renderCatalogDeploymentEditor');
+const workloadPreflight = body('preflightCatalogWorkload');
 const apps = body('renderAppsManager');
 const evaluateRuntimeOptions = new Function(
   'installedPluginIds',
@@ -294,11 +295,21 @@ assert.ok(
   discovery.includes('element.textContent') || discovery.includes('repository.textContent'),
 );
 assert.ok(!discovery.includes('.innerHTML'));
-assert.ok(deployment.includes("pluginOperation('apps.core', 'preflight_workload'"));
-assert.ok(deployment.indexOf('preflight_workload') < deployment.indexOf("'pull_image'"));
-assert.ok(deployment.indexOf('window.confirm(') < deployment.indexOf("'pull_image'"));
+assert.ok(workloadPreflight.includes("invoke('apps.core', 'preflight_workload'"));
+assert.ok(
+  workloadPreflight.indexOf("'preflight_pull'") < workloadPreflight.indexOf("'preflight_create'"),
+);
+assert.ok(
+  workloadPreflight.indexOf("'preflight_create'") <
+    workloadPreflight.indexOf("'preflight_network'"),
+);
+assert.ok(deployment.includes('await preflightCatalogWorkload(entry, createInput);'));
+assert.ok(
+  deployment.indexOf('await preflightCatalogWorkload(entry, createInput);') <
+    deployment.indexOf('window.confirm('),
+);
 assert.ok(deployment.includes('const devices = deployment.devices || [];'));
-assert.ok(deployment.includes('        devices,'));
+assert.match(deployment, /const createInput = \{[\s\S]*?\n\s+devices,\n\s+\};/);
 assert.ok(provider.includes('https://hub.docker.com/v2/search/repositories/'));
 assert.ok(provider.includes('https://registry-1.docker.io'));
 assert.ok(provider.includes('redirect(reqwest::redirect::Policy::none())'));
@@ -356,6 +367,8 @@ assert.deepEqual(
   podmanDeployment.requests.map(([plugin, operation]) => `${plugin}.${operation}`),
   [
     'apps.core.preflight_workload',
+    'containers.podman.preflight_pull',
+    'containers.podman.preflight_create',
     'containers.podman.pull_image',
     'containers.podman.create',
     'apps.core.upsert',
@@ -364,12 +377,12 @@ assert.deepEqual(
   'Podman deployment must authorize before pulling and persist the launcher before start',
 );
 assert.equal(
-  podmanDeployment.requests[1][2].image,
+  podmanDeployment.requests[3][2].image,
   `library/nginx@sha256:${'a'.repeat(64)}`,
   'the exact immutable image saved from Docker Hub must reach Podman',
 );
-assert.equal(podmanDeployment.requests[2][2].id, 'library-nginx');
-assert.equal(podmanDeployment.requests[3][2].url, 'http://nginx.test');
+assert.equal(podmanDeployment.requests[4][2].id, 'library-nginx');
+assert.equal(podmanDeployment.requests[5][2].url, 'http://nginx.test');
 assert.deepEqual(podmanDeployment.toasts, ['Workload deployed and started']);
 
 const deniedDeployment = await exercisePodmanDeployment({ denyPreflight: true });
