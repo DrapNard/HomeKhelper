@@ -2,6 +2,22 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Single-node hardening follow-up — 2026-11-26
+
+- Firewall rollback now sends an empty managed-rule set to the privileged helper instead of
+  reporting success without reconciling the host. Switching an active backend requires a durable,
+  backend-specific confirmation that empty-set reconciliation succeeded; exposure mutations and
+  failed rollback invalidate it. The external-exposure suite passes 26/26 tests.
+- Account recovery keeps the dialog open and sends no API request when password confirmation
+  differs. The focused browser UI test and `homekhelper-api` recovery tests pass (7/7).
+- The minimal component guest now exercises typed state read/write/delete and logging in its
+  generated UI tree. The wasm32 guest build and WIT integer-width tests pass. The Wasmtime worker
+  execution test remains unverified: its missing locked Wasmtime/Cranelift dependency graph was
+  not compiled in this pass.
+- Full `npm run check`, Rust formatting, daemon check, packaging checks, and deterministic release
+  package checks pass on the current source. No host firewall, external network, physical disk,
+  Fedora SELinux, VM, or macOS test was run in this follow-up.
+
 ## Cloudflare local API lifecycle acceptance — 2026-11-26
 
 - The isolated API scenario in `tools/api_e2e.py` passed against a freshly built debug daemon. It

@@ -88,6 +88,14 @@ const context = vm.createContext({
   errorMessage: (reason, fallback) => reason?.message || fallback,
 });
 vm.runInContext(handler, context);
+values.password_confirmation = 'different replacement password';
+await form.onsubmit({ preventDefault() {}, currentTarget: form });
+assert.equal(requests.length, 0, 'password mismatch must not request or consume a recovery code');
+assert.equal(error.textContent, 'Passwords do not match.');
+assert.equal(error.hidden, false);
+assert.equal(recoveryDialog.open, true);
+
+values.password_confirmation = values.new_password;
 await form.onsubmit({ preventDefault() {}, currentTarget: form });
 
 assert.equal(requests.length, 2);

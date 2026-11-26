@@ -88,9 +88,19 @@ impl Guest for Plugin {
                 status: String::from("updated"),
             },
         );
-        if component_model::has_capability(homekhelper_wasm_sdk::Capability::Logging) {
-            let _ = component_model::log(LogLevel::Info, "rendered the typed plugin UI");
-        }
+        let log_status =
+            if component_model::has_capability(homekhelper_wasm_sdk::Capability::Logging) {
+                match component_model::log(LogLevel::Info, "rendered the typed plugin UI") {
+                    Ok(()) => "accepted",
+                    Err(_) => "denied",
+                }
+            } else {
+                "not granted"
+            };
+        let delete_status = match component_model::state_delete("example.transient") {
+            Ok(()) => "deleted",
+            Err(_) => "denied",
+        };
 
         let tree = Component::Card {
             title: String::from("HomeKhelper component plugin"),
@@ -101,10 +111,20 @@ impl Guest for Plugin {
                 },
                 Component::Stack {
                     direction: StackDirection::Vertical,
-                    children: vec![Component::Text {
-                        text: format!("Typed WIT state read: {saved_state}"),
-                        tone: TextTone::Body,
-                    }],
+                    children: vec![
+                        Component::Text {
+                            text: format!("Typed WIT state read: {saved_state}"),
+                            tone: TextTone::Body,
+                        },
+                        Component::Text {
+                            text: format!("Typed WIT log call: {log_status}"),
+                            tone: TextTone::Body,
+                        },
+                        Component::Text {
+                            text: format!("Typed WIT state delete: {delete_status}"),
+                            tone: TextTone::Body,
+                        },
+                    ],
                 },
             ],
         };

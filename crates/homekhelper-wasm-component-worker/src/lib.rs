@@ -2043,11 +2043,17 @@ mod tests {
         request.plugin_state = Some(PluginStateSeed {
             read_allowed: true,
             write_allowed: true,
-            delete_allowed: false,
-            entries: vec![PluginStateEntry {
-                key: "example.status".into(),
-                value: r#"{"status":"seeded"}"#.into(),
-            }],
+            delete_allowed: true,
+            entries: vec![
+                PluginStateEntry {
+                    key: "example.status".into(),
+                    value: r#"{"status":"seeded"}"#.into(),
+                },
+                PluginStateEntry {
+                    key: "example.transient".into(),
+                    value: "temporary".into(),
+                },
+            ],
         });
         let (result, mutations) =
             execute_component_with_state(&request).expect("execute typed run-ui export");
@@ -2069,11 +2075,25 @@ mod tests {
             serde_json::Value::String("Typed WIT state read: seeded".into())
         );
         assert_eq!(
+            result["component_tree"]["children"][1]["children"][1]["text"],
+            serde_json::Value::String("Typed WIT log call: accepted".into())
+        );
+        assert_eq!(
+            result["component_tree"]["children"][1]["children"][2]["text"],
+            serde_json::Value::String("Typed WIT state delete: deleted".into())
+        );
+        assert_eq!(
             mutations,
-            Some(vec![PluginStateMutation {
-                key: "example.status".into(),
-                value: Some(r#"{"status":"updated"}"#.into()),
-            }])
+            Some(vec![
+                PluginStateMutation {
+                    key: "example.status".into(),
+                    value: Some(r#"{"status":"updated"}"#.into()),
+                },
+                PluginStateMutation {
+                    key: "example.transient".into(),
+                    value: None,
+                },
+            ])
         );
     }
 

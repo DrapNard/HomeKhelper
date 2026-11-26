@@ -244,8 +244,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   identities. The admin UI now creates/removes accounts and edits SecretStore references without
   exposing a password field; retry/error states have UI coverage. The browser gate now provisions
   and rotates a SecretStore-backed account, rejects an absent Unix identity while preserving its
-  plan, and exercises enable/disable/removal. Live browser coverage against a provisioned Samba
-  service remains.
+  plan, and exercises enable/disable/removal. The live Chromium flow against provisioned Samba
+  passed on the signed Debian candidate recorded on 2026-11-26; this later source state still needs
+  its own signed-candidate release run.
 - **Partial:** SMB backup publication now syncs staged directories bottom-up and the destination
   parent before retention; failures skip retention, with ordering and failure-injection tests.
   SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
