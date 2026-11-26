@@ -34,6 +34,8 @@ const COMPOSE_RECOVERY_NAMESPACE: &str = "network.external-exposures.compose-rec
 const COMPOSE_RECOVERY_KEY: &str = "pending";
 pub const FIREWALL_PROVIDER_NAMESPACE: &str = "network.external-exposures.firewall";
 pub const FIREWALL_PROVIDER_KEY: &str = "provider";
+const FIREWALL_RECONCILIATION_NAMESPACE: &str = "network.external-exposures.firewall";
+const FIREWALL_RECONCILIATION_KEY: &str = "empty_provider_reconciled";
 const MAX_EXPOSURES: usize = 128;
 const PCP_AUTO_RENEW_VERSION: u32 = 1;
 const MIN_PCP_AUTO_RENEW_CONSENT_SECONDS: u64 = 3_600;
@@ -951,12 +953,12 @@ impl FirewallProvider for UnixSocketFirewallProvider {
 
     async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()> {
         self.prepare(&bindings)?;
-        if bindings.is_empty() {
-            return Ok(());
-        }
-        let backend = self
-            .backend()?
-            .context("external firewall provider is not configured")?;
+        let Some(backend) = self.backend()? else {
+            if bindings.is_empty() {
+                return Ok(());
+            }
+            bail!("external firewall provider is not configured")
+        };
         let request = match backend {
             FirewallProviderSelection::Iptables => {
                 PrivilegedRequest::ApplyExternalFirewall { bindings }
@@ -964,7 +966,11 @@ impl FirewallProvider for UnixSocketFirewallProvider {
             FirewallProviderSelection::Nftables => {
                 PrivilegedRequest::ApplyExternalNftables { bindings }
             }
-            FirewallProviderSelection::Disabled => bail!("the host firewall provider is disabled"),
+            FirewallProviderSelection::Disabled => {
+                bail!(
+                    "the host firewall provider is disabled; it cannot reconcile or remove managed rules"
+                )
+            }
         };
         self.call_helper(request).await
     }
@@ -1047,6 +1053,27 @@ impl ExternalExposurePlugin {
             .map_err(|_| anyhow!("external exposure state lock poisoned"))?
             .clone()
             .ok_or_else(|| anyhow!("external exposure plugin is not initialized"))
+    }
+
+    fn invalidate_firewall_reconciliation(&self) -> Result<()> {
+        self.store()?.delete(
+            FIREWALL_RECONCILIATION_NAMESPACE,
+            FIREWALL_RECONCILIATION_KEY,
+        )?;
+        Ok(())
+    }
+
+    fn mark_firewall_reconciled_empty(&self) -> Result<()> {
+        let provider = self.firewall.id();
+        if !matches!(provider, "linux.iptables" | "linux.nftables") {
+            return Ok(());
+        }
+        self.store()?.put(
+            FIREWALL_RECONCILIATION_NAMESPACE,
+            FIREWALL_RECONCILIATION_KEY,
+            provider,
+        )?;
+        Ok(())
     }
 
     fn list(&self) -> Result<Vec<ExternalExposure>> {
@@ -2818,6 +2845,21 @@ impl Plugin for ExternalExposurePlugin {
         }
     }
     async fn init(&self, context: PluginContext) -> Result<()> {
+        if self.firewall.environment_override() {
+            let selection = match self.firewall.id() {
+                "linux.iptables" => FirewallProviderSelection::Iptables,
+                "linux.nftables" => FirewallProviderSelection::Nftables,
+                _ => bail!("environment override selected an unknown firewall provider"),
+            };
+            // Preserve the active backend as the starting point when an operator later removes
+            // the environment override. Backend changes still require a successful empty-set
+            // reconciliation recorded by rollback_firewall.
+            context.state.put(
+                FIREWALL_PROVIDER_NAMESPACE,
+                FIREWALL_PROVIDER_KEY,
+                selection.config_value(),
+            )?;
+        }
         *self
             .state
             .write()
@@ -2849,7 +2891,7 @@ impl Plugin for ExternalExposurePlugin {
             PluginOperation { id: "disable_pcp_auto_renew".into(), title: "Revoke scheduled PCP renewal".into(), description: "Revoke your consent and cancel its pending one-shot renewal job.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
             PluginOperation { id: "renew_pcp".into(), title: "Renew one PCP mapping".into(), description: "Renew exactly one previously consented PCP mapping; the scheduler rechecks current ACL and consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","provider_scope":"router.pcp|gateway=192.168.1.1|client=192.168.1.20|owner=homekhelper","mapping":{"exposure_id":"photos","protocol":"tcp","public_address":"8.8.8.8","external_port":443,"internal_address":"192.168.1.10","internal_port":443},"lease_expires_at_unix":1893456000,"consent_expires_at_unix":1896048000}) },
             PluginOperation { id: "firewall_status".into(), title: "Host firewall provider".into(), description: "Show which Linux firewall provider is selected. Selecting a provider does not change host rules; use the separately elevated apply action after reviewing the plan.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
-            PluginOperation { id: "configure_firewall".into(), title: "Select host firewall provider".into(), description: "Choose disabled, iptables, or nftables for future external HTTPS rules. This saves the selection only. HomeKhelper refuses a backend switch while any external firewall bindings remain, to avoid orphaning managed rules.".into(), kind: OperationKind::Command, capability: "network.firewall.manage".into(), input_example: serde_json::json!({"provider":"nftables"}) },
+            PluginOperation { id: "configure_firewall".into(), title: "Select host firewall provider".into(), description: "Choose disabled, iptables, or nftables for future external HTTPS rules. This saves the selection only. Before switching from an active backend, disable external publications and successfully reconcile its managed rules to empty.".into(), kind: OperationKind::Command, capability: "network.firewall.manage".into(), input_example: serde_json::json!({"provider":"nftables"}) },
             PluginOperation { id: "apply_firewall".into(), title: "Apply host firewall rules".into(), description: "Apply the exact private-address TCP 443 rules through the explicitly enabled Linux firewall provider.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "rollback_firewall".into(), title: "Remove managed host firewall rules".into(), description: "Remove only HomeKhelper-managed external HTTPS host firewall rules; administrator-owned rules remain untouched.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply".into(), title: "Publish external service".into(), description: "Apply the selected reverse-proxy publication, optional PCP mapping, and public DNS record through configured providers.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos"}) },
@@ -3055,13 +3097,19 @@ impl Plugin for ExternalExposurePlugin {
             }
             "apply_firewall" if input == serde_json::json!({}) => {
                 let plan = self.plan()?;
+                self.invalidate_firewall_reconciliation()?;
                 self.firewall.preflight(&plan.firewall_bindings).await?;
                 self.firewall.apply(plan.firewall_bindings).await?;
+                if self.plan()?.firewall_bindings.is_empty() {
+                    self.mark_firewall_reconciled_empty()?;
+                }
                 Ok(serde_json::json!({"applied":true,"provider":self.firewall.id()}))
             }
             "rollback_firewall" if input == serde_json::json!({}) => {
+                self.invalidate_firewall_reconciliation()?;
                 self.firewall.preflight(&[]).await?;
                 self.firewall.apply(Vec::new()).await?;
+                self.mark_firewall_reconciled_empty()?;
                 Ok(serde_json::json!({"rolled_back":true,"provider":self.firewall.id()}))
             }
             "configure_firewall" => {
@@ -3147,9 +3195,11 @@ impl Plugin for ExternalExposurePlugin {
                     if input != serde_json::json!({}) {
                         bail!("Compose recovery takes no input")
                     }
+                    self.invalidate_firewall_reconciliation()?;
                     return self.recover_compose_proxy_state(&context).await;
                 }
                 if operation == "replace_compose_state" {
+                    self.invalidate_firewall_reconciliation()?;
                     return self.replace_compose_proxy_state(input, context).await;
                 }
                 if operation == "plan" && input == serde_json::json!({}) {
@@ -3192,6 +3242,20 @@ impl Plugin for ExternalExposurePlugin {
                         bail!("firewall provider selection contains unsupported fields")
                     }
                     let selection = FirewallProviderSelection::parse(provider)?;
+                    let previous_provider = self.firewall.id();
+                    if previous_provider != selection.id()
+                        && matches!(previous_provider, "linux.iptables" | "linux.nftables")
+                    {
+                        let reconciled = self
+                            .store()?
+                            .get(
+                                FIREWALL_RECONCILIATION_NAMESPACE,
+                                FIREWALL_RECONCILIATION_KEY,
+                            )?;
+                        if reconciled.as_deref() != Some(previous_provider) {
+                            bail!("reconcile the current firewall provider to an empty rule set with Roll back managed firewall rules before switching providers")
+                        }
+                    }
                     if !self.plan()?.firewall_bindings.is_empty() {
                         bail!("disable all external HTTPS publications before switching the firewall backend")
                     }
@@ -3202,6 +3266,9 @@ impl Plugin for ExternalExposurePlugin {
                         selection.config_value(),
                     )?;
                     self.firewall.configure(selection)?;
+                    if previous_provider != selection.id() {
+                        self.invalidate_firewall_reconciliation()?;
+                    }
                     return Ok(serde_json::json!({
                         "provider": selection.id(),
                         "configured": true,
@@ -3253,6 +3320,7 @@ impl Plugin for ExternalExposurePlugin {
                 if operation == "apply" {
                     let desired_forwards = self.nat_forwards(Some((&exposure, true)))?;
                     let desired_firewall = self.firewall_bindings_with_override(&exposure, true)?;
+                    self.invalidate_firewall_reconciliation()?;
                     self.integration
                         .apply(
                             &exposure,
@@ -3268,6 +3336,7 @@ impl Plugin for ExternalExposurePlugin {
                     let desired_forwards = self.nat_forwards(Some((&exposure, false)))?;
                     let desired_firewall =
                         self.firewall_bindings_with_override(&exposure, false)?;
+                    self.invalidate_firewall_reconciliation()?;
                     self.integration
                         .disable(
                             &exposure,
@@ -3419,6 +3488,15 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        firewall_socket_fixture_at(socket, response, expected).await
+    }
+
+    #[cfg(unix)]
+    async fn firewall_socket_fixture_at(
+        socket: PathBuf,
+        response: PrivilegedResponse,
+        expected: Vec<ExternalFirewallBinding>,
+    ) -> (PathBuf, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let task = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -3529,6 +3607,142 @@ mod tests {
         provider.apply(vec![binding]).await.unwrap();
         fixture.await.unwrap();
         std::fs::remove_file(socket).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_firewall_apply_reconciles_managed_rules_and_disabled_provider_refuses_rollback()
+    {
+        let (socket, fixture) = firewall_socket_fixture(PrivilegedResponse::Applied, vec![]).await;
+        UnixSocketFirewallProvider::new(&socket)
+            .apply(Vec::new())
+            .await
+            .unwrap();
+        fixture.await.unwrap();
+        std::fs::remove_file(&socket).unwrap();
+
+        let disabled = UnixSocketFirewallProvider::new_configurable(
+            &socket,
+            Some(FirewallProviderSelection::Disabled),
+            false,
+        );
+        let error = disabled.apply(Vec::new()).await.unwrap_err();
+        assert!(error.to_string().contains("cannot reconcile or remove"));
+        assert!(
+            !socket.exists(),
+            "disabled provider must not report a successful rollback without a helper request"
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_firewall_provider_requires_successful_empty_reconciliation() {
+        struct AllowFirewallManage;
+        #[async_trait]
+        impl InvocationAuthorizer for AllowFirewallManage {
+            async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+                Ok(resource == "plugin:network.external-exposure"
+                    && action == "network.firewall.manage")
+            }
+        }
+
+        let state = StateStore::open(":memory:").unwrap();
+        let socket = std::env::temp_dir().join(format!(
+            "homekhelper-firewall-switch-empty-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let firewall = Arc::new(UnixSocketFirewallProvider::new_configurable(
+            &socket,
+            Some(FirewallProviderSelection::Iptables),
+            false,
+        ));
+        let plugin =
+            ExternalExposurePlugin::with_firewall(Arc::new(ReadOnlyNatProvider), firewall.clone());
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let admin =
+            InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowFirewallManage));
+
+        let unconfirmed = plugin
+            .invoke_with_context(
+                "configure_firewall",
+                serde_json::json!({"provider":"nftables"}),
+                admin.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            unconfirmed
+                .to_string()
+                .contains("reconcile the current firewall provider")
+        );
+        assert_eq!(firewall.id(), "linux.iptables");
+
+        let (failed_socket, failed_fixture) = firewall_socket_fixture_at(
+            socket.clone(),
+            PrivilegedResponse::Rejected {
+                message: "fixture left the managed set unchanged".into(),
+            },
+            vec![],
+        )
+        .await;
+        assert_eq!(failed_socket, socket);
+        assert!(
+            plugin
+                .invoke("rollback_firewall", serde_json::json!({}))
+                .await
+                .is_err()
+        );
+        failed_fixture.await.unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        assert!(
+            plugin
+                .invoke_with_context(
+                    "configure_firewall",
+                    serde_json::json!({"provider":"nftables"}),
+                    admin.clone(),
+                )
+                .await
+                .is_err()
+        );
+
+        let (successful_socket, successful_fixture) =
+            firewall_socket_fixture_at(socket.clone(), PrivilegedResponse::Applied, vec![]).await;
+        assert_eq!(successful_socket, socket);
+        plugin
+            .invoke("rollback_firewall", serde_json::json!({}))
+            .await
+            .unwrap();
+        successful_fixture.await.unwrap();
+        std::fs::remove_file(&socket).unwrap();
+
+        let switched = plugin
+            .invoke_with_context(
+                "configure_firewall",
+                serde_json::json!({"provider":"nftables"}),
+                admin,
+            )
+            .await
+            .unwrap();
+        assert_eq!(switched["provider"], "linux.nftables");
+        assert_eq!(firewall.id(), "linux.nftables");
+        assert_eq!(
+            state
+                .get(
+                    FIREWALL_RECONCILIATION_NAMESPACE,
+                    FIREWALL_RECONCILIATION_KEY,
+                )
+                .unwrap(),
+            None
+        );
     }
 
     #[derive(Default)]
@@ -3742,6 +3956,14 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(
+            state
+                .get(FIREWALL_PROVIDER_NAMESPACE, FIREWALL_PROVIDER_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("iptables"),
+            "record an environment-selected backend so removing the override cannot forget which rule set may be active"
+        );
         let override_denied = locked_plugin
             .invoke_with_context(
                 "configure_firewall",
@@ -3788,7 +4010,7 @@ mod tests {
                 .get(FIREWALL_PROVIDER_NAMESPACE, FIREWALL_PROVIDER_KEY)
                 .unwrap()
                 .as_deref(),
-            Some("nftables")
+            Some("iptables")
         );
         assert!(!socket.exists());
     }
@@ -4830,6 +5052,8 @@ mod tests {
                 "enable_pcp_auto_renew",
                 "disable_pcp_auto_renew",
                 "renew_pcp",
+                "firewall_status",
+                "configure_firewall",
                 "apply_firewall",
                 "rollback_firewall",
                 "apply",

@@ -29,8 +29,11 @@ to administrator firewall configuration. To retire the saved set, use **Remove m
 rules** while the provider is enabled; that persists an empty set as well as removing current
 rules. Unsetting the environment option alone does not erase already applied rules or saved state.
 HomeKhelper refuses to change the selected backend while its external HTTPS plan contains any
-firewall bindings. Disable the affected publications and remove their managed rules first, so the
-previous backend has an empty HomeKhelper-managed set before selection changes.
+firewall bindings. It also requires a durable confirmation that the current backend successfully
+reconciled its managed set to empty through **Remove managed firewall rules**. Exposure apply,
+disable, Compose replacement, or recovery invalidates that confirmation before attempting provider
+work; failed or interrupted reconciliation therefore cannot permit a backend switch. This check is
+provider-specific and survives daemon restart.
 
 Before publishing an exposure, the daemon asks the helper to run a read-only provider preflight.
 It validates the requested bindings, confirms any global IPv6 destinations are stable local

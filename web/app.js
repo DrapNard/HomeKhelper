@@ -2702,7 +2702,7 @@ async function renderServerNetwork(root) {
         save.onclick = async () => {
           if (
             !window.confirm(
-              `Select ${provider.value} as the host firewall provider? This does not apply or remove host rules. Existing external HTTPS publications must be disabled before changing providers.`,
+              `Select ${provider.value} as the host firewall provider? This does not apply or remove host rules. Disable external HTTPS publications, then successfully run “Remove managed firewall rules” on the current provider before switching.`,
             )
           )
             return;
