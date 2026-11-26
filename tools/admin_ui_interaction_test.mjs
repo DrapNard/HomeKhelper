@@ -1505,7 +1505,7 @@ async function adminUserGroupAppFileAclJourney() {
   );
 }
 
-async function singleSessionGroupAppFilePermissionJourney() {
+async function singleSessionRoleGroupAppFilePermissionJourney() {
   const state = {
     users: [
       {
@@ -1523,12 +1523,20 @@ async function singleSessionGroupAppFilePermissionJourney() {
   const sessionId = 'single-admin-browser-session';
   const requests = [];
   const elements = new Map();
+  const userRoot = new ElementStub();
+  elements.set('#server-users', userRoot);
   const clone = (value) => structuredClone(value);
   const api = async (url, options = {}) => {
     requests.push([sessionId, url, options.method || 'GET']);
     const body = options.body ? JSON.parse(options.body) : {};
     if (url === '/api/v1/users') return clone(state.users);
     if (url === '/api/v1/groups') return clone(state.groups);
+    if (url === '/api/v1/users/casey' && options.method === 'PATCH') {
+      if (Object.hasOwn(body, 'administrator')) {
+        state.users[0].roles = body.administrator ? ['administrator'] : [];
+      }
+      return clone(state.users[0]);
+    }
     if (url === '/api/v1/users/casey/groups' && options.method === 'PUT') {
       state.users[0].groups = [...body.groups];
       return clone(state.users[0]);
@@ -1546,12 +1554,15 @@ async function singleSessionGroupAppFilePermissionJourney() {
     document: {
       querySelector: (selector) => elements.get(selector) || new ElementStub(),
       querySelectorAll: () => [],
+      createElement: (tag) => new ElementStub(tag),
     },
+    window: { confirm: () => true },
     CSS: { escape: (value) => value },
     FormData: FormDataStub,
     json: api,
     serverUsers: clone(state.users),
     serverGroups: clone(state.groups),
+    serverDirectoryAccess: { users: true, groups: true },
     renderServerUsers() {},
     renderServerGroups() {},
     renderAclRules() {},
@@ -1559,7 +1570,22 @@ async function singleSessionGroupAppFilePermissionJourney() {
     subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
     toast() {},
     errorMessage: (error) => error.message,
+    openMembershipEditor() {},
+    openPasswordReset() {},
+    openDirectoryDisplayNameEditor() {},
+    focusAdminNamedAction() {},
   });
+  vm.runInContext(
+    `${asyncFunctionSource('refreshServerDirectory')}\n${asyncFunctionSource('patchUserAndConfirm')}\n${functionSource('renderServerUsers')}\nthis.renderUsers = renderServerUsers;`,
+    context,
+  );
+  context.renderUsers(clone(state.users));
+  const promote = userRoot.children[1].children[1].children.find((button) =>
+    button.textContent.includes('administrator'),
+  );
+  await promote.onclick();
+  assert.ok(state.users[0].roles.includes('administrator'));
+
   const membershipDialog = { dataset: { username: 'casey' }, close() {} };
   const membershipError = new ElementStub();
   const membershipForm = {};
@@ -1629,6 +1655,10 @@ async function singleSessionGroupAppFilePermissionJourney() {
   );
   assert.ok(
     requests.some(([, url, method]) => url === '/api/v1/users/casey/groups' && method === 'PUT'),
+  );
+  assert.ok(
+    requests.some(([, url, method]) => url === '/api/v1/users/casey' && method === 'PATCH'),
+    'the administrator role action uses the same authenticated API session',
   );
   assert.equal(
     requests.filter(([, url, method]) => url === '/api/v1/policy/rules' && method === 'POST')
@@ -2178,7 +2208,7 @@ await appGrantPartialFailureReloadsAndCanRetry();
 await appWorkspaceRulesAvoidSanitizedGroupIdCollisions();
 await aclGrantResponseLossIsVerifiedFromServer();
 await adminUserGroupAppFileAclJourney();
-await singleSessionGroupAppFilePermissionJourney();
+await singleSessionRoleGroupAppFilePermissionJourney();
 await aclTrustedSubjectFlow();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();
