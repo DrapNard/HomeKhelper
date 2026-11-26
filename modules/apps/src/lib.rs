@@ -831,6 +831,10 @@ struct ComposeManagedVolumeOptions {
 #[serde(deny_unknown_fields)]
 struct ComposeServiceInput {
     image: String,
+    /// Runtime-native restart policies are deliberately not forwarded. Docker/Podman may start
+    /// containers before HomeKhelper validates managed storage mounts or central ACLs.
+    #[serde(default)]
+    restart: Option<String>,
     #[serde(default)]
     container_name: Option<String>,
     #[serde(default)]
@@ -980,6 +984,16 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     validate_dependency_graph(&dependency_graph)?;
     let mut services = Vec::with_capacity(parsed.services.len());
     for (id, service) in parsed.services {
+        if service
+            .restart
+            .as_deref()
+            .is_some_and(|policy| policy != "no")
+        {
+            bail!(
+                "Compose restart policy {:?} is unsupported: runtime auto-restart could start a workload before HomeKhelper validates its managed storage mounts and central ACL; use HomeKhelper to start the workload",
+                service.restart.as_deref().expect("checked above")
+            )
+        }
         if service.container_name.is_some() {
             bail!("Compose container_name is unsupported; HomeKhelper assigns workload identities")
         }
@@ -5052,6 +5066,37 @@ mod tests {
         let custom_driver = valid.replace("private: {}", "private: { driver: bridge }");
         assert!(parse_compose_subset(&custom_driver).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_restart_policy_refuses_runtime_autostart_that_bypasses_storage_and_acl_checks() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let base = format!("services:\n  web:\n    image: {image}\n");
+
+        assert!(parse_compose_subset(&base).is_ok());
+        assert!(parse_compose_subset(&base.replace("image:", "restart: no\n    image:")).is_ok());
+        assert!(
+            parse_compose_subset(&base.replace("image:", "restart: \"no\"\n    image:")).is_ok(),
+            "explicit Compose no policy is safe because it does not start workloads outside HomeKhelper"
+        );
+        assert!(
+            serde_json::from_value::<ContainerDeployment>(serde_json::json!({
+                "restart_policy": "always"
+            }))
+            .is_err(),
+            "the persisted workload contract must not accept a runtime-native restart policy"
+        );
+
+        for policy in ["always", "unless-stopped", "on-failure", "on-failure:3"] {
+            let document = base.replace("image:", &format!("restart: {policy}\n    image:"));
+            let error = parse_compose_subset(&document).unwrap_err().to_string();
+            assert!(
+                error.contains("Compose restart policy")
+                    && error.contains("managed storage mounts")
+                    && error.contains("central ACL"),
+                "policy {policy:?} did not receive the targeted safe-start refusal: {error}"
+            );
+        }
     }
 
     #[test]

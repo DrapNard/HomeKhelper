@@ -88,6 +88,12 @@ managed volumes are intentionally per workload so they can be isolated and backe
 subvolumes; a Compose named volume shared across services is therefore refused rather than being
 silently split into unrelated directories.
 
+Compose restart policies other than `no` are explicitly refused. Docker and Podman can restart a
+container without going through HomeKhelper's start operation, which would bypass the central ACL
+check and the live validation that its managed Btrfs volume is mounted. Use HomeKhelper to start a
+workload. Automatic restart will be supported only when HomeKhelper can preserve those checks at
+boot and after storage loss.
+
 The subset supports list-form `depends_on` and long-form `condition` values `service_started`,
 `service_healthy`, and `service_completed_successfully` for services in the same imported project.
 Dependencies must exist, be unique, and form an acyclic graph.
