@@ -189,9 +189,73 @@ pub struct LoadedNativePlugin {
     pub descriptor: ValidatedNativePluginDescriptor,
     operations: Option<NativeOperationTable>,
     path: PathBuf,
-    started: AtomicBool,
+    started: std::sync::Arc<AtomicBool>,
+    needs_stop: std::sync::Arc<AtomicBool>,
+    lifecycle_lock: std::sync::Arc<std::sync::Mutex<()>>,
     // The library must remain alive for every function pointer or ABI string obtained from it.
-    _library: Library,
+    _library: std::sync::Arc<Library>,
+}
+
+#[derive(Clone, Copy)]
+enum NativePluginLifecyclePhase {
+    Initialize,
+    Start,
+    Stop,
+}
+
+fn run_native_plugin_lifecycle(
+    phase: NativePluginLifecyclePhase,
+    callback: Option<NativePluginLifecycleV1Fn>,
+    started: &AtomicBool,
+    needs_stop: &AtomicBool,
+    lifecycle_lock: &std::sync::Mutex<()>,
+    _library: &Library,
+) -> Result<()> {
+    transition_native_plugin_lifecycle(phase, callback, started, needs_stop, lifecycle_lock)
+}
+
+fn transition_native_plugin_lifecycle(
+    phase: NativePluginLifecyclePhase,
+    callback: Option<NativePluginLifecycleV1Fn>,
+    started: &AtomicBool,
+    needs_stop: &AtomicBool,
+    lifecycle_lock: &std::sync::Mutex<()>,
+) -> Result<()> {
+    let _guard = lifecycle_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("native plugin lifecycle lock is poisoned"))?;
+    let is_started = started.load(Ordering::Acquire);
+    match phase {
+        NativePluginLifecyclePhase::Initialize => {
+            if is_started || needs_stop.load(Ordering::Acquire) {
+                bail!("cannot initialize a started or cleanup-pending native plugin")
+            }
+            call_lifecycle_callback("init", callback)
+        }
+        NativePluginLifecyclePhase::Start if is_started => Ok(()),
+        NativePluginLifecyclePhase::Start => {
+            if needs_stop.load(Ordering::Acquire) {
+                bail!("native plugin start requires cleanup after an earlier failed start")
+            }
+            // The start callback may perform part of its work before returning an error. Keep a
+            // cleanup obligation even when `started` remains false for operation dispatch.
+            needs_stop.store(true, Ordering::Release);
+            call_lifecycle_callback("start", callback)?;
+            started.store(true, Ordering::Release);
+            Ok(())
+        }
+        NativePluginLifecyclePhase::Stop if !is_started && !needs_stop.load(Ordering::Acquire) => {
+            Ok(())
+        }
+        NativePluginLifecyclePhase::Stop => {
+            // Keep the cleanup obligation after callback failure. The plugin manager retains
+            // the plugin and can retry instead of unloading code with possible active work.
+            call_lifecycle_callback("stop", callback)?;
+            started.store(false, Ordering::Release);
+            needs_stop.store(false, Ordering::Release);
+            Ok(())
+        }
+    }
 }
 
 /// Maps a string field in the untrusted operation JSON to one central-policy resource. The
@@ -504,40 +568,39 @@ impl LoadedNativePlugin {
 
     /// Initialize the trusted plugin once after signature/digest and ABI validation.
     pub fn init(&self) -> Result<()> {
-        self.call_lifecycle("init", self.descriptor.lifecycle.init)
+        run_native_plugin_lifecycle(
+            NativePluginLifecyclePhase::Initialize,
+            self.descriptor.lifecycle.init,
+            &self.started,
+            &self.needs_stop,
+            &self.lifecycle_lock,
+            &self._library,
+        )
     }
 
     /// Start the trusted plugin after successful initialization.
     pub fn start(&self) -> Result<()> {
-        if self
-            .started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Ok(());
-        }
-        if let Err(error) = self.call_lifecycle("start", self.descriptor.lifecycle.start) {
-            self.started.store(false, Ordering::Release);
-            return Err(error);
-        }
-        Ok(())
+        run_native_plugin_lifecycle(
+            NativePluginLifecyclePhase::Start,
+            self.descriptor.lifecycle.start,
+            &self.started,
+            &self.needs_stop,
+            &self.lifecycle_lock,
+            &self._library,
+        )
     }
 
     /// Stop the trusted plugin before unloading its library. Dropping a loaded library while a
     /// plugin has active work is prohibited by the lifecycle contract.
     pub fn stop(&self) -> Result<()> {
-        if !self.started.swap(false, Ordering::AcqRel) {
-            return Ok(());
-        }
-        self.call_lifecycle("stop", self.descriptor.lifecycle.stop)
-    }
-
-    fn call_lifecycle(
-        &self,
-        phase: &str,
-        callback: Option<NativePluginLifecycleV1Fn>,
-    ) -> Result<()> {
-        call_lifecycle_callback(phase, callback)
+        run_native_plugin_lifecycle(
+            NativePluginLifecyclePhase::Stop,
+            self.descriptor.lifecycle.stop,
+            &self.started,
+            &self.needs_stop,
+            &self.lifecycle_lock,
+            &self._library,
+        )
     }
 }
 
@@ -574,15 +637,63 @@ impl Plugin for LoadedNativePlugin {
     }
 
     async fn init(&self, _: homekhelper_plugin_api::PluginContext) -> Result<()> {
-        LoadedNativePlugin::init(self)
+        let started = std::sync::Arc::clone(&self.started);
+        let needs_stop = std::sync::Arc::clone(&self.needs_stop);
+        let lifecycle_lock = std::sync::Arc::clone(&self.lifecycle_lock);
+        let library = std::sync::Arc::clone(&self._library);
+        let callback = self.descriptor.lifecycle.init;
+        tokio::task::spawn_blocking(move || {
+            run_native_plugin_lifecycle(
+                NativePluginLifecyclePhase::Initialize,
+                callback,
+                &started,
+                &needs_stop,
+                &lifecycle_lock,
+                &library,
+            )
+        })
+        .await
+        .context("native plugin init worker failed")?
     }
 
     async fn start(&self) -> Result<()> {
-        LoadedNativePlugin::start(self)
+        let started = std::sync::Arc::clone(&self.started);
+        let needs_stop = std::sync::Arc::clone(&self.needs_stop);
+        let lifecycle_lock = std::sync::Arc::clone(&self.lifecycle_lock);
+        let library = std::sync::Arc::clone(&self._library);
+        let callback = self.descriptor.lifecycle.start;
+        tokio::task::spawn_blocking(move || {
+            run_native_plugin_lifecycle(
+                NativePluginLifecyclePhase::Start,
+                callback,
+                &started,
+                &needs_stop,
+                &lifecycle_lock,
+                &library,
+            )
+        })
+        .await
+        .context("native plugin start worker failed")?
     }
 
     async fn stop(&self) -> Result<()> {
-        LoadedNativePlugin::stop(self)
+        let started = std::sync::Arc::clone(&self.started);
+        let needs_stop = std::sync::Arc::clone(&self.needs_stop);
+        let lifecycle_lock = std::sync::Arc::clone(&self.lifecycle_lock);
+        let library = std::sync::Arc::clone(&self._library);
+        let callback = self.descriptor.lifecycle.stop;
+        tokio::task::spawn_blocking(move || {
+            run_native_plugin_lifecycle(
+                NativePluginLifecyclePhase::Stop,
+                callback,
+                &started,
+                &needs_stop,
+                &lifecycle_lock,
+                &library,
+            )
+        })
+        .await
+        .context("native plugin stop worker failed")?
     }
 }
 
@@ -601,7 +712,19 @@ impl Plugin for NativePluginAdapter {
     }
 
     async fn stop(&self) -> Result<()> {
-        Plugin::stop(self.plugin.as_ref()).await
+        let invocation_permit = self
+            .invocation_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .context("native plugin invocation queue was closed")?;
+        let plugin = self.plugin.clone();
+        tokio::task::spawn_blocking(move || {
+            let _invocation_permit = invocation_permit;
+            plugin.stop()
+        })
+        .await
+        .context("native plugin stop worker failed")?
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
@@ -685,6 +808,9 @@ impl Plugin for NativePluginAdapter {
             .acquire_owned()
             .await
             .context("native plugin invocation queue was closed")?;
+        if !self.plugin.started.load(Ordering::Acquire) {
+            bail!("native plugin is stopped")
+        }
         tokio::task::spawn_blocking(move || {
             let _invocation_permit = invocation_permit;
             let mut output = vec![0; MAX_NATIVE_PLUGIN_OPERATION_BYTES];
@@ -815,8 +941,10 @@ impl NativePluginLoader {
             descriptor,
             operations,
             path,
-            started: AtomicBool::new(false),
-            _library: library,
+            started: std::sync::Arc::new(AtomicBool::new(false)),
+            needs_stop: std::sync::Arc::new(AtomicBool::new(false)),
+            lifecycle_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            _library: std::sync::Arc::new(library),
         })
     }
 }
@@ -836,6 +964,15 @@ mod tests {
 
     unsafe extern "C" fn lifecycle_failure() -> i32 {
         7
+    }
+
+    static COUNTED_START_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn lifecycle_counted_start() -> i32 {
+        COUNTED_START_CALLS.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        0
     }
 
     fn call_native_log(message: &[u8]) -> i32 {
@@ -886,6 +1023,91 @@ mod tests {
         assert!(call_lifecycle_callback("start", Some(lifecycle_success)).is_ok());
         assert!(call_lifecycle_callback("start", Some(lifecycle_failure)).is_err());
         assert!(call_lifecycle_callback("start", None).is_err());
+    }
+
+    #[test]
+    fn native_lifecycle_serializes_duplicate_starts_and_keeps_failed_stops_retryable() {
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let needs_stop = std::sync::Arc::new(AtomicBool::new(false));
+        let lifecycle_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+
+        assert!(
+            transition_native_plugin_lifecycle(
+                NativePluginLifecyclePhase::Start,
+                Some(lifecycle_failure),
+                &started,
+                &needs_stop,
+                &lifecycle_lock,
+            )
+            .is_err()
+        );
+        assert!(!started.load(Ordering::Acquire));
+        assert!(needs_stop.load(Ordering::Acquire));
+        assert!(
+            transition_native_plugin_lifecycle(
+                NativePluginLifecyclePhase::Stop,
+                Some(lifecycle_failure),
+                &started,
+                &needs_stop,
+                &lifecycle_lock,
+            )
+            .is_err()
+        );
+        assert!(needs_stop.load(Ordering::Acquire));
+        transition_native_plugin_lifecycle(
+            NativePluginLifecyclePhase::Stop,
+            Some(lifecycle_success),
+            &started,
+            &needs_stop,
+            &lifecycle_lock,
+        )
+        .unwrap();
+        assert!(!needs_stop.load(Ordering::Acquire));
+
+        COUNTED_START_CALLS.store(0, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let started = std::sync::Arc::clone(&started);
+                let needs_stop = std::sync::Arc::clone(&needs_stop);
+                let lifecycle_lock = std::sync::Arc::clone(&lifecycle_lock);
+                scope.spawn(move || {
+                    transition_native_plugin_lifecycle(
+                        NativePluginLifecyclePhase::Start,
+                        Some(lifecycle_counted_start),
+                        &started,
+                        &needs_stop,
+                        &lifecycle_lock,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(COUNTED_START_CALLS.load(Ordering::SeqCst), 1);
+        assert!(started.load(Ordering::Acquire));
+
+        assert!(
+            transition_native_plugin_lifecycle(
+                NativePluginLifecyclePhase::Stop,
+                Some(lifecycle_failure),
+                &started,
+                &needs_stop,
+                &lifecycle_lock,
+            )
+            .is_err()
+        );
+        assert!(started.load(Ordering::Acquire));
+        assert!(needs_stop.load(Ordering::Acquire));
+
+        transition_native_plugin_lifecycle(
+            NativePluginLifecyclePhase::Stop,
+            Some(lifecycle_success),
+            &started,
+            &needs_stop,
+            &lifecycle_lock,
+        )
+        .unwrap();
+        assert!(!started.load(Ordering::Acquire));
+        assert!(!needs_stop.load(Ordering::Acquire));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
