@@ -1160,6 +1160,7 @@ def check_verified_debian_release_path() -> None:
         raise RuntimeError("release-package test must cover the worker-free default artifact set")
     for expected in (
         "packaging/release-inputs.sh",
+        "packaging/install-from-url.sh",
         "oversized-archive.log",
         "oversized-manifest.log",
         "oversized-signature.log",
