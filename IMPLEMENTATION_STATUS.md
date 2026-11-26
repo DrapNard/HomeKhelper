@@ -117,10 +117,22 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Added focused daemon tests for recoverable pre-apply phases, initiator ownership, malformed
   journal claim revisions, copy/runtime/consumer scope validation, duplicate runtime identities,
   and absent identities. The focused test set passes (5 tests) using one CPU.
-- These unit tests do not yet prove full recovery side-effect ordering, authorization denial,
-  retry/timeout handling, boot-budget behavior, plugin integration, or recovery after a real daemon
-  crash. A guest-level crash-recovery run remains required before treating that path as fully
-  verified.
+- Signed candidate for exact commit `d440bf81c9d8f900470b74f067454c9f11610672` was verified;
+  archive SHA-256: `d2a3ccb5ac47107a71e7283097e950bb15c62aecd5e90ca2bd9f66c64b6d3f8c`.
+  The Debian 13 VM installed that candidate through the production Btrfs path and confirmed the
+  installed and running daemon digests matched.
+- The real recovery E2E passed against that signed daemon. It created two no-volume, network-none
+  Podman fixtures from a preloaded BusyBox image, persisted their exact runtime IDs and a `staging`
+  journal, then sent `SIGKILL` only to `homekhelperd`'s systemd main process. Systemd started a new
+  daemon PID; the privileged helper retained its PID; the startup reconciler restored both exact
+  containers to their original names and running state and completed the journal. Health returned
+  `status: ok`.
+- The test removed only its two ID-verified containers and exact temporary systemd drop-in. Final
+  guest verification found no containers, both HomeKhelper services active, a healthy API, and
+  `/var/lib/homekhelper` still a Btrfs subvolume. No host disk or external network was used.
+- This verifies only pre-apply private-backup recovery. Published volume copies and `Applying` or
+  proxy changes still require the documented elevated/manual recovery flow; they are intentionally
+  not rolled back automatically after a crash.
 
 ## Exact signed single-node Linux candidate on Btrfs — 2026-11-26
 
