@@ -63,6 +63,11 @@ by its `payload` field. Treat native output as trusted code: review and sign the
 normal `corec` generation flow before installing it. The generated library alone is not an
 installable or sandboxed plugin.
 
+On Linux, run `tools/native_rust_v4_signed_daemon_test.sh` to build the library and exercise daemon
+registration from a temporary signed generation, including policy authorization, operation
+invocation, and lifecycle shutdown. The test uses a temporary directory and does not install a
+system service.
+
 Build the plugin crate as a `cdylib`. The macro exports the same v1 symbols as the C header, so
 the host's existing signed-generation verification and native loader apply unchanged.
 

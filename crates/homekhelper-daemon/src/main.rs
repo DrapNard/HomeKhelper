@@ -4314,6 +4314,145 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[ignore = "run with tools/native_rust_v4_signed_daemon_test.sh to build the cdylib first"]
+    async fn daemon_loads_standalone_native_rust_v4_from_signed_generation() {
+        let native_library = PathBuf::from(
+            std::env::var_os("HOMEKHELPER_NATIVE_RUST_V4_EXAMPLE")
+                .expect("test script supplies the built Rust V4 cdylib"),
+        );
+        let metadata = fs::symlink_metadata(&native_library).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+
+        let root = temporary_root();
+        let id = uuid::Uuid::new_v4();
+        let directory = root.join(id.to_string());
+        let plugin_directory = directory.join("plugins");
+        let payload_directory = plugin_directory.join("payloads");
+        fs::create_dir_all(&payload_directory).unwrap();
+        let payload_path = payload_directory.join("native-rust-v4.so");
+        fs::copy(&native_library, &payload_path).unwrap();
+
+        let mut plugin_manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../examples/native-rust-v4/plugin.json"))
+                .unwrap();
+        plugin_manifest["payload"] =
+            serde_json::Value::String("plugins/payloads/native-rust-v4.so".to_owned());
+        let plugin_manifest_path = plugin_directory.join("native-rust-v4.json");
+        fs::write(
+            &plugin_manifest_path,
+            serde_json::to_vec(&plugin_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let signing_key = SigningKey::from_bytes(&[31; 32]);
+        let public_key = signing_key.verifying_key().to_bytes();
+        let payload_sha256 = BTreeMap::from([
+            (
+                "plugins/native-rust-v4.json".to_owned(),
+                format!(
+                    "{:x}",
+                    sha2::Sha256::digest(fs::read(&plugin_manifest_path).unwrap())
+                ),
+            ),
+            (
+                "plugins/payloads/native-rust-v4.so".to_owned(),
+                format!(
+                    "{:x}",
+                    sha2::Sha256::digest(fs::read(&payload_path).unwrap())
+                ),
+            ),
+        ]);
+        let unsigned = UnsignedGenerationManifest {
+            id,
+            format_version: 2,
+            homekhelper_version: "test".to_owned(),
+            target_os: std::env::consts::OS.to_owned(),
+            target_arch: std::env::consts::ARCH.to_owned(),
+            source_digest: "native-rust-v4-example-test".to_owned(),
+            payload_sha256,
+            signing_public_key: hex(&public_key),
+        };
+        let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
+        let generation_manifest = serde_json::json!({
+            "id": unsigned.id,
+            "format_version": unsigned.format_version,
+            "homekhelper_version": unsigned.homekhelper_version,
+            "target_os": unsigned.target_os,
+            "target_arch": unsigned.target_arch,
+            "source_digest": unsigned.source_digest,
+            "payload_sha256": unsigned.payload_sha256,
+            "signing_public_key": unsigned.signing_public_key,
+            "signature": hex(&signature.to_bytes()),
+        });
+        fs::write(
+            directory.join("generation.json"),
+            serde_json::to_vec(&generation_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("current"), id.to_string()).unwrap();
+        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
+
+        let generation = verified_current_generation(&root).unwrap().unwrap();
+        let core = Arc::new(Core::new(
+            StateStore::open(root.join("homekhelper.db")).unwrap(),
+        ));
+        register_generation_plugins(&core, &generation)
+            .await
+            .unwrap();
+        let plugin_id = "example.native-rust-v4-echo";
+        let plugin = core.plugins.get(plugin_id).unwrap();
+        assert_eq!(plugin.metadata().name, "Rust V4 Echo");
+        assert_eq!(plugin.operations().len(), 1);
+
+        let mut subject = homekhelper_auth::Subject::bootstrap_admin();
+        subject.username = "native-rust-v4-integration".to_owned();
+        let resource = format!("plugin:{plugin_id}");
+        core.policy
+            .upsert_rule(&homekhelper_core::AclRule {
+                id: "native-rust-v4-integration-allow".to_owned(),
+                priority: 10,
+                subject: homekhelper_core::AclSubject::User(subject.username.clone()),
+                resource: resource.clone(),
+                action: "app.open".to_owned(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let policy = core
+            .policy
+            .evaluate(
+                &subject,
+                &homekhelper_core::PolicyRequest {
+                    resource: resource.clone(),
+                    action: "app.open".to_owned(),
+                    context: BTreeMap::new(),
+                },
+            )
+            .await;
+        assert!(policy.allowed);
+        let context = homekhelper_plugin_api::InvocationContext::new(
+            subject.clone(),
+            homekhelper_api::core_invocation_authorizer(core.clone(), subject),
+        )
+        .with_authorized_decisions([homekhelper_plugin_api::InvocationAuthorizationDecision {
+            resource,
+            action: "app.open".to_owned(),
+            allowed: policy.allowed,
+        }])
+        .unwrap();
+        assert_eq!(
+            plugin
+                .invoke_with_context("echo", serde_json::json!({"message":"signed"}), context)
+                .await
+                .unwrap(),
+            serde_json::json!({"message":"signed"})
+        );
+
+        core.plugins.shutdown().await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn signed_native_v4_manifest_routes_nested_resource_through_central_acl() {
         let root = temporary_root();
         let id = uuid::Uuid::new_v4();
