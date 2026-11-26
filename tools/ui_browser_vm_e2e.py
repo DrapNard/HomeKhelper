@@ -99,6 +99,16 @@ LUKS_UI_FIXTURE_SCRIPT = """(() => {
       description: 'Remove a recovery key.',
       input_example: {device:'/dev/vdb',device_identity:'253:16',current_secret_key:'disk-key',recovery_secret_key:'disk-recovery-key',confirmation:'REMOVE LUKS RECOVERY KEY /dev/vdb'},
     },
+    {
+      id: 'enable_boot_unlock', title: 'Enable TPM-backed boot unlock', kind: 'Command',
+      description: 'Enroll a SecretStore key for boot unlock.',
+      input_example: {device:'/dev/vdb',device_identity:'253:16',mount_id:'encrypted-media',secret_key:'disk-boot-key',filesystem_uuid:'00000000-0000-4000-8000-000000000001',filesystem:'btrfs',confirmation:'ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media'},
+    },
+    {
+      id: 'disable_boot_unlock', title: 'Disable TPM-backed boot unlock', kind: 'Command',
+      description: 'Remove the boot credential.',
+      input_example: {device:'/dev/vdb',device_identity:'253:16',mount_id:'encrypted-media',confirmation:'DISABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media'},
+    },
   ];
   const jsonResponse = (value) => new Response(JSON.stringify(value), {
     status: 200, headers: {'content-type':'application/json'},
@@ -131,7 +141,9 @@ LUKS_UI_FIXTURE_SCRIPT = """(() => {
       const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
       const body = JSON.parse(init.body || '{}');
       window.__homekhelperUiTestLuksCalls.push({
-        operation, body, elevated: Boolean(headers.get('x-homekhelper-host-access-token')),
+        operation, body,
+        elevated: Boolean(headers.get('x-homekhelper-host-access-token')),
+        csrf: Boolean(headers.get('x-csrf-token')),
       });
       const resultName = {
         enroll_recovery_key: 'recovery_key_enrolled',
@@ -2790,6 +2802,8 @@ def main() -> None:
                         }}
                         throw new Error(`${{description}} did not render in time`);
                       }};
+                      const activeSession = await fetch('/api/v1/auth/session').then(response => response.json());
+                      if (!activeSession.csrf_token || !sessionStorage.getItem('homekhelper.csrf')) throw new Error('LUKS UI test is not running in an authenticated CSRF session');
                       const page = (await fetch('/api/v1/ui/contributions').then(response => response.json()))
                         .find(([plugin, item]) => plugin === 'storage.luks' && item.title === 'LUKS browser fixture');
                       if (!page) throw new Error('test-only LUKS contribution was not injected');
@@ -2889,16 +2903,90 @@ def main() -> None:
                           await waitFor(() => !document.querySelector('#host-access-dialog')?.open, `${{id}} dialog close`);
                           await waitFor(() => document.querySelector('.luks-recovery-form .ui-alert--success')?.textContent.includes('completed'), `${{id}} success feedback`);
                         }}
+                        const bootSection = [...document.querySelectorAll('.luks-recovery-manager')]
+                          .find(candidate => candidate.querySelector('h3')?.textContent.trim() === 'Boot unlock');
+                        if (!bootSection) throw new Error('TPM boot-unlock form was not rendered');
+                        const bootForm = bootSection.querySelector('form');
+                        const bootDevice = bootForm.querySelector('select');
+                        const bootAction = bootForm.querySelectorAll('select')[1];
+                        const bootInputs = bootForm.querySelectorAll('.luks-recovery-fields input, .luks-recovery-fields select');
+                        const [mountId, secretKey, filesystemUuid, filesystem] = bootInputs;
+                        const bootConfirmation = bootForm.querySelector('input[name=confirmation]');
+                        const bootFeedback = bootForm.querySelector('[aria-live=polite]');
+                        const bootPhrase = enabled => `${{enabled ? 'ENABLE' : 'DISABLE'}} LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media`;
+                        const setBootEnable = async () => {{
+                          bootDevice.value = 'vdb';
+                          bootDevice.dispatchEvent(new Event('change', {{bubbles:true}}));
+                          bootAction.value = 'enable_boot_unlock';
+                          bootAction.dispatchEvent(new Event('change', {{bubbles:true}}));
+                          mountId.value = 'encrypted-media';
+                          mountId.dispatchEvent(new Event('input', {{bubbles:true}}));
+                          secretKey.value = 'disk-boot-key';
+                          filesystemUuid.value = '00000000-0000-4000-8000-000000000001';
+                          filesystem.value = 'btrfs';
+                          await delay(10);
+                        }};
+                        const bootCallsBefore = calls.length;
+                        await setBootEnable();
+                        secretKey.value = 'invalid reference';
+                        bootConfirmation.value = bootPhrase(true);
+                        bootForm.requestSubmit();
+                        await waitFor(() => bootFeedback.querySelector('[role=alert]')?.textContent.includes('valid device and SecretStore reference'), 'invalid boot SecretStore reference rejection');
+                        if (calls.length !== bootCallsBefore) throw new Error('invalid boot-unlock SecretStore reference invoked the provider');
+                        await setBootEnable();
+                        bootConfirmation.value = 'wrong confirmation';
+                        bootForm.requestSubmit();
+                        await waitFor(() => bootFeedback.querySelector('[role=alert]')?.textContent.includes('confirmation text does not match'), 'boot-unlock exact confirmation rejection');
+                        if (calls.length !== bootCallsBefore) throw new Error('wrong boot-unlock confirmation invoked the provider');
+                        bootConfirmation.value = bootPhrase(true);
+                        window.confirm = () => false;
+                        bootForm.requestSubmit();
+                        await delay(50);
+                        if (calls.length !== bootCallsBefore) throw new Error('cancelled boot-unlock confirmation invoked the provider');
+                        window.confirm = () => true;
+                        sessionStorage.removeItem('homekhelper.host-access-token');
+                        sessionStorage.removeItem('homekhelper.host-access-expiry');
+                        bootForm.requestSubmit();
+                        await waitFor(() => document.querySelector('#host-access-dialog')?.open, 'boot-unlock administrator elevation');
+                        document.querySelector('#host-access-form').elements.password.value = {json.dumps(password)};
+                        document.querySelector('#host-access-form').elements.acknowledged.checked = true;
+                        document.querySelector('#host-access-form').requestSubmit();
+                        await waitFor(() => calls.length === bootCallsBefore + 1, 'elevated boot-unlock enable request');
+                        const enableCall = calls.at(-1);
+                        const enableBody = {{device:'/dev/vdb',device_identity:'253:16',mount_id:'encrypted-media',confirmation:bootPhrase(true),secret_key:'disk-boot-key',filesystem_uuid:'00000000-0000-4000-8000-000000000001',filesystem:'btrfs'}};
+                        if (enableCall.operation !== 'enable_boot_unlock' || !enableCall.elevated || !enableCall.csrf || JSON.stringify(enableCall.body) !== JSON.stringify(enableBody)) throw new Error(`wrong elevated enable-boot-unlock payload: ${{JSON.stringify(enableCall)}}`);
+                        await waitFor(() => bootFeedback.querySelector('.ui-alert--success')?.textContent.includes('Boot unlock enabled'), 'boot-unlock enable success feedback');
+                        bootAction.value = 'disable_boot_unlock';
+                        bootAction.dispatchEvent(new Event('change', {{bubbles:true}}));
+                        await delay(10);
+                        bootConfirmation.value = bootPhrase(false);
+                        if (!secretKey.closest('label').hidden || secretKey.required) throw new Error('disable boot unlock still requires a SecretStore key');
+                        sessionStorage.removeItem('homekhelper.host-access-token');
+                        sessionStorage.removeItem('homekhelper.host-access-expiry');
+                        bootForm.requestSubmit();
+                        await waitFor(() => document.querySelector('#host-access-dialog')?.open, 'boot-unlock disable elevation');
+                        document.querySelector('#host-access-form').elements.password.value = {json.dumps(password)};
+                        document.querySelector('#host-access-form').elements.acknowledged.checked = true;
+                        document.querySelector('#host-access-form').requestSubmit();
+                        await waitFor(() => calls.length === bootCallsBefore + 2, 'elevated boot-unlock disable request');
+                        const disableCall = calls.at(-1);
+                        const disableBody = {{device:'/dev/vdb',device_identity:'253:16',mount_id:'encrypted-media',confirmation:bootPhrase(false)}};
+                        if (disableCall.operation !== 'disable_boot_unlock' || !disableCall.elevated || !disableCall.csrf || JSON.stringify(disableCall.body) !== JSON.stringify(disableBody)) throw new Error(`wrong elevated disable-boot-unlock payload: ${{JSON.stringify(disableCall)}}`);
+                        await waitFor(() => bootFeedback.querySelector('.ui-alert--success')?.textContent.includes('Boot unlock disabled'), 'boot-unlock disable success feedback');
                       }} finally {{
                         window.confirm = originalConfirm;
                       }}
                       return JSON.stringify({{
                         fixtureContribution: true, inventory: true, secretReferencesOnly: true,
+                        authenticatedSessionAndCsrf: Boolean(activeSession.csrf_token),
                         invalidReferenceRejected: true, wrongConfirmationRejected: true,
                         duplicateReferenceRejected: true, cancelledElevationRejected: true,
                         allThreeActionsElevated: calls.length === before + 3,
                         operationNames: calls.slice(before).map(call => call.operation),
                         confirmations: calls.slice(before).map(call => call.body.confirmation),
+                        bootUnlockEnableDisableElevated: calls.length === before + 5,
+                        bootUnlockActions: calls.slice(before + 3).map(call => call.operation),
+                        bootUnlockBodies: calls.slice(before + 3).map(call => call.body),
                       }});
                     }})()""",
                     timeout=30,
@@ -2908,6 +2996,7 @@ def main() -> None:
                 "fixtureContribution": True,
                 "inventory": True,
                 "secretReferencesOnly": True,
+                "authenticatedSessionAndCsrf": True,
                 "invalidReferenceRejected": True,
                 "wrongConfirmationRejected": True,
                 "duplicateReferenceRejected": True,
@@ -2918,6 +3007,25 @@ def main() -> None:
                     "ENROLL LUKS RECOVERY KEY /dev/vdb",
                     "ROTATE LUKS RECOVERY KEY /dev/vdb",
                     "REMOVE LUKS RECOVERY KEY /dev/vdb",
+                ],
+                "bootUnlockEnableDisableElevated": True,
+                "bootUnlockActions": ["enable_boot_unlock", "disable_boot_unlock"],
+                "bootUnlockBodies": [
+                    {
+                        "device": "/dev/vdb",
+                        "device_identity": "253:16",
+                        "mount_id": "encrypted-media",
+                        "confirmation": "ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media",
+                        "secret_key": "disk-boot-key",
+                        "filesystem_uuid": "00000000-0000-4000-8000-000000000001",
+                        "filesystem": "btrfs",
+                    },
+                    {
+                        "device": "/dev/vdb",
+                        "device_identity": "253:16",
+                        "mount_id": "encrypted-media",
+                        "confirmation": "DISABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media",
+                    },
                 ],
             }
             if luks_recovery_ui != expected_luks_recovery_ui:
