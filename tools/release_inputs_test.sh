@@ -21,7 +21,7 @@ if homekhelper_require_release_tools > "$temporary_directory/missing-tool.out" 2
     exit 1
 fi
 PATH=$saved_path
-grep -Fxq 'HomeKhelper release installer: required command python3 is missing (install Debian package python3)' "$temporary_directory/missing-tool.out"
+grep -Fxq 'HomeKhelper release installer: required command python3 is missing (install package python3)' "$temporary_directory/missing-tool.out"
 
 printf '1234567890' > "$temporary_directory/archive.tar"
 printf 'format homekhelper-release-v1\n' > "$temporary_directory/release.manifest"
