@@ -9,7 +9,8 @@ transfers fail closed; install OpenSSH using the Linux distribution's normal pac
 Open **Server settings → Backups → SFTP** and choose **Add destination**. Enter a unique
 identifier, display name, server host and port, remote account, absolute remote backup folder,
 and the SecretStore key reference for the account credential. The editor never accepts the
-password or private key itself. Store it with `homectl secret put` as described in
+password or private key itself, and the API rejects unknown fields such as `password` or
+`private_key`. Store a credential with `homectl secret put` as described in
 [Secret storage](../security/secrets.md), using namespace `backup.sftp`.
 
 The destination also requires a pinned OpenSSH SHA-256 host-key fingerprint. Obtain that
@@ -44,7 +45,8 @@ HomeKhelper and does not delete published versions. See
 ## Testing
 
 The UI's create/edit/remove controls are covered by
-`tools/sftp_backup_recovery_ui_test.mjs`. A real pinned OpenSSH transfer, version isolation,
+`tools/sftp_backup_recovery_ui_test.mjs`; the API E2E also verifies reference-only plan creation,
+listing and removal. A real pinned OpenSSH transfer, version isolation,
 failed-upload handling, and staging recovery are exercised by `make sftp-vm-e2e` in a disposable
 Debian VM; see [Development bootstrap](../development/bootstrap.md). These checks do not use a
 public SFTP server.

@@ -58,6 +58,7 @@ const MAX_PENDING_STAGING_RECORDS: usize = 128;
 /// An SFTP destination. `credential_secret_key` is an opaque SecretStore reference, never a
 /// password, private key, URI userinfo value, or arbitrary SSH option.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct SftpBackupPlan {
     pub id: String,
     pub name: String,
@@ -3695,6 +3696,17 @@ mod tests {
             mutate(&mut invalid);
             assert!(validate_plan(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn plans_reject_unrecognized_fields_including_raw_credentials() {
+        let mut password_plan = serde_json::to_value(plan()).unwrap();
+        password_plan["password"] = serde_json::json!("must-not-be-accepted");
+        assert!(serde_json::from_value::<SftpBackupPlan>(password_plan).is_err());
+
+        let mut private_key_plan = serde_json::to_value(plan()).unwrap();
+        private_key_plan["private_key"] = serde_json::json!("must-not-be-accepted");
+        assert!(serde_json::from_value::<SftpBackupPlan>(private_key_plan).is_err());
     }
 
     #[test]

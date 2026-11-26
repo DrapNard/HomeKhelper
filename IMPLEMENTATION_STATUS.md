@@ -21,7 +21,10 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - The SFTP backup workspace now lets an authorized user create, edit, and remove destinations.
   It captures only a SecretStore key reference and a pinned SSH fingerprint; removing a plan
   explicitly leaves remote versions and secrets intact. Its focused UI test covers all three
-  actions and confirms no password/private-key input is rendered.
+  actions and confirms no password/private-key input is rendered. The backend now rejects unknown
+  plan fields, including raw `password` and `private_key` inputs; all 30 provider tests pass. The
+  full API E2E verifies SFTP plan create/list/remove and raw-password rejection without opening an
+  SFTP connection.
 - `npm run check` passes the complete web test suite, including the new controls. The pass fixed
   a stale container-device UI test selector that still expected an older network-helper
   signature. Formatting, JavaScript syntax, documentation checks, the isolated Cloudflare API

@@ -291,6 +291,7 @@ def run_cloudflare_dns_api_e2e() -> None:
 
 def main() -> int:
     global BASE_URL, SERVER_PORT
+    sftp_plan_api_verified = False
     if not BINARY.exists():
         raise SystemExit(f"missing daemon binary: {BINARY}")
     SERVER_PORT = reserve_loopback_port()
@@ -603,6 +604,65 @@ def main() -> int:
                     raise RuntimeError("authenticated browser session cannot discover plugins")
                 if any(plugin["id"] == "vpn.tailnet" for plugin in plugins):
                     raise RuntimeError("disabled Tailnet policy bridge appeared as an installed plugin")
+            if any(plugin.get("id") == "backup.sftp" for plugin in plugins):
+                sftp_destination = {
+                    "id": "api-e2e-offsite",
+                    "name": "API E2E offsite",
+                    "host": "sftp.example.test",
+                    "port": 22,
+                    "username": "homekhelper",
+                    "remote_path": "/backups/homekhelper",
+                    "host_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "credential_secret_key": "api-e2e-offsite-key",
+                    "enabled": True,
+                }
+                expect_status(
+                    lambda: request(
+                        opener,
+                        "/api/v1/plugins/backup.sftp/operations/upsert",
+                        {**sftp_destination, "password": "must-not-be-accepted"},
+                        restored["csrf_token"],
+                    ),
+                    400,
+                )
+                with request(
+                    opener,
+                    "/api/v1/plugins/backup.sftp/operations/list",
+                    {},
+                    restored["csrf_token"],
+                ) as response:
+                    if any(
+                        plan.get("id") == sftp_destination["id"] for plan in json.load(response)
+                    ):
+                        raise RuntimeError("rejected raw SFTP credentials were persisted")
+                with request(
+                    opener,
+                    "/api/v1/plugins/backup.sftp/operations/upsert",
+                    sftp_destination,
+                    restored["csrf_token"],
+                ) as response:
+                    saved_sftp_destination = json.load(response)
+                if saved_sftp_destination != sftp_destination:
+                    raise RuntimeError("SFTP destination API did not persist its safe configuration")
+                with request(
+                    opener,
+                    "/api/v1/plugins/backup.sftp/operations/list",
+                    {},
+                    restored["csrf_token"],
+                ) as response:
+                    sftp_plans = json.load(response)
+                if sftp_plans != [sftp_destination]:
+                    raise RuntimeError("SFTP destination API did not list its saved configuration")
+                with request(
+                    opener,
+                    "/api/v1/plugins/backup.sftp/operations/remove",
+                    {"id": sftp_destination["id"]},
+                    restored["csrf_token"],
+                ) as response:
+                    removed_sftp_destination = json.load(response)
+                if removed_sftp_destination.get("removed") != sftp_destination["id"]:
+                    raise RuntimeError("SFTP plan removal returned an unexpected result")
+                sftp_plan_api_verified = True
             expect_status(
                 lambda: request(
                     opener,
@@ -1326,6 +1386,7 @@ def main() -> int:
         "verified backup interruption recovery, first-run bootstrap, "
         "logout, user safety, throttle, audit log, external-TLS HSTS, and Cloudflare DNS "
         "configuration/disable persistence without external traffic"
+        + (", and SFTP destination API CRUD without an SFTP connection" if sftp_plan_api_verified else "")
     )
     return 0
 
