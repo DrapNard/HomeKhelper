@@ -45,6 +45,14 @@ fn safe_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+fn require_readonly_property(value: &str) -> Result<()> {
+    if value.trim() != "ro=true" {
+        bail!("snapshot subvolume is not read-only")
+    }
+    Ok(())
+}
+
 fn run(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program)
         .args(args)
@@ -102,11 +110,21 @@ impl BtrfsSnapshotFs {
     }
 
     fn snapshot_path(&self, snapshot: &Snapshot) -> Result<PathBuf> {
+        if !snapshot.readonly {
+            bail!("snapshot is not marked read-only")
+        }
         let root = self.managed_snapshot_dir()?;
         let target = std::fs::canonicalize(&snapshot.native_path)?;
         if !target.starts_with(root) || !target.is_dir() {
             bail!("snapshot is outside managed snapshot directory")
         }
+        let target_string = target.to_str().context("snapshot path is not UTF-8")?;
+        let subvolume = run("btrfs", &["subvolume", "show", target_string])?;
+        if !subvolume.contains("Subvolume ID:") {
+            bail!("snapshot path is not a Btrfs subvolume")
+        }
+        let readonly = run("btrfs", &["property", "get", "-ts", target_string, "ro"])?;
+        require_readonly_property(&readonly)?;
         Ok(target)
     }
 }
@@ -385,5 +403,34 @@ mod tests {
         assert!(capabilities.create && capabilities.delete);
         assert!(!capabilities.clone && capabilities.rollback);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn btrfs_refuses_snapshot_records_not_marked_read_only_before_touching_btrfs() {
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-btrfs-record-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend = BtrfsSnapshotFs::new(&root, "snapshots").unwrap();
+        let forged = Snapshot {
+            id: Uuid::new_v4(),
+            name: "writable-copy".into(),
+            readonly: false,
+            native_path: root.join("snapshots/writable-copy"),
+        };
+
+        let error = backend.snapshot_path(&forged).unwrap_err();
+
+        assert!(error.to_string().contains("not marked read-only"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn btrfs_rejects_a_writable_subvolume_even_when_the_snapshot_record_claims_read_only() {
+        // A stale or forged serialized record can disagree with the on-disk Btrfs property.
+        let actual_property = "ro=false\n";
+
+        let error = require_readonly_property(actual_property).unwrap_err();
+
+        assert!(error.to_string().contains("not read-only"));
     }
 }

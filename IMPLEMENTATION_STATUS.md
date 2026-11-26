@@ -2,6 +2,30 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Current signed-install, generation and buildd follow-up — 2026-11-26
+
+- The current-source buildd integration passed on commit `6fede27` in a Debian 13 QEMU copy-on-write
+  guest. It exercised authenticated cookie/CSRF job submission, signed generation verification and
+  installation by the UUID-scoped systemd worker, durable completion, and idempotent replay. The
+  guest overlay was removed; its backing QCOW2 was not modified.
+- Signed installer and generation recovery passed with candidate `d96d571`: exact-payload install,
+  same-payload upgrade, diagnostics, tamper rejection, failed-upgrade rollback and interrupted
+  installer recovery; then Btrfs-backed generation activation, health-check rollback, SQLite state
+  restoration, and boot recovery after an interrupted activation. The generation gate formats only
+  its dedicated blank guest QCOW2 and refuses non-Btrfs signatures. These gates ran in disposable
+  Debian guests and did not touch host block devices.
+- Current HEAD `6fede27` passes the candidate-artifact tamper/source-inventory test, packaging checks,
+  documentation checks, shell syntax and `git diff --check`. The buildd service/API/UI path needed no
+  product-code change; its generic HTTPS installer continues to require an independently provisioned
+  trust key because no release channel or public key has been configured.
+- SnapshotFS now revalidates the actual Btrfs subvolume and `ro=true` property before deletion or
+  restore, rather than trusting only the serialized snapshot flag. The crate passes 7 unit tests,
+  its opt-in Btrfs integration target compiles (the real Btrfs VM path was not rerun after this
+  change), strict Clippy, and formatting checks.
+- This is focused evidence from more than one exact source revision, not a single signed-candidate
+  qualification of the entire current worktree. Fedora SELinux Enforcing and a public release
+  channel remain outside this evidence.
+
 ## Linux single-node follow-up — 2026-11-26
 
 - The packaged systemd service now enables the restricted typed host-power provider. Reboot and
