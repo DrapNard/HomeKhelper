@@ -1650,13 +1650,41 @@ fn validate_acl_relative_path(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn restore_backup_version(
+struct PreparedRemovableRestore {
+    version: String,
+    destination: String,
+    staging_guard: RestoreStagingGuard,
+    target: PathBuf,
+    files: u64,
+    bytes: u64,
+}
+
+struct RestoreStagingGuard {
+    parent: PathBuf,
+    staging: PathBuf,
+}
+
+impl RestoreStagingGuard {
+    fn cleanup(&mut self) -> Result<()> {
+        cleanup_restore_staging(&self.parent, &self.staging)
+    }
+}
+
+impl Drop for RestoreStagingGuard {
+    fn drop(&mut self) {
+        // Keep cancellation and unwinding from leaving sensitive staged restore data behind.
+        // Callers that can report errors invoke cleanup() explicitly before dropping the guard.
+        let _ = self.cleanup();
+    }
+}
+
+fn prepare_restore_version(
     version_root: &Path,
     data_root: &Path,
     files_root: Option<&Path>,
     destination: &str,
     authorized_resources: &[String],
-) -> Result<serde_json::Value> {
+) -> Result<PreparedRemovableRestore> {
     let manifest = verify_backup_version(version_root)
         .map_err(|error| anyhow!("verify backup before restore: {error:#}"))?;
     if restore_acl_resources(destination, &manifest.files)? != authorized_resources {
@@ -1688,8 +1716,6 @@ fn restore_backup_version(
     let result = (|| -> Result<u64> {
         let files = stage_restore_version(version_root, &staging, &manifest)?;
         sync_directory_tree(&staging).context("synchronize staged removable restore")?;
-        publish_no_replace(&staging, &target)
-            .context("publish removable restore without replacing existing data")?;
         Ok(files)
     })();
     let files = match result {
@@ -1704,11 +1730,48 @@ fn restore_backup_version(
             }
         },
     };
-    sync_directory(parent).context(
+    Ok(PreparedRemovableRestore {
+        version: version_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+        destination: destination.to_owned(),
+        staging_guard: RestoreStagingGuard {
+            parent: parent.to_path_buf(),
+            staging,
+        },
+        target,
+        files,
+        bytes,
+    })
+}
+
+fn publish_prepared_restore(prepared: PreparedRemovableRestore) -> Result<serde_json::Value> {
+    let PreparedRemovableRestore {
+        version,
+        destination,
+        mut staging_guard,
+        target,
+        files,
+        bytes,
+    } = prepared;
+    if let Err(error) = publish_no_replace(&staging_guard.staging, &target)
+        .context("publish removable restore without replacing existing data")
+    {
+        return match staging_guard.cleanup() {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!(
+                "removable restore staging cleanup failed at {}: {cleanup:#}",
+                staging_guard.staging.display()
+            ))),
+        };
+    }
+    sync_directory(&staging_guard.parent).context(
         "removable restore was published, but its destination directory could not be synchronized",
     )?;
     Ok(serde_json::json!({
-        "version": version_root.file_name().and_then(|name| name.to_str()).unwrap_or_default(),
+        "version": version,
         "destination": destination,
         "files_restored": files,
         "bytes_restored": bytes,
@@ -2422,10 +2485,14 @@ impl Plugin for BackupRemovablePlugin {
         let inspector = self.inspector.clone();
         let data_root = self.source_root.clone();
         let files_root = self.files_root.clone();
-        tokio::task::spawn_blocking(move || {
+        let prepared_resources = resources.clone();
+        let mount_id = plan.mount_id.clone();
+        let final_mount_id = mount_id.clone();
+        let final_mount_identity = mount_identity.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
             let mount = verify_removable_mount_identity(
                 &mount_root,
-                &plan.mount_id,
+                &mount_id,
                 inspector.as_ref(),
                 &mount_identity,
             )?;
@@ -2434,17 +2501,61 @@ impl Plugin for BackupRemovablePlugin {
             else {
                 bail!("removable-media backup destination is unavailable")
             };
-            restore_backup_version(
+            prepare_restore_version(
                 &backup_destination.join(version),
                 &data_root,
                 files_root.as_deref(),
                 &destination,
-                &resources,
+                &prepared_resources,
             )
         })
         .await
-        .map_err(|_| anyhow!("removable-media restore worker terminated unexpectedly"))?
+        .map_err(|_| anyhow!("removable-media restore worker terminated unexpectedly"))??;
+
+        // Restoring from removable media may take a long time. Recheck the same destination and
+        // manifest paths after staging and immediately before the atomic publish so a policy
+        // revocation during the copy cannot still write the restored tree.
+        for resource in &resources {
+            let decision = context.can(resource, "file.write").await.with_context(|| {
+                format!("revalidate removable restore authorization for {resource}")
+            });
+            match decision {
+                Ok(true) => {}
+                Ok(false) => {
+                    cleanup_prepared_restore(prepared).await?;
+                    bail!("removable-media restore authorization was revoked before publication")
+                }
+                Err(error) => {
+                    cleanup_prepared_restore(prepared).await?;
+                    return Err(error);
+                }
+            }
+        }
+
+        let mount_root = self.mount_root.clone();
+        let inspector = self.inspector.clone();
+        tokio::task::spawn_blocking(move || {
+            // The source mount may have been removed or replaced while authorization was being
+            // rechecked. Validate the original mount identity again immediately before publish.
+            verify_removable_mount_identity(
+                &mount_root,
+                &final_mount_id,
+                inspector.as_ref(),
+                &final_mount_identity,
+            )?;
+            publish_prepared_restore(prepared)
+        })
+        .await
+        .map_err(|_| anyhow!("removable-media restore publish worker terminated unexpectedly"))?
     }
+}
+
+async fn cleanup_prepared_restore(prepared: PreparedRemovableRestore) -> Result<()> {
+    let mut staging_guard = prepared.staging_guard;
+    tokio::task::spawn_blocking(move || staging_guard.cleanup())
+        .await
+        .map_err(|_| anyhow!("removable-media restore cleanup worker terminated unexpectedly"))?
+        .context("remove staged removable restore after authorization failure")
 }
 
 #[cfg(test)]
@@ -2529,6 +2640,19 @@ mod tests {
         }
     }
 
+    struct RevokingFileWritePolicy {
+        calls: AtomicUsize,
+        allowed_calls: usize,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for RevokingFileWritePolicy {
+        async fn can(&self, _: &str, action: &str) -> Result<bool> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(action == "file.write" && call < self.allowed_calls)
+        }
+    }
+
     fn file_write_context(denied_resource: Option<&str>) -> InvocationContext {
         InvocationContext::new(
             Subject::bootstrap_admin(),
@@ -2599,6 +2723,17 @@ mod tests {
                 unique_mount_id: identity.unique_mount_id,
                 device_major_minor: identity.device_major_minor,
             }))
+        }
+    }
+
+    struct ReplaceAfterRestoreStaging(AtomicUsize);
+    impl RemovableMountInspector for ReplaceAfterRestoreStaging {
+        fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
+            let mut identity = test_mount_identity(mount)?;
+            if self.0.fetch_add(1, Ordering::SeqCst) >= 2 {
+                identity.unique_mount_id = identity.unique_mount_id.saturating_add(1);
+            }
+            Ok(Some(identity))
         }
     }
 
@@ -3643,6 +3778,178 @@ mod tests {
                 .to_string_lossy()
                 .contains("homekhelper-removable-restore")
         }));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_rechecks_acl_after_staging_and_cleans_up_on_revocation() {
+        let root = root("restore-acl-revoked");
+        let data_root = root.join("managed");
+        let mount_root = root.join("mounts");
+        let version_root = mount_root.join("usb1/homekhelper/documents/00000000000000000001");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&version_root).unwrap();
+        let content = b"verified restore payload";
+        fs::write(version_root.join("payload.txt"), content).unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            files: vec![BackupManifestFile {
+                path: "payload.txt".into(),
+                size: content.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(content)),
+            }],
+        };
+        fs::write(
+            version_root.join(MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            data_root.clone(),
+            mount_root,
+            Arc::new(Mounted),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+
+        let policy = Arc::new(RevokingFileWritePolicy {
+            calls: AtomicUsize::new(0),
+            // The two preflight resource checks pass; the first post-stage recheck is denied.
+            allowed_calls: 2,
+        });
+        let context = InvocationContext::new(Subject::bootstrap_admin(), policy.clone());
+        let error = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":"00000000000000000001",
+                    "destination":"restored-copy",
+                    "overwrite":false
+                }),
+                context,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("authorization was revoked"));
+        assert_eq!(policy.calls.load(Ordering::SeqCst), 3);
+        assert!(!data_root.join("restored-copy").exists());
+        assert!(fs::read_dir(&data_root).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_mount_replacement_after_staging_and_cleans_up() {
+        let root = root("restore-replaced-after-stage");
+        let data_root = root.join("managed");
+        let mount_root = root.join("mounts");
+        let version_root = mount_root.join("usb1/homekhelper/documents/00000000000000000001");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&version_root).unwrap();
+        let content = b"verified restore payload";
+        fs::write(version_root.join("payload.txt"), content).unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            files: vec![BackupManifestFile {
+                path: "payload.txt".into(),
+                size: content.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(content)),
+            }],
+        };
+        fs::write(
+            version_root.join(MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            data_root.clone(),
+            mount_root,
+            Arc::new(ReplaceAfterRestoreStaging(AtomicUsize::new(0))),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+        plugin
+            .invoke("upsert", serde_json::to_value(plan()).unwrap())
+            .await
+            .unwrap();
+
+        let error = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":"usb-documents",
+                    "version":"00000000000000000001",
+                    "destination":"restored-copy",
+                    "overwrite":false
+                }),
+                file_write_context(None),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("mount identity changed"));
+        assert!(!data_root.join("restored-copy").exists());
+        assert!(fs::read_dir(&data_root).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_restore_publish_removes_staging_without_replacing_destination() {
+        let root = root("restore-publish-collision");
+        let data_root = root.join("managed");
+        let version_root = root.join("version");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&version_root).unwrap();
+        let content = b"verified restore payload";
+        fs::write(version_root.join("payload.txt"), content).unwrap();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            files: vec![BackupManifestFile {
+                path: "payload.txt".into(),
+                size: content.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(content)),
+            }],
+        };
+        fs::write(
+            version_root.join(MANIFEST_NAME),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let resources = vec![
+            "file:/restored-copy".to_owned(),
+            "file:/restored-copy/payload.txt".to_owned(),
+        ];
+        let prepared =
+            prepare_restore_version(&version_root, &data_root, None, "restored-copy", &resources)
+                .unwrap();
+        let staging = prepared.staging_guard.staging.clone();
+        let target = data_root.join("restored-copy");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("preserve.txt"), b"keep existing content").unwrap();
+
+        let error = publish_prepared_restore(prepared).unwrap_err();
+
+        assert!(format!("{error:#}").contains("without replacing existing data"));
+        assert!(!staging.exists());
+        assert_eq!(
+            fs::read(target.join("preserve.txt")).unwrap(),
+            b"keep existing content"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

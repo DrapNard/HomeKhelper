@@ -31,8 +31,10 @@ data root, or below the managed Files root when the destination starts with `fil
 directories must already exist and resolve inside that managed root. Restore rejects traversal,
 symlinked parents, special files, changed payloads, and any destination that already exists. Its
 overwrite policy is always `never`; select a new destination instead of requesting replacement.
-Staged files and directories use owner-only permissions on Linux and are removed if copying or
-verification fails before publication.
+Staged files and directories use owner-only permissions on Linux. The provider rechecks every
+`file.write` decision and the removable-media mount identity after staging, immediately before
+publication; a revoked permission or replaced mount prevents publication and removes the staging
+tree. Existing destinations are never replaced.
 
 The daemon's systemd unit grants write access only to `/mnt/homekhelper/storage` for this provider.
 The device must be mounted and writable by the `homekhelper` service account for backup runs to
