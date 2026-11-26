@@ -7,9 +7,12 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 const subjectsStart = source.indexOf('function accessSubjects()');
 const subjectsEnd = source.indexOf('\n}\n', subjectsStart) + 2;
+const idStart = source.indexOf('function quickAccessRuleId(');
+const idEnd = source.indexOf('\n}\n', idStart) + 2;
 const start = source.indexOf('function renderQuickAccess(');
 const end = source.indexOf('\n}\n', start) + 2;
 assert.ok(subjectsStart >= 0 && subjectsEnd > subjectsStart, 'ACL subjects are discoverable');
+assert.ok(idStart >= 0 && idEnd > idStart, 'quick-access ACL ID helper exists');
 assert.ok(start >= 0 && end > start, 'ACL quick access renderer exists');
 
 class ElementStub {
@@ -48,12 +51,17 @@ class ElementStub {
 }
 
 const openedRules = [];
+const longGroup = 'g'.repeat(96);
+const longAppId = 'a'.repeat(96);
 const context = vm.createContext({
   document: {
     createElement: (tagName) => new ElementStub(tagName),
     createTextNode: (text) => ({ textContent: text }),
   },
-  serverGroups: [{ name: 'family', display_name: 'Family' }],
+  serverGroups: [
+    { name: 'family', display_name: 'Family' },
+    { name: longGroup, display_name: 'Long group' },
+  ],
   serverUsers: [
     { username: 'casey', display_name: 'Casey', groups: ['oidc:authentik:family'] },
     { username: 'sam', display_name: 'Sam', groups: ['oidc:authentik:family'] },
@@ -61,12 +69,13 @@ const context = vm.createContext({
   installedApps: [
     { id: 'jellyfin', name: 'Jellyfin' },
     { id: 'immich', name: 'Immich' },
+    { id: longAppId, name: 'Long app identifier' },
   ],
   installedNetworkProviders: () => [],
   openRuleDialog: (rule) => openedRules.push(rule),
 });
 vm.runInContext(
-  `${source.slice(subjectsStart, subjectsEnd)}\n${source.slice(start, end)}\nthis.subjects = accessSubjects;\nthis.render = renderQuickAccess`,
+  `${source.slice(subjectsStart, subjectsEnd)}\n${source.slice(idStart, idEnd)}\n${source.slice(start, end)}\nthis.subjects = accessSubjects;\nthis.render = renderQuickAccess`,
   context,
 );
 
@@ -76,8 +85,10 @@ assert.equal(
   1,
   'verified external groups are deduplicated across users',
 );
-assert.equal(subjects.find((subject) => subject.value === 'oidc:authentik:family').label,
-  'External group · oidc:authentik:family');
+assert.equal(
+  subjects.find((subject) => subject.value === 'oidc:authentik:family').label,
+  'External group · oidc:authentik:family',
+);
 
 const section = context.render();
 const find = (node, predicate) => {
@@ -93,7 +104,8 @@ assert.ok(appCard, 'an Apps quick-access card is available');
 const resource = appCard.children.find((child) => child.tagName === 'select');
 const controls = appCard.children.find((child) => child.className === 'access-card-controls');
 const [allow, deny] = controls.children;
-const subject = section.children.find((node) => node.className === 'access-subject-row').children[1];
+const subject = section.children.find((node) => node.className === 'access-subject-row')
+  .children[1];
 
 assert.equal(resource.getAttribute('aria-label'), 'Choose a Apps resource');
 assert.equal(allow.getAttribute('aria-label'), 'Allow Jellyfin for the selected subject');
@@ -111,4 +123,18 @@ assert.equal(openedRules[0].subjectKind, 'group');
 assert.equal(openedRules[0].subjectValue, 'oidc:authentik:family');
 assert.equal(openedRules[0].resource, 'app:immich');
 
-console.log('ACL quick-access accessible names and OIDC group selection passed.');
+resource.value = resource.options[2].value;
+resource.onchange();
+subject.value = `group:${longGroup}`;
+allow.onclick();
+deny.onclick();
+assert.equal(openedRules.length, 3);
+assert.equal(openedRules[1].effect, 'allow');
+assert.equal(openedRules[2].effect, 'deny');
+assert.notEqual(openedRules[1].id, openedRules[2].id, 'long allow and deny IDs remain distinct');
+assert.ok(openedRules[1].id.length <= 128, 'long allow ID remains within the API limit');
+assert.ok(openedRules[2].id.length <= 128, 'long deny ID remains within the API limit');
+allow.onclick();
+assert.equal(openedRules[3].id, openedRules[1].id, 'long IDs remain stable between clicks');
+
+console.log('ACL quick-access accessible names, OIDC group selection, and long rule IDs passed.');

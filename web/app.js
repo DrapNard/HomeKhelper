@@ -3991,6 +3991,29 @@ async function openAccessRuleForResource({ id, resource, action, label }) {
   );
 }
 
+function quickAccessRuleId(kind, value, selected, effect) {
+  const legacyId = `${kind}-${value}-${selected.id}-${effect}`.replace(/[^A-Za-z0-9._-]/g, '-');
+  if (legacyId.length <= 128) return legacyId;
+
+  // Keep a stable identity hash inside the policy ID budget. The effect stays outside the hash
+  // and at the end so an allow and deny can never collapse to the same ID when long names are
+  // truncated. Two independent 32-bit lanes make accidental/adversarial prefix collisions
+  // impractical while keeping this helper synchronous and dependency-free in the browser.
+  const identity = JSON.stringify([kind, value, selected.id, selected.resource, selected.action]);
+  let hashA = 0x811c9dc5;
+  let hashB = 0x9e3779b9;
+  for (let index = 0; index < identity.length; index += 1) {
+    const code = identity.charCodeAt(index);
+    hashA = Math.imul(hashA ^ code, 0x01000193);
+    hashB = Math.imul(hashB ^ (code + index), 0x85ebca6b);
+  }
+  hashA = Math.imul(hashA ^ (hashA >>> 16), 0x85ebca6b);
+  hashB = Math.imul(hashB ^ (hashB >>> 13), 0xc2b2ae35);
+  const hash = `${(hashA >>> 0).toString(16).padStart(8, '0')}${(hashB >>> 0).toString(16).padStart(8, '0')}`;
+  const suffix = `-${hash}-${effect}`;
+  return `${legacyId.slice(0, 128 - suffix.length)}${suffix}`;
+}
+
 function renderQuickAccess() {
   const section = document.createElement('section');
   section.className = 'access-catalog';
@@ -4062,9 +4085,8 @@ function renderQuickAccess() {
       const kind = subject.value.slice(0, separator);
       const value = subject.value.slice(separator + 1);
       const selected = JSON.parse(resource.value);
-      const safeId = `${kind}-${value}-${selected.id}-${effect}`.replace(/[^A-Za-z0-9._-]/g, '-');
       openRuleDialog({
-        id: safeId.slice(0, 128),
+        id: quickAccessRuleId(kind, value, selected, effect),
         subjectKind: kind,
         subjectValue: value,
         resource: selected.resource,
