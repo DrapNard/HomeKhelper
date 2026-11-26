@@ -337,6 +337,10 @@ case "$platform" in
             -type d -name 'homekhelper-installer-rollback.*' -print -quit | grep --quiet .; then
             fail 'an interrupted install snapshot exists; run sudo /usr/lib/homekhelper/recover-debian-install.sh --recover'
         fi
+        migration_marker="${diagnostics_root%/}/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+        if [[ -e $migration_marker || -L $migration_marker ]]; then
+            fail 'an interrupted container-root migration exists; run sudo /usr/lib/homekhelper/recover-debian-install.sh --recover'
+        fi
         verify_linux_install_inventory "$diagnostics_root"
         verify_linux_generation_selection "$diagnostics_root"
         command -v systemctl >/dev/null 2>&1 || fail 'systemctl is unavailable'

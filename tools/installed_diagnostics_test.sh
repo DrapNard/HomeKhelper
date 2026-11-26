@@ -405,4 +405,19 @@ if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     printf '%s\n' 'diagnostics did not report an interrupted installer transaction' >&2
     exit 1
 fi
+rm -rf -- "$diagnostics_root/var/tmp/homekhelper-installer-rollback.pending"
+
+# A power loss during the privileged container-root migration can leave its independent journal
+# marker without an installer rollback snapshot. Diagnostics must still direct the operator to
+# the recovery helper instead of presenting the host as healthy.
+migration_marker="$diagnostics_root/var/lib/homekhelper-privileged/container-root-migration-v1.pending"
+install -d -- "$diagnostics_root/var/lib/homekhelper-privileged"
+printf '%s\n' 'homekhelper-container-root-migration-v1' > "$migration_marker"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/migration-pending.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted an interrupted container-root migration' >&2
+    exit 1
+fi
+grep -Fq 'interrupted container-root migration exists; run sudo /usr/lib/homekhelper/recover-debian-install.sh --recover' \
+    "$temporary_directory/migration-pending.out"
 printf '%s\n' 'Linux/macOS service checks, malformed health rejection and platform validation passed using local stubs.'
