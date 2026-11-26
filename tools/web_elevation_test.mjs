@@ -45,6 +45,10 @@ const catalogDeploymentProxyHelpers = source.slice(
   source.indexOf('function catalogDeploymentProxyPlan('),
   source.indexOf('function renderCatalogDeploymentEditor('),
 );
+const catalogDeploymentPreflightSource = source.slice(
+  source.indexOf('async function preflightCatalogWorkload('),
+  source.indexOf('function renderCatalogDeploymentEditor('),
+);
 const catalogDeploymentUi = source.slice(
   source.indexOf('function renderCatalogDeploymentEditor('),
   source.indexOf('function deploymentEditorControl('),
@@ -242,7 +246,7 @@ assert.ok(
   'Compose reconciliation preview must let existing services without routes create an authorized route, while retaining existing routes',
 );
 assert.ok(
-  catalogDeploymentUi.includes('typeof entry.description === \'string\'') &&
+  catalogDeploymentUi.includes("typeof entry.description === 'string'") &&
     catalogDeploymentUi.includes('description.textContent = entry.description') &&
     !catalogDeploymentUi.includes('description.innerHTML'),
   'deployment review must show the Compose service description as safe text',
@@ -3778,6 +3782,56 @@ const deploymentProxyEntry = {
     },
   },
 };
+const catalogDeploymentPreflightEvents = [];
+const catalogDeploymentPreflightContext = vm.createContext({
+  runtimePluginId: (runtime) => `containers.${runtime}`,
+});
+vm.runInContext(catalogDeploymentPreflightSource, catalogDeploymentPreflightContext);
+const podmanCatalogDeployment = {
+  id: 'demo-media',
+  runtime: 'podman',
+  package: {
+    image: 'registry.example/media@sha256:' + 'a'.repeat(64),
+    deployment: { networks: [{ name: 'media-back' }] },
+  },
+};
+const podmanCatalogCreateInput = {
+  id: podmanCatalogDeployment.id,
+  image: podmanCatalogDeployment.package.image,
+  ports: [{ host_port: 18080, container_port: 8080, protocol: 'tcp' }],
+  volumes: [
+    { name: 'config', mount_path: '/config', storage_root: 'fast', btrfs_compression: 'zstd' },
+  ],
+  secret_environment: [{ name: 'MEDIA_TOKEN', secret_ref: 'media-token' }],
+  devices: [],
+  network: 'media-back',
+};
+await catalogDeploymentPreflightContext.preflightCatalogWorkload(
+  podmanCatalogDeployment,
+  podmanCatalogCreateInput,
+  async (...event) => catalogDeploymentPreflightEvents.push(event),
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(catalogDeploymentPreflightEvents)),
+  [
+    ['apps.core', 'preflight_workload', { id: 'demo-media' }],
+    ['containers.podman', 'preflight_pull', { image: podmanCatalogDeployment.package.image }],
+    ['containers.podman', 'preflight_create', podmanCatalogCreateInput],
+    ['containers.podman', 'preflight_network', { id: 'media-back' }],
+  ],
+  'Podman catalog deployment authorizes the app, pinned image, full managed-volume/secret create input, and each network before effects',
+);
+const appleCatalogPreflightEvents = [];
+await catalogDeploymentPreflightContext.preflightCatalogWorkload(
+  { ...podmanCatalogDeployment, runtime: 'apple_container' },
+  podmanCatalogCreateInput,
+  async (...event) => appleCatalogPreflightEvents.push(event),
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(appleCatalogPreflightEvents)),
+  [['apps.core', 'preflight_workload', { id: 'demo-media' }]],
+  'catalog deployment preserves Apple Container compatibility where the runtime has no typed preflight operations',
+);
 const deploymentPlan = deploymentProxyContext.catalogDeploymentProxyPlan(deploymentProxyEntry, {
   enabled: true,
   providerId: 'vpn.reverse-proxy.caddy',
@@ -3921,6 +3975,24 @@ const catalogDeployEditorSource = source.slice(
 );
 assert.ok(catalogDeployEditorSource.includes('proxy_public_address'));
 assert.ok(catalogDeployEditorSource.includes('error?.composeProxyReconciliationUncertain'));
+assert.ok(
+  /entry\.runtime === 'docker' \|\| entry\.runtime === 'podman'[\s\S]{0,100}'preflight_pull', 'preflight_create'/.test(
+    source,
+  ) &&
+    /entry\.runtime === 'docker' \|\| entry\.runtime === 'podman'[\s\S]{0,160}'preflight_network'/.test(
+      source,
+    ),
+  'Docker and Podman catalog deployment is unavailable unless typed image, create, and optional network preflights are installed',
+);
+assert.ok(
+  catalogDeployEditorSource.indexOf('await preflightCatalogWorkload(entry, createInput)') <
+    catalogDeployEditorSource.indexOf('window.confirm(') &&
+    catalogDeployEditorSource.indexOf('window.confirm(') <
+      catalogDeployEditorSource.indexOf("pluginOperation(runtimePlugin, 'pull_image'") &&
+    catalogDeployEditorSource.indexOf('window.confirm(') <
+      catalogDeployEditorSource.indexOf("pluginOperation(runtimePlugin, 'ensure_network'"),
+  'catalog deployment completes runtime authorization preflight before confirmation, image pulls, or network creation',
+);
 assert.ok(
   catalogDeployEditorSource.indexOf('error?.composeProxyReconciliationUncertain') <
     catalogDeployEditorSource.indexOf("pluginOperation('apps.core', 'remove'"),

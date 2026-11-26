@@ -7951,10 +7951,18 @@ async function renderAppsManager(root) {
         'create',
         'start',
         'remove',
+        ...(entry.runtime === 'docker' || entry.runtime === 'podman'
+          ? ['preflight_pull', 'preflight_create']
+          : []),
         ...(entry.package?.deployment?.depends_on?.length ? ['list'] : []),
         ...(entry.package?.deployment?.networks?.length ? ['ensure_network'] : []),
         ...(entry.runtime !== 'apple_container' && entry.package?.deployment?.networks?.length > 1
           ? ['connect_network']
+          : []),
+        ...(entry.runtime === 'docker' || entry.runtime === 'podman'
+          ? entry.package?.deployment?.networks?.length
+            ? ['preflight_network']
+            : []
           : []),
       ];
       deploy.disabled =
@@ -9695,6 +9703,18 @@ async function applyCatalogDeploymentProxy(plan) {
   await applyComposeProxyPlan(plan.publications || [], plan.exposures || []);
 }
 
+async function preflightCatalogWorkload(entry, createInput, invoke = pluginOperation) {
+  await invoke('apps.core', 'preflight_workload', { id: entry.id });
+  if (!['docker', 'podman'].includes(entry.runtime)) return;
+
+  const runtimePlugin = runtimePluginId(entry.runtime);
+  await invoke(runtimePlugin, 'preflight_pull', { image: entry.package.image });
+  await invoke(runtimePlugin, 'preflight_create', createInput);
+  for (const network of entry.package.deployment?.networks || []) {
+    await invoke(runtimePlugin, 'preflight_network', { id: network.name });
+  }
+}
+
 function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
@@ -9935,8 +9955,20 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
     submit.disabled = true;
     feedback.hidden = true;
     let proxyPlan = { publications: [], exposures: [] };
+    const createInput = {
+      id: entry.id,
+      image: entry.package.image,
+      ports,
+      volumes: deployment.volumes || [],
+      secret_environment: deployment.secret_environment || [],
+      devices,
+    };
+    if (runtime === 'apple_container') {
+      createInput.networks = networks.map((network) => network.name);
+    } else {
+      createInput.network = primaryNetwork || undefined;
+    }
     try {
-      await pluginOperation('apps.core', 'preflight_workload', { id: entry.id });
       if (dependencies.length) {
         const dependencyInventory = await pluginOperation(runtimePlugin, 'list', {});
         const dependencyNames = parseRuntimeContainerNames(dependencyInventory);
@@ -9947,6 +9979,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
           await waitForComposeDependency(runtimePlugin, dependencyId, condition);
         }
       }
+      await preflightCatalogWorkload(entry, createInput);
       if (fields.get('proxy_enabled') === 'on') {
         proxyPlan = catalogDeploymentProxyPlan(entry, {
           enabled: true,
@@ -9974,19 +10007,6 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
       await pluginOperation(runtimePlugin, 'pull_image', { image: entry.package.image });
       for (const network of networks) {
         await pluginOperation(runtimePlugin, 'ensure_network', { id: network.name });
-      }
-      const createInput = {
-        id: entry.id,
-        image: entry.package.image,
-        ports,
-        volumes: deployment.volumes || [],
-        secret_environment: deployment.secret_environment || [],
-        devices,
-      };
-      if (runtime === 'apple_container') {
-        createInput.networks = networks.map((network) => network.name);
-      } else {
-        createInput.network = primaryNetwork || undefined;
       }
       const deviceGrant = createInput.devices.length
         ? await requestContainerDeviceGrant(entry.id, createInput.devices)
