@@ -21542,7 +21542,7 @@ async function renderLuksRecoveryManager(operations, target) {
       const input = field.querySelector('input');
       input.autocomplete = 'off';
       input.spellcheck = false;
-      input.pattern = '[A-Za-z0-9._-]{1,128}';
+      input.pattern = '[A-Za-z0-9._\\-]{1,128}';
       input.maxLength = 128;
       referenceFields.append(field);
     }
@@ -21759,7 +21759,7 @@ async function renderLuksBootUnlockManager(operations, target) {
   addField('Storage mount id', mountId, 'for example encrypted-media');
   secretKey.autocomplete = 'off';
   secretKey.spellcheck = false;
-  secretKey.pattern = '[A-Za-z0-9._-]{1,128}';
+  secretKey.pattern = '[A-Za-z0-9._\\-]{1,128}';
   secretKey.maxLength = 128;
   addField('SecretStore key reference', secretKey, 'Reference ID only');
   filesystemUuid.autocomplete = 'off';

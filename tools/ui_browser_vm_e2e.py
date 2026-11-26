@@ -2887,7 +2887,7 @@ def main() -> None:
                             throw new Error(`wrong elevated payload for ${{id}}: ${{JSON.stringify(call)}}`);
                           }}
                           await waitFor(() => !document.querySelector('#host-access-dialog')?.open, `${{id}} dialog close`);
-                          await waitFor(() => document.querySelector('.luks-recovery-form [role=alert]')?.textContent.includes('completed'), `${{id}} success feedback`);
+                          await waitFor(() => document.querySelector('.luks-recovery-form .ui-alert--success')?.textContent.includes('completed'), `${{id}} success feedback`);
                         }}
                       }} finally {{
                         window.confirm = originalConfirm;
