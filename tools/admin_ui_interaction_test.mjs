@@ -2226,7 +2226,7 @@ assert.ok(stackDecommissionStart >= 0 && stackDecommissionClick > stackDecommiss
 const stackDecommissionUi = browserFlow.slice(stackDecommissionStart, stackDecommissionClick);
 assert.ok(stackDecommissionUi.includes('input[name="network-confirmation"]'));
 assert.ok(stackDecommissionUi.includes('networkConfirmation?.required'));
-assert.ok(stackDecommissionUi.includes('`REMOVE NETWORK ${{editedNetwork}}`'));
+assert.ok(stackDecommissionUi.includes('`REMOVE NETWORKS ${{editedNetwork}}`'));
 const networkConfirmationSet = stackDecommissionUi.indexOf('networkConfirmation.value =');
 assert.ok(
   networkConfirmationSet >= 0,

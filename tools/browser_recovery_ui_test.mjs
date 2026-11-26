@@ -18,6 +18,10 @@ const cancelEnd = app.indexOf(
 );
 assert.ok(cancelStart >= 0 && cancelEnd > cancelStart, 'browser recovery cancel handler exists');
 const cancelHandler = app.slice(cancelStart, cancelEnd);
+const openStart = app.indexOf("document.querySelector('#browser-recovery-open').onclick = () => {");
+const openEnd = app.indexOf("\ndocument.querySelector('#browser-recovery-cancel').onclick", openStart);
+assert.ok(openStart >= 0 && openEnd > openStart, 'browser recovery open handler exists');
+const openHandler = app.slice(openStart, openEnd);
 
 const values = {
   username: 'admin',
@@ -29,25 +33,40 @@ const requests = [];
 const error = { hidden: true, textContent: '' };
 const recoveryDialog = {
   open: true,
+  showModal() {
+    this.open = true;
+  },
   close() {
     this.open = false;
   },
 };
+const loginDialog = { close() {} };
 const loginUsername = { value: '' };
 const loginPassword = { value: '' };
 const cancelButton = {};
-const form = {};
+let resetCount = 0;
+const form = {
+  elements: { username: { value: '' } },
+  reset() {
+    resetCount += 1;
+    for (const name of Object.keys(values)) values[name] = '';
+    this.elements.username.value = '';
+  },
+};
 const document = {
   querySelector(selector) {
+    if (selector === '#browser-recovery-open') return openButton;
     if (selector === '#browser-recovery-form') return form;
     if (selector === '#browser-recovery-cancel') return cancelButton;
     if (selector === '#browser-recovery-error') return error;
     if (selector === '#browser-recovery-dialog') return recoveryDialog;
     if (selector === '#login-username') return loginUsername;
     if (selector === '#login-password') return loginPassword;
+    if (selector === '#login-dialog') return loginDialog;
     throw new Error(`unexpected selector ${selector}`);
   },
 };
+const openButton = {};
 class FormDataFixture {
   get(name) {
     return values[name];
@@ -88,6 +107,15 @@ const context = vm.createContext({
   errorMessage: (reason, fallback) => reason?.message || fallback,
 });
 vm.runInContext(handler, context);
+vm.runInContext(openHandler, context);
+loginUsername.value = ' admin ';
+openButton.onclick();
+assert.equal(form.elements.username.value, 'admin', 'recovery open prefills the login username');
+assert.equal(resetCount, 1, 'opening recovery clears any previous code and password values');
+values.username = 'admin';
+values.recovery_code = 'a'.repeat(64);
+values.new_password = 'replacement password long enough';
+values.password_confirmation = 'replacement password long enough';
 values.password_confirmation = 'different replacement password';
 await form.onsubmit({ preventDefault() {}, currentTarget: form });
 assert.equal(requests.length, 0, 'password mismatch must not request or consume a recovery code');
@@ -123,12 +151,22 @@ assert.equal(loginPassword.value, '');
 assert.equal(context.browserRecoveryCsrfToken, null);
 assert.equal(recoveryDialog.open, false);
 assert.equal(error.hidden, true);
+assert.equal(values.recovery_code, '', 'successful recovery clears the one-time code from the form');
+assert.equal(values.new_password, '', 'successful recovery clears the new password from the form');
 
 context.browserRecoveryCsrfToken = 'challenge-to-discard-on-cancel';
 recoveryDialog.open = true;
+values.username = 'admin';
+values.recovery_code = 'b'.repeat(64);
+values.new_password = 'another replacement password';
+error.textContent = 'stale error';
+error.hidden = false;
 vm.runInContext(cancelHandler, context);
 cancelButton.onclick();
 const cancelDiscardedChallenge = context.browserRecoveryCsrfToken === null;
+assert.equal(values.recovery_code, '', 'cancelling recovery clears the one-time code');
+assert.equal(values.new_password, '', 'cancelling recovery clears password fields');
+assert.equal(error.textContent, '', 'cancelling recovery clears stale feedback');
 assert.deepEqual(
   {
     failedAttemptDiscardedChallenge,

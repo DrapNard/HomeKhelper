@@ -4821,14 +4821,22 @@ document.querySelector('#login-form').onsubmit = async (event) => {
 document.querySelector('#browser-recovery-open').onclick = () => {
   const username = document.querySelector('#login-username').value.trim();
   const form = document.querySelector('#browser-recovery-form');
-  if (form.elements.username.value.trim() !== username) browserRecoveryCsrfToken = null;
+  form.reset();
   form.elements.username.value = username;
+  browserRecoveryCsrfToken = null;
+  const error = document.querySelector('#browser-recovery-error');
+  error.textContent = '';
+  error.hidden = true;
   document.querySelector('#login-dialog').close();
   document.querySelector('#browser-recovery-dialog').showModal();
 };
 
 document.querySelector('#browser-recovery-cancel').onclick = () => {
   browserRecoveryCsrfToken = null;
+  document.querySelector('#browser-recovery-form').reset();
+  const error = document.querySelector('#browser-recovery-error');
+  error.textContent = '';
+  error.hidden = true;
   document.querySelector('#browser-recovery-dialog').close();
   showLogin();
 };
@@ -4882,9 +4890,10 @@ document.querySelector('#browser-recovery-form').onsubmit = async (event) => {
       throw new Error(result.error || 'The recovery code could not be used.');
     }
     browserRecoveryCsrfToken = null;
-    document.querySelector('#browser-recovery-dialog').close();
     document.querySelector('#login-username').value = values.get('username');
     document.querySelector('#login-password').value = '';
+    form.reset();
+    document.querySelector('#browser-recovery-dialog').close();
     showLogin();
     toast('Password reset. Sign in with your new password.');
   } catch (reason) {
