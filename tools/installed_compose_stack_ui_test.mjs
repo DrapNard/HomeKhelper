@@ -323,6 +323,13 @@ assert.ok(
   'Apps manager displays interrupted migrations',
 );
 const context = vm.createContext({});
+const stackNetworkStart = source.indexOf('function stackNetworkIds(');
+const stackNetworkEnd = source.indexOf('\nfunction ', stackNetworkStart + 1);
+assert.ok(
+  stackNetworkStart >= 0 && stackNetworkEnd > stackNetworkStart,
+  'stack network helper exists',
+);
+vm.runInContext(source.slice(stackNetworkStart, stackNetworkEnd), context);
 const documentStart = source.indexOf('function buildInstalledStackComposeDocument(');
 const documentEnd = source.indexOf('\n// Stack metadata is intentionally separate', documentStart);
 assert.ok(documentStart >= 0 && documentEnd > documentStart, 'installed Compose serializer exists');
@@ -336,7 +343,7 @@ const stack = {
   id: 'media',
   name: 'Media',
   runtime: 'docker',
-  network: 'media-private',
+  networks: ['media-private'],
   app_ids: ['media-web', 'media-db'],
 };
 const catalog = [
@@ -403,6 +410,44 @@ assert.equal(generated.volumes['web-data']['x-homekhelper'].owner_gid, 1000);
 assert.equal(
   generated.services.web['x-homekhelper'].secret_environment.API_KEY,
   'secret:media-api',
+);
+const isolatedNetworkDocument = JSON.parse(
+  context.buildInstalledStackComposeDocument(
+    { ...stack, networks: ['media-back', 'media-front'] },
+    [
+      {
+        id: 'media-web',
+        runtime: 'docker',
+        package: {
+          image: `example.invalid/web@sha256:${'c'.repeat(64)}`,
+          deployment: { networks: [{ name: 'media-front' }], volumes: [] },
+        },
+      },
+      {
+        id: 'media-db',
+        runtime: 'docker',
+        package: {
+          image: `example.invalid/database@sha256:${'d'.repeat(64)}`,
+          deployment: { networks: [{ name: 'media-back' }], volumes: [] },
+        },
+      },
+    ],
+  ),
+);
+assert.deepEqual(
+  Array.from(isolatedNetworkDocument.services.web.networks),
+  ['front'],
+  'installed Compose export keeps the web service on its declared front network only',
+);
+assert.deepEqual(
+  Array.from(isolatedNetworkDocument.services.db.networks),
+  ['back'],
+  'installed Compose export keeps the database on its declared back network only',
+);
+assert.deepEqual(
+  Object.keys(isolatedNetworkDocument.networks).sort(),
+  ['back', 'front'],
+  'installed Compose export declares both stack networks without bridging services',
 );
 assert.throws(
   () =>
@@ -620,6 +665,8 @@ const recordsEnd = source.indexOf(
 );
 const networkStart = source.indexOf('function parseRuntimeNetworkNamesStrict(');
 const networkEnd = source.indexOf('\nfunction planStackDecommission(', networkStart);
+const stackNetworkHelperStart = source.indexOf('function stackNetworkIds(');
+const stackNetworkHelperEnd = source.indexOf('\nfunction ', stackNetworkHelperStart + 1);
 const matchesStart = source.indexOf('function stackMatches(');
 const matchesEnd = source.indexOf('\nfunction ', matchesStart + 1);
 const dependenciesStart = source.indexOf('function composeDependencyDefinitions(');
@@ -628,6 +675,7 @@ const readinessStart = dependenciesEnd + 1;
 const readinessEnd = source.indexOf('\nasync function waitForComposeDependency(', readinessStart);
 assert.ok(recordsStart >= 0 && recordsEnd > recordsStart);
 assert.ok(networkStart >= 0 && networkEnd > networkStart);
+assert.ok(stackNetworkHelperStart >= 0 && stackNetworkHelperEnd > stackNetworkHelperStart);
 assert.ok(matchesStart >= 0 && matchesEnd > matchesStart);
 assert.ok(dependenciesStart >= 0 && dependenciesEnd > dependenciesStart);
 assert.ok(readinessStart > dependenciesEnd && readinessEnd > readinessStart);
@@ -653,6 +701,8 @@ vm.runInContext(
   source.slice(recordsStart, recordsEnd) +
     '\n' +
     source.slice(networkStart, networkEnd) +
+    '\n' +
+    source.slice(stackNetworkHelperStart, stackNetworkHelperEnd) +
     '\n' +
     source.slice(matchesStart, matchesEnd) +
     '\n' +
@@ -797,7 +847,7 @@ const oneShotStack = {
   id: 'jobs',
   name: 'Jobs',
   runtime: 'docker',
-  network: 'jobs-net',
+  networks: ['jobs-net'],
   app_ids: oneShotEntries.map((entry) => entry.id),
   enabled: true,
 };
@@ -1657,7 +1707,7 @@ assert.deepEqual(
     name: 'media',
     runtime: 'docker',
     app_ids: ['media-web', 'media-db'],
-    network: 'media-default',
+    networks: ['media-default'],
     enabled: true,
   },
   'first Compose deployment creates managed stack metadata when all services already share a network',
@@ -1838,10 +1888,10 @@ const separatedNetworkPlan = runtimeContext.planComposeWorkloadChanges(
   'media',
   { output: '[]' },
 );
-assert.equal(
-  separatedNetworkPlan.nextStack,
-  null,
-  'Compose import does not silently bridge services that have no common declared network',
+assert.deepEqual(
+  Array.from(separatedNetworkPlan.nextStack.networks).sort(),
+  ['media-db-only', 'media-web-only'],
+  'Compose import retains every network even when no network is shared by all services',
 );
 
 const stackCompensationStart = source.indexOf('async function compensateComposeStackWrite(');
@@ -1904,7 +1954,7 @@ const previousComposeStack = {
   name: 'Media',
   runtime: 'docker',
   app_ids: ['media-web'],
-  network: 'media-default',
+  networks: ['media-default'],
   enabled: true,
 };
 const nextComposeStack = { ...previousComposeStack, name: 'Updated media' };

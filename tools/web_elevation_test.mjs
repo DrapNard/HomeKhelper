@@ -821,7 +821,7 @@ assert.deepEqual(
     JSON.stringify(
       parserContext.planStackDecommission(
         ['media-api', 'media-db', 'media-cache'],
-        'media-private',
+        ['media-private'],
         parserContext.parseRuntimeContainerIdentityRecords({
           output: JSON.stringify([
             { ID: 'a'.repeat(64), Names: ['/media-api'], State: 'running' },
@@ -838,7 +838,7 @@ assert.deepEqual(
       { id: 'media-db', expected_runtime_id: 'b'.repeat(64), runtimeState: 'stopped' },
     ],
     containersAlreadyAbsent: ['media-cache'],
-    removeNetwork: true,
+    networksToRemove: ['media-private'],
   },
 );
 assert.deepEqual(
@@ -846,7 +846,7 @@ assert.deepEqual(
     JSON.stringify(
       parserContext.planStackDecommission(
         ['media-api', 'media-db'],
-        'media-private',
+        ['media-private'],
         parserContext.parseRuntimeContainerIdentityRecords({ output: '' }),
         new Set(),
       ),
@@ -855,7 +855,7 @@ assert.deepEqual(
   {
     containersToRemove: [],
     containersAlreadyAbsent: ['media-api', 'media-db'],
-    removeNetwork: false,
+    networksToRemove: [],
   },
 );
 
@@ -943,6 +943,64 @@ assert.deepEqual(
   Array.from(stackRecovery.attachments).sort(),
   ['media-api:media-old', 'media-db:media-old'],
   'a lost response after detaching must restore the original runtime attachments',
+);
+const isolatedMembershipStack = {
+  manifest_version: 1,
+  id: 'media',
+  name: 'Media',
+  runtime: 'docker',
+  app_ids: ['media-api', 'media-db'],
+  networks: ['media-back', 'media-front'],
+  enabled: true,
+};
+const isolatedMembershipCatalog = [
+  {
+    id: 'media-api',
+    package: { deployment: { networks: [{ name: 'media-front' }] } },
+  },
+  {
+    id: 'media-db',
+    package: { deployment: { networks: [{ name: 'media-back' }] } },
+  },
+];
+const isolatedMembershipContext = vm.createContext({
+  runtimePluginId: (runtime) => `containers.${runtime}`,
+});
+vm.runInContext(stackMembership, isolatedMembershipContext);
+const isolatedMembershipEvents = [];
+await isolatedMembershipContext
+  .reconcileStackMembership(
+    isolatedMembershipStack,
+    null,
+    async (plugin, name, input) => {
+      isolatedMembershipEvents.push({ plugin, name, input });
+      if (plugin === 'apps.core' && name === 'upsert_stack') {
+        throw new Error('simulated metadata rejection');
+      }
+      if (plugin === 'apps.core' && name === 'list_stacks') return [];
+      return {};
+    },
+    isolatedMembershipCatalog,
+  )
+  .then(
+    () => assert.fail('rejected multi-network stack metadata must be compensated'),
+    (error) => assert.match(error.message, /simulated metadata rejection/),
+  );
+assert.deepEqual(
+  isolatedMembershipEvents
+    .filter((event) => event.name === 'connect_network')
+    .map(({ input }) => `${input.id}:${input.network}`)
+    .sort(),
+  ['media-api:media-front', 'media-db:media-back'],
+  'multi-network stack attaches each workload only to its declared networks',
+);
+assert.deepEqual(
+  isolatedMembershipEvents
+    .filter((event) => event.name === 'disconnect_network')
+    .map(({ input }) => `${input.id}:${input.network}`)
+    .sort(),
+  ['media-api:media-front', 'media-db:media-back'],
+  'failed multi-network stack creation rolls back each exact workload/network pair',
 );
 
 const stackRollbackFailure = stackMembershipFixture({ failRollback: true });

@@ -24,6 +24,7 @@ pub const APP_STACK_MANIFEST_VERSION: u32 = 1;
 const MAX_DEPLOYMENT_PORTS: usize = 16;
 const MAX_DEPLOYMENT_VOLUMES: usize = 32;
 const MAX_DEPLOYMENT_NETWORKS: usize = 16;
+const MAX_STACK_NETWORKS: usize = 32;
 const MAX_DEPLOYMENT_SECRETS: usize = 32;
 const MAX_DEPLOYMENT_DEPENDENCIES: usize = 64;
 const MAX_REQUESTED_CAPABILITIES: usize = 32;
@@ -310,9 +311,9 @@ pub struct App {
     pub enabled: bool,
 }
 
-/// A named set of applications that share one runtime and an isolated application network.
-/// Stack persistence is runtime-neutral; Docker, Podman, and Apple Container providers decide
-/// which lifecycle features they can actually materialize.
+/// A named set of applications managed as one runtime unit with one or more isolated application
+/// networks. Stack persistence is runtime-neutral; providers decide which lifecycle features they
+/// can actually materialize.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AppStack {
     pub manifest_version: u32,
@@ -320,9 +321,33 @@ pub struct AppStack {
     pub name: String,
     pub runtime: AppStackRuntime,
     pub app_ids: Vec<String>,
-    pub network: String,
+    /// Runtime networks owned by this stack. Older persisted records use a singular `network`
+    /// field; deserialization accepts and normalizes that format for migration.
+    #[serde(
+        default,
+        alias = "network",
+        deserialize_with = "deserialize_stack_networks"
+    )]
+    pub networks: Vec<String>,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StackNetworksInput {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+fn deserialize_stack_networks<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match StackNetworksInput::deserialize(deserializer)? {
+        StackNetworksInput::Single(network) => vec![network],
+        StackNetworksInput::Multiple(networks) => networks,
+    })
 }
 
 /// Durable progress for a browser-orchestrated Compose volume migration. This is deliberately a
@@ -1929,12 +1954,57 @@ impl AppsPlugin {
         Ok(bundle.entries)
     }
     fn stacks(&self) -> Result<Vec<AppStack>> {
-        let mut stacks: Vec<AppStack> = self
-            .store()?
-            .list(STACKS_NAMESPACE)?
-            .into_iter()
-            .map(|(_, value)| serde_json::from_str(&value).map_err(Into::into))
-            .collect::<Result<_>>()?;
+        // Migrate persisted single-network records lazily on the first stack read. The old
+        // stack-level network may not include secondary Compose networks, so reconstruct the
+        // complete set from the still-authoritative workload catalog before writing new format.
+        let mut stacks = self.store()?.transaction(|transaction| {
+            let catalog =
+                read_transaction_namespace::<AppCatalogEntry>(transaction, CATALOG_NAMESPACE)?;
+            let mut statement =
+                transaction.prepare("SELECT key,value FROM kv WHERE namespace=?1 ORDER BY key")?;
+            let rows = statement.query_map([STACKS_NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut stacks = Vec::with_capacity(rows.len());
+            for (key, value) in rows {
+                let mut stack: AppStack = serde_json::from_str(&value).map_err(|error| {
+                    anyhow!("stored application stack {key} is invalid: {error}")
+                })?;
+                if key != stack.id {
+                    bail!("stored application stack key does not match its identifier")
+                }
+                let mut networks: BTreeSet<String> = stack.networks.into_iter().collect();
+                for entry in catalog
+                    .iter()
+                    .filter(|entry| stack.app_ids.contains(&entry.id))
+                {
+                    if let Some(deployment) = entry
+                        .package
+                        .as_ref()
+                        .and_then(|package| package.deployment.as_ref())
+                    {
+                        networks.extend(
+                            deployment
+                                .networks
+                                .iter()
+                                .map(|network| network.name.clone()),
+                        );
+                    }
+                }
+                stack.networks = networks.into_iter().collect();
+                Self::validate_stack(&stack)?;
+                let normalized = serde_json::to_string(&stack)?;
+                if normalized != value {
+                    transaction.execute(
+                        "UPDATE kv SET value=?1 WHERE namespace=?2 AND key=?3",
+                        (&normalized, STACKS_NAMESPACE, &key),
+                    )?;
+                }
+                stacks.push(stack);
+            }
+            Ok(stacks)
+        })?;
         stacks.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
         Ok(stacks)
     }
@@ -2038,6 +2108,8 @@ impl AppsPlugin {
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
+            let catalog =
+                read_transaction_namespace::<AppCatalogEntry>(transaction, CATALOG_NAMESPACE)?;
             let mut updated_stack_ids = Vec::new();
             let mut removed_stack_ids = Vec::new();
             for (stack_id, serialized) in stack_rows {
@@ -2055,6 +2127,26 @@ impl AppsPlugin {
                     )?;
                     removed_stack_ids.push(stack_id);
                 } else {
+                    let mut networks: BTreeSet<String> = stack.networks.into_iter().collect();
+                    for entry in catalog
+                        .iter()
+                        .filter(|entry| stack.app_ids.contains(&entry.id))
+                    {
+                        if let Some(deployment) = entry
+                            .package
+                            .as_ref()
+                            .and_then(|package| package.deployment.as_ref())
+                        {
+                            networks.extend(
+                                deployment
+                                    .networks
+                                    .iter()
+                                    .map(|network| network.name.clone()),
+                            );
+                        }
+                    }
+                    stack.networks = networks.into_iter().collect();
+                    Self::validate_stack(&stack)?;
                     transaction.execute(
                         "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
                         (STACKS_NAMESPACE, &stack_id, serde_json::to_string(&stack)?),
@@ -2139,7 +2231,13 @@ impl AppsPlugin {
     fn validate_stack(stack: &AppStack) -> Result<()> {
         if stack.manifest_version != APP_STACK_MANIFEST_VERSION
             || !portable_identifier(&stack.id)
-            || !portable_identifier(&stack.network)
+            || stack.networks.is_empty()
+            || stack.networks.len() > MAX_STACK_NETWORKS
+            || stack
+                .networks
+                .iter()
+                .any(|network| !portable_identifier(network))
+            || stack.networks.iter().collect::<BTreeSet<_>>().len() != stack.networks.len()
             || stack.name.trim().is_empty()
             || stack.name.len() > 128
             || stack.app_ids.is_empty()
@@ -2175,10 +2273,12 @@ impl AppsPlugin {
                         .as_ref()
                         .and_then(|package| package.deployment.as_ref())
                         .is_some_and(|deployment| {
-                            deployment
-                                .networks
-                                .iter()
-                                .any(|network| network.name == stack.network)
+                            deployment.networks.iter().any(|network| {
+                                stack
+                                    .networks
+                                    .iter()
+                                    .any(|stack_network| stack_network == &network.name)
+                            })
                         })
         }) {
             return Err(anyhow!(
@@ -2700,7 +2800,7 @@ impl Plugin for AppsPlugin {
                 description: "Persist a runtime-neutral application stack definition.".into(),
                 kind: OperationKind::Command,
                 capability: "app.stack.manage".into(),
-                input_example: serde_json::json!({"manifest_version":1,"id":"media","name":"Media","runtime":"docker","app_ids":["jellyfin"],"network":"media-private","enabled":true}),
+                input_example: serde_json::json!({"manifest_version":1,"id":"media","name":"Media","runtime":"docker","app_ids":["jellyfin"],"networks":["media-private"],"enabled":true}),
             },
             PluginOperation {
                 id: "remove_stack".into(),
@@ -4151,7 +4251,7 @@ mod tests {
             name: "Media".into(),
             runtime: AppStackRuntime::Docker,
             app_ids: vec!["jellyfin".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
         store
@@ -4186,7 +4286,7 @@ mod tests {
             name: "Media".into(),
             runtime: AppStackRuntime::Podman,
             app_ids: vec!["jellyfin".into(), "prowlarr".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
         assert!(AppsPlugin::validate_stack(&stack).is_ok());
@@ -4194,8 +4294,67 @@ mod tests {
         duplicate.app_ids.push("jellyfin".into());
         assert!(AppsPlugin::validate_stack(&duplicate).is_err());
         let mut invalid_network = stack;
-        invalid_network.network = "../host".into();
+        invalid_network.networks[0] = "../host".into();
         assert!(AppsPlugin::validate_stack(&invalid_network).is_err());
+    }
+
+    #[test]
+    fn legacy_single_network_stack_is_migrated_and_expanded_from_compose_members() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let mut entry = catalog_entry_with_volumes(Vec::new());
+        entry
+            .package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .networks = vec![
+            AppNetwork {
+                name: "media-private".into(),
+                exposure: NetworkExposure::Internal,
+            },
+            AppNetwork {
+                name: "media-database".into(),
+                exposure: NetworkExposure::Internal,
+            },
+        ];
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &entry.id,
+                &serde_json::to_string(&entry).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                STACKS_NAMESPACE,
+                "jellyfin",
+                &serde_json::json!({
+                    "manifest_version": APP_STACK_MANIFEST_VERSION,
+                    "id": "jellyfin",
+                    "name": "Jellyfin",
+                    "runtime": "docker",
+                    "app_ids": ["jellyfin"],
+                    "network": "media-private",
+                    "enabled": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let stacks = plugin.stacks().unwrap();
+        assert_eq!(stacks[0].networks, ["media-database", "media-private"]);
+        let persisted = store.get(STACKS_NAMESPACE, "jellyfin").unwrap().unwrap();
+        let persisted: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(
+            persisted["networks"],
+            serde_json::json!(["media-database", "media-private"])
+        );
+        assert!(persisted.get("network").is_none());
     }
 
     #[test]
@@ -4226,7 +4385,7 @@ mod tests {
             name: "Media".into(),
             runtime: AppStackRuntime::Docker,
             app_ids: vec!["jellyfin".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
 
@@ -4279,7 +4438,7 @@ mod tests {
             name: "Media stack".into(),
             runtime: AppStackRuntime::Docker,
             app_ids: vec!["web".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
         let web = workload("web", vec!["database"]);
@@ -4378,7 +4537,7 @@ mod tests {
             name: "Web stack".into(),
             runtime: AppStackRuntime::Docker,
             app_ids: vec!["web".into(), "database".into()],
-            network: "web-private".into(),
+            networks: vec!["web-private".into()],
             enabled: true,
         };
         ready(plugin.invoke("upsert_stack", serde_json::to_value(&stack).unwrap())).unwrap();
@@ -4434,7 +4593,7 @@ mod tests {
             name: id.into(),
             runtime: AppStackRuntime::Docker,
             app_ids: app_ids.into_iter().map(str::to_owned).collect(),
-            network: format!("{id}-private"),
+            networks: vec![format!("{id}-private")],
             enabled: true,
         };
         let shared = stack("media", vec!["jellyfin", "navidrome"]);
@@ -4478,7 +4637,7 @@ mod tests {
             name: "Media".into(),
             runtime: AppStackRuntime::Docker,
             app_ids: vec!["orphan-app".into(), "jellyfin".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
         store
@@ -4536,7 +4695,7 @@ mod tests {
             name: "Media".into(),
             runtime: AppStackRuntime::Docker,
             app_ids: vec!["jellyfin".into(), "navidrome".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
         store
@@ -4588,7 +4747,7 @@ mod tests {
             name: "Media".into(),
             runtime: AppStackRuntime::Docker,
             app_ids: vec!["jellyfin".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
         let catalog = vec![AppCatalogEntry {
@@ -4614,7 +4773,7 @@ mod tests {
             name: "Media".into(),
             runtime: AppStackRuntime::AppleContainer,
             app_ids: vec!["jellyfin".into()],
-            network: "media-private".into(),
+            networks: vec!["media-private".into()],
             enabled: true,
         };
         let app = App {
@@ -5193,8 +5352,8 @@ mod tests {
             id: id.into(),
             name: format!("{id} stack"),
             runtime: AppStackRuntime::Podman,
-            app_ids: Vec::new(),
-            network: format!("{id}-network"),
+            app_ids: vec![format!("{id}-app")],
+            networks: vec![format!("{id}-network")],
             enabled: true,
         };
         let visible = stack("visible-stack");

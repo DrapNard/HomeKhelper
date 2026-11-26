@@ -7981,7 +7981,7 @@ async function renderAppsManager(root) {
       const name = document.createElement('strong');
       name.textContent = stack.name;
       const metadata = document.createElement('span');
-      metadata.textContent = `${stack.runtime.replaceAll('_', ' ')} · ${stack.network} · ${stack.app_ids.length} app${stack.app_ids.length === 1 ? '' : 's'}`;
+      metadata.textContent = `${stack.runtime.replaceAll('_', ' ')} · ${stackNetworkIds(stack).join(', ')} · ${stack.app_ids.length} app${stack.app_ids.length === 1 ? '' : 's'}`;
       const controls = document.createElement('div');
       controls.className = 'app-manager-controls';
       for (const [action, label] of [
@@ -8254,7 +8254,7 @@ async function runStackLifecycle(
     if (
       !currentStack ||
       currentStack.runtime !== stack.runtime ||
-      currentStack.network !== stack.network ||
+      JSON.stringify(stackNetworkIds(currentStack)) !== JSON.stringify(stackNetworkIds(stack)) ||
       JSON.stringify([...currentStack.app_ids].sort()) !== JSON.stringify([...stack.app_ids].sort())
     ) {
       throw new Error('Stack membership changed. Reopen the stack before changing its workloads.');
@@ -8412,7 +8412,12 @@ function buildInstalledStackComposeDocument(stack, catalog) {
     }
     const deployment = entry.package.deployment || {};
     const service = { image };
-    const serviceNetworks = new Set([stack.network]);
+    const serviceNetworks = new Set(
+      (deployment.networks || []).map((network) => network?.name).filter(Boolean),
+    );
+    if (!serviceNetworks.size && stackNetworkIds(stack)[0]) {
+      serviceNetworks.add(stackNetworkIds(stack)[0]);
+    }
     for (const network of deployment.networks || []) {
       if (typeof network?.name !== 'string') {
         throw new Error(`Network metadata for ${id} is invalid.`);
@@ -8886,7 +8891,9 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
   summary.textContent = 'Decommission stack';
   const warning = document.createElement('p');
   warning.className = 'ui-alert ui-alert--danger';
-  warning.textContent = `This stops and removes the containers, network “${stack.network}”, stack metadata, and launchers. Managed data is retained unless you separately enable its permanent purge below.`;
+  const networkIds = stackNetworkIds(stack);
+  const networksConfirmation = `REMOVE NETWORKS ${networkIds.join(' ')}`;
+  warning.textContent = `This stops and removes the containers, stack networks (${networkIds.join(', ')}), stack metadata, and launchers. Networks still used by another HomeKhelper stack are retained. Managed data is retained unless you separately enable its permanent purge below.`;
   const acknowledge = document.createElement('label');
   acknowledge.className = 'field-label checkbox-field';
   const acknowledgement = document.createElement('input');
@@ -8903,7 +8910,7 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
   });
   const networkConfirmation = managerTextField('Network confirmation', 'network-confirmation', '', {
     required: true,
-    placeholder: `REMOVE NETWORK ${stack.network}`,
+    placeholder: networksConfirmation,
     autocomplete: 'off',
   });
   let purgePlan = [];
@@ -8985,13 +8992,13 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
     if (
       !acknowledgement.checked ||
       confirmation.querySelector('input')?.value !== `REMOVE STACK ${stack.id}` ||
-      networkConfirmation.querySelector('input')?.value !== `REMOVE NETWORK ${stack.network}` ||
+      networkConfirmation.querySelector('input')?.value !== networksConfirmation ||
       (purgeManagedDataInput.checked &&
         purgeConfirmation.querySelector('input')?.value !== `PURGE STACK DATA ${stack.id}`)
     ) {
       feedback.textContent = purgeManagedDataInput.checked
-        ? `Confirm with REMOVE STACK ${stack.id}, REMOVE NETWORK ${stack.network}, and PURGE STACK DATA ${stack.id}.`
-        : `Confirm with REMOVE STACK ${stack.id} and REMOVE NETWORK ${stack.network}, then acknowledge the removal.`;
+        ? `Confirm with REMOVE STACK ${stack.id}, ${networksConfirmation}, and PURGE STACK DATA ${stack.id}.`
+        : `Confirm with REMOVE STACK ${stack.id} and ${networksConfirmation}, then acknowledge the removal.`;
       feedback.hidden = false;
       return;
     }
@@ -9003,17 +9010,23 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
       // Read both inventories before mutating anything. A retry after a partial failure can then
       // safely skip workloads/networks already removed; malformed or denied inventory fails
       // before the first destructive operation.
-      const containerInventory = parseRuntimeContainerIdentityRecords(
-        await pluginOperation(runtimePlugin, 'list', {}),
-      );
-      const networkInventory = new Set(
-        parseRuntimeNetworkNamesStrict(await pluginOperation(runtimePlugin, 'list_networks', {})),
+      const [containerResult, networkResult, stacks] = await Promise.all([
+        pluginOperation(runtimePlugin, 'list', {}),
+        pluginOperation(runtimePlugin, 'list_networks', {}),
+        pluginOperation('apps.core', 'list_stacks', {}),
+      ]);
+      if (!Array.isArray(stacks)) throw new Error('Stack inventory is malformed.');
+      const containerInventory = parseRuntimeContainerIdentityRecords(containerResult);
+      const networkInventory = new Set(parseRuntimeNetworkNamesStrict(networkResult));
+      const retainedNetworks = new Set(
+        stacks.filter((item) => item?.id !== stack.id).flatMap((item) => stackNetworkIds(item)),
       );
       const plan = planStackDecommission(
         stack.app_ids,
-        stack.network,
+        networkIds,
         containerInventory,
         networkInventory,
+        retainedNetworks,
       );
       await preflightStackDecommission(stack, catalog, plan, purgePlan);
 
@@ -9027,9 +9040,14 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
       ]);
       const freshPlan = planStackDecommission(
         stack.app_ids,
-        stack.network,
+        networkIds,
         parseRuntimeContainerIdentityRecords(freshContainers),
         new Set(parseRuntimeNetworkNamesStrict(freshNetworks)),
+        new Set(
+          freshStacks
+            .filter((item) => item?.id !== stack.id)
+            .flatMap((item) => stackNetworkIds(item)),
+        ),
       );
       const freshStack = Array.isArray(freshStacks)
         ? freshStacks.find((candidate) => candidate?.id === stack.id)
@@ -9056,8 +9074,8 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
         await pluginOperation(runtimePlugin, 'remove', { id: workload.id, expected_runtime_id });
         completed.push(workload.id);
       }
-      if (plan.removeNetwork) {
-        await pluginOperation(runtimePlugin, 'remove_network', { id: stack.network });
+      for (const id of plan.networksToRemove) {
+        await pluginOperation(runtimePlugin, 'remove_network', { id });
       }
       if (purgeManagedDataInput.checked) {
         // Keep stack/catalog metadata until every explicit data purge succeeds. This lets an
@@ -9361,9 +9379,11 @@ function renderStackWorkloadRemovalEditor(root, stack, workloadId, catalog, runt
         try {
           const stacks = await pluginOperation('apps.core', 'list_stacks', {});
           if (!Array.isArray(stacks)) throw new Error('Stack inventory is malformed.');
-          const stillUsed = stacks.some((item) => item?.network === stack.network);
-          if (!stillUsed) {
-            await pluginOperation(runtimePlugin, 'remove_network', { id: stack.network });
+          const stillUsed = new Set(stacks.flatMap((item) => stackNetworkIds(item)));
+          for (const network of stackNetworkIds(stack)) {
+            if (!stillUsed.has(network)) {
+              await pluginOperation(runtimePlugin, 'remove_network', { id: network });
+            }
           }
         } catch {
           // Do not turn successful application/data removal into a failed operation if an
@@ -10644,7 +10664,7 @@ function catalogImageUpdateSnapshotMatches(before, after) {
             id: stack.id,
             name: stack.name,
             runtime: stack.runtime,
-            network: stack.network,
+            networks: stackNetworkIds(stack),
             app_ids: [...(stack.app_ids || [])].sort(),
           }))
           .sort((left, right) => String(left.id).localeCompare(String(right.id)));
@@ -12009,8 +12029,9 @@ function composeReconciliationEntry(previous, desired, stacks) {
   }
   const networks = [...(nextDeployment.networks || [])];
   for (const stack of memberships) {
-    if (!networks.some((network) => network.name === stack.network)) {
-      networks.push({ name: stack.network, exposure: 'internal' });
+    if (!networks.length) {
+      const fallbackNetwork = stackNetworkIds(stack)[0];
+      if (fallbackNetwork) networks.push({ name: fallbackNetwork, exposure: 'internal' });
     }
   }
   const oldVolumes = oldDeployment.volumes || [];
@@ -12434,11 +12455,11 @@ function planComposeWorkloadChanges(
       parseRuntimeContainerState(inventory, desired.id);
     }
     const next = composeReconciliationEntry(previous, desired, stacks);
-    if (
-      stack &&
-      !next.package.deployment.networks.some((network) => network.name === stack.network)
-    ) {
-      next.package.deployment.networks.push({ name: stack.network, exposure: 'internal' });
+    if (stack && !next.package.deployment.networks.length) {
+      const fallbackNetwork = stackNetworkIds(stack)[0];
+      if (fallbackNetwork) {
+        next.package.deployment.networks.push({ name: fallbackNetwork, exposure: 'internal' });
+      }
     }
     const catalogChanged = !previous || JSON.stringify(previous) !== JSON.stringify(next);
     const packageChanged =
@@ -13317,27 +13338,23 @@ function composeStackAfterSelectedRemovals(stack, selectedRemovals) {
 
 function composeStackManifest(prefix, runtime, entries) {
   if (!Array.isArray(entries) || entries.length === 0) return null;
-  const serviceNetworks = entries.map(
-    (entry) =>
-      new Set(
+  const networks = [
+    ...new Set(
+      entries.flatMap((entry) =>
         (entry.package?.deployment?.networks || [])
           .map((network) => network?.name)
           .filter((name) => typeof name === 'string' && name.length > 0),
       ),
-  );
-  const sharedNetwork = [...serviceNetworks[0]]
-    .filter((network) => serviceNetworks.every((networks) => networks.has(network)))
-    .sort((left, right) => left.localeCompare(right))[0];
-  // AppStack has one shared network. Do not silently connect otherwise isolated Compose
-  // services merely to make them fit this model.
-  if (!sharedNetwork) return null;
+    ),
+  ].sort((left, right) => left.localeCompare(right));
+  if (!networks.length) return null;
   return {
     manifest_version: 1,
     id: prefix,
     name: prefix,
     runtime,
     app_ids: [...new Set(entries.map((entry) => entry.id))],
-    network: sharedNetwork,
+    networks,
     enabled: true,
   };
 }
@@ -15395,7 +15412,7 @@ function renderComposeImportEditor(root, runtimeOperations) {
       if (reconciliationPlan.nextStack && !reconciliationPlan.previousStack) {
         const stackNotice = document.createElement('p');
         stackNotice.className = 'hint';
-        stackNotice.textContent = `Applying this Compose project will create the managed stack ${reconciliationPlan.nextStack.name} on shared network ${reconciliationPlan.nextStack.network}.`;
+        stackNotice.textContent = `Applying this Compose project will create the managed stack ${reconciliationPlan.nextStack.name} across ${reconciliationPlan.nextStack.networks.join(', ')}.`;
         preview.append(stackNotice);
       } else if (!reconciliationPlan.nextStack && !reconciliationPlan.previousStack) {
         const stackNotice = document.createElement('p');
@@ -16049,7 +16066,20 @@ function parseRuntimeNetworkNamesStrict(result) {
   return [...new Set(names)];
 }
 
-function planStackDecommission(appIds, network, containerInventory, networkInventory) {
+function planStackDecommission(
+  appIds,
+  networks,
+  containerInventory,
+  networkInventory,
+  retainedNetworks = new Set(),
+) {
+  if (
+    !Array.isArray(networks) ||
+    networks.length === 0 ||
+    networks.some((network) => typeof network !== 'string' || !network)
+  ) {
+    throw new Error('Stack network metadata is missing or invalid.');
+  }
   const plannedIds = new Set();
   const containersToRemove = [];
   const containersAlreadyAbsent = [];
@@ -16080,7 +16110,9 @@ function planStackDecommission(appIds, network, containerInventory, networkInven
   return {
     containersToRemove,
     containersAlreadyAbsent,
-    removeNetwork: networkInventory.has(network),
+    networksToRemove: [...new Set(networks)].filter(
+      (network) => networkInventory.has(network) && !retainedNetworks.has(network),
+    ),
   };
 }
 
@@ -16099,7 +16131,9 @@ async function preflightStackDecommission(
 
   // These are read-only authorization and schema checks. Complete every one before the caller
   // stops a container, removes a network, purges data, or edits persistent metadata.
-  await invoke(runtimePlugin, 'preflight_network', { id: stack.network });
+  for (const id of plan.networksToRemove) {
+    await invoke(runtimePlugin, 'preflight_network', { id });
+  }
   for (const id of workloadIds) {
     const entry = catalog.find((candidate) => candidate?.id === id);
     const image = entry?.package?.image;
@@ -16282,22 +16316,50 @@ function runtimeSupportsComposeReconciliation(runtimeOperations, runtime) {
   );
 }
 
-async function reconcileStackMembership(stack, existingStack, operation = pluginOperation) {
+async function reconcileStackMembership(
+  stack,
+  existingStack,
+  operation = pluginOperation,
+  catalog = [],
+) {
   const runtimePlugin = runtimePluginId(stack.runtime);
-  await operation(runtimePlugin, 'ensure_network', { id: stack.network });
+  const oldNetworks = stackNetworkIds(existingStack);
+  const newNetworks = stackNetworkIds(stack);
+  if (!newNetworks.length) throw new Error('A stack must own at least one network.');
+  for (const id of newNetworks) await operation(runtimePlugin, 'ensure_network', { id });
 
   const oldMembers = new Set(existingStack?.app_ids || []);
   const newMembers = new Set(stack.app_ids);
-  const networkChanged = Boolean(existingStack && existingStack.network !== stack.network);
-  const added = [...newMembers].filter((id) => networkChanged || !oldMembers.has(id));
-  const removed = [...oldMembers].filter((id) => networkChanged || !newMembers.has(id));
+  const workloadNetworks = (id, ownedNetworks) => {
+    const declaration = catalog.find((entry) => entry?.id === id)?.package?.deployment?.networks;
+    const declared = Array.isArray(declaration)
+      ? [...new Set(declaration.map((network) => network?.name).filter(Boolean))]
+      : [];
+    if (declared.some((network) => !ownedNetworks.includes(network))) {
+      throw new Error(`Workload ${id} declares a network outside its application stack.`);
+    }
+    // Older/manual stack records have no per-service declaration. Keep them on one explicit
+    // default network; never bridge every workload to the stack-wide network union.
+    return declared.length ? declared : ownedNetworks.slice(0, 1);
+  };
+  const stackPairs = (members, ownedNetworks) =>
+    [...members].flatMap((id) =>
+      workloadNetworks(id, ownedNetworks).map((network) => ({ id, network })),
+    );
+  const oldPairs = stackPairs(oldMembers, oldNetworks);
+  const newPairs = stackPairs(newMembers, newNetworks);
+  const pairKey = ({ id, network }) => `${id}\0${network}`;
+  const oldPairKeys = new Set(oldPairs.map(pairKey));
+  const newPairKeys = new Set(newPairs.map(pairKey));
+  const attachPairs = newPairs.filter((pair) => !oldPairKeys.has(pairKey(pair)));
+  const detachPairs = oldPairs.filter((pair) => !newPairKeys.has(pairKey(pair)));
   const attachAttempts = [];
   const detachAttempts = [];
   try {
     if (stack.runtime !== 'apple_container') {
-      for (const id of added) {
-        attachAttempts.push(id);
-        await operation(runtimePlugin, 'connect_network', { id, network: stack.network });
+      for (const pair of attachPairs) {
+        attachAttempts.push(pair);
+        await operation(runtimePlugin, 'connect_network', pair);
       }
     }
     try {
@@ -16314,12 +16376,9 @@ async function reconcileStackMembership(stack, existingStack, operation = plugin
       }
     }
     if (stack.runtime !== 'apple_container') {
-      for (const id of removed) {
-        detachAttempts.push(id);
-        await operation(runtimePlugin, 'disconnect_network', {
-          id,
-          network: existingStack.network,
-        });
+      for (const pair of detachPairs) {
+        detachAttempts.push(pair);
+        await operation(runtimePlugin, 'disconnect_network', pair);
       }
     }
   } catch (error) {
@@ -16355,16 +16414,14 @@ async function reconcileStackMembership(stack, existingStack, operation = plugin
       // The privileged provider inspects the runtime's attachment map before each operation, so
       // applying the inverse to every attempted mutation also recovers from a lost response after
       // the runtime committed its state change.
-      for (const id of detachAttempts.reverse()) {
+      for (const pair of detachAttempts.reverse()) {
         await compensate(runtimePlugin, 'connect_network', {
-          id,
-          network: existingStack.network,
+          ...pair,
         });
       }
-      for (const id of attachAttempts.reverse()) {
+      for (const pair of attachAttempts.reverse()) {
         await compensate(runtimePlugin, 'disconnect_network', {
-          id,
-          network: stack.network,
+          ...pair,
         });
       }
     }
@@ -16386,13 +16443,43 @@ function stackMatches(left, right) {
     left.id === right.id &&
     left.name === right.name &&
     left.runtime === right.runtime &&
-    left.network === right.network &&
+    JSON.stringify(stackNetworkIds(left)) === JSON.stringify(stackNetworkIds(right)) &&
     left.enabled === right.enabled &&
     Array.isArray(left.app_ids) &&
     Array.isArray(right.app_ids) &&
     left.app_ids.length === right.app_ids.length &&
     left.app_ids.every((id, index) => id === right.app_ids[index]),
   );
+}
+
+function stackNetworkIds(stack) {
+  const networks = Array.isArray(stack?.networks)
+    ? stack.networks
+    : typeof stack?.network === 'string'
+      ? [stack.network]
+      : [];
+  return [...new Set(networks.filter((network) => typeof network === 'string' && network))].sort(
+    (left, right) => left.localeCompare(right),
+  );
+}
+
+function parseStackNetworkField(value) {
+  if (typeof value !== 'string') throw new Error('Network names must be text.');
+  const networks = value
+    .split(',')
+    .map((network) => network.trim())
+    .filter(Boolean);
+  if (
+    networks.length < 1 ||
+    networks.length > 32 ||
+    networks.some((network) => !/^[A-Za-z0-9._-]{1,128}$/.test(network)) ||
+    new Set(networks).size !== networks.length
+  ) {
+    throw new Error(
+      'Use 1–32 unique network names with letters, numbers, dots, underscores, or hyphens.',
+    );
+  }
+  return networks.sort((left, right) => left.localeCompare(right));
 }
 
 function mergeVisibleStackMembership(existingStack, selectedAppIds, eligibleAppIds) {
@@ -16416,10 +16503,11 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
   editor.className = 'ui-card ui-animate-in manager-editor';
   const title = document.createElement('h2');
   title.textContent = existingStack ? `Edit ${existingStack.name}` : 'Create application stack';
+  const complexNetworkStack = stackNetworkIds(existingStack).length > 1;
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'A stack receives one isolated runtime network. Editing membership attaches or detaches the selected workloads from that network; workload data and application ACLs are preserved.';
+    'A stack can own several isolated runtime networks. Compose keeps each workload attached only to its declared networks; workload data and application ACLs are preserved.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   form.append(
@@ -16433,14 +16521,14 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
       required: true,
       placeholder: 'Media',
     }),
-    managerTextField('Network name', 'network', '', {
+    managerTextField('Network names', 'networks', '', {
       required: true,
-      pattern: '[A-Za-z0-9._-]+',
-      placeholder: 'media-private',
-      readOnly: existingStack?.runtime === 'apple_container',
+      pattern: '[A-Za-z0-9._-]+(?:\\s*,\\s*[A-Za-z0-9._-]+)*',
+      placeholder: 'media-private, media-backend',
+      readOnly: existingStack?.runtime === 'apple_container' || complexNetworkStack,
     }),
   );
-  form.elements.network.value = existingStack?.network || '';
+  form.elements.networks.value = stackNetworkIds(existingStack).join(', ');
   const runtimeLabel = document.createElement('label');
   runtimeLabel.className = 'ui-field';
   runtimeLabel.textContent = 'Runtime';
@@ -16479,14 +16567,21 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
       [...appIds.selectedOptions].map((option) => option.value),
     );
     appIds.replaceChildren();
-    const stackNetwork = String(form.elements.network?.value || '').trim();
+    let selectedNetworks = [];
+    try {
+      selectedNetworks = parseStackNetworkField(form.elements.networks?.value || '');
+    } catch {
+      selectedNetworks = [];
+    }
     const eligible = catalog.filter(
       (entry) =>
         entry.runtime === runtime.value &&
         entry.package &&
         appsById.has(entry.id) &&
         (runtime.value !== 'apple_container' ||
-          entry.package.deployment?.networks?.some((network) => network.name === stackNetwork)),
+          entry.package.deployment?.networks?.some((network) =>
+            selectedNetworks.includes(network.name),
+          )),
     );
     eligibleAppIds = new Set(eligible.map((entry) => entry.id));
     for (const entry of eligible) {
@@ -16507,7 +16602,7 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
       [...appIds.selectedOptions].map((option) => option.value),
     );
   runtime.onchange = updateEligibleApps;
-  form.elements.network.oninput = updateEligibleApps;
+  form.elements.networks.oninput = updateEligibleApps;
   updateEligibleApps();
   const hiddenExistingMembers = (existingStack?.app_ids || []).filter(
     (id) => !eligibleAppIds.has(id),
@@ -16524,6 +16619,14 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
     note.textContent =
       'Apple Container workloads cannot be attached or detached from a network after creation, so this stack’s membership is read-only.';
     form.append(note);
+  }
+  if (complexNetworkStack) {
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent =
+      'This Compose stack has several isolated networks. Edit workload membership and network assignments in its Compose editor to preserve service isolation.';
+    form.append(note);
+    appIds.disabled = true;
   }
   appsLabel.append(appIds);
   const feedback = document.createElement('p');
@@ -16547,7 +16650,14 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
     event.preventDefault();
     const fields = new FormData(form);
     const runtimeName = runtime.value;
-    const network = String(fields.get('network')).trim();
+    let networks;
+    try {
+      networks = parseStackNetworkField(String(fields.get('networks') || ''));
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Enter one or more valid network names.');
+      feedback.hidden = false;
+      return;
+    }
     const stack = {
       manifest_version: 1,
       id: String(fields.get('id')).trim(),
@@ -16561,13 +16671,13 @@ function renderStackEditor(root, apps, catalog, runtimeOperations, existingStack
               fields.getAll('app_ids').map(String),
               eligibleAppIds,
             ),
-      network,
+      networks,
       enabled: existingStack?.enabled ?? true,
     };
     save.disabled = true;
     feedback.hidden = true;
     try {
-      await reconcileStackMembership(stack, existingStack);
+      await reconcileStackMembership(stack, existingStack, pluginOperation, catalog);
       toast(existingStack ? 'Application stack updated' : 'Application stack created');
       await renderAppsManager(root);
     } catch (error) {

@@ -83,6 +83,16 @@ function lifecycleFixture({
     },
     toast: (message) => messages.push(message),
     errorMessage: (error) => error?.message || 'failed',
+    stackNetworkIds: (value) => {
+      const networks = Array.isArray(value?.networks)
+        ? value.networks
+        : typeof value?.network === 'string'
+          ? [value.network]
+          : [];
+      return [
+        ...new Set(networks.filter((network) => typeof network === 'string' && network)),
+      ].sort();
+    },
   });
   vm.runInContext(source.slice(start, end), context);
   const invoke = async (plugin, operation, input) => {
@@ -123,7 +133,10 @@ assert.deepEqual(
 assert.ok(startFixture.events.includes('ready:db:service_healthy'));
 assert.match(startFixture.messages[0], /start completed for 2 workloads/);
 assert.equal(startFixture.trigger.disabled, false);
-assert.ok(startFixture.events.includes('containers.docker/list'), 'success is verified by reading back runtime state');
+assert.ok(
+  startFixture.events.includes('containers.docker/list'),
+  'success is verified by reading back runtime state',
+);
 
 const stopFixture = lifecycleFixture({
   action: 'stop',

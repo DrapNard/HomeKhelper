@@ -53,7 +53,10 @@ vm.runInContext(source.slice(preflightStart, preflightEnd), context);
 
 const identityStart = source.indexOf('function parseRuntimeJsonRecords(');
 const identityEnd = source.indexOf('\nfunction planStackManagedVolumePurge(', identityStart);
-assert.ok(identityStart >= 0 && identityEnd > identityStart, 'identity planning helpers are present');
+assert.ok(
+  identityStart >= 0 && identityEnd > identityStart,
+  'identity planning helpers are present',
+);
 const identityContext = vm.createContext({});
 vm.runInContext(source.slice(identityStart, identityEnd), identityContext);
 
@@ -65,15 +68,14 @@ const dockerAndPodmanInventory = {
     { Id: podmanId, Names: ['media-db'], Status: 'Exited (0)' },
   ]),
 };
-const identityInventory = identityContext.parseRuntimeContainerIdentityRecords(
-  dockerAndPodmanInventory,
-);
+const identityInventory =
+  identityContext.parseRuntimeContainerIdentityRecords(dockerAndPodmanInventory);
 assert.deepEqual(
   JSON.parse(
     JSON.stringify(
       identityContext.planStackDecommission(
         ['media-web', 'media-db'],
-        'media-private',
+        ['media-private'],
         identityInventory,
         new Set(['media-private']),
       ),
@@ -85,7 +87,7 @@ assert.deepEqual(
       { id: 'media-db', expected_runtime_id: podmanId, runtimeState: 'stopped' },
     ],
     containersAlreadyAbsent: [],
-    removeNetwork: true,
+    networksToRemove: ['media-private'],
   },
   'Docker and Podman inventories preserve one full immutable ID and state per workload',
 );
@@ -101,7 +103,7 @@ assert.throws(
   () =>
     identityContext.planStackDecommission(
       ['media-web'],
-      'media-private',
+      ['media-private'],
       identityContext.parseRuntimeContainerIdentityRecords({
         output: JSON.stringify([
           { ID: dockerId, Names: ['media-web'], State: 'running' },
@@ -115,7 +117,7 @@ assert.throws(
 );
 const originalPlan = identityContext.planStackDecommission(
   ['media-web'],
-  'media-private',
+  ['media-private'],
   identityContext.parseRuntimeContainerIdentityRecords({
     output: JSON.stringify([{ ID: dockerId, Names: ['media-web'], State: 'running' }]),
   }),
@@ -123,7 +125,7 @@ const originalPlan = identityContext.planStackDecommission(
 );
 const replacedPlan = identityContext.planStackDecommission(
   ['media-web'],
-  'media-private',
+  ['media-private'],
   identityContext.parseRuntimeContainerIdentityRecords({
     output: JSON.stringify([{ ID: 'd'.repeat(64), Names: ['media-web'], State: 'running' }]),
   }),
@@ -134,11 +136,26 @@ assert.notDeepEqual(
   JSON.parse(JSON.stringify(originalPlan)),
   'a same-name, same-state replacement invalidates the post-preflight plan',
 );
+assert.deepEqual(
+  JSON.parse(
+    JSON.stringify(
+      identityContext.planStackDecommission(
+        ['media-web'],
+        ['media-private', 'media-back'],
+        identityContext.parseRuntimeContainerIdentityRecords({ output: '' }),
+        new Set(['media-private', 'media-back']),
+        new Set(['media-back']),
+      ),
+    ),
+  ).networksToRemove,
+  ['media-private'],
+  'decommission leaves a network attached to another retained stack',
+);
 
 const stack = {
   id: 'media',
   runtime: 'docker',
-  network: 'media-private',
+  networks: ['media-private'],
   app_ids: ['media-web', 'media-db'],
 };
 const catalog = [
@@ -146,10 +163,9 @@ const catalog = [
   { id: 'media-db', runtime: 'docker', package: { image: 'registry.example/db@sha256:def' } },
 ];
 const plan = {
-  containersToRemove: [
-    { id: 'media-web', expected_runtime_id: dockerId, runtimeState: 'running' },
-  ],
+  containersToRemove: [{ id: 'media-web', expected_runtime_id: dockerId, runtimeState: 'running' }],
   containersAlreadyAbsent: ['media-db'],
+  networksToRemove: ['media-private'],
 };
 const purgePlan = [{ id: 'media-web', volumes: [{ name: 'web-data', mount_path: '/data' }] }];
 
@@ -225,6 +241,6 @@ assert.match(
   'the same exact preflight identity is passed to the remove request',
 );
 
-assert.ok(source.includes('REMOVE NETWORK ${stack.network}'));
+assert.ok(source.includes('REMOVE NETWORKS ${networkIds.join'));
 assert.ok(source.includes('Declared data targets:'));
 console.log('Compose stack removal preflight and target confirmation checks passed.');
