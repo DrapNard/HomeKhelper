@@ -68,6 +68,11 @@ administrator is required. Versions created before manifests were introduced are
 unverified and are not restorable through `backup.core`; preserve/export those legacy versions
 before upgrading if they must be retained.
 
+The SMB provider's version 2 manifest also records source Unix permission bits for files and
+directories. Restore reapplies only the ordinary `rwx` bits (`0777`), never setuid, setgid, or
+sticky bits; ownership and timestamps are not restored. Older SMB version 1 manifests remain
+verifiable and restorable with the safe staging defaults, but cannot recover the original modes.
+
 If a process or machine crash leaves a `.VERSION.staging` directory, open that job's **Versions**
 view. HomeKhelper verifies each staged payload and offers one of two explicit actions: publish it
 only when its manifest and all file hashes verify, or discard it as incomplete after confirmation.

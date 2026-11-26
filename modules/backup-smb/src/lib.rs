@@ -31,7 +31,8 @@ use uuid::Uuid;
 
 const PLANS_NAMESPACE: &str = "backup.smb.plans";
 const SMB_BACKUP_MANIFEST: &str = ".homekhelper-smb-manifest.json";
-const SMB_BACKUP_MANIFEST_SCHEMA: u32 = 1;
+const SMB_BACKUP_MANIFEST_SCHEMA: u32 = 2;
+const SMB_BACKUP_LEGACY_MANIFEST_SCHEMA: u32 = 1;
 const SMB_BACKUP_MANIFEST_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const SMB_BACKUP_MAX_FILES: usize = 100_000;
 static LAST_VERSION_NANOS: AtomicU64 = AtomicU64::new(0);
@@ -58,7 +59,19 @@ pub struct SmbBackupVersion {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct SmbBackupManifest {
     schema_version: u32,
+    /// Source directory permissions. CIFS mount modes are not a reliable copy of the source mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_mode: Option<u32>,
+    /// Relative paths and source modes for directories below the backed-up root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    directories: Vec<SmbBackupManifestDirectory>,
     files: Vec<SmbBackupManifestFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct SmbBackupManifestDirectory {
+    path: String,
+    mode: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +79,9 @@ struct SmbBackupManifestFile {
     path: String,
     size: u64,
     sha256: String,
+    /// Source permission bits (without setuid/setgid/sticky); absent in legacy manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<u32>,
 }
 
 /// Host-specific proof that a resolved directory is a CIFS/SMB mount point.
@@ -607,6 +623,7 @@ fn copy_tree(
     destination: &Path,
     relative: &Path,
     manifest: &mut Vec<SmbBackupManifestFile>,
+    directories: &mut Vec<SmbBackupManifestDirectory>,
     exclude_manifest: bool,
     mount_check: &dyn Fn() -> Result<()>,
 ) -> Result<(u64, u64)> {
@@ -640,11 +657,19 @@ fn copy_tree(
             bail!("SMB backup refuses symbolic links")
         }
         if metadata.is_dir() {
+            directories.push(SmbBackupManifestDirectory {
+                path: manifest_relative_path(&child_relative)?,
+                mode: source_permission_mode(&metadata)?,
+            });
+            if directories.len() > SMB_BACKUP_MAX_FILES {
+                bail!("SMB backup exceeds the directory-count limit")
+            }
             let (child_files, child_bytes) = copy_tree(
                 &source,
                 &target,
                 &child_relative,
                 manifest,
+                directories,
                 exclude_manifest,
                 mount_check,
             )?;
@@ -657,6 +682,7 @@ fn copy_tree(
                 path: manifest_relative_path(&child_relative)?,
                 size: copied.size,
                 sha256: copied.sha256,
+                mode: copied.mode,
             });
             files += 1;
             if manifest.len() > SMB_BACKUP_MAX_FILES {
@@ -675,6 +701,7 @@ fn copy_tree(
 struct CopiedFile {
     size: u64,
     sha256: String,
+    mode: Option<u32>,
 }
 
 #[cfg(test)]
@@ -742,7 +769,21 @@ fn copy_regular_file_with_mount_check(
     Ok(CopiedFile {
         size: bytes,
         sha256: format!("{:x}", hasher.finalize()),
+        mode: source_permission_mode(&before)?,
     })
+}
+
+fn source_permission_mode(metadata: &fs::Metadata) -> Result<Option<u32>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(Some(metadata.permissions().mode() & 0o777))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Ok(None)
+    }
 }
 
 fn source_metadata_stable(before: &fs::Metadata, after: &fs::Metadata) -> Result<bool> {
@@ -768,6 +809,7 @@ fn collect_payload(
     current: &Path,
     relative: &Path,
     output: &mut Vec<SmbBackupManifestFile>,
+    directories: &mut Vec<String>,
 ) -> Result<()> {
     for entry in fs::read_dir(current)? {
         let entry = entry?;
@@ -781,13 +823,15 @@ fn collect_payload(
             bail!("SMB backup version contains a symbolic link")
         }
         if metadata.is_dir() {
-            collect_payload(&path, &child_relative, output)?;
+            directories.push(manifest_relative_path(&child_relative)?);
+            collect_payload(&path, &child_relative, output, directories)?;
         } else if metadata.is_file() {
             let copied = hash_regular_file(&path)?;
             output.push(SmbBackupManifestFile {
                 path: manifest_relative_path(&child_relative)?,
                 size: copied.size,
                 sha256: copied.sha256,
+                mode: None,
             });
             if output.len() > SMB_BACKUP_MAX_FILES {
                 bail!("SMB backup version exceeds the file-count limit")
@@ -833,6 +877,7 @@ fn hash_regular_file(path: &Path) -> Result<CopiedFile> {
     Ok(CopiedFile {
         size,
         sha256: format!("{:x}", hasher.finalize()),
+        mode: source_permission_mode(&before)?,
     })
 }
 
@@ -857,12 +902,33 @@ fn verify_smb_backup_version(version_root: &Path) -> Result<SmbBackupManifest> {
     let manifest_bytes = read_bounded_smb_manifest(&manifest_path)?;
     let manifest: SmbBackupManifest =
         serde_json::from_slice(&manifest_bytes).context("parse SMB backup integrity manifest")?;
-    if manifest.schema_version != SMB_BACKUP_MANIFEST_SCHEMA
-        || manifest.files.len() > SMB_BACKUP_MAX_FILES
+    if !matches!(
+        manifest.schema_version,
+        SMB_BACKUP_LEGACY_MANIFEST_SCHEMA | SMB_BACKUP_MANIFEST_SCHEMA
+    ) || manifest.files.len() > SMB_BACKUP_MAX_FILES
+        || manifest.directories.len() > SMB_BACKUP_MAX_FILES
+        || manifest.root_mode.is_some_and(|mode| mode & !0o777 != 0)
     {
         bail!("SMB backup integrity manifest version or size is unsupported")
     }
+    if manifest.schema_version == SMB_BACKUP_LEGACY_MANIFEST_SCHEMA
+        && (manifest.root_mode.is_some() || !manifest.directories.is_empty())
+    {
+        bail!("legacy SMB backup manifest contains unsupported directory metadata")
+    }
+    for file in &manifest.files {
+        if file.mode.is_some_and(|mode| mode & !0o777 != 0)
+            || (manifest.schema_version == SMB_BACKUP_LEGACY_MANIFEST_SCHEMA && file.mode.is_some())
+        {
+            bail!("SMB backup integrity manifest contains invalid file permissions")
+        }
+    }
     let mut expected = manifest.files.clone();
+    for file in &mut expected {
+        // The destination mount can impose its own file mode. Use the captured source mode on
+        // restore, while verifying this payload by path, length and digest.
+        file.mode = None;
+    }
     for file in &expected {
         let path = Path::new(&file.path);
         if file.path.is_empty()
@@ -881,11 +947,44 @@ fn verify_smb_backup_version(version_root: &Path) -> Result<SmbBackupManifest> {
     if expected.windows(2).any(|pair| pair[0].path == pair[1].path) {
         bail!("SMB backup integrity manifest contains duplicate paths")
     }
+    let mut expected_directories = manifest.directories.clone();
+    for directory in &expected_directories {
+        let path = Path::new(&directory.path);
+        if directory.path.is_empty()
+            || directory.path.contains('\\')
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+            || directory.mode.is_some_and(|mode| mode & !0o777 != 0)
+        {
+            bail!("SMB backup integrity manifest contains an invalid directory entry")
+        }
+    }
+    expected_directories.sort();
+    if expected_directories
+        .windows(2)
+        .any(|pair| pair[0].path == pair[1].path)
+    {
+        bail!("SMB backup integrity manifest contains duplicate directories")
+    }
+    let mut expected_directory_paths: Vec<String> = expected_directories
+        .iter()
+        .map(|directory| directory.path.clone())
+        .collect();
+    expected_directory_paths.sort();
     let mut actual = Vec::new();
-    collect_payload(&root, Path::new(""), &mut actual)?;
+    let mut actual_directories = Vec::new();
+    collect_payload(&root, Path::new(""), &mut actual, &mut actual_directories)?;
     actual.sort();
+    actual_directories.sort();
     if actual != expected {
         bail!("SMB backup integrity verification failed")
+    }
+    if manifest.schema_version == SMB_BACKUP_MANIFEST_SCHEMA
+        && actual_directories != expected_directory_paths
+    {
+        bail!("SMB backup directory inventory verification failed")
     }
     Ok(manifest)
 }
@@ -1053,7 +1152,34 @@ fn cleanup_restore_staging(parent: &Path, staging: &Path) -> Result<()> {
     if staging.parent() != Some(parent.as_path()) {
         bail!("failed SMB restore staging escaped its managed parent")
     }
+    make_restore_staging_removable(&staging)?;
     fs::remove_dir_all(staging).context("remove failed SMB restore staging")
+}
+
+fn make_restore_staging_removable(directory: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(directory).context("inspect restore staging directory")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("restore staging contains a non-directory parent")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+            .context("make failed restore staging directory removable")?;
+    }
+    for entry in fs::read_dir(directory).context("read failed restore staging directory")? {
+        let entry = entry.context("read failed restore staging entry")?;
+        let child = entry.path();
+        let child_metadata =
+            fs::symlink_metadata(&child).context("inspect failed restore staging entry")?;
+        if child_metadata.file_type().is_symlink() {
+            continue;
+        }
+        if child_metadata.is_dir() {
+            make_restore_staging_removable(&child)?;
+        }
+    }
+    Ok(())
 }
 
 fn resolve_restore_target(files_root: &Path, relative: &str) -> Result<PathBuf> {
@@ -1189,18 +1315,41 @@ fn restore_smb_backup(
             &staging,
             Path::new(""),
             &mut Vec::new(),
+            &mut Vec::new(),
             true,
             &mount_check,
         )?;
         let mut staged_manifest = Vec::new();
-        collect_payload(&staging, Path::new(""), &mut staged_manifest)?;
+        let mut staged_directories = Vec::new();
+        collect_payload(
+            &staging,
+            Path::new(""),
+            &mut staged_manifest,
+            &mut staged_directories,
+        )?;
         staged_manifest.sort();
         let mut expected = manifest.files.clone();
+        for file in &mut expected {
+            file.mode = None;
+        }
         expected.sort();
         if staged_manifest != expected {
             bail!("SMB backup changed while it was being restored")
         }
+        if manifest.schema_version == SMB_BACKUP_MANIFEST_SCHEMA {
+            staged_directories.sort();
+            let mut expected_directories: Vec<String> = manifest
+                .directories
+                .iter()
+                .map(|directory| directory.path.clone())
+                .collect();
+            expected_directories.sort();
+            if staged_directories != expected_directories {
+                bail!("SMB backup directory inventory changed while it was being restored")
+            }
+        }
         sync_directory_tree(&staging).context("synchronize restored SMB data")?;
+        apply_restore_modes(&staging, &manifest)?;
         mount_check()?;
         publish_no_replace(&staging, &target)
             .context("publish SMB restore atomically without replacement")?;
@@ -1224,6 +1373,70 @@ fn restore_smb_backup(
             ))),
         },
     }
+}
+
+fn apply_restore_modes(staging: &Path, manifest: &SmbBackupManifest) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        for file in &manifest.files {
+            let Some(mode) = file.mode else {
+                continue;
+            };
+            if mode & !0o777 != 0 {
+                bail!("SMB backup contains invalid file permissions")
+            }
+            let file_path = staging.join(&file.path);
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&file_path)
+                .context("open restored SMB file to apply permissions")?;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .context("restore SMB backed-up file permissions")?;
+            file.sync_all()
+                .context("synchronize restored SMB file permissions")?;
+        }
+
+        let mut directories = manifest.directories.clone();
+        directories.sort_by_key(|directory| {
+            std::cmp::Reverse(Path::new(&directory.path).components().count())
+        });
+        for directory in directories {
+            let Some(mode) = directory.mode else {
+                continue;
+            };
+            if mode & !0o777 != 0 {
+                bail!("SMB backup contains invalid directory permissions")
+            }
+            let directory_path = staging.join(directory.path);
+            let directory = fs::File::open(&directory_path)
+                .context("open restored SMB directory to apply permissions")?;
+            directory
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .context("restore SMB backed-up directory permissions")?;
+            directory
+                .sync_all()
+                .context("synchronize restored SMB directory permissions")?;
+        }
+        if let Some(mode) = manifest.root_mode {
+            if mode & !0o777 != 0 {
+                bail!("SMB backup contains invalid root directory permissions")
+            }
+            let directory =
+                fs::File::open(staging).context("open restored SMB root to apply permissions")?;
+            directory
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .context("restore SMB backed-up root permissions")?;
+            directory
+                .sync_all()
+                .context("synchronize restored SMB root permissions")?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (staging, manifest);
+    Ok(())
 }
 
 fn version_name() -> Result<String> {
@@ -1343,6 +1556,9 @@ fn run_smb_backup_from_source(
             "SMB backup source",
         )?,
     };
+    let root_mode = source_permission_mode(
+        &fs::symlink_metadata(&source).context("inspect SMB backup source root")?,
+    )?;
     let (mount_path, mount_identity) = cifs_mount(&mount_root, &plan.mount_id, inspector.as_ref())?;
     let mount_check =
         || verify_cifs_mount_identity(&mount_path, &mount_identity, inspector.as_ref());
@@ -1358,11 +1574,13 @@ fn run_smb_backup_from_source(
         bail!("SMB backup version collision")
     }
     let mut manifest_files = Vec::new();
+    let mut manifest_directories = Vec::new();
     let (files, bytes) = match copy_tree(
         &source,
         &staging,
         Path::new(""),
         &mut manifest_files,
+        &mut manifest_directories,
         false,
         &mount_check,
     ) {
@@ -1378,8 +1596,11 @@ fn run_smb_backup_from_source(
         }
     };
     manifest_files.sort();
+    manifest_directories.sort();
     let manifest = SmbBackupManifest {
         schema_version: SMB_BACKUP_MANIFEST_SCHEMA,
+        root_mode,
+        directories: manifest_directories,
         files: manifest_files,
     };
     // Payload and manifest files are individually synchronized. Sync nested directory entries
@@ -1972,11 +2193,13 @@ mod tests {
                 path: "photos/2026/a.jpg".into(),
                 size: 12,
                 sha256: "a".repeat(64),
+                mode: None,
             },
             SmbBackupManifestFile {
                 path: "photos/2026/b.jpg".into(),
                 size: 16,
                 sha256: "b".repeat(64),
+                mode: None,
             },
         ];
         assert_eq!(
@@ -1993,6 +2216,7 @@ mod tests {
             path: "photos/../escape".into(),
             size: 1,
             sha256: "c".repeat(64),
+            mode: None,
         }];
         assert!(smb_restore_acl_resources("restored", &invalid).is_err());
     }
@@ -2121,6 +2345,92 @@ mod tests {
                 root_prefix_plan,
             )
             .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_and_restore_preserve_source_file_and_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = root("restore-modes");
+        let source_root = root.join("source");
+        let source = source_root.join("documents/nested");
+        let mount_root = root.join("mounts");
+        let files_root = root.join("files");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(mount_root.join("nas")).unwrap();
+        fs::create_dir_all(&files_root).unwrap();
+        let executable = source.join("run.sh");
+        fs::write(&executable, b"#!/bin/sh\\nexit 0\\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o751)).unwrap();
+        fs::set_permissions(
+            source_root.join("documents/nested"),
+            fs::Permissions::from_mode(0o710),
+        )
+        .unwrap();
+        fs::set_permissions(
+            source_root.join("documents"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+
+        let backup_plan = plan();
+        let backup = run_smb_backup(
+            source_root,
+            mount_root.clone(),
+            Arc::new(Mounted),
+            backup_plan.clone(),
+        )
+        .unwrap();
+        let version = backup["version"].as_str().unwrap();
+        let manifest_path = mount_root
+            .join("nas")
+            .join("homekhelper/documents")
+            .join(version)
+            .join(SMB_BACKUP_MANIFEST);
+        let manifest: SmbBackupManifest =
+            serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.schema_version, SMB_BACKUP_MANIFEST_SCHEMA);
+        assert_eq!(manifest.root_mode, Some(0o750));
+        assert_eq!(manifest.directories.len(), 1);
+        assert_eq!(manifest.directories[0].path, "nested");
+        assert_eq!(manifest.directories[0].mode, Some(0o710));
+        assert_eq!(manifest.files[0].mode, Some(0o751));
+
+        restore_smb_backup(
+            &mount_root,
+            &Mounted,
+            &backup_plan,
+            version,
+            &files_root,
+            "files/restored",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(files_root.join("restored/nested/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o751
+        );
+        assert_eq!(
+            fs::metadata(files_root.join("restored/nested"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o710
+        );
+        assert_eq!(
+            fs::metadata(files_root.join("restored"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
         );
         fs::remove_dir_all(root).unwrap();
     }
