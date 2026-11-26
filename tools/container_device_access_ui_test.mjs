@@ -5,6 +5,11 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+assert.match(
+  source,
+  /Elevated hardware access:.*bypass file ACLs; writable block devices can modify or erase host data/s,
+  'the deployment review must explain host-data and ACL risk for device passthrough',
+);
 const handlerStart = source.indexOf(
   "document.querySelector('#container-device-access-form').onsubmit = async",
 );

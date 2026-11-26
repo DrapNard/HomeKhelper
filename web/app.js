@@ -9688,7 +9688,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   if (devices.length) {
     const deviceWarning = document.createElement('p');
     deviceWarning.className = 'ui-alert ui-alert--warning';
-    deviceWarning.textContent = `This app requests ${devices.length} device node(s): ${devices.map((device) => `${device.host_path} (${device.read_only === false ? 'read/write' : 'read-only'})`).join(', ')}. A fresh password and, when configured, passkey confirmation will be required. The grant is bound to this app and exact device list, lasts 60 seconds, and can be used once.`;
+    deviceWarning.textContent = `Elevated hardware access: this app requests ${devices.length} host device node(s): ${devices.map((device) => `${device.host_path} (${device.read_only === false ? 'read/write' : 'read-only'})`).join(', ')}. Device access can bypass file ACLs; writable block devices can modify or erase host data. Grant access only to an image you trust. A fresh password and, when configured, passkey confirmation are required. The grant is bound to this app and exact device list, lasts 60 seconds, and can be used once.`;
     form.append(deviceWarning);
   }
   const primaryNetwork = networks[0]?.name || '';

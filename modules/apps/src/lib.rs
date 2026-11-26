@@ -712,6 +712,7 @@ pub struct ComposeService {
     pub dependency_conditions: Vec<WorkloadDependency>,
     pub ports: Vec<PublishedPort>,
     pub volumes: Vec<ManagedVolume>,
+    pub devices: Vec<ManagedContainerDevice>,
     pub secret_environment: Vec<SecretEnvironment>,
 }
 
@@ -874,19 +875,26 @@ impl ComposeServiceNetworksInput {
     }
 }
 
-/// HomeKhelper-specific Compose fields contain references only. Secret bytes are created and
-/// managed independently by SecretStore and are never accepted in a Compose document.
+/// HomeKhelper-specific Compose fields contain secret references and explicit device requests.
+/// Secret bytes are created and managed independently by SecretStore and are never accepted in a
+/// Compose document. Device requests require fresh administrator confirmation at deployment.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComposeServiceOptions {
     #[serde(default)]
     secret_environment: BTreeMap<String, String>,
+    /// Explicit host device nodes. Each entry becomes a one-use administrator-approved device
+    /// grant at deployment time; broad `/dev` mounts and native Compose device syntax are not
+    /// accepted.
+    #[serde(default)]
+    devices: Vec<ManagedContainerDevice>,
 }
 
 /// Parse services, numeric ports, declared service dependencies, named networks, and managed volumes from a safe
 /// Compose subset. Host bind mounts, environment literals, command overrides, explicit container
-/// names, privileged mode, and extension keys are intentionally not accepted; they need typed
-/// HomeKhelper equivalents.
+/// names, privileged mode, and native Compose device syntax are intentionally not accepted. The
+/// `x-homekhelper` extension exposes a narrow typed contract for managed volumes, secret
+/// references, and explicitly elevated device nodes.
 pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
     if document.len() > 1024 * 1024 {
         return Err(anyhow!("Compose document must contain at most 1 MiB"));
@@ -1059,10 +1067,11 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         {
             return Err(anyhow!("Compose service managed volumes are invalid"));
         }
-        let secret_environment = service
-            .homekhelper
-            .map(|options| options.secret_environment)
-            .unwrap_or_default()
+        let homekhelper_options = service.homekhelper.unwrap_or_default();
+        let devices = homekhelper_options.devices;
+        validate_compose_devices(&devices)?;
+        let secret_environment = homekhelper_options
+            .secret_environment
             .into_iter()
             .map(|(environment, secret_ref)| {
                 if !valid_environment_name(&environment) || !portable_identifier(&secret_ref) {
@@ -1086,6 +1095,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             dependency_conditions: service.depends_on.conditions(),
             ports,
             volumes,
+            devices,
             secret_environment,
         });
     }
@@ -1108,6 +1118,31 @@ fn compose_network_declaration_is_empty(configuration: &serde_json::Value) -> bo
         || configuration
             .as_object()
             .is_some_and(serde_json::Map::is_empty)
+}
+
+fn validate_compose_devices(devices: &[ManagedContainerDevice]) -> Result<()> {
+    if devices.len() > 16 {
+        bail!("Compose service requests too many device nodes")
+    }
+    let mut paths = BTreeSet::new();
+    for device in devices {
+        let path = device.host_path.as_str();
+        let Some(relative) = path.strip_prefix("/dev/") else {
+            bail!("Compose device paths must be exact paths below /dev")
+        };
+        if path.len() > 256
+            || relative
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+            || !path.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
+            })
+            || !paths.insert(path)
+        {
+            bail!("Compose device declaration is invalid or duplicated")
+        }
+    }
+    Ok(())
 }
 
 fn validate_dependency_graph(graph: &BTreeMap<String, Vec<String>>) -> Result<()> {
@@ -1245,6 +1280,9 @@ fn compose_catalog_entries(
         .services
         .into_iter()
         .map(|mut service| {
+            if runtime == "apple_container" && !service.devices.is_empty() {
+                bail!("Compose device passthrough requires Docker or Podman")
+            }
             for volume in &mut service.volumes {
                 if shared_volumes.contains(&volume.name) {
                     if volume
@@ -1272,6 +1310,7 @@ fn compose_catalog_entries(
                     .map(|network| compose_project_network(prefix, &network))
                     .collect::<Result<Vec<_>>>()?
             };
+            let requires_device_access = !service.devices.is_empty();
             let entry = AppCatalogEntry {
                 manifest_version: APP_MANIFEST_VERSION,
                 id: format!("{prefix}-{}", service.id),
@@ -1306,8 +1345,12 @@ fn compose_catalog_entries(
                             .collect(),
                         secret_environment: service.secret_environment,
                         requested_capabilities: Vec::new(),
-                        privileged_access: Vec::new(),
-                        devices: Vec::new(),
+                        privileged_access: if requires_device_access {
+                            vec![PrivilegedContainerAccess::ManagedDeviceAccess]
+                        } else {
+                            Vec::new()
+                        },
+                        devices: service.devices,
                         launcher: None,
                     }),
                 }),
@@ -4994,6 +5037,65 @@ mod tests {
         let custom_driver = valid.replace("private: {}", "private: { driver: bridge }");
         assert!(parse_compose_subset(&custom_driver).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_device_extension_is_typed_and_requires_a_fresh_admin_grant() {
+        let image = format!("registry.example/media@sha256:{}", "a".repeat(64));
+        let document = format!(
+            "services:\n  media:\n    image: {image}\n    x-homekhelper:\n      devices:\n        - host_path: /dev/dri/renderD128\n"
+        );
+        let parsed = parse_compose_subset(&document).unwrap();
+        assert_eq!(parsed.services[0].devices.len(), 1);
+        assert_eq!(
+            parsed.services[0].devices[0].host_path,
+            "/dev/dri/renderD128"
+        );
+        assert!(parsed.services[0].devices[0].read_only);
+
+        let entries = compose_catalog_entries("docker", "media-stack", &document).unwrap();
+        let package = entries[0].package.as_ref().unwrap();
+        assert!(package_requires_administrator_elevation(package));
+        let deployment = package.deployment.as_ref().unwrap();
+        assert!(
+            deployment
+                .privileged_access
+                .contains(&PrivilegedContainerAccess::ManagedDeviceAccess)
+        );
+        assert_eq!(deployment.devices, parsed.services[0].devices);
+        let podman_entries = compose_catalog_entries("podman", "media-podman", &document).unwrap();
+        assert_eq!(
+            podman_entries[0]
+                .package
+                .as_ref()
+                .unwrap()
+                .deployment
+                .as_ref()
+                .unwrap()
+                .devices,
+            parsed.services[0].devices
+        );
+        assert!(compose_catalog_entries("apple_container", "media-macos", &document).is_err());
+
+        let writable = document.replace(
+            "host_path: /dev/dri/renderD128",
+            "host_path: /dev/dri/renderD128\n          read_only: false",
+        );
+        let writable = parse_compose_subset(&writable).unwrap();
+        assert!(!writable.services[0].devices[0].read_only);
+
+        let native_compose_device = document.replace(
+            "    x-homekhelper:\n      devices:\n        - host_path: /dev/dri/renderD128\n",
+            "    devices: [\"/dev/dri/renderD128:/dev/dri/renderD128\"]\n",
+        );
+        assert!(parse_compose_subset(&native_compose_device).is_err());
+        for unsafe_path in ["/dev", "/dev/../etc/passwd", "/dev/dri//renderD128"] {
+            let invalid = document.replace("/dev/dri/renderD128", unsafe_path);
+            assert!(
+                parse_compose_subset(&invalid).is_err(),
+                "accepted {unsafe_path}"
+            );
+        }
     }
 
     #[test]
