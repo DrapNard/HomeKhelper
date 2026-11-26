@@ -206,7 +206,7 @@ if [[ ${ID:-} == fedora ]]; then
         command -v getenforce >/dev/null \
             || fail 'could not determine Fedora SELinux mode; refusing installation'
         [[ $(getenforce) != Enforcing ]] \
-            || fail 'Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy, which this release does not provide; SELinux was left unchanged'
+            || fail 'Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy, which has not passed Fedora service integration validation or shipped in this release; SELinux was left unchanged'
     fi
 fi
 

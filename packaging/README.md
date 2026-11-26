@@ -25,6 +25,11 @@ can determine SELinux state. The wrapper and its verifier must themselves come f
 verified release. Never execute them from an unverified archive. Provision the trust directory and
 public key through a separate trusted channel, and confirm its fingerprint before importing it;
 see the [release trust procedure](../operations/release-readiness.md#release-archive-trust-and-key-rotation).
+For a read-only readiness report, run `packaging/fedora-selinux-readiness.sh`. It fails closed if
+SELinux state cannot be determined and reports Enforcing as blocked until service integration has
+validated a dedicated policy. A permissive or disabled result is not evidence that such a policy is
+ready; the report and installer do not change the host's SELinux mode. The corresponding regression
+check is `bash tools/fedora_selinux_readiness_test.sh`.
 The shipped Linux binaries require the OpenSSL 3 runtime (`libssl.so.3`). Fedora 45 packages this
 ABI as `openssl3-libs`; earlier Fedora releases may provide it through `openssl-libs`. The installer
 checks for the library before changing the system and reports the missing runtime package.
