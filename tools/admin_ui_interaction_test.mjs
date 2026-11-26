@@ -131,6 +131,7 @@ async function createUserFlow() {
       username: 'casey',
       display_name: 'Casey Home',
       password: 'a strong test password',
+      password_confirmation: 'different password',
       administrator: 'on',
     },
   };
@@ -177,6 +178,11 @@ async function createUserFlow() {
   );
   const event = { currentTarget: form, preventDefault() {} };
   await context.handler(event);
+  assert.equal(error.textContent, 'Passwords do not match.');
+  assert.equal(requests.length, 0, 'a mismatched password is never sent to the API');
+  form.values.password_confirmation = form.values.password;
+  error.hidden = true;
+  await context.handler(event);
   assert.equal(error.textContent, 'Access denied by policy.');
   assert.equal(error.hidden, false);
   assert.equal(error.focused, true, 'failed account creation focuses its announced error');
@@ -199,6 +205,56 @@ async function createUserFlow() {
   );
 }
 
+async function resetPasswordRequiresMatchingConfirmation() {
+  const requests = [];
+  const error = new ElementStub();
+  error.hidden = true;
+  const submit = { disabled: false };
+  const form = {
+    values: { password: 'new secure password', password_confirmation: 'mistyped password' },
+    querySelector: () => submit,
+  };
+  const dialog = {
+    dataset: { username: 'casey' },
+    closed: false,
+    close() {
+      this.closed = true;
+    },
+  };
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        return {
+          '#reset-user-password-form': form,
+          '#reset-user-password-dialog': dialog,
+          '#reset-user-password-error': error,
+        }[selector];
+      },
+    },
+    FormData: FormDataStub,
+    json: async (url, options) => requests.push([url, options]),
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#reset-user-password-form').onsubmit", 'function renderAuditLog(')}\nthis.submit = document.querySelector('#reset-user-password-form').onsubmit;`,
+    context,
+  );
+  const event = { currentTarget: form, preventDefault() {} };
+  await context.submit(event);
+  assert.equal(error.textContent, 'Passwords do not match.');
+  assert.equal(error.focused, true);
+  assert.equal(requests.length, 0, 'a mismatched reset password never reaches the API');
+
+  form.values.password_confirmation = form.values.password;
+  error.hidden = true;
+  await context.submit(event);
+  assert.equal(dialog.closed, true);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(JSON.parse(requests[0][1].body), { password: 'new secure password' });
+  assert.equal(submit.disabled, false);
+}
+
 async function createIdentityReadbackUsesCanonicalIds() {
   for (const kind of ['user', 'group']) {
     const users = [];
@@ -219,6 +275,7 @@ async function createIdentityReadbackUsesCanonicalIds() {
               username: 'Casey',
               display_name: 'Casey Home',
               password: 'a strong test password',
+              password_confirmation: 'a strong test password',
               administrator: '',
             }
           : { name: 'FaMiLy', display_name: 'Family' },
@@ -1181,6 +1238,7 @@ async function adminUserGroupAppFileAclJourney() {
       username: 'casey',
       display_name: 'Casey',
       password: 'local test password',
+      password_confirmation: 'local test password',
       administrator: '',
     },
   };
@@ -2039,6 +2097,7 @@ async function podmanRuntimeToggleConfirmsThePostRestartState() {
 }
 
 await createUserFlow();
+await resetPasswordRequiresMatchingConfirmation();
 await createIdentityReadbackUsesCanonicalIds();
 await userEditDeleteFlow();
 await groupCreateDeleteFlow();

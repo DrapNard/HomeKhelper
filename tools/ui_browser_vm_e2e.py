@@ -2014,6 +2014,7 @@ def main() -> None:
                     userForm.elements.username.value = 'browser-e2e-user';
                     userForm.elements.display_name.value = 'Browser E2E User';
                     userForm.elements.password.value = 'browser e2e secure password';
+                    userForm.elements.password_confirmation.value = 'browser e2e secure password';
                     const userCreateFetch = window.fetch;
                     let userCreateResponseLost = false;
                     window.fetch = async (input, init = {}) => {
@@ -2112,6 +2113,7 @@ def main() -> None:
                     resetPasswordButton.click();
                     const passwordForm = document.querySelector('#reset-user-password-form');
                     passwordForm.elements.password.value = 'browser e2e reset password';
+                    passwordForm.elements.password_confirmation.value = 'browser e2e reset password';
                     passwordForm.requestSubmit();
                     await delay(350);
                     const resetPasswordResult = await fetch('/api/v1/auth/login', {

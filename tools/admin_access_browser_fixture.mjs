@@ -252,6 +252,7 @@ const browserScript = [
         set(userForm, 'username', 'casey');
         set(userForm, 'display_name', 'Casey');
         set(userForm, 'password', 'fixture-local-password');
+        set(userForm, 'password_confirmation', 'fixture-local-password');
         await submit('create-user-form');
         const userCreateRecovered = !userDialog.open && document.querySelector('#create-user-error').hidden;
         userDialog.showModal();
@@ -262,6 +263,7 @@ const browserScript = [
         set(userForm, 'username', 'outsider');
         set(userForm, 'display_name', 'Outsider');
         set(userForm, 'password', 'fixture-outsider-password');
+        set(userForm, 'password_confirmation', 'fixture-outsider-password');
         await submit('create-user-form');
         const groupForm = document.querySelector('#create-group-form');
         const groupDialog = document.querySelector('#create-group-dialog');

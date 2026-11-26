@@ -3359,6 +3359,9 @@ document.querySelector('#reset-user-password-form').onsubmit = async (event) => 
   error.hidden = true;
   submit.disabled = true;
   try {
+    if (form.get('password') !== form.get('password_confirmation')) {
+      throw new Error('Passwords do not match.');
+    }
     await json(`/api/v1/users/${encodeURIComponent(dialog.dataset.username)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -3982,6 +3985,12 @@ document.querySelector('#create-user-form').onsubmit = async (event) => {
   // the same canonical form when a POST commits but its response is lost.
   const username = form.get('username').trim().toLowerCase();
   const displayName = form.get('display_name').trim();
+  if (form.get('password') !== form.get('password_confirmation')) {
+    error.textContent = 'Passwords do not match.';
+    error.hidden = false;
+    focusAdminError(error);
+    return;
+  }
   const alreadyListed = serverUsers.some((user) => user.username === username);
   error.hidden = true;
   try {
@@ -16434,6 +16443,7 @@ function managerTextField(labelText, name, value = '', options = {}) {
   if (options.placeholder) input.placeholder = options.placeholder;
   if (options.required) input.required = true;
   if (options.pattern) input.pattern = options.pattern;
+  if (options.maxLength) input.maxLength = options.maxLength;
   if (options.min) input.min = options.min;
   if (options.max) input.max = options.max;
   label.append(input);
@@ -18450,6 +18460,135 @@ async function renderRemovableBackupsManager(root) {
   }
 }
 
+function sftpBackupDestinationEditor(root, existing = null) {
+  const editor = document.createElement('section');
+  editor.className = 'ui-card ui-animate-in manager-editor';
+  const heading = document.createElement('h2');
+  heading.textContent = existing ? `Edit ${existing.name}` : 'Add an SFTP destination';
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Pin the server fingerprint obtained from a trusted source. This saves settings without connecting. Store the password or private key in SecretStore first; only its reference is entered here.';
+  const secretCommand = document.createElement('code');
+  secretCommand.className = 'backup-secret-command';
+  secretCommand.textContent =
+    'sudo -u homekhelper homectl secret put backup.sftp <key> --state-path /var/lib/homekhelper/homekhelper.db';
+  const secretHint = document.createElement('p');
+  secretHint.className = 'hint';
+  secretHint.textContent =
+    'Supply the secret through standard input; never put it in the command line.';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  form.append(
+    managerTextField('Identifier', 'id', existing?.id || '', {
+      required: true,
+      pattern: '[A-Za-z0-9._-]+',
+      placeholder: 'offsite',
+      maxLength: 64,
+      readOnly: Boolean(existing),
+    }),
+    managerTextField('Name', 'name', existing?.name || '', {
+      required: true,
+      maxLength: 128,
+    }),
+    managerTextField('Server host', 'host', existing?.host || '', {
+      required: true,
+      placeholder: 'backup.example.net',
+      maxLength: 253,
+    }),
+    managerTextField('Port', 'port', existing?.port ?? 22, {
+      required: true,
+      type: 'number',
+      min: '1',
+      max: '65535',
+    }),
+    managerTextField('Username', 'username', existing?.username || '', {
+      required: true,
+      maxLength: 128,
+    }),
+    managerTextField(
+      'Remote backup folder',
+      'remote_path',
+      existing?.remote_path || '/backups/home',
+      {
+        required: true,
+        maxLength: 512,
+        placeholder: '/backups/home',
+      },
+    ),
+    managerTextField(
+      'Pinned OpenSSH SHA-256 fingerprint',
+      'host_fingerprint',
+      existing?.host_fingerprint || '',
+      {
+        required: true,
+        pattern: 'SHA256:[A-Za-z0-9+/=]{1,64}',
+        maxLength: 71,
+        placeholder: 'SHA256:…',
+      },
+    ),
+    managerTextField(
+      'SecretStore key reference',
+      'credential_secret_key',
+      existing?.credential_secret_key || '',
+      {
+        required: true,
+        pattern: '[A-Za-z0-9._-]+',
+        maxLength: 128,
+        placeholder: 'offsite-key',
+      },
+    ),
+  );
+  const enabled = document.createElement('label');
+  enabled.className = 'checkbox-label';
+  const enabledInput = document.createElement('input');
+  enabledInput.type = 'checkbox';
+  enabledInput.name = 'enabled';
+  enabledInput.checked = existing?.enabled ?? true;
+  enabled.append(enabledInput, ' Enabled');
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.setAttribute('role', 'alert');
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = ui.button('Cancel', {
+    variant: 'ghost',
+    onClick: () => renderSftpBackupsManager(root).catch((error) => renderPluginError(root, error)),
+  });
+  const save = ui.button('Save destination', { variant: 'primary', type: 'submit' });
+  actions.append(cancel, save);
+  form.append(enabled, secretCommand, secretHint, feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      await pluginOperation('backup.sftp', 'upsert', {
+        id: String(fields.get('id')).trim(),
+        name: String(fields.get('name')).trim(),
+        host: String(fields.get('host')).trim(),
+        port: Number(fields.get('port')),
+        username: String(fields.get('username')).trim(),
+        remote_path: String(fields.get('remote_path')).trim(),
+        host_fingerprint: String(fields.get('host_fingerprint')).trim(),
+        credential_secret_key: String(fields.get('credential_secret_key')).trim(),
+        enabled: fields.get('enabled') === 'on',
+      });
+      toast(existing ? 'SFTP destination updated' : 'SFTP destination added');
+      await renderSftpBackupsManager(root);
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'The SFTP destination could not be saved.');
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  applyAppsFormPrimitives(form);
+  editor.append(heading, help, form);
+  root.replaceChildren(editor);
+}
+
 async function renderSftpBackupsManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
@@ -18458,8 +18597,14 @@ async function renderSftpBackupsManager(root) {
   heading.className = 'section-title';
   const title = document.createElement('h2');
   title.textContent = 'SFTP backup destinations';
-  heading.append(
-    title,
+  const headingActions = document.createElement('div');
+  headingActions.className = 'file-browser-actions';
+  headingActions.append(
+    ui.button('+ Add destination', {
+      variant: 'primary',
+      icon: 'plus',
+      onClick: () => sftpBackupDestinationEditor(root),
+    }),
     ui.button('Restore center', {
       variant: 'ghost',
       icon: 'archive',
@@ -18467,10 +18612,11 @@ async function renderSftpBackupsManager(root) {
         renderUnifiedBackupRestoreWorkspace(root, () => renderSftpBackupsManager(root)),
     }),
   );
+  heading.replaceChildren(title, headingActions);
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
-    'Remote versions are unverified until their signed manifest is checked. Restore verifies the manifest and every downloaded file before publishing into a new managed folder. Existing data is never overwritten.';
+    'Manage pinned remote destinations and versions. Restore verifies the signed manifest and every downloaded file before publishing into a new managed folder. Existing data is never overwritten.';
   const grid = document.createElement('section');
   grid.className = 'apps-manager-grid';
   grid.setAttribute('aria-busy', 'true');
@@ -18727,7 +18873,30 @@ async function renderSftpBackupsManager(root) {
       };
       const controls = document.createElement('div');
       controls.className = 'app-manager-controls';
-      controls.append(versionsButton, recoveryButton);
+      const edit = ui.button('Edit', {
+        variant: 'ghost',
+        onClick: () => sftpBackupDestinationEditor(root, plan),
+      });
+      const remove = ui.button('Remove', { variant: 'danger' });
+      remove.onclick = async () => {
+        if (
+          !window.confirm(
+            `Remove the saved settings for ${plan.name}? Remote backup versions and credentials will be left unchanged.`,
+          )
+        ) {
+          return;
+        }
+        remove.disabled = true;
+        try {
+          await pluginOperation('backup.sftp', 'remove', { id: plan.id });
+          toast('SFTP destination settings removed; remote versions were kept');
+          await renderSftpBackupsManager(root);
+        } catch (error) {
+          status.textContent = errorMessage(error, 'The SFTP destination could not be removed.');
+          remove.disabled = false;
+        }
+      };
+      controls.append(versionsButton, recoveryButton, edit, remove);
       card.append(top, status, controls, versions, recoveryStatus, recoveryList);
       grid.append(card);
     }
