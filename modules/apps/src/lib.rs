@@ -346,6 +346,18 @@ struct ComposeMigrationJournal {
     parent_id: Option<uuid::Uuid>,
     #[serde(default)]
     resume: Option<ComposeMigrationResume>,
+    #[serde(default)]
+    resolution: Option<ComposeMigrationResolution>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationResolution {
+    reviewed_by: uuid::Uuid,
+    reviewed_at: u64,
+    note: String,
+    operator_acknowledged_uncertainty: bool,
+    rollback_performed: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -369,11 +381,15 @@ enum ComposeMigrationPhase {
     RolledBack,
     NeedsAttention,
     Superseded,
+    Reviewed,
 }
 
 impl ComposeMigrationPhase {
     fn is_terminal(self) -> bool {
-        matches!(self, Self::Committed | Self::RolledBack | Self::Superseded)
+        matches!(
+            self,
+            Self::Committed | Self::RolledBack | Self::Superseded | Self::Reviewed
+        )
     }
 }
 
@@ -1407,6 +1423,7 @@ impl AppsPlugin {
             recovery: ComposeMigrationRecovery::default(),
             parent_id: request.resume_of,
             resume,
+            resolution: None,
         };
         let serialized = serialize_compose_migration(&journal)?;
         self.store()?.transaction(|transaction| {
@@ -1456,6 +1473,7 @@ impl AppsPlugin {
                     ComposeMigrationPhase::Committed
                         | ComposeMigrationPhase::RolledBack
                         | ComposeMigrationPhase::Superseded
+                        | ComposeMigrationPhase::Reviewed
                 ) && now.saturating_sub(old.updated_at) > 30 * 24 * 60 * 60
                 {
                     transaction.execute(
@@ -1566,6 +1584,72 @@ impl AppsPlugin {
         Ok(serde_json::to_value(journal)?)
     }
 
+    fn resolve_compose_migration_review(
+        &self,
+        input: serde_json::Value,
+        reviewed_by: uuid::Uuid,
+    ) -> Result<serde_json::Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            id: uuid::Uuid,
+            expected_revision: u64,
+            confirmation: String,
+            note: String,
+        }
+        let request: Request = serde_json::from_value(input)?;
+        let note = request.note.trim();
+        if !(16..=512).contains(&note.len()) || note.chars().any(char::is_control) {
+            bail!("manual Compose review note must contain 16 to 512 printable characters")
+        }
+        let store = self.store()?;
+        let journal = store.transaction(|transaction| {
+            let key = request.id.to_string();
+            let current: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (COMPOSE_MIGRATIONS_NAMESPACE, &key),
+                    |row| row.get(0),
+                )
+                .map_err(|error| anyhow!("Compose migration journal is unavailable: {error}"))?;
+            let mut journal: ComposeMigrationJournal = serde_json::from_str(&current)?;
+            if journal.revision != request.expected_revision {
+                bail!(
+                    "Compose migration journal changed concurrently (expected revision {}, current {})",
+                    request.expected_revision,
+                    journal.revision
+                )
+            }
+            if journal.phase != ComposeMigrationPhase::Applying || journal.resume.is_some() {
+                bail!("only an unreplayable applying journal can be closed after manual review")
+            }
+            let expected = format!("ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION {}", journal.stack_id);
+            if request.confirmation != expected {
+                bail!("manual review confirmation does not match the Compose stack")
+            }
+            journal.phase = ComposeMigrationPhase::Reviewed;
+            journal.revision = journal
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Compose migration journal revision overflow"))?;
+            journal.updated_at = compose_migration_now();
+            journal.resolution = Some(ComposeMigrationResolution {
+                reviewed_by,
+                reviewed_at: journal.updated_at,
+                note: note.to_owned(),
+                operator_acknowledged_uncertainty: true,
+                rollback_performed: false,
+            });
+            let serialized = serialize_compose_migration(&journal)?;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (COMPOSE_MIGRATIONS_NAMESPACE, key, serialized),
+            )?;
+            Ok(journal)
+        })?;
+        Ok(serde_json::to_value(journal)?)
+    }
+
     fn list_compose_migrations(&self) -> Result<Vec<ComposeMigrationJournal>> {
         let mut records = self
             .store()?
@@ -1575,7 +1659,9 @@ impl AppsPlugin {
                 serde_json::from_str::<ComposeMigrationJournal>(&value).map_err(Into::into)
             })
             .collect::<Result<Vec<_>>>()?;
-        records.retain(|record| !record.phase.is_terminal());
+        records.retain(|record| {
+            !record.phase.is_terminal() || record.phase == ComposeMigrationPhase::Reviewed
+        });
         let active_children: BTreeSet<_> = records
             .iter()
             .filter(|record| !record.phase.is_terminal())
@@ -2571,10 +2657,18 @@ impl Plugin for AppsPlugin {
             PluginOperation {
                 id: "list_compose_migrations".into(),
                 title: "List interrupted Compose volume migrations".into(),
-                description: "List durable, non-terminal Compose migration journals for stacks the caller may manage. The daemon resumes safe staging recovery after restart; published volume data remains for fresh administrator-elevated cleanup, and applying journals require manual review.".into(),
+                description: "List active Compose migration recovery journals and recently reviewed records for stacks the caller may manage. Applying journals without a replayable target can be acknowledged after administrator step-up; the journal explicitly records uncertainty and that no rollback was performed.".into(),
                 kind: OperationKind::Query,
                 capability: "app.stack.manage".into(),
                 input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "resolve_compose_migration_review".into(),
+                title: "Close an unreplayable Compose review".into(),
+                description: "After inspecting the live stack, record an administrator's explicit acknowledgement that an applying migration is uncertain and no rollback was performed. This does not change workloads or storage.".into(),
+                kind: OperationKind::Command,
+                capability: "app.stack.manage".into(),
+                input_example: serde_json::json!({"id":"00000000-0000-4000-8000-000000000000","expected_revision":7,"confirmation":"ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION media","note":"Reviewed live runtime, catalog, volumes, and proxy state; no rollback was performed."}),
             },
             PluginOperation {
                 id: "begin_compose_migration".into(),
@@ -2728,6 +2822,20 @@ impl Plugin for AppsPlugin {
                 let journal: ComposeMigrationJournal = serde_json::from_str(&journal)?;
                 Ok(format!("app:{}", journal.stack_id))
             }
+            "resolve_compose_migration_review" => {
+                let id: uuid::Uuid = serde_json::from_value(
+                    input
+                        .get("id")
+                        .cloned()
+                        .ok_or_else(|| anyhow!("migration id is required"))?,
+                )?;
+                let journal = self
+                    .store()?
+                    .get(COMPOSE_MIGRATIONS_NAMESPACE, &id.to_string())?
+                    .ok_or_else(|| anyhow!("Compose migration journal is unavailable"))?;
+                let journal: ComposeMigrationJournal = serde_json::from_str(&journal)?;
+                Ok(format!("app:{}", journal.stack_id))
+            }
             "upsert" | "remove" | "retire_workload" | "upsert_catalog" | "remove_catalog"
             | "upsert_stack" | "remove_stack" => {
                 let id = input
@@ -2748,6 +2856,9 @@ impl Plugin for AppsPlugin {
     ) -> Result<serde_json::Value> {
         if operation == "begin_compose_migration" {
             return self.begin_compose_migration_for(input, Some(context.subject.id));
+        }
+        if operation == "resolve_compose_migration_review" {
+            return self.resolve_compose_migration_review(input, context.subject.id);
         }
         if operation == "list_stacks" {
             if input != serde_json::json!({}) {
@@ -2844,6 +2955,9 @@ impl Plugin for AppsPlugin {
             }
             "list_compose_migrations" => {
                 bail!("list_compose_migrations requires an authorized invocation context")
+            }
+            "resolve_compose_migration_review" => {
+                bail!("resolve_compose_migration_review requires an authorized invocation context")
             }
             "begin_compose_migration" => self.begin_compose_migration(input),
             "checkpoint_compose_migration" => self.checkpoint_compose_migration(input),
@@ -3185,6 +3299,163 @@ mod tests {
     }
 
     #[test]
+    fn only_unreplayable_applying_migrations_can_be_closed_as_reviewed() {
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        let uncertain = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"proxy-stack",
+                "runtime":"podman",
+                "has_proxy_configurations":true,
+                "document":format!(
+                    "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+                    "a".repeat(64)
+                )
+            }))
+            .unwrap();
+        let uncertain_id = uncertain["id"].as_str().unwrap();
+        plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":uncertain_id,"expected_revision":0,"phase":"applying","recovery":{}
+            }))
+            .unwrap();
+        let reviewed_by = uuid::Uuid::new_v4();
+        let confirmation = "ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION proxy-stack";
+        let short_note = plugin.resolve_compose_migration_review(
+            serde_json::json!({
+                "id":uncertain_id,
+                "expected_revision":1,
+                "confirmation":confirmation,
+                "note":"Checked"
+            }),
+            reviewed_by,
+        );
+        assert!(short_note.is_err());
+        let missing_note = plugin.resolve_compose_migration_review(
+            serde_json::json!({
+                "id":uncertain_id,
+                "expected_revision":1,
+                "confirmation":confirmation
+            }),
+            reviewed_by,
+        );
+        assert!(missing_note.is_err());
+        let wrong_confirmation = plugin.resolve_compose_migration_review(
+            serde_json::json!({
+                "id":uncertain_id,
+                "expected_revision":1,
+                "confirmation":"ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION other-stack",
+                "note":"Inspected the workloads, volumes, and proxy state manually."
+            }),
+            reviewed_by,
+        );
+        assert!(wrong_confirmation.is_err());
+        let stale = plugin.resolve_compose_migration_review(
+            serde_json::json!({
+                "id":uncertain_id,
+                "expected_revision":0,
+                "confirmation":confirmation,
+                "note":"Inspected the workloads, volumes, and proxy state manually."
+            }),
+            reviewed_by,
+        );
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("changed concurrently")
+        );
+
+        let reviewed = plugin
+            .resolve_compose_migration_review(
+                serde_json::json!({
+                    "id":uncertain_id,
+                    "expected_revision":1,
+                    "confirmation":confirmation,
+                    "note":"Inspected the workloads, volumes, and proxy state manually."
+                }),
+                reviewed_by,
+            )
+            .unwrap();
+        assert_eq!(reviewed["phase"], "reviewed");
+        assert_eq!(
+            reviewed["resolution"]["reviewed_by"],
+            reviewed_by.to_string()
+        );
+        assert_eq!(
+            reviewed["resolution"]["note"],
+            "Inspected the workloads, volumes, and proxy state manually."
+        );
+        assert!(reviewed["resolution"]["reviewed_at"].as_u64().is_some());
+        assert_eq!(
+            reviewed["resolution"]["operator_acknowledged_uncertainty"],
+            true
+        );
+        assert_eq!(reviewed["resolution"]["rollback_performed"], false);
+        assert_eq!(plugin.list_compose_migrations().unwrap().len(), 1);
+        assert!(
+            plugin
+                .begin_compose_migration(serde_json::json!({
+                    "stack_id":"proxy-stack","runtime":"podman"
+                }))
+                .is_ok()
+        );
+
+        let replayable = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"replayable-stack",
+                "runtime":"podman",
+                "document":format!(
+                    "services:\n  web:\n    image: example.invalid/web@sha256:{}\n",
+                    "b".repeat(64)
+                )
+            }))
+            .unwrap();
+        plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":replayable["id"],"expected_revision":0,"phase":"applying","recovery":{}
+            }))
+            .unwrap();
+        assert!(
+            plugin
+                .resolve_compose_migration_review(
+                    serde_json::json!({
+                        "id":replayable["id"],
+                        "expected_revision":1,
+                        "confirmation":"ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION replayable-stack",
+                        "note":"Inspected the workloads, volumes, and proxy state manually."
+                    }),
+                    reviewed_by,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("unreplayable")
+        );
+
+        let not_applying = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"preparing-stack","runtime":"podman"
+            }))
+            .unwrap();
+        assert!(
+            plugin
+                .resolve_compose_migration_review(
+                    serde_json::json!({
+                        "id":not_applying["id"],
+                        "expected_revision":0,
+                        "confirmation":"ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION preparing-stack",
+                        "note":"Inspected the workloads, volumes, and proxy state manually."
+                    }),
+                    reviewed_by,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("unreplayable")
+        );
+    }
+
+    #[test]
     fn interrupted_compose_migrations_can_be_claimed_and_recovered_by_the_initiator() {
         let plugin = AppsPlugin {
             state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
@@ -3247,6 +3518,7 @@ mod tests {
             recovery: ComposeMigrationRecovery::default(),
             parent_id: None,
             resume: None,
+            resolution: None,
         };
         let old_attention = ComposeMigrationJournal {
             id: uuid::Uuid::new_v4(),

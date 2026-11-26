@@ -217,7 +217,10 @@ await recoveryUiContext.renderComposeMigrationRecovery(recoveryShell);
 const resumeButton = recoveryShell.children[0]?.children[1]?.children.find(
   (child) => child.tagName === 'button',
 );
-assert.ok(resumeButton, 'a fresh Apps page offers explicit resume for a persisted applying journal');
+assert.ok(
+  resumeButton,
+  'a fresh Apps page offers explicit resume for a persisted applying journal',
+);
 assert.equal(resumeButton.textContent, 'Rebuild plan and resume');
 assert.match(
   recoveryShell.children[0].children[1].children[0].textContent,
@@ -228,6 +231,71 @@ await resumeButton.onclick();
 assert.equal(recoveredResumeCalls.length, 1, 'resume runs only after the administrator clicks');
 assert.equal(recoveredResumeCalls[0].id, applyingJournal.id);
 assert.equal(recoveredResumeCalls[0].resume.entries.length, 2);
+const unreplayableJournal = {
+  ...applyingJournal,
+  id: '10000000-0000-4000-8000-000000000002',
+  stack_id: 'proxy-media',
+  resume: null,
+};
+const reviewPromptAnswers = [
+  'ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION proxy-media',
+  'Inspected workloads, volumes, and proxy routes; no rollback was performed.',
+];
+let reviewStepUpCount = 0;
+let reviewOperationInput = null;
+let reviewRefreshCount = 0;
+const reviewUiContext = vm.createContext({
+  document: { createElement: uiElement },
+  window: { prompt: () => reviewPromptAnswers.shift() },
+  pluginOperation: async (plugin, operation, input) => {
+    assert.equal(plugin, 'apps.core');
+    if (operation === 'list_compose_migrations') return [unreplayableJournal];
+    assert.equal(operation, 'resolve_compose_migration_review');
+    reviewOperationInput = input;
+    return { phase: 'reviewed' };
+  },
+  confirmAdministratorElevation: async () => {
+    reviewStepUpCount += 1;
+  },
+  toast: () => {},
+  renderAppsManager: async () => {
+    reviewRefreshCount += 1;
+  },
+  errorMessage: () => 'review failed',
+});
+const manualReviewStart = source.indexOf('async function closeUnreplayableComposeReview(');
+const manualReviewEnd = source.indexOf('\nasync function renderAppsManager(', manualReviewStart);
+assert.ok(
+  manualReviewStart >= 0 && manualReviewEnd > manualReviewStart,
+  'unreplayable Compose review UI exists',
+);
+vm.runInContext(
+  `${source.slice(manualReviewStart, manualReviewEnd)}; globalThis.renderComposeMigrationRecovery = renderComposeMigrationRecovery;`,
+  reviewUiContext,
+);
+const reviewShell = uiElement('main');
+await reviewUiContext.renderComposeMigrationRecovery(reviewShell);
+const reviewRow = reviewShell.children[0]?.children[1];
+const reviewButton = reviewRow?.children.find((child) => child.tagName === 'button');
+assert.ok(reviewButton, 'unreplayable applying journals offer a manual review action');
+assert.ok(
+  reviewRow.children.some((child) => /no rollback/i.test(child.textContent || '')),
+  'manual review copy clearly says it will not run rollback',
+);
+assert.ok(reviewRow.children.some((child) => child.tagName === 'details'));
+await reviewButton.onclick();
+assert.equal(reviewStepUpCount, 1, 'manual review requires fresh administrator elevation');
+assert.equal(reviewOperationInput.id, unreplayableJournal.id);
+assert.equal(
+  reviewOperationInput.confirmation,
+  'ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION proxy-media',
+);
+assert.equal(reviewOperationInput.expected_revision, unreplayableJournal.revision);
+assert.equal(
+  reviewOperationInput.note,
+  'Inspected workloads, volumes, and proxy routes; no rollback was performed.',
+);
+assert.equal(reviewRefreshCount, 1);
 const beginStart = source.indexOf(
   "pluginOperation('apps.core', 'begin_compose_migration'",
   source.indexOf('async function reconcileComposeWorkloads('),

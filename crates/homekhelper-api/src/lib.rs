@@ -7426,6 +7426,7 @@ pub fn operation_requires_administrator_elevation(
     input: &serde_json::Value,
 ) -> bool {
     matches!(plugin_id, "files.host" | "storage.format")
+        || (plugin_id == "apps.core" && operation_id == "resolve_compose_migration_review")
         || (plugin_id == "storage.mount" && operation_id != "list")
         || (plugin_id == "storage.raid"
             && matches!(operation_id, "create_array" | "assemble_array"))
@@ -15076,6 +15077,20 @@ mod tests {
             "storage.core",
             "preflight_managed_volume_copy",
             &serde_json::json!({})
+        ));
+    }
+
+    #[test]
+    fn closing_an_unreplayable_compose_review_requires_fresh_administrator_elevation() {
+        assert!(operation_requires_administrator_elevation(
+            "apps.core",
+            "resolve_compose_migration_review",
+            &serde_json::json!({"id":"00000000-0000-4000-8000-000000000000"}),
+        ));
+        assert!(!operation_requires_administrator_elevation(
+            "apps.core",
+            "list_compose_migrations",
+            &serde_json::json!({}),
         ));
     }
 

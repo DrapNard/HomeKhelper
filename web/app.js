@@ -274,7 +274,8 @@ function startRemovableBackupEventStream(root) {
       if (
         event?.topic !== 'backup.removable.media.changed' &&
         event?.topic !== 'storage.mount.changed'
-      ) return;
+      )
+        return;
       window.clearTimeout(removableBackupEventRefreshTimer);
       removableBackupEventRefreshTimer = window.setTimeout(() => {
         if (
@@ -7499,6 +7500,50 @@ async function resumeComposeApplyingJournal(journal) {
   );
 }
 
+async function closeUnreplayableComposeReview(journal) {
+  if (journal.phase !== 'applying' || journal.resume) {
+    throw new Error(
+      'Only an applying migration without a safe replay target can be reviewed here.',
+    );
+  }
+  await confirmAdministratorElevation();
+  const confirmation = `ACKNOWLEDGE UNCERTAIN COMPOSE MIGRATION ${journal.stack_id}`;
+  const supplied = window.prompt(
+    'Inspect the live workloads, catalog, managed volumes, and proxy routes first. No rollback will be performed by HomeKhelper. Type exactly: ' +
+      confirmation,
+  );
+  if (supplied !== confirmation) {
+    throw new Error('Manual review was cancelled or the confirmation did not match.');
+  }
+  const note = window.prompt(
+    'Record what you inspected and how you resolved the situation. This note is retained in the migration journal.',
+  );
+  if (note === null || note.trim().length < 16) {
+    throw new Error('Enter a review note of at least 16 characters.');
+  }
+  return pluginOperation('apps.core', 'resolve_compose_migration_review', {
+    id: journal.id,
+    expected_revision: journal.revision,
+    confirmation,
+    note,
+  });
+}
+
+function appendComposeMigrationJournalDetails(row, journal) {
+  const details = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = 'Inspect saved migration state';
+  const pre = document.createElement('pre');
+  pre.className = 'operation-result-json';
+  pre.textContent = JSON.stringify(
+    { recovery: journal.recovery, resolution: journal.resolution || null },
+    null,
+    2,
+  );
+  details.append(summary, pre);
+  row.append(details);
+}
+
 async function renderComposeMigrationRecovery(shell) {
   let journals;
   try {
@@ -7576,6 +7621,44 @@ async function renderComposeMigrationRecovery(shell) {
         }
       };
       row.append(resume);
+    } else if (journal.phase === 'applying') {
+      const detail = document.createElement('p');
+      detail.className = 'workspace-intro';
+      detail.textContent =
+        'This migration cannot be replayed automatically. Inspect the live workloads, catalog, managed volumes, and proxy routes. Closing this review records your acknowledgement that the result is uncertain and that no rollback was performed.';
+      row.append(detail);
+      appendComposeMigrationJournalDetails(row, journal);
+      const review = document.createElement('button');
+      review.type = 'button';
+      review.className = 'ui-button ui-button--secondary';
+      review.textContent = 'Acknowledge review and close';
+      review.onclick = async () => {
+        review.disabled = true;
+        try {
+          await closeUnreplayableComposeReview(journal);
+          toast('Manual review recorded. No rollback was performed.');
+          await renderAppsManager(shell);
+        } catch (error) {
+          review.disabled = false;
+          const failure = document.createElement('p');
+          failure.className = 'ui-alert ui-alert--warning';
+          failure.textContent = errorMessage(error, 'Compose review could not be recorded.');
+          row.append(failure);
+        }
+      };
+      row.append(review);
+    } else if (journal.phase === 'reviewed') {
+      const detail = document.createElement('p');
+      detail.className = 'workspace-intro';
+      detail.textContent =
+        'Operator acknowledged uncertainty. No rollback was performed. The journal is retained for review.';
+      row.append(detail);
+      if (journal.resolution?.note) {
+        const note = document.createElement('p');
+        note.textContent = `Review note: ${journal.resolution.note}`;
+        row.append(note);
+      }
+      appendComposeMigrationJournalDetails(row, journal);
     } else {
       const detail = document.createElement('p');
       detail.className = 'workspace-intro';
@@ -16850,11 +16933,15 @@ async function renderSharesManager(root) {
           saveRotation.disabled = true;
           rotateFeedback.hidden = true;
           try {
-            await pluginOperation('shares.core', 'rotate_samba_account', {
+            const rotation = await pluginOperation('shares.core', 'rotate_samba_account', {
               username: account.username,
               password_secret_key: key,
             });
-            toast('Samba password rotated');
+            toast(
+              rotation.old_secret_cleanup_pending
+                ? `Samba password rotated; previous SecretStore key ${account.password_secret_key} still needs cleanup.`
+                : 'Samba password rotated',
+            );
             await renderSharesManager(root);
           } catch (error) {
             rotateFeedback.textContent = errorMessage(
