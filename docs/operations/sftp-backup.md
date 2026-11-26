@@ -44,9 +44,9 @@ HomeKhelper and does not delete published versions. See
 
 ## Testing
 
-The UI's create/edit/remove controls are covered by
-`tools/sftp_backup_recovery_ui_test.mjs`; the API E2E also verifies reference-only plan creation,
-listing and removal. A real pinned OpenSSH transfer, version isolation,
+The destination editor and interrupted-transfer UI (status, explicit confirmation, and retry after
+cleanup failure) are covered by `tools/sftp_backup_recovery_ui_test.mjs`; the API E2E also verifies
+reference-only plan creation, listing and removal. A real pinned OpenSSH transfer, version isolation,
 failed-upload handling, and staging recovery are exercised by `make sftp-vm-e2e` in a disposable
 Debian VM; see [Development bootstrap](../development/bootstrap.md). The VM gate also uses a
 one-shot SFTP protocol proxy to suppress the successful final-rename acknowledgement after the

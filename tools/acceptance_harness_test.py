@@ -88,9 +88,29 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('json.load(sys.stdin)["remote_path"]', scenario)
         self.assertIn("version-*", scenario)
         self.assertIn(".homekhelper-staging-*", scenario)
+        self.assertIn(
+            "request_id == response_id and status_code == 0 and names is not None",
+            SFTP_VM_GATE,
+        )
+        self.assertIn(
+            "old_path.startswith(upload_root.rstrip('/') + '/.homekhelper-staging-')",
+            SFTP_VM_GATE,
+        )
+        self.assertIn(
+            "new_path.startswith(upload_root.rstrip('/') + '/version-')",
+            SFTP_VM_GATE,
+        )
+        self.assertIn('published_path="$upload_root/$published_version"', scenario)
+        self.assertIn(')" = "$published_path"', scenario)
+        self.assertEqual(scenario.count('wc -l)" -eq 3'), 2)
+        self.assertIn("= '[]'", scenario)
+        self.assertIn('test -f "$published_path/.homekhelper-manifest.json"', scenario)
+        self.assertIn("SFTP restart recovery left a known staging directory behind", scenario)
 
         makefile = (Path(__file__).parents[1] / "Makefile").read_text()
         self.assertIn("sftp-vm-e2e:", makefile)
+        self.assertIn("node tools/sftp_backup_recovery_ui_test.mjs", makefile)
+        self.assertIn("node tools/s3_backup_recovery_ui_test.mjs", makefile)
         docs = (Path(__file__).parents[1] / "docs/operations/sftp-backup.md").read_text()
         self.assertIn("lost final-rename acknowledgement", docs)
         self.assertIn("process-kill restart", docs)
