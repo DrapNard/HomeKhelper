@@ -1880,6 +1880,8 @@ fn validate_native_plugin_resource_binding(binding: &NativePluginResourceBinding
     if binding.json_pointer.is_empty()
         || binding.json_pointer.len() > 512
         || !binding.json_pointer.starts_with('/')
+        || binding.json_pointer.chars().any(char::is_control)
+        || !valid_json_pointer(&binding.json_pointer)
         || binding.resource_prefix.len() > 256
         || binding.resource_prefix.chars().any(char::is_control)
     {
@@ -3752,6 +3754,29 @@ mod tests {
         assert!(validate_wasm_resource_bindings(&[invalid_pointer]).is_err());
 
         assert!(validate_wasm_resource_bindings(&[valid.clone(), valid]).is_err());
+    }
+
+    #[test]
+    fn native_operation_contracts_reject_bad_json_pointers() {
+        let contract = NativePluginOperationContract {
+            operation: PluginOperation {
+                id: "inspect".into(),
+                title: "Inspect".into(),
+                description: "Inspect an app".into(),
+                kind: OperationKind::Query,
+                capability: "app.view".into(),
+                input_example: serde_json::json!({"app_id": "media"}),
+            },
+            host_capabilities: Vec::new(),
+            primary_resource: Some(NativePluginResourceBinding {
+                json_pointer: "/bad~escape".into(),
+                resource_prefix: "app:".into(),
+                action: "app.view".into(),
+            }),
+            authorization_requirements: Vec::new(),
+        };
+
+        assert!(validate_native_plugin_operation_contracts(&[contract]).is_err());
     }
 
     struct AllowNoneAuthorizer;
