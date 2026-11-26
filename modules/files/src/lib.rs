@@ -303,7 +303,13 @@ impl Plugin for FilesPlugin {
                 let mut out = Vec::new();
                 for e in fs::read_dir(p)? {
                     let e = e?;
-                    let m = e.metadata()?;
+                    // DirectoryEntry::metadata follows symlinks. Listing should never disclose
+                    // metadata from outside the managed root through an alias, even though later
+                    // file operations independently reject symlink traversal.
+                    let m = fs::symlink_metadata(e.path())?;
+                    if m.file_type().is_symlink() || !(m.is_dir() || m.is_file()) {
+                        continue;
+                    }
                     let modified_unix = m
                         .modified()
                         .ok()
@@ -579,6 +585,41 @@ mod tests {
                 .await
                 .is_err()
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_listing_does_not_follow_symlinks_or_list_special_files() {
+        use std::os::unix::fs::symlink;
+
+        let (plugin, root) = plugin();
+        let external = root.with_extension("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&external, vec![b'x'; 4096]).unwrap();
+        symlink(&external, root.join("outside-link")).unwrap();
+        fs::write(root.join("visible.txt"), b"visible").unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+            let fifo = root.join("outside-fifo");
+            let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `fifo_path` is a valid NUL-terminated path and mkfifo does not retain it.
+            assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+            assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        }
+
+        let entries = plugin
+            .invoke("list", serde_json::json!({"path":""}))
+            .await
+            .unwrap();
+        let entries = entries.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "visible.txt");
+        assert_eq!(entries[0]["bytes"], 7);
+
+        fs::remove_file(external).unwrap();
         let _ = fs::remove_dir_all(root);
     }
 
