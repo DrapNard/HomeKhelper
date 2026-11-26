@@ -4049,7 +4049,7 @@ impl SystemActions for LinuxActions {
                     }
                     if exists
                         && let Some(mount_units) =
-                            managed_container_supervisor_mount_units(binary, id)?
+                            managed_container_supervisor_mount_units(binary, &runtime, id)?
                     {
                         start_supervised_container(id, runtime, runtime_id, &mount_units)?;
                         return Ok(String::new());
@@ -4103,7 +4103,7 @@ impl SystemActions for LinuxActions {
                     if container_runtime_has_id(binary, id)? {
                         let runtime_id = container_runtime_full_id(binary, runtime, id)?;
                         if let Some(mount_units) =
-                            managed_container_supervisor_mount_units(binary, id)?
+                            managed_container_supervisor_mount_units(binary, &runtime, id)?
                         {
                             start_supervised_container(id, runtime, &runtime_id, &mount_units)?;
                             return Ok(String::new());
@@ -9185,6 +9185,7 @@ fn managed_container_mount_paths_for_start(
 #[cfg(target_os = "linux")]
 fn managed_container_supervisor_mount_units(
     binary: &str,
+    runtime: &ContainerRuntime,
     id: &str,
 ) -> Result<Option<BTreeSet<String>>> {
     let output = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
@@ -9204,7 +9205,14 @@ fn managed_container_supervisor_mount_units(
             validate_live_managed_container_mount(root_id, source)
         })?;
     if used_roots.is_empty() {
-        return Ok(None);
+        let paths = container_supervisor_all_paths(id)?;
+        let mut store = ContainerSupervisorFileStore;
+        let existing_unit = container_supervision::FileStore::read(&mut store, &paths[0])?;
+        return container_supervisor_mount_units_for_existing_unit(
+            id,
+            runtime,
+            existing_unit.as_deref(),
+        );
     }
 
     let registry = read_storage_mount_registry()?;
@@ -9231,9 +9239,24 @@ fn managed_container_supervisor_mount_units(
 #[cfg(not(target_os = "linux"))]
 fn managed_container_supervisor_mount_units(
     _binary: &str,
+    _runtime: &ContainerRuntime,
     _id: &str,
 ) -> Result<Option<BTreeSet<String>>> {
     Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn container_supervisor_mount_units_for_existing_unit(
+    id: &str,
+    runtime: &ContainerRuntime,
+    existing_unit: Option<&[u8]>,
+) -> Result<Option<BTreeSet<String>>> {
+    let Some(existing_unit) = existing_unit else {
+        return Ok(None);
+    };
+    supervised_runtime_target(id, runtime, existing_unit)
+        .context("existing container unit is not a valid HomeKhelper unit for this workload")?;
+    Ok(Some(BTreeSet::new()))
 }
 
 #[cfg(target_os = "linux")]
@@ -9567,6 +9590,27 @@ fn start_supervised_container(
     if let Err(error) =
         reload_systemd_units().and_then(|()| systemd_container_action("restart", unit))
     {
+        // A replacement may have taken over the logical workload name while the previous
+        // runtime identity is still held under its rollback name. In that case restoring the
+        // old unit would make the exact replacement impossible to remove during rollback. Keep
+        // the new unit only when a fresh runtime inspection proves that the public name still
+        // resolves to the exact ID this request was authorized for.
+        let keep_requested_unit =
+            container_runtime_full_id(binary_for_container_runtime(runtime), runtime, id)
+                .is_ok_and(|current| {
+                    !should_restore_supervisor_after_failed_start(
+                        id,
+                        runtime,
+                        runtime_id,
+                        &current,
+                        snapshot.first().and_then(|file| file.content.as_deref()),
+                    )
+                });
+        if keep_requested_unit {
+            return Err(error).context(
+                "supervised container start failed; requested runtime identity is still current and its unit was retained",
+            );
+        }
         return match restore_container_supervisor_snapshot(&mut store, &snapshot) {
             Ok(()) => Err(error).context("supervised container start failed; prior unit state restored"),
             Err(rollback_error) => Err(error).context(format!(
@@ -9575,6 +9619,37 @@ fn start_supervised_container(
         };
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn binary_for_container_runtime(runtime: &ContainerRuntime) -> &'static str {
+    match runtime {
+        ContainerRuntime::Docker => "/usr/bin/docker",
+        ContainerRuntime::Podman => "/usr/bin/podman",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn should_restore_supervisor_after_failed_start(
+    id: &str,
+    runtime: &ContainerRuntime,
+    requested_runtime_id: &str,
+    current_runtime_id: &str,
+    previous_unit: Option<&[u8]>,
+) -> bool {
+    if current_runtime_id != requested_runtime_id {
+        return true;
+    }
+    let Some(previous_unit) = previous_unit else {
+        return false;
+    };
+    match supervised_runtime_target(id, runtime, previous_unit) {
+        Some(previous_runtime_id) => {
+            previous_runtime_id.eq_ignore_ascii_case(requested_runtime_id)
+                || previous_runtime_id == id
+        }
+        None => true,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -9803,25 +9878,47 @@ fn validate_supervised_runtime_content(
     runtime_id: &str,
     content: &[u8],
 ) -> Result<()> {
-    let binary = match runtime {
-        ContainerRuntime::Docker => "/usr/bin/docker",
-        ContainerRuntime::Podman => "/usr/bin/podman",
-    };
-    let content = std::str::from_utf8(content).context("container service unit is not UTF-8")?;
-    let matches_pair = |target: &str| {
-        content
-            .lines()
-            .any(|line| line == format!("ExecStart={binary} start {target}"))
-            && content
-                .lines()
-                .any(|line| line == format!("ExecStop={binary} stop --time 10 {target}"))
-    };
-    let matches_runtime_id = matches_pair(runtime_id);
-    let matches_legacy_name = matches_pair(id);
-    if !matches_runtime_id && !matches_legacy_name {
+    let target = supervised_runtime_target(id, runtime, content)
+        .context("container service unit runtime does not match the requested workload")?;
+    if !target.eq_ignore_ascii_case(runtime_id) && target != id {
         bail!("container service unit runtime does not match the requested workload")
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn supervised_runtime_target<'a>(
+    id: &str,
+    runtime: &ContainerRuntime,
+    content: &'a [u8],
+) -> Option<&'a str> {
+    let content = std::str::from_utf8(content).ok()?;
+    if !content.starts_with("# Managed by HomeKhelper. Do not edit.\n") {
+        return None;
+    }
+    let binary = binary_for_container_runtime(runtime);
+    let mut start_target = None;
+    let mut stop_target = None;
+    for line in content.lines() {
+        if let Some(target) = line.strip_prefix(&format!("ExecStart={binary} start ")) {
+            if start_target.replace(target).is_some() {
+                return None;
+            }
+        }
+        if let Some(target) = line.strip_prefix(&format!("ExecStop={binary} stop --time 10 ")) {
+            if stop_target.replace(target).is_some() {
+                return None;
+            }
+        }
+    }
+    let target = start_target?;
+    if stop_target? != target
+        || (target != id
+            && homekhelper_privileged::validate_expected_container_runtime_id(target).is_err())
+    {
+        return None;
+    }
+    Some(target)
 }
 
 #[cfg(target_os = "linux")]
@@ -16812,7 +16909,7 @@ mod tests {
         let id = "media-app";
         let runtime_id = "a".repeat(64);
         let legacy = format!(
-            "ExecStart=/usr/bin/docker start {id}\nExecStop=/usr/bin/docker stop --time 10 {id}\n"
+            "# Managed by HomeKhelper. Do not edit.\nExecStart=/usr/bin/docker start {id}\nExecStop=/usr/bin/docker stop --time 10 {id}\n"
         );
         assert!(
             validate_supervised_runtime_content(
@@ -16824,7 +16921,7 @@ mod tests {
             .is_ok()
         );
         let pinned = format!(
-            "ExecStart=/usr/bin/docker start {runtime_id}\nExecStop=/usr/bin/docker stop --time 10 {runtime_id}\n"
+            "# Managed by HomeKhelper. Do not edit.\nExecStart=/usr/bin/docker start {runtime_id}\nExecStop=/usr/bin/docker stop --time 10 {runtime_id}\n"
         );
         assert!(
             validate_supervised_runtime_content(
@@ -16837,7 +16934,7 @@ mod tests {
         );
         let replacement = "b".repeat(64);
         let incompatible = format!(
-            "ExecStart=/usr/bin/docker start {replacement}\nExecStop=/usr/bin/docker stop --time 10 {replacement}\n"
+            "# Managed by HomeKhelper. Do not edit.\nExecStart=/usr/bin/docker start {replacement}\nExecStop=/usr/bin/docker stop --time 10 {replacement}\n"
         );
         assert!(
             validate_supervised_runtime_content(
@@ -16845,6 +16942,64 @@ mod tests {
                 &ContainerRuntime::Docker,
                 &runtime_id,
                 incompatible.as_bytes(),
+            )
+            .is_err()
+        );
+
+        assert!(!should_restore_supervisor_after_failed_start(
+            id,
+            &ContainerRuntime::Docker,
+            &replacement,
+            &replacement,
+            Some(pinned.as_bytes()),
+        ));
+        assert!(should_restore_supervisor_after_failed_start(
+            id,
+            &ContainerRuntime::Docker,
+            &replacement,
+            &runtime_id,
+            Some(pinned.as_bytes()),
+        ));
+        assert!(should_restore_supervisor_after_failed_start(
+            id,
+            &ContainerRuntime::Docker,
+            &replacement,
+            &replacement,
+            Some(legacy.as_bytes()),
+        ));
+        assert!(!should_restore_supervisor_after_failed_start(
+            id,
+            &ContainerRuntime::Docker,
+            &replacement,
+            &replacement,
+            None,
+        ));
+
+        assert_eq!(
+            container_supervisor_mount_units_for_existing_unit(
+                id,
+                &ContainerRuntime::Docker,
+                Some(pinned.as_bytes()),
+            )
+            .unwrap(),
+            Some(BTreeSet::new()),
+            "a valid preexisting unit must remain supervised when the replacement has no managed mounts",
+        );
+        assert_eq!(
+            container_supervisor_mount_units_for_existing_unit(
+                id,
+                &ContainerRuntime::Docker,
+                None,
+            )
+            .unwrap(),
+            None,
+            "a workload without managed mounts and without an existing unit can use the runtime directly",
+        );
+        assert!(
+            container_supervisor_mount_units_for_existing_unit(
+                id,
+                &ContainerRuntime::Docker,
+                Some(b"[Service]\\nExecStart=/usr/bin/docker start unsafe\\n"),
             )
             .is_err()
         );
