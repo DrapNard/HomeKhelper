@@ -213,6 +213,22 @@ sudo packaging/install-verified-debian.sh \
   --trust-directory /etc/homekhelper/release-trust
 ```
 
+When the signed artifacts are hosted on an HTTPS release server, a versioned convenience entry
+point downloads the three signed files for the current Linux architecture, then calls that same
+verified installer:
+
+```bash
+sudo packaging/install-from-url.sh \
+  --base-url https://releases.example.invalid/HomeKhelper/v1.0.0 \
+  --version 1.0.0 \
+  --trust-directory /etc/homekhelper/release-trust --enable
+```
+
+This is a deployment convenience, not a new trust root: the release public key must be pinned
+independently before running it. The installer supports Debian and Fedora dispatch from the signed
+package and installs `homekhelper-buildd` with its per-job systemd unit. Admin updates and plugin
+installation remain available through **Server settings → Updates**.
+
 The lower-level `packaging/install-debian.sh --artifacts DIRECTORY` path is for isolated
 development and VM integration tests. It does not authenticate release evidence and must not be
 used as the production update or installation entry point. The explicit `release_attest.sh verify`

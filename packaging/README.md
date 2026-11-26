@@ -14,7 +14,8 @@ sudo packaging/install-verified-debian.sh \
 ```
 
 The same wrapper dispatches to the signed Debian or Fedora installer selected from `/etc/os-release`.
-The signed Linux bundle must contain both installer entry points and target-matching Linux binaries.
+The signed Linux bundle must contain the verified and HTTPS installer entry points and
+target-matching Linux binaries.
 One invocation installs the complete HomeKhelper service set, including `/usr/bin/homekhelper-buildd`
 and `homekhelper-buildd@.service`; no separate build-worker installer is needed. This systemd unit
 is started for each verified deployment job and remains idle between jobs. The daemon's restricted
@@ -25,6 +26,24 @@ can determine SELinux state. The wrapper and its verifier must themselves come f
 verified release. Never execute them from an unverified archive. Provision the trust directory and
 public key through a separate trusted channel, and confirm its fingerprint before importing it;
 see the [release trust procedure](../operations/release-readiness.md#release-archive-trust-and-key-rotation).
+
+For an HTTPS-hosted signed release, the URL entry point fetches only the files for the host
+architecture and then calls the same signature-verifying installer. The trust directory and its
+public key must already be provisioned out of band:
+
+```bash
+sudo packaging/install-from-url.sh \
+  --base-url https://releases.example.invalid/HomeKhelper/v1.0.0 \
+  --version 1.0.0 \
+  --trust-directory /etc/homekhelper/release-trust \
+  --enable
+```
+
+This installs the daemon and its isolated `homekhelper-buildd@.service` worker. The **Server
+settings → Updates** page then submits signed system generations and trusted plugin builds through
+the daemon API; it never invokes shell commands from the browser. The URL entry point does not
+download or trust the signing key, and does not bypass release signature verification. Install
+`curl` before using the URL entry point.
 For a read-only readiness report, run `packaging/fedora-selinux-readiness.sh`. It fails closed if
 SELinux state cannot be determined and reports Enforcing as blocked until service integration has
 validated a dedicated policy. A permissive or disabled result is not evidence that such a policy is

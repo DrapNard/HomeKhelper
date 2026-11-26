@@ -1059,6 +1059,7 @@ def check_release_trust_root() -> None:
 def check_verified_debian_release_path() -> None:
     """Require the production wrapper to authenticate and confine archive extraction."""
     wrapper = (ROOT / "packaging/install-verified-debian.sh").read_text()
+    online_installer = (ROOT / "packaging/install-from-url.sh").read_text()
     verifier = (ROOT / "packaging/verify-release.sh").read_text()
     for expected in (
         "--archive RELEASE.tar",
@@ -1081,6 +1082,18 @@ def check_verified_debian_release_path() -> None:
         "homekhelper_copy_release_inputs"
     ) < wrapper.index('"$verify_helper"'):
         raise RuntimeError("release inputs must be size-checked and bounded before verification")
+    for expected in (
+        "--proto '=https' --proto-redir '=https'",
+        "--max-filesize",
+        "--trust-directory",
+        '"$verified_installer" "${install_arguments[@]}"',
+        "homekhelper-v$version-$target",
+    ):
+        if expected not in online_installer:
+            raise RuntimeError(f"HTTPS release installer is missing a security guard: {expected}")
+    if "curl --location" in online_installer or "curl -L" in online_installer:
+        if "--proto-redir '=https'" not in online_installer:
+            raise RuntimeError("HTTPS release redirects must remain HTTPS")
     input_validator = (ROOT / "packaging/release-inputs.sh").read_text()
     for expected in (
         "4294967296",

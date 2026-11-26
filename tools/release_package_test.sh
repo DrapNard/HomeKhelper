@@ -14,6 +14,10 @@ trap 'rm -rf -- "$temporary_directory"' EXIT
 grep --fixed-strings --quiet 'Usage: sudo packaging/install-verified-debian.sh' \
     "$temporary_directory/installer-help.out"
 [[ ! -s $temporary_directory/installer-help.err ]]
+"$root_directory/packaging/install-from-url.sh" --help \
+    > "$temporary_directory/online-installer-help.out"
+grep --fixed-strings --quiet 'Usage: sudo packaging/install-from-url.sh' \
+    "$temporary_directory/online-installer-help.out"
 if "$root_directory/packaging/install-verified-debian.sh" --archive \
     > "$temporary_directory/installer-usage.out" 2> "$temporary_directory/installer-usage.err"; then
     printf '%s\n' 'verified installer accepted missing release arguments' >&2
@@ -32,6 +36,7 @@ cp -- "$root_directory/LICENSE" "$fixture/"
 cp -- "$root_directory/packaging/install-debian.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/install-fedora.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/install-verified-debian.sh" "$fixture/packaging/"
+cp -- "$root_directory/packaging/install-from-url.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/installer-health.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/release-inputs.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/recover-debian-install.sh" "$fixture/packaging/"
@@ -66,6 +71,7 @@ readonly extracted_package="$extraction_directory/homekhelper-1.2.3-linux-x86_64
 grep -Fxq 'target linux-x86_64' "$extracted_package/RELEASE-METADATA.txt"
 test -x "$extracted_package/packaging/homekhelper-diagnostics.sh"
 test -x "$extracted_package/packaging/install-verified-debian.sh"
+test -x "$extracted_package/packaging/install-from-url.sh"
 test -x "$extracted_package/packaging/install-fedora.sh"
 test -f "$extracted_package/packaging/installer-health.sh"
 test -f "$extracted_package/packaging/release-inputs.sh"

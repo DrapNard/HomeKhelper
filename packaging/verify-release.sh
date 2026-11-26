@@ -155,6 +155,10 @@ fi
     && ! -L $package_root/packaging/install-fedora.sh \
     && -x $package_root/packaging/install-fedora.sh ]] \
     || fail 'Fedora installer entry point is missing or not executable in the signed package'
+[[ -f $package_root/packaging/install-from-url.sh \
+    && ! -L $package_root/packaging/install-from-url.sh \
+    && -x $package_root/packaging/install-from-url.sh ]] \
+    || fail 'HTTPS release installer entry point is missing or not executable in the signed package'
 [[ -f $package_root/packaging/recover-debian-install.sh \
     && ! -L $package_root/packaging/recover-debian-install.sh \
     && -x $package_root/packaging/recover-debian-install.sh ]] \

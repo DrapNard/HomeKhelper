@@ -61,6 +61,7 @@ case "$target" in
         cp -- "$source_root/packaging/install-debian.sh" \
             "$source_root/packaging/install-fedora.sh" \
             "$source_root/packaging/install-verified-debian.sh" \
+            "$source_root/packaging/install-from-url.sh" \
             "$source_root/packaging/installer-health.sh" \
             "$source_root/packaging/release-inputs.sh" \
             "$source_root/packaging/recover-debian-install.sh" \
