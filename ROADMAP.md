@@ -64,7 +64,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   accepting the replacement credential.
 - **Partial:** browser-delivered account recovery is implemented with a one-use challenge, CSRF,
   throttling and session/token revocation. API/auth/UI tests cover the flow, including fail-closed
-  audit errors; a complete authenticated-browser run against the Debian release VM remains.
+  audit errors; an isolated current-source HTTPS Chromium run now verifies wrong-code rejection,
+  session revocation, code replay and replacement-password sign-in. A complete authenticated run
+  against the signed Debian release VM remains.
 - **Done:** the administrator-configurable host step-up policy sets a 30–900 second lifetime and
   optional required passkey verification. Elevated plugin mutations and host-file access use this
   policy; device grants are app/plan/user/session scoped and cannot outlive its configured TTL.
@@ -91,8 +93,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   plugin resource; denial hides the callback and authorizer failure blocks invocation. A signed
   generation → native manifest → operation → central-ACL test now covers a real loaded plugin.
   WIT integer bindings now preserve signed/unsigned 8/16/32/64-bit widths through generated guest
-  types, operation schemas and server validation (including array items). Tests were added for
-  signed bounds, unsigned bounds and `u64::MAX`; they have not been run in this worktree. Broader
+  types, operation schemas and server validation (including array items). A generated SDK fixture
+  exercises all integer widths, optional/list bindings, boundary round-trips and out-of-range
+  rejection. Broader
   native/WASM signed package and generated guest-binding coverage remains.
 - **Partial:** ABI v3 WIT components can return typed, bounded UI trees and the component worker
   executes and validates a real `run-ui` component. Signed WASM packages now carry bounded,
@@ -196,13 +199,17 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   validated separately. Docker live parity passed on the same exact signed candidate. The later
   two-service Podman/Btrfs stack migration path passed on candidate `d4ea9b4`; commits after that
   candidate have focused UI/packaging coverage but still need one current signed-candidate run.
+  An interrupted migration without a safe replay target can now be closed only through an elevated,
+  stack-bound manual review that records uncertainty and explicitly states no rollback occurred;
+  safe replayable journals retain their explicit resume path.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and
   group-based visibility. It now also attempts self-promotion and self-granting an ACL as a
-  restricted user and requires server-side denial. The combined authenticated Debian browser run
-  that exercises role changes, group/app visibility and file permissions on one artifact remains;
-  normal-user/mobile usability and accessibility review also remain.
+  restricted user and requires server-side denial. User/group creation buttons now meet the 44 px
+  touch-target minimum at 390 px and 320 px viewport widths. The combined authenticated Debian
+  browser run that exercises role changes, group/app visibility and file permissions on one artifact
+  remains; broader normal-user/mobile usability and accessibility review also remain.
 - **Partial:** no-std guest SDK helpers produce bounded JSON component trees; the shell uses a
   fixed element whitelist and rechecks bounds. The optional Linux Wasmtime component worker now
   independently rejects malformed or excessive trees. ABI v3 returns a typed component-model WIT
@@ -246,7 +253,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   and rotates a SecretStore-backed account, rejects an absent Unix identity while preserving its
   plan, and exercises enable/disable/removal. The live Chromium flow against provisioned Samba
   passed on the signed Debian candidate recorded on 2026-11-26; this later source state still needs
-  its own signed-candidate release run.
+  its own signed-candidate release run. If old-secret deletion fails after rotation, the UI now
+  warns and identifies the previous SecretStore key that still needs cleanup.
 - **Partial:** SMB backup publication now syncs staged directories bottom-up and the destination
   parent before retention; failures skip retention, with ordering and failure-injection tests.
   SFTP has a hardened OpenSSH vertical path and a live isolated-server integration
@@ -262,7 +270,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   removable plans, lists versions, verifies integrity and restores into a new destination with
   per-provider errors. It also consumes removable mount availability so a disconnected drive is
   reported offline without requesting its versions; reconnect is reflected on the next explicit
-  scan. Other cloud-provider adapters and live restore coverage for every provider remain planned.
+  scan. Successful managed mount/unmount/recovery now publishes a path-free event, so the UI
+  refreshes mounted state immediately through the ACL-filtered API without polling. Other
+  cloud-provider adapters and live restore coverage for every provider remain planned.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Partial:** explicit external-exposure providers exist, but are intentionally narrow. On Linux,
