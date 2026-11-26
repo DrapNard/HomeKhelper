@@ -7151,6 +7151,20 @@ function renderDockerHubDiscovery(root) {
   const tagInput = tagField.querySelector('input');
   tagInput.maxLength = 128;
   tagInput.pattern = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}';
+  const tagList = document.createElement('datalist');
+  tagList.id = `docker-hub-discovery-tags-${crypto.randomUUID()}`;
+  tagInput.setAttribute('list', tagList.id);
+  const loadTags = document.createElement('button');
+  loadTags.type = 'button';
+  loadTags.className = 'ui-button ui-button--ghost';
+  loadTags.textContent = 'Load available tags';
+  const tagStatus = document.createElement('p');
+  tagStatus.className = 'hint';
+  tagStatus.setAttribute('role', 'status');
+  tagStatus.setAttribute('aria-live', 'polite');
+  const tagTools = document.createElement('div');
+  tagTools.className = 'docker-hub-tag-tools';
+  tagTools.append(loadTags, tagStatus, tagList);
   const nameField = managerTextField('Catalog name', 'name', '', { required: true, type: 'text' });
   const nameInput = nameField.querySelector('input');
   nameInput.maxLength = 128;
@@ -7201,6 +7215,7 @@ function renderDockerHubDiscovery(root) {
     selectedHeading,
     selectedDetails,
     tagField,
+    tagTools,
     nameField,
     descriptionField,
     runtimeField,
@@ -7213,6 +7228,7 @@ function renderDockerHubDiscovery(root) {
   let selectedRepository = '';
   let resolvedImage = '';
   let searchRequestId = 0;
+  let tagsRequestId = 0;
   let resolveRequestId = 0;
   const status = (target, message, isError = true) => {
     target.textContent = message;
@@ -7221,8 +7237,12 @@ function renderDockerHubDiscovery(root) {
     target.classList.toggle('ui-alert--success', !isError);
   };
   const selectRepository = (item) => {
+    tagsRequestId += 1;
     resolveRequestId += 1;
     resolve.disabled = false;
+    loadTags.disabled = false;
+    tagList.replaceChildren();
+    tagStatus.textContent = '';
     selectedRepository = item.repository;
     resolvedImage = '';
     selected.hidden = false;
@@ -7244,6 +7264,7 @@ function renderDockerHubDiscovery(root) {
     const searchText = query.value.trim();
     if (search.disabled || !searchText || searchText.length > 100) return;
     const requestId = ++searchRequestId;
+    tagsRequestId += 1;
     resolveRequestId += 1;
     selectedRepository = '';
     resolvedImage = '';
@@ -7290,6 +7311,42 @@ function renderDockerHubDiscovery(root) {
         search.disabled = false;
         query.disabled = false;
       }
+    }
+  };
+  loadTags.onclick = async () => {
+    if (loadTags.disabled || !selectedRepository) return;
+    const requestId = ++tagsRequestId;
+    const repository = selectedRepository;
+    loadTags.disabled = true;
+    tagList.replaceChildren();
+    tagStatus.textContent = `Loading recent tags for ${repository}…`;
+    try {
+      const tags = await pluginOperation('docker-hub.store', 'tags', { repository });
+      if (requestId !== tagsRequestId || repository !== selectedRepository) return;
+      if (!Array.isArray(tags) || tags.length > 25) {
+        throw new Error('Docker Hub returned an invalid tag list.');
+      }
+      const options = tags.map((tag) => {
+        if (
+          typeof tag?.name !== 'string' ||
+          !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag.name)
+        ) {
+          throw new Error('Docker Hub returned an invalid tag name.');
+        }
+        const option = document.createElement('option');
+        option.value = tag.name;
+        return option;
+      });
+      tagList.replaceChildren(...options);
+      tagStatus.textContent = options.length
+        ? `${options.length} recent tag${options.length === 1 ? '' : 's'} loaded. Choose one or enter a tag manually.`
+        : 'No tags were returned. You can enter a tag manually.';
+    } catch (error) {
+      if (requestId === tagsRequestId) {
+        tagStatus.textContent = errorMessage(error, 'Could not load Docker Hub tags.');
+      }
+    } finally {
+      if (requestId === tagsRequestId) loadTags.disabled = false;
     }
   };
   tagInput.addEventListener('input', () => {
