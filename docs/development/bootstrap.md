@@ -205,6 +205,12 @@ cleanup operation; server-side rename atomicity and crash durability depend on t
 server and filesystem. The temporary daemon, database, SecretStore key, account, sshd restriction
 and source are removed afterwards.
 
+The same gate injects a lost final-rename acknowledgement after the local OpenSSH server has
+published the signed version. It verifies that staging status records the pending publication,
+terminates the daemon with `SIGKILL`, restarts it, and confirms journal reconciliation returns the
+existing version exactly once and removes its owned staging record. The injected failure is local
+to the disposable guest and does not require a public SFTP endpoint.
+
 ```bash
 HOMEKHELPER_VM_ROOT=/tmp/homekhelper-debian13 \
 HOMEKHELPER_SFTP_VM_E2E=1 \

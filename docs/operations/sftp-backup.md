@@ -48,5 +48,9 @@ The UI's create/edit/remove controls are covered by
 `tools/sftp_backup_recovery_ui_test.mjs`; the API E2E also verifies reference-only plan creation,
 listing and removal. A real pinned OpenSSH transfer, version isolation,
 failed-upload handling, and staging recovery are exercised by `make sftp-vm-e2e` in a disposable
-Debian VM; see [Development bootstrap](../development/bootstrap.md). These checks do not use a
-public SFTP server.
+Debian VM; see [Development bootstrap](../development/bootstrap.md). The VM gate also uses a
+one-shot SFTP protocol proxy to suppress the successful final-rename acknowledgement after the
+server has committed the rename. It confirms the pending journal, kills the daemon process, then
+restarts it and verifies the exact signed remote version is reconciled without a duplicate version
+or leftover owned staging directory. This exercises a lost final-rename acknowledgement and a
+process-kill restart against the local OpenSSH server; it does not use a public SFTP server.

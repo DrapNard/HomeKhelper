@@ -11,7 +11,7 @@ SupplementaryGroups=homekhelper-wasm-auth
 UMask=0077
 ExecStart=/usr/bin/homekhelper-wasm-component-worker --socket-worker
 Restart=no
-TimeoutStopSec=5
+TimeoutStopSec=5s
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 RemoveIPC=yes
@@ -38,6 +38,3 @@ LockPersonality=yes
 MemoryDenyWriteExecute=no
 MemoryMax=512M
 TasksMax=4
-
-[Install]
-WantedBy=multi-user.target

@@ -104,15 +104,21 @@ def check_component_worker_systemd() -> None:
     if "groupadd --system homekhelper-wasm-auth" not in installer:
         raise RuntimeError("installer must create the dedicated WASM authorization group")
 
-    parser.read(ROOT / "packaging/systemd/homekhelper-wasm-component-worker.service")
-    worker = parser["Service"]
+    worker_parser = configparser.ConfigParser(interpolation=None, strict=False)
+    worker_parser.optionxform = str
+    worker_parser.read(ROOT / "packaging/systemd/homekhelper-wasm-component-worker.service")
+    worker = worker_parser["Service"]
     expected_worker = {
+        "Type": "simple",
         "User": "homekhelper-wasm",
         "Group": "homekhelper-wasm",
         "SupplementaryGroups": "homekhelper-wasm-auth",
         "ExecStart": "/usr/bin/homekhelper-wasm-component-worker --socket-worker",
+        "Restart": "no",
+        "TimeoutStopSec": "5s",
         "MemoryDenyWriteExecute": "no",
         "MemoryMax": "512M",
+        "TasksMax": "4",
         "RestrictAddressFamilies": "AF_UNIX",
         "PrivateNetwork": "yes",
         "NoNewPrivileges": "yes",
@@ -123,6 +129,8 @@ def check_component_worker_systemd() -> None:
             raise RuntimeError(f"isolated component worker must set {key}={value}")
     if worker.get("PrivateTmp") != "yes":
         raise RuntimeError("component worker must retain PrivateTmp isolation")
+    if worker_parser.has_section("Install"):
+        raise RuntimeError("component worker must not be enabled directly; enable its socket unit only")
 
     parser.read(ROOT / "packaging/systemd/homekhelper-wasm-component-worker.socket")
     socket = parser["Socket"]

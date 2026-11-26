@@ -37,6 +37,7 @@ COMPOSE_STARTUP_RECOVERY_GATE = (
 COMPOSE_STARTUP_RECOVERY_GUEST = (
     Path(__file__).parent / "compose_startup_recovery_vm_e2e.py"
 ).read_text()
+SFTP_VM_GATE = (Path(__file__).parent / "sftp_vm_e2e.sh").read_text()
 EXTERNAL_FIREWALL_GATE = (Path(__file__).parent / "external_firewall_vm_e2e.sh").read_text()
 CONTAINER_BROWSER_GATE = (Path(__file__).parent / "ui_browser_vm_e2e.py").read_text()
 PROVISION_VM_GATE = (Path(__file__).parent / "provision_debian13_vm.sh").read_text()
@@ -75,6 +76,25 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_sftp_gate_covers_committed_rename_ack_loss_and_process_restart(self):
+        scenario = SFTP_VM_GATE.split(
+            "# Suppress the successful STATUS response to the final atomic rename", 1
+        )[1].split("# Lose the successful response to a real MKDIR", 1)[0]
+        self.assertIn("rename-response-loss", scenario)
+        self.assertIn("server has\n# committed it", scenario)
+        self.assertIn("restart_daemon KILL", scenario)
+        self.assertIn("durable journal must validate the", scenario)
+        self.assertIn("signed immutable version", scenario)
+        self.assertIn('json.load(sys.stdin)["remote_path"]', scenario)
+        self.assertIn("version-*", scenario)
+        self.assertIn(".homekhelper-staging-*", scenario)
+
+        makefile = (Path(__file__).parents[1] / "Makefile").read_text()
+        self.assertIn("sftp-vm-e2e:", makefile)
+        docs = (Path(__file__).parents[1] / "docs/operations/sftp-backup.md").read_text()
+        self.assertIn("lost final-rename acknowledgement", docs)
+        self.assertIn("process-kill restart", docs)
+
     def test_compose_startup_recovery_gate_is_signed_offline_and_guest_local(self):
         self.assertIn("HOMEKHELPER_RUN_COMPOSE_STARTUP_RECOVERY_VM_E2E", COMPOSE_STARTUP_RECOVERY_GATE)
         self.assertIn('[[ $ssh_host == 127.0.0.1 && $ssh_target == root@127.0.0.1 ]]', COMPOSE_STARTUP_RECOVERY_GATE)
