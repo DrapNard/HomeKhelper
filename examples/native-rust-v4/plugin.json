@@ -1,0 +1,23 @@
+{
+  "format_version": 1,
+  "plugin_api_version": 1,
+  "id": "example.native-rust-v4-echo",
+  "name": "Rust V4 Echo",
+  "version": "1.0.0",
+  "kind": "native",
+  "payload": "libhomekhelper_native_rust_v4_example.so",
+  "operations": [
+    {
+      "operation": {
+        "id": "echo",
+        "title": "Echo JSON",
+        "description": "Returns the submitted JSON unchanged.",
+        "kind": "query",
+        "capability": "app.open",
+        "input_example": { "message": "hello" }
+      },
+      "host_capabilities": [],
+      "authorization_requirements": []
+    }
+  ]
+}

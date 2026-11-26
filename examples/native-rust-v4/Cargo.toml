@@ -1,0 +1,18 @@
+[package]
+name = "homekhelper-native-rust-v4-example"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "homekhelper_native_rust_v4_example"
+crate-type = ["cdylib"]
+
+[dependencies]
+homekhelper-sdk = { path = "../../crates/homekhelper-sdk" }
+
+[dev-dependencies]
+homekhelper-plugin-api = { path = "../../crates/homekhelper-plugin-api" }
+serde_json = "1"
+
+[workspace]

@@ -47,6 +47,22 @@ impl RustNativePluginV1 for Echo {
 homekhelper_plugin_api::export_native_plugin_v1!(Echo);
 ```
 
+## Standalone Rust V4 example
+
+[`examples/native-rust-v4`](../../examples/native-rust-v4) is a separately buildable `cdylib`
+with a V4 echo operation and its package manifest. Its contract test checks the manifest against
+the exported ABI descriptor and invokes the same operation callback that the host loads. On Linux,
+build and stage the package with:
+
+```sh
+./examples/native-rust-v4/build-plugin.sh
+```
+
+This creates `examples/native-rust-v4/dist/` containing `plugin.json` and the shared library named
+by its `payload` field. Treat native output as trusted code: review and sign the package through the
+normal `corec` generation flow before installing it. The generated library alone is not an
+installable or sandboxed plugin.
+
 Build the plugin crate as a `cdylib`. The macro exports the same v1 symbols as the C header, so
 the host's existing signed-generation verification and native loader apply unchanged.
 
