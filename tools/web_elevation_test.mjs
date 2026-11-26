@@ -42,7 +42,7 @@ const stackMatchSource = source.slice(
   source.indexOf('function mergeVisibleStackMembership('),
 );
 const catalogDeploymentProxyHelpers = source.slice(
-  source.indexOf('function catalogDeploymentProxyPublications('),
+  source.indexOf('function catalogDeploymentProxyPlan('),
   source.indexOf('function renderCatalogDeploymentEditor('),
 );
 const composeProxyCleanup = source.slice(
@@ -3606,6 +3606,7 @@ const deploymentProxyContext = vm.createContext({
     'vpn.reverse-proxy',
     'vpn.reverse-proxy.caddy',
     'vpn.reverse-proxy.traefik',
+    'network.external-exposure',
   ]),
   errorMessage: (error, fallback) => error?.message || fallback,
   pluginOperation: async (plugin, operation, input) => {
@@ -3613,24 +3614,29 @@ const deploymentProxyContext = vm.createContext({
     if (plugin === 'vpn.reverse-proxy' && operation === 'list') {
       return structuredClone(deploymentProxyState.routes);
     }
-    if (plugin === 'vpn.reverse-proxy' && operation === 'preflight_upsert') {
+    if (plugin === 'network.external-exposure' && operation === 'list') {
+      return structuredClone(deploymentProxyState.exposures || []);
+    }
+    if (plugin === 'network.external-exposure' && operation === 'list_compose_recoveries') {
+      return { pending: Boolean(deploymentProxyState.pendingRecovery) };
+    }
+    if (
+      ['vpn.reverse-proxy', 'network.external-exposure'].includes(plugin) &&
+      ['preflight_upsert', 'preflight_apply'].includes(operation)
+    ) {
       return { authorized: true };
     }
-    if (plugin === 'vpn.reverse-proxy' && operation === 'upsert') {
-      const index = deploymentProxyState.routes.findIndex((route) => route.id === input.id);
-      if (index < 0) deploymentProxyState.routes.push(structuredClone(input));
-      else deploymentProxyState.routes[index] = structuredClone(input);
+    if (plugin === 'network.external-exposure' && operation === 'replace_compose_state') {
+      if (deploymentProxyState.pendingRecovery) {
+        throw new Error('external provider operation is blocked pending recovery');
+      }
+      deploymentProxyState.routes = structuredClone(input.publications);
+      deploymentProxyState.exposures = structuredClone(input.exposures);
       if (deploymentProxyState.loseRouteWriteResponse) {
         deploymentProxyState.loseRouteWriteResponse = false;
-        throw new Error('route write response was lost');
+        throw new Error('coordinator response was lost');
       }
-      return input;
-    }
-    if (plugin === 'vpn.reverse-proxy' && operation === 'remove') {
-      deploymentProxyState.routes = deploymentProxyState.routes.filter(
-        (route) => route.id !== input.id,
-      );
-      return { removed: input.id };
+      return { applied: true };
     }
     if (
       ['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].includes(plugin) &&
@@ -3656,60 +3662,90 @@ const deploymentProxyEntry = {
     },
   },
 };
-const deploymentPublications = deploymentProxyContext.catalogDeploymentProxyPublications(
-  deploymentProxyEntry,
-  {
-    enabled: true,
-    providerId: 'vpn.reverse-proxy.caddy',
-    exposure: 'both',
-    hostname: 'media.example.test',
-    vpnBind: '100.64.0.10',
-    externalBind: '192.168.1.10',
-  },
-);
+const deploymentPlan = deploymentProxyContext.catalogDeploymentProxyPlan(deploymentProxyEntry, {
+  enabled: true,
+  providerId: 'vpn.reverse-proxy.caddy',
+  exposure: 'both',
+  hostname: 'media.example.test',
+  vpnBind: '100.64.0.10',
+  externalBind: '192.168.1.10',
+  publicAddress: '203.0.113.10',
+});
 assert.deepEqual(
-  JSON.parse(JSON.stringify(deploymentPublications)).map((route) => route.upstream_port),
+  JSON.parse(JSON.stringify(deploymentPlan.publications)).map((route) => route.upstream_port),
   [18080, 18080],
 );
 assert.deepEqual(
-  JSON.parse(JSON.stringify(deploymentPublications)).map((route) => route.mode),
-  ['vpn_only', 'external_tls'],
-  'app deployment creates internal and external Caddy/Traefik routes with explicit modes',
+  JSON.parse(JSON.stringify(deploymentPlan.publications)).map((route) => route.mode),
+  ['vpn_only', 'vpn_only'],
+  'external route remains staged as private until the exposure coordinator applies it',
 );
-await deploymentProxyContext.preflightCatalogDeploymentProxy(deploymentPublications);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(deploymentPlan.exposures)),
+  [
+    {
+      id: 'demo-media-external',
+      publication_id: 'demo-media-external',
+      hostname: 'media.example.test',
+      public_address: '203.0.113.10',
+      proxy_address: '192.168.1.10',
+      external_port: 443,
+      proxy_port: 443,
+      protocol: 'tcp',
+    },
+  ],
+  'public catalog deployments carry the DNS/firewall intent bound to the exact proxy route',
+);
+await deploymentProxyContext.preflightCatalogDeploymentProxy(deploymentPlan);
 assert.equal(
   deploymentProxyEvents.filter((event) => event.operation === 'preflight_upsert').length,
-  2,
-  'both route records are validated before any image pull or container creation',
+  3,
+  'both routes and the external exposure are validated before image pull or container creation',
 );
 assert.equal(
   deploymentProxyEvents.filter((event) => event.operation === 'preflight_apply').length,
-  1,
-  'the selected provider permission is checked before app deployment',
+  2,
+  'proxy and external DNS/firewall providers are checked before app deployment',
 );
 deploymentProxyState.loseRouteWriteResponse = true;
-await assert.rejects(
-  deploymentProxyContext.applyCatalogDeploymentProxy(deploymentPublications),
-  /route write response was lost/,
-  'a committed route whose response is lost must fail app creation visibly',
+await deploymentProxyContext.applyCatalogDeploymentProxy(deploymentPlan);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(deploymentProxyState.routes)),
+  JSON.parse(JSON.stringify(deploymentPlan.publications)),
 );
 assert.deepEqual(
-  deploymentProxyState.routes,
-  [],
-  'failed app route writes remove the possibly committed route and reapply the provider',
+  JSON.parse(JSON.stringify(deploymentProxyState.exposures)),
+  JSON.parse(JSON.stringify(deploymentPlan.exposures)),
 );
-const traefikDeploymentRoute = deploymentProxyContext.catalogDeploymentProxyPublications(
-  deploymentProxyEntry,
-  {
-    enabled: true,
-    providerId: 'vpn.reverse-proxy.traefik',
-    exposure: 'vpn',
-    hostname: 'media.example.test',
-    vpnBind: '100.64.0.10',
-  },
+assert.ok(
+  deploymentProxyEvents.some(
+    (event) =>
+      event.plugin === 'network.external-exposure' && event.operation === 'replace_compose_state',
+  ),
+  'public catalog deployment applies DNS, proxy and firewall state through the coordinated transaction',
 );
-await deploymentProxyContext.preflightCatalogDeploymentProxy(traefikDeploymentRoute);
-await deploymentProxyContext.applyCatalogDeploymentProxy(traefikDeploymentRoute);
+deploymentProxyState.pendingRecovery = true;
+let uncertainPlanError;
+try {
+  await deploymentProxyContext.applyCatalogDeploymentProxy(deploymentPlan);
+  assert.fail('pending external recovery must reject catalog proxy application');
+} catch (error) {
+  uncertainPlanError = error;
+  assert.match(error.message, /recovery/);
+}
+assert.ok(uncertainPlanError?.composeProxyReconciliationUncertain);
+deploymentProxyState.pendingRecovery = false;
+deploymentProxyState.routes = [];
+deploymentProxyState.exposures = [];
+const vpnDeploymentPlan = deploymentProxyContext.catalogDeploymentProxyPlan(deploymentProxyEntry, {
+  enabled: true,
+  providerId: 'vpn.reverse-proxy.traefik',
+  exposure: 'vpn',
+  hostname: 'media.example.test',
+  vpnBind: '100.64.0.10',
+});
+await deploymentProxyContext.preflightCatalogDeploymentProxy(vpnDeploymentPlan);
+await deploymentProxyContext.applyCatalogDeploymentProxy(vpnDeploymentPlan);
 assert.equal(
   deploymentProxyState.routes[0].provider_id,
   'vpn.reverse-proxy.traefik',
@@ -3721,13 +3757,16 @@ assert.ok(
       event.plugin === 'vpn.reverse-proxy.traefik' && event.operation === 'preflight_apply',
   ) &&
     deploymentProxyEvents.some(
-      (event) => event.plugin === 'vpn.reverse-proxy.traefik' && event.operation === 'apply',
+      (event) =>
+        event.plugin === 'network.external-exposure' &&
+        event.operation === 'replace_compose_state' &&
+        event.input.publications?.[0]?.provider_id === 'vpn.reverse-proxy.traefik',
     ),
-  'Traefik permission is preflighted and its route is applied after persistence',
+  'Traefik permission is preflighted and its route is committed through the provider coordinator',
 );
 assert.throws(
   () =>
-    deploymentProxyContext.catalogDeploymentProxyPublications(
+    deploymentProxyContext.catalogDeploymentProxyPlan(
       {
         ...deploymentProxyEntry,
         package: {
@@ -3746,6 +3785,30 @@ assert.throws(
     ),
   /no published TCP port/,
   'UDP-only apps cannot be published through an HTTP reverse proxy',
+);
+assert.throws(
+  () =>
+    deploymentProxyContext.catalogDeploymentProxyPlan(deploymentProxyEntry, {
+      enabled: true,
+      providerId: 'vpn.reverse-proxy.caddy',
+      exposure: 'external',
+      hostname: 'media.example.test',
+      externalBind: '0.0.0.0',
+      publicAddress: '203.0.113.10',
+    }),
+  /private LAN IPv4/,
+  'public proxy routes refuse bind-all and require a private LAN proxy address',
+);
+const catalogDeployEditorSource = source.slice(
+  source.indexOf('function renderCatalogDeploymentEditor('),
+  source.indexOf('function deploymentEditorControl('),
+);
+assert.ok(catalogDeployEditorSource.includes('proxy_public_address'));
+assert.ok(catalogDeployEditorSource.includes('error?.composeProxyReconciliationUncertain'));
+assert.ok(
+  catalogDeployEditorSource.indexOf('error?.composeProxyReconciliationUncertain') <
+    catalogDeployEditorSource.indexOf("pluginOperation('apps.core', 'remove'"),
+  'catalog deployment leaves the workload available for operator recovery when external state is uncertain',
 );
 assert.throws(
   () =>

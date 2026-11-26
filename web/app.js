@@ -9270,8 +9270,9 @@ function renderContainerLogs(root, stack, catalog, runtimeOperations, id) {
   load();
 }
 
-function catalogDeploymentProxyPublications(entry, configuration) {
-  if (!configuration?.enabled) return [];
+function catalogDeploymentProxyPlan(entry, configuration) {
+  const empty = { publications: [], exposures: [] };
+  if (!configuration?.enabled) return empty;
   const providerId = configuration.providerId;
   if (!['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].includes(providerId)) {
     throw new Error('Choose an installed Caddy or Traefik provider.');
@@ -9291,9 +9292,9 @@ function catalogDeploymentProxyPublications(entry, configuration) {
   if (!publishedPort) {
     throw new Error('This workload has no published TCP port for a reverse-proxy route.');
   }
-  const publications = [];
+  const plan = { publications: [], exposures: [] };
   if (exposure === 'vpn' || exposure === 'both') {
-    publications.push({
+    plan.publications.push({
       id: `${entry.id}-vpn`,
       app_id: entry.id,
       provider_id: providerId,
@@ -9304,25 +9305,81 @@ function catalogDeploymentProxyPublications(entry, configuration) {
     });
   }
   if (exposure === 'external' || exposure === 'both') {
-    publications.push({
-      id: `${entry.id}-external`,
+    if (!visiblePluginIds?.has('network.external-exposure')) {
+      throw new Error(
+        'Install and configure external exposure before publishing this app publicly.',
+      );
+    }
+    const id = `${entry.id}-external`;
+    const proxyAddress = String(configuration.externalBind || '').trim();
+    const publicAddress = String(configuration.publicAddress || '').trim();
+    const validIpv4 = (value) => {
+      const parts = value.split('.');
+      return (
+        parts.length === 4 &&
+        parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)
+      );
+    };
+    const privateIpv4 = (value) => {
+      if (!validIpv4(value)) return false;
+      const [first, second] = value.split('.').map(Number);
+      return (
+        first === 10 ||
+        (first === 172 && second >= 16 && second <= 31) ||
+        (first === 192 && second === 168)
+      );
+    };
+    if (!privateIpv4(proxyAddress)) {
+      throw new Error('Enter a private LAN IPv4 address for the reverse proxy listener.');
+    }
+    if (
+      !validIpv4(publicAddress) ||
+      publicAddress.startsWith('0.') ||
+      publicAddress.startsWith('127.')
+    ) {
+      throw new Error('Enter a public IPv4 address for DNS.');
+    }
+    const publication = {
+      id,
       app_id: entry.id,
       provider_id: providerId,
       hostname,
-      bind_address: String(configuration.externalBind || '').trim(),
+      bind_address: proxyAddress,
       upstream_port: publishedPort.host_port,
-      mode: 'external_tls',
+      // External exposure owns DNS/firewall ordering and changes this route to external_tls
+      // only after those providers have accepted the desired state.
+      mode: 'vpn_only',
+    };
+    plan.publications.push(publication);
+    plan.exposures.push({
+      id,
+      publication_id: id,
+      hostname,
+      public_address: publicAddress,
+      proxy_address: proxyAddress,
+      external_port: 443,
+      proxy_port: 443,
+      protocol: 'tcp',
     });
   }
-  return publications;
+  return plan;
 }
 
-async function preflightCatalogDeploymentProxy(publications) {
-  if (!publications.length) return;
+async function preflightCatalogDeploymentProxy(plan) {
+  const publications = plan.publications || [];
+  const exposures = plan.exposures || [];
+  if (!publications.length && !exposures.length) return;
   const current = await pluginOperation('vpn.reverse-proxy', 'list', {});
   if (!Array.isArray(current))
     throw new Error('Reverse proxy returned an invalid publication list.');
   const existingIds = new Set(current.map((item) => item?.id).filter(Boolean));
+  const currentExposures = exposures.length
+    ? await pluginOperation('network.external-exposure', 'list', {})
+    : [];
+  if (!Array.isArray(currentExposures)) {
+    throw new Error('External exposure returned an invalid intent list.');
+  }
+  const existingExposureIds = new Set(currentExposures.map((item) => item?.id).filter(Boolean));
   const providers = new Set();
   for (const publication of publications) {
     if (existingIds.has(publication.id)) {
@@ -9334,33 +9391,28 @@ async function preflightCatalogDeploymentProxy(publications) {
     await pluginOperation('vpn.reverse-proxy', 'preflight_upsert', publication);
     providers.add(publication.provider_id);
   }
+  for (const exposure of exposures) {
+    if (existingExposureIds.has(exposure.id)) {
+      throw new Error(
+        `External exposure ${exposure.id} already exists. Resolve it before deployment.`,
+      );
+    }
+    existingExposureIds.add(exposure.id);
+    const publication = publications.find((item) => item.id === exposure.publication_id);
+    if (!publication) throw new Error('External exposure is missing its proxy route.');
+    await pluginOperation('network.external-exposure', 'preflight_upsert', exposure);
+    await pluginOperation('network.external-exposure', 'preflight_apply', {
+      exposure,
+      publication: { ...publication, mode: 'external_tls' },
+    });
+  }
   for (const providerId of providers) {
     await pluginOperation(providerId, 'preflight_apply', {});
   }
 }
 
-async function applyCatalogDeploymentProxy(publications) {
-  if (!publications.length) return;
-  const attempted = [];
-  try {
-    for (const publication of publications) {
-      // Record before the request: the server may persist the route and lose its response.
-      attempted.push(publication);
-      await pluginOperation('vpn.reverse-proxy', 'upsert', publication);
-    }
-    for (const providerId of new Set(publications.map((item) => item.provider_id))) {
-      await pluginOperation(providerId, 'apply', {});
-    }
-  } catch (error) {
-    try {
-      await removeComposeProxyPublications(attempted);
-    } catch (rollbackError) {
-      throw new Error(
-        `${errorMessage(error, 'Could not apply the reverse-proxy route.')} Route rollback was incomplete: ${errorMessage(rollbackError, 'inspect proxy publications before retrying')}.`,
-      );
-    }
-    throw error;
-  }
+async function applyCatalogDeploymentProxy(plan) {
+  await applyComposeProxyPlan(plan.publications || [], plan.exposures || []);
 }
 
 function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
@@ -9491,7 +9543,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
     const hint = document.createElement('p');
     hint.className = 'hint';
     hint.textContent =
-      'Optional. HomeKhelper stores a typed route, then applies it through the selected installed provider.';
+      'Optional. VPN routes use the selected proxy provider. Public routes also require configured DNS, firewall and proxy providers; HomeKhelper applies them in order.';
     const enabled = document.createElement('input');
     enabled.type = 'checkbox';
     enabled.name = 'proxy_enabled';
@@ -9523,6 +9575,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = label;
+      option.disabled = value !== 'vpn' && !visiblePluginIds?.has('network.external-exposure');
       mode.append(option);
     }
     const modeLabel = document.createElement('label');
@@ -9537,15 +9590,17 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
       type: 'text',
       placeholder: '100.64.0.1',
     });
-    const externalBind = managerTextField(
-      'External bind address',
-      'proxy_external_bind',
-      '0.0.0.0',
-      {
-        type: 'text',
-      },
+    const externalBind = managerTextField('Private LAN proxy address', 'proxy_external_bind', '', {
+      type: 'text',
+      placeholder: '192.168.1.10',
+    });
+    const publicAddress = managerTextField(
+      'Public IPv4 address for DNS',
+      'proxy_public_address',
+      '',
+      { type: 'text', placeholder: 'Your public WAN IPv4 address' },
     );
-    const fields = [providerLabel, modeLabel, hostname, vpnBind, externalBind];
+    const fields = [providerLabel, modeLabel, hostname, vpnBind, externalBind, publicAddress];
     const updateProxyFields = () => {
       const active = enabled.checked;
       fields.forEach((field) => {
@@ -9556,6 +9611,8 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
       vpnBind.querySelector('input').required = active && mode.value !== 'external';
       externalBind.hidden = !active || mode.value === 'vpn';
       externalBind.querySelector('input').required = active && mode.value !== 'vpn';
+      publicAddress.hidden = !active || mode.value === 'vpn';
+      publicAddress.querySelector('input').required = active && mode.value !== 'vpn';
     };
     enabled.onchange = updateProxyFields;
     mode.onchange = updateProxyFields;
@@ -9591,7 +9648,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
     const runtimePlugin = runtimePluginId(runtime);
     submit.disabled = true;
     feedback.hidden = true;
-    let proxyPublications = [];
+    let proxyPlan = { publications: [], exposures: [] };
     try {
       await pluginOperation('apps.core', 'preflight_workload', { id: entry.id });
       if (dependencies.length) {
@@ -9605,15 +9662,16 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
         }
       }
       if (fields.get('proxy_enabled') === 'on') {
-        proxyPublications = catalogDeploymentProxyPublications(entry, {
+        proxyPlan = catalogDeploymentProxyPlan(entry, {
           enabled: true,
           providerId: String(fields.get('proxy_provider')),
           exposure: String(fields.get('proxy_mode')),
           hostname: String(fields.get('proxy_hostname')).trim(),
           vpnBind: String(fields.get('proxy_vpn_bind')).trim(),
           externalBind: String(fields.get('proxy_external_bind')).trim(),
+          publicAddress: String(fields.get('proxy_public_address')).trim(),
         });
-        await preflightCatalogDeploymentProxy(proxyPublications);
+        await preflightCatalogDeploymentProxy(proxyPlan);
       }
       const secretCount = (deployment.secret_environment || []).length;
       const secretNote = secretCount
@@ -9666,8 +9724,12 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
           enabled: true,
         });
         await pluginOperation(runtimePlugin, 'start', { id: entry.id });
-        await applyCatalogDeploymentProxy(proxyPublications);
+        await applyCatalogDeploymentProxy(proxyPlan);
       } catch (error) {
+        if (error?.composeProxyReconciliationUncertain) {
+          error.message = `${errorMessage(error, 'Proxy recovery needs review.')} The workload remains running so pending recovery can inspect its live route safely.`;
+          throw error;
+        }
         await pluginOperation('apps.core', 'remove', { id: entry.id }).catch(() => {});
         await pluginOperation(runtimePlugin, 'remove', { id: entry.id }).catch(() => {});
         throw error;
