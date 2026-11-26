@@ -11135,6 +11135,21 @@ fn managed_container_operation_lock(container: &str) -> Result<File> {
         .context("managed container operation lock was not acquired")
 }
 
+/// Lock both one workload and, when applicable, its shared Compose volume namespace. A migration
+/// operates on the whole shared subvolume, so serializing only the selected service would allow a
+/// sibling service to start after the stopped-consumer check and write during `btrfs send` or
+/// retirement.
+fn managed_volume_operation_ids<'a>(
+    container: &'a str,
+    shared_scope: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut ids = vec![container];
+    if let Some(scope) = shared_scope {
+        ids.push(scope);
+    }
+    ids
+}
+
 fn managed_container_operation_locks(containers: &[&str]) -> Result<Vec<File>> {
     let parent = Path::new(CONTAINER_VOLUME_ROOTS_FILE)
         .parent()
@@ -11767,7 +11782,8 @@ fn validate_managed_volume_copy_target_at_root(
 /// and the kernel-checked send/receive stream. The source is deliberately retained until an
 /// administrator verifies the destination and separately chooses to retire the old copy.
 fn copy_managed_volume(copy: &ManagedVolumeCopy) -> Result<String> {
-    let mut operation_ids = vec![copy.container.as_str()];
+    let mut operation_ids =
+        managed_volume_operation_ids(&copy.container, copy.shared_scope.as_deref());
     if let Some(stopped_container) = &copy.stopped_container {
         operation_ids.push(stopped_container);
     }
@@ -12472,7 +12488,9 @@ fn parse_btrfs_subvolume_uuid(output: &str) -> Result<String> {
 
 fn rollback_managed_volume_copy(rollback: &ManagedVolumeCopyRollback) -> Result<bool> {
     homekhelper_privileged::validate_managed_volume_copy_rollback(rollback)?;
-    let _operation_lock = managed_container_operation_lock(&rollback.container)?;
+    let operation_ids =
+        managed_volume_operation_ids(&rollback.container, rollback.shared_scope.as_deref());
+    let _operation_locks = managed_container_operation_locks(&operation_ids)?;
     let binary = match rollback.runtime {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
@@ -12644,7 +12662,9 @@ fn remove_copy_destination_after_receipt(
 /// workload may exist while the old path is removed.
 fn retire_managed_volume(retirement: &ManagedVolumeRetirement) -> Result<()> {
     homekhelper_privileged::validate_managed_volume_retirement(retirement)?;
-    let _operation_lock = managed_container_operation_lock(&retirement.container)?;
+    let operation_ids =
+        managed_volume_operation_ids(&retirement.container, retirement.shared_scope.as_deref());
+    let _operation_locks = managed_container_operation_locks(&operation_ids)?;
     let binary = match retirement.runtime {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
@@ -12867,7 +12887,9 @@ fn retire_verified_managed_volume_source(
 }
 
 fn recover_managed_volume_copies(recovery: &ManagedVolumeCopyRecovery) -> Result<usize> {
-    let _operation_lock = managed_container_operation_lock(&recovery.container)?;
+    let operation_ids =
+        managed_volume_operation_ids(&recovery.container, recovery.shared_scope.as_deref());
+    let _operation_locks = managed_container_operation_locks(&operation_ids)?;
     let binary = match recovery.runtime {
         ContainerRuntime::Docker => "/usr/bin/docker",
         ContainerRuntime::Podman => "/usr/bin/podman",
@@ -14028,7 +14050,9 @@ fn abort_managed_backup_volume_restore(
 ) -> Result<bool> {
     homekhelper_privileged::validate_managed_backup_snapshot_lease_id(restore_id)?;
     homekhelper_privileged::validate_managed_backup_volume_restore_target(target)?;
-    let _operation_lock = managed_container_operation_locks(&[target.container.as_str()])?;
+    let operation_ids =
+        managed_volume_operation_ids(&target.container, target.shared_scope.as_deref());
+    let _operation_locks = managed_container_operation_locks(&operation_ids)?;
     with_container_volume_registry_lock(|| {
         let mut ledger = read_managed_backup_volume_restore_ledger()?;
         let Some(record) = ledger.restores.get(restore_id).cloned() else {
@@ -17663,6 +17687,54 @@ mod tests {
             fs::read_to_string(&destination).unwrap(),
             "stable source snapshot",
             "the simulated concurrent start cannot alter the copied source snapshot"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_volume_copy_holds_stack_lock_against_sibling_start() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-shared-volume-copy-lock-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lock_root = root.join("locks");
+        fs::create_dir_all(&lock_root).unwrap();
+        let source = root.join("shared-volume");
+        let destination = root.join("copied-volume");
+        fs::write(&source, "stable shared source").unwrap();
+
+        let copy_ids = managed_volume_operation_ids("media-web", Some("media-stack"));
+        let copy_locks = managed_container_operation_locks_at(&lock_root, &copy_ids).unwrap();
+        let worker_lock_root = lock_root.clone();
+        let worker_source = source.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let sibling_start = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _scope_lock =
+                managed_container_operation_locks_at(&worker_lock_root, &["media-stack"]).unwrap();
+            fs::write(worker_source, "late sibling write").unwrap();
+            started_tx.send(()).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(started_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        fs::write(&destination, fs::read(&source).unwrap()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "stable shared source"
+        );
+        drop(copy_locks);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        sibling_start.join().unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "late sibling write");
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "stable shared source"
         );
         fs::remove_dir_all(root).unwrap();
     }
