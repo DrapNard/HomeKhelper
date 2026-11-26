@@ -25,6 +25,17 @@ health checks
         └── fail → rollback
 ```
 
+On Linux, the authenticated daemon accepts the job and asks its fixed privileged helper to start
+`homekhelper-buildd@<job-id>.service`. This is a root-owned, oneshot systemd worker: it reads only
+the bounded job inbox, verifies the signed generation again, and invokes fixed `corec` operations.
+It does not poll, fetch arbitrary URLs, or build caller-provided source. The optional remote
+`homekhelper-builder.service` is a separate service that resolves and builds signed plugin
+generations; the admin UI requests work through the daemon API and displays the durable job state.
+
+The Debian 13 and Fedora signed release installer installs the worker binary and its systemd unit
+alongside HomeKhelper. A fresh install still needs a signed release and an operator-provisioned
+release trust key; there is no public apt/dnf repository or embedded release key in this checkout.
+
 ## Requirements
 
 -   activation should be atomic wherever practical;

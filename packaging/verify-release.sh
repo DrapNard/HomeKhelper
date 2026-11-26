@@ -162,6 +162,9 @@ fi
 [[ -f $package_root/packaging/systemd/homekhelperd.service \
     && ! -L $package_root/packaging/systemd/homekhelperd.service ]] \
     || fail 'daemon service unit is missing from the signed package'
+[[ -f $package_root/packaging/systemd/homekhelper-buildd@.service \
+    && ! -L $package_root/packaging/systemd/homekhelper-buildd@.service ]] \
+    || fail 'signed-generation deployment worker unit is missing from the signed package'
 [[ -f $package_root/packaging/systemd/homekhelper-builder.service \
     && ! -L $package_root/packaging/systemd/homekhelper-builder.service ]] \
     || fail 'remote plugin-builder service unit is missing from the signed package'

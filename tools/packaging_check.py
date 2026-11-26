@@ -76,6 +76,9 @@ def check_systemd() -> None:
     verify_block = installer.split("systemd-analyze verify", 1)[1].split("\nif [[", 1)[0]
     if '"$unit_directory/homekhelper-buildd@.service"' not in verify_block:
         raise RuntimeError("Debian installer must validate the signed-generation worker unit")
+    release_verifier = (ROOT / "packaging/verify-release.sh").read_text()
+    if "packaging/systemd/homekhelper-buildd@.service" not in release_verifier:
+        raise RuntimeError("signed release verifier must require the generation worker unit")
 
 
 def check_component_worker_systemd() -> None:

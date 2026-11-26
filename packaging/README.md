@@ -15,6 +15,10 @@ sudo packaging/install-verified-debian.sh \
 
 The same wrapper dispatches to the signed Debian or Fedora installer selected from `/etc/os-release`.
 The signed Linux bundle must contain both installer entry points and target-matching Linux binaries.
+One invocation installs the complete HomeKhelper service set, including `/usr/bin/homekhelper-buildd`
+and `homekhelper-buildd@.service`; no separate build-worker installer is needed. This systemd unit
+is started for each verified deployment job and remains idle between jobs. The daemon's restricted
+privileged helper starts it with an opaque job ID; the browser never calls systemd directly.
 Fedora's enforcing SELinux mode is refused until a reviewed policy is shipped in a signed release;
 the installer never disables or weakens SELinux. Fedora hosts need `policycoreutils` so the installer
 can determine SELinux state. The wrapper and its verifier must themselves come from a trusted bootstrap source or a previously
