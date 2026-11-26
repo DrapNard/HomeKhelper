@@ -1960,6 +1960,9 @@ const previousComposeStack = {
 const nextComposeStack = { ...previousComposeStack, name: 'Updated media' };
 const composeRollbackContext = vm.createContext({
   runtimePluginId: () => 'containers.docker',
+  composeProxySnapshot: (items, project) => items.map(project),
+  composeProxyRouteSnapshot: (route) => route,
+  composeExposureSnapshot: (exposure) => exposure,
   composeShouldWaitForDependencies: () => true,
   managedVolumeRootMigrations: () => [],
   preflightComposeReconciliation: async () => ({
@@ -2042,8 +2045,12 @@ assert.deepEqual(
 );
 
 const createStackRollbackEvents = [];
+let createStackJournalInput = null;
 const createStackRollbackContext = vm.createContext({
   runtimePluginId: () => 'containers.docker',
+  composeProxySnapshot: (items, project) => items.map(project),
+  composeProxyRouteSnapshot: (route) => route,
+  composeExposureSnapshot: (exposure) => exposure,
   composeShouldWaitForDependencies: () => true,
   managedVolumeRootMigrations: () => [],
   preflightComposeReconciliation: async () => ({
@@ -2052,6 +2059,7 @@ const createStackRollbackContext = vm.createContext({
     sharedMigrations: [],
   }),
   composeStackAfterSelectedRemovals: (stack) => stack,
+  stackMatches: (left, right) => JSON.stringify(left) === JSON.stringify(right),
   composeDependencyDefinitions: () => [],
   waitForComposeDependency: async () => {},
   validateComposeLauncherUrl: (url) => url,
@@ -2065,8 +2073,11 @@ const createStackRollbackContext = vm.createContext({
   restoreComposeLauncherUpdate: async () => {},
   compensateComposeStackWrite: async () => createStackRollbackEvents.push('compensate-stack'),
   rollbackComposePrivateVolumeMigrations: async () => [],
-  pluginOperation: async (plugin, operation) => {
+  pluginOperation: async (plugin, operation, input) => {
     createStackRollbackEvents.push(`${plugin}/${operation}`);
+    if (plugin === 'apps.core' && operation === 'begin_compose_migration') {
+      createStackJournalInput = input;
+    }
     return {};
   },
   errorMessage: (error, fallback) => error?.message || fallback,
@@ -2098,11 +2109,78 @@ await assert.rejects(
   /post-check rejected the created workload/,
 );
 assert.deepEqual(createStackRollbackEvents, [
+  'apps.core/begin_compose_migration',
+  'apps.core/checkpoint_compose_migration',
   'create-workload',
   'apps.core/upsert_stack',
   'compensate-stack',
   'rollback-workload',
+  'apps.core/checkpoint_compose_migration',
 ]);
+assert.ok(
+  createStackRollbackEvents.indexOf('apps.core/begin_compose_migration') <
+    createStackRollbackEvents.indexOf('create-workload'),
+  'a regular first-time stack deployment persists its journal before creating a workload',
+);
+assert.equal(createStackJournalInput.expected_stack_checked, true);
+assert.equal(createStackJournalInput.expected_stack, null);
+assert.equal(createStackJournalInput.review_state.base_stack, null);
+assert.equal(createStackJournalInput.review_state.target_stack.id, 'media');
+assert.equal(createStackJournalInput.review_state.catalog_entries_after[0].id, 'media-new');
+
+const readonlyComposeEvents = [];
+const readonlyComposeContext = vm.createContext({
+  runtimePluginId: () => 'containers.podman',
+  composeProxySnapshot: (items, project) => items.map(project),
+  composeProxyRouteSnapshot: (route) => route,
+  composeExposureSnapshot: (exposure) => exposure,
+  composeShouldWaitForDependencies: () => false,
+  managedVolumeRootMigrations: () => [],
+  preflightComposeReconciliation: async () => ({
+    existingNetworks: ['media-default'],
+    missingNetworks: [],
+    sharedMigrations: [],
+    proxyStateSnapshot: null,
+  }),
+  composeStackAfterSelectedRemovals: (stack) => stack,
+  stackMatches: (left, right) => JSON.stringify(left) === JSON.stringify(right),
+  verifyComposeLauncherUpdates: async () => {},
+  verifyComposeReconciliationApplied: async () => {},
+  pluginOperation: async (plugin, operation) =>
+    readonlyComposeEvents.push(`${plugin}/${operation}`),
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(
+  source.slice(composeRollbackReconcileStart, composeRollbackReconcileEnd),
+  readonlyComposeContext,
+);
+const readonlyStack = { ...previousComposeStack };
+const readonlyWorkload = {
+  id: 'media-web',
+  package: { deployment: { ports: [], volumes: [] } },
+};
+const readonlyResult = await readonlyComposeContext.reconcileComposeWorkloads(
+  {
+    runtime: 'podman',
+    actions: [
+      {
+        action: 'unchanged',
+        id: 'media-web',
+        previous: readonlyWorkload,
+        next: readonlyWorkload,
+        app: { id: 'media-web' },
+      },
+    ],
+    removalCandidates: [],
+    previousStack: readonlyStack,
+    nextStack: readonlyStack,
+    prefix: 'media',
+    networkSnapshot: ['media-default'],
+  },
+  new Map(),
+);
+assert.equal(readonlyResult.unchanged, 1);
+assert.deepEqual(readonlyComposeEvents, [], 'a no-op Compose apply does not create a journal');
 
 const managedMigrationsStart = source.indexOf('function managedVolumeRootMigrations(');
 const updateWorkloadStart = source.indexOf('async function updateCatalogWorkloadWithRollback(');

@@ -1117,6 +1117,75 @@ async function appGrantPartialFailureReloadsAndCanRetry() {
   assert.equal(requests.filter(([, options]) => options.method === 'POST').length, 4);
 }
 
+async function appWorkspaceRulesAvoidSanitizedGroupIdCollisions() {
+  const rules = [];
+  const form = {
+    dataset: { ensureAppsWorkspace: 'true' },
+    values: {
+      id: 'team-colon-app-view',
+      priority: '100',
+      subject_kind: 'group',
+      subject_value: 'team:ops',
+      subject_key: '',
+      resource: 'app:media',
+      action: 'app.view',
+      effect: 'allow',
+    },
+  };
+  const error = new ElementStub();
+  error.hidden = true;
+  const dialog = { close() {} };
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#create-acl-rule-form') return form;
+        if (selector === '#create-acl-rule-error') return error;
+        if (selector === '#create-acl-rule-dialog') return dialog;
+        return new ElementStub();
+      },
+    },
+    FormData: FormDataStub,
+    json: async (url, options = {}) => {
+      if (url !== '/api/v1/policy/rules') throw new Error(`Unexpected request: ${url}`);
+      if (options.method === 'POST') {
+        const rule = JSON.parse(options.body);
+        if (rules.some((existing) => existing.id === rule.id)) {
+          throw Object.assign(new Error('Rule id already exists.'), { status: 409 });
+        }
+        rules.push(rule);
+        return rule;
+      }
+      return structuredClone(rules);
+    },
+    subjectLabel: (subject) => `${Object.keys(subject)[0]}:${Object.values(subject)[0]}`,
+    renderAclRules() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.handler = document.querySelector('#create-acl-rule-form').onsubmit;`,
+    context,
+  );
+
+  await context.handler({ currentTarget: form, preventDefault() {} });
+  Object.assign(form.values, {
+    id: 'team-dash-app-view',
+    subject_value: 'team-ops',
+  });
+  await context.handler({ currentTarget: form, preventDefault() {} });
+
+  const workspaceRules = rules.filter(
+    (rule) => rule.resource === 'plugin:apps.core' && rule.action === 'plugin.view',
+  );
+  assert.equal(workspaceRules.length, 2, 'each distinct group gets an Apps workspace allow');
+  assert.notEqual(workspaceRules[0].id, workspaceRules[1].id);
+  assert.deepEqual(
+    new Set(workspaceRules.map((rule) => rule.subject.group)),
+    new Set(['team:ops', 'team-ops']),
+  );
+  assert.equal(error.hidden, true, 'both ACL forms complete without a partial-save error');
+}
+
 async function aclGrantResponseLossIsVerifiedFromServer() {
   const rules = [];
   const renderedRules = [];
@@ -2106,6 +2175,7 @@ await groupMembershipFlow();
 await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
 await appGrantPartialFailureReloadsAndCanRetry();
+await appWorkspaceRulesAvoidSanitizedGroupIdCollisions();
 await aclGrantResponseLossIsVerifiedFromServer();
 await adminUserGroupAppFileAclJourney();
 await singleSessionGroupAppFilePermissionJourney();

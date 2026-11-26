@@ -90,6 +90,7 @@ function descendants(node) {
 const requests = [];
 let operationHandler = async (...args) => {
   requests.push(args);
+  if (args[1] === 'available_mounts') return [{ id: 'usb1' }];
   return {};
 };
 let confirmResult = true;
@@ -197,15 +198,11 @@ vm.runInContext(
   ),
   context,
 );
-vm.runInContext(
-  between('function removableBackupPlanEditor(', 'async function renderRemovableBackupsManager('),
-  context,
-);
-
 const root = new Element('main');
-context.removableBackupPlanEditor(root);
+await context.removableBackupPlanEditor(root);
 const form = descendants(root).find((element) => element.tagName === 'form');
 assert.ok(form, 'plan editor renders a form');
+requests.length = 0;
 const fields = (name) => descendants(form).find((element) => element.name === name);
 fields('id').value = 'usb-documents';
 fields('name').value = 'USB Documents';
@@ -224,6 +221,7 @@ assert.match(
 );
 
 fields('source').value = 'files/documents/2026';
+requests.length = 0;
 await form.onsubmit({ preventDefault() {} });
 assert.equal(requests.length, 1, 'a valid plan is saved using the declared upsert operation');
 assert.equal(
@@ -254,7 +252,8 @@ const existing = {
 };
 const previousConfirmResult = confirmResult;
 confirmResult = false;
-context.removableBackupPlanEditor(root, existing);
+await context.removableBackupPlanEditor(root, existing);
+requests.length = 1;
 const editForm = descendants(root).find((element) => element.tagName === 'form');
 for (const [name, value] of Object.entries({
   id: existing.id,
@@ -277,7 +276,7 @@ const manager = between(
   'async function renderRemovableBackupsManager(',
   'async function renderSftpBackupsManager(',
 );
-for (const operation of ['list', 'upsert', 'remove', 'run', 'list_versions', 'verify', 'restore']) {
+for (const operation of ['list', 'available_mounts', 'upsert', 'remove', 'run', 'list_versions', 'verify', 'restore']) {
   assert.ok(
     source.includes(`'backup.removable', '${operation}'`) ||
       manager.includes(`'backup.removable', '${operation}'`),

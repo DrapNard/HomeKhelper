@@ -69,6 +69,25 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   health under enforcing mode.
 - No macOS, host-disk, formatting, or external-network test was run in this follow-up.
 
+## Linux single-node recovery and ACL follow-up — 2026-11-26
+
+- Apps workspace ACL creation now allocates a collision-safe rule ID. Two valid group names that
+  normalize to the same display slug retain independent access. The focused browser test and API
+  E2E create both groups, prove each grant, remove one without affecting the other, then verify
+  access is denied after both grants are removed.
+- Compose writes a bounded write-ahead journal before each mutating workload, stack, network or
+  proxy change. It records base/target stack, catalog and proxy snapshots; stack compare-and-swap
+  rejects stale previews. Proxy sagas remain manual-review only after interruption, and no-op
+  plans create no journal. Targeted Apps recovery and installed UI tests pass.
+- Migration recovery now accounts for copy receipts checkpointed in its own journal. A possible
+  published copy blocks automatic rollback even if the privileged helper's receipt ledger is empty;
+  malformed or unmatched receipts also fail closed. The eight focused recovery tests pass.
+- Removable backup setup now lists only active mount IDs allowed by `storage.view`. Plan listing and
+  create/run/version/verify/restore operations enforce the volume ACL, and restore rechecks it before
+  publication. The UI handles offline configured media without asking users to type a mount ID.
+  The complete removable backup suite passes 28 tests; UI, API and JavaScript syntax checks pass.
+- These focused changes have not yet been qualified together in a fresh signed VM candidate.
+
 ## Single-node Linux follow-up — 2026-11-26 (continued)
 
 - `homekhelper-buildd` is already packaged as a per-job systemd worker. The admin generation

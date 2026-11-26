@@ -593,25 +593,29 @@ impl BackupRemovablePlugin {
         Ok(plans)
     }
 
-    /// Add the current mount availability to the on-demand plan listing. Plans remain persisted
-    /// independently from hotplug state, so an unplugged drive stays visible and can recover
-    /// automatically when the same configured mount becomes available again. This deliberately
-    /// exposes only availability, never the host mount path or inspector diagnostics.
-    fn list_with_mount_status(&self) -> Result<Vec<serde_json::Value>> {
-        self.list()?
-            .into_iter()
-            .map(|plan| {
-                let mount_available =
-                    removable_mount(&self.mount_root, &plan.mount_id, self.inspector.as_ref())
-                        .is_ok();
-                let mut entry = serde_json::to_value(plan)?;
-                let object = entry
-                    .as_object_mut()
-                    .context("removable-media backup plan is not an object")?;
-                object.insert("mount_available".into(), mount_available.into());
-                Ok(entry)
-            })
-            .collect()
+    /// Return only opaque IDs of active removable mounts that the caller may view. Mount paths
+    /// and device identity stay inside this provider; callers cannot turn an inventory response
+    /// into arbitrary host path access.
+    fn available_mount_ids(&self) -> Result<Vec<String>> {
+        let root = fs::canonicalize(&self.mount_root)
+            .context("resolve configured removable-media mount root")?;
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&root).context("list configured removable-media mounts")? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !portable_identifier(&name) {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                continue;
+            }
+            if removable_mount(&root, &name, self.inspector.as_ref()).is_ok() {
+                ids.push(name);
+            }
+        }
+        ids.sort();
+        Ok(ids)
     }
 
     fn plan(&self, id: &str) -> Result<RemovableBackupPlan> {
@@ -666,6 +670,15 @@ fn portable_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+async fn require_volume_view(context: &InvocationContext, mount_id: &str) -> Result<()> {
+    let resource = format!("storage:volume:{mount_id}");
+    if context.can(&resource, "storage.view").await? {
+        Ok(())
+    } else {
+        bail!("removable-media backup is not authorized for storage volume {mount_id}")
+    }
 }
 
 fn validate_relative_path(value: &str, label: &str) -> Result<()> {
@@ -2200,6 +2213,14 @@ impl Plugin for BackupRemovablePlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "available_mounts".into(),
+                title: "List authorized removable destinations".into(),
+                description: "List active removable mounts that the current user may view. Only opaque mount IDs are returned.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.removable.manage".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
                 id: "upsert".into(),
                 title: "Create or update removable-media backup plan".into(),
                 description: source_description.into(),
@@ -2254,7 +2275,7 @@ impl Plugin for BackupRemovablePlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" => Ok("plugin:backup.removable".into()),
+            "list" | "available_mounts" => Ok("plugin:backup.removable".into()),
             "upsert" | "remove" | "run" | "list_versions" | "verify" | "restore" => {
                 let id = input
                     .get("id")
@@ -2269,7 +2290,12 @@ impl Plugin for BackupRemovablePlugin {
 
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
         match operation {
-            "list" => Ok(serde_json::to_value(self.list_with_mount_status()?)?),
+            "list" => {
+                bail!("removable backup plan listing requires an invocation authorization context")
+            }
+            "available_mounts" => {
+                bail!("removable mount inventory requires an invocation authorization context")
+            }
             "upsert" => {
                 let plan: RemovableBackupPlan = serde_json::from_value(input)?;
                 validate_plan(&plan)?;
@@ -2414,8 +2440,56 @@ impl Plugin for BackupRemovablePlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
-        if operation != "restore" {
-            return self.invoke(operation, input).await;
+        match operation {
+            "available_mounts" => {
+                let mut visible = Vec::new();
+                for id in self.available_mount_ids()? {
+                    let resource = format!("storage:volume:{id}");
+                    if context.can(&resource, "storage.view").await? {
+                        visible.push(serde_json::json!({ "id": id }));
+                    }
+                }
+                return Ok(serde_json::Value::Array(visible));
+            }
+            "list" => {
+                let mut visible = Vec::new();
+                for plan in self.list()? {
+                    let resource = format!("storage:volume:{}", plan.mount_id);
+                    let plan_resource = format!("backup.removable:{}", plan.id);
+                    if context.can(&plan_resource, "backup.removable.view").await?
+                        && context.can(&resource, "storage.view").await?
+                    {
+                        let mount_available = removable_mount(
+                            &self.mount_root,
+                            &plan.mount_id,
+                            self.inspector.as_ref(),
+                        )
+                        .is_ok();
+                        let mut entry = serde_json::to_value(plan)?;
+                        entry["mount_available"] = mount_available.into();
+                        visible.push(entry);
+                    }
+                }
+                return Ok(serde_json::Value::Array(visible));
+            }
+            "upsert" => {
+                let plan: RemovableBackupPlan = serde_json::from_value(input.clone())?;
+                validate_plan(&plan)?;
+                require_volume_view(&context, &plan.mount_id).await?;
+                return self.invoke(operation, input).await;
+            }
+            "remove" => return self.invoke(operation, input).await,
+            "run" | "list_versions" | "verify" => {
+                let id = input
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("removable-media backup plan id is required")?;
+                let plan = self.plan(id)?;
+                require_volume_view(&context, &plan.mount_id).await?;
+                return self.invoke(operation, input).await;
+            }
+            "restore" => {}
+            _ => bail!("unknown removable-media backup operation {operation}"),
         }
         let _operation = self.operation_gate.enter()?;
         let id = input
@@ -2439,6 +2513,7 @@ impl Plugin for BackupRemovablePlugin {
             .context("managed restore destination is required")?
             .to_owned();
         let plan = self.plan(id)?;
+        require_volume_view(&context, &plan.mount_id).await?;
         let mount_root = self.mount_root.clone();
         let inspector = self.inspector.clone();
         let preflight_plan = plan.clone();
@@ -2515,6 +2590,22 @@ impl Plugin for BackupRemovablePlugin {
         // Restoring from removable media may take a long time. Recheck the same destination and
         // manifest paths after staging and immediately before the atomic publish so a policy
         // revocation during the copy cannot still write the restored tree.
+        let storage_resource = format!("storage:volume:{}", plan.mount_id);
+        let storage_allowed = context
+            .can(&storage_resource, "storage.view")
+            .await
+            .with_context(|| format!("revalidate removable restore access for {storage_resource}"));
+        match storage_allowed {
+            Ok(true) => {}
+            Ok(false) => {
+                cleanup_prepared_restore(prepared).await?;
+                bail!("removable-media storage access was revoked before restore publication")
+            }
+            Err(error) => {
+                cleanup_prepared_restore(prepared).await?;
+                return Err(error);
+            }
+        }
         for resource in &resources {
             let decision = context.can(resource, "file.write").await.with_context(|| {
                 format!("revalidate removable restore authorization for {resource}")
@@ -2633,10 +2724,41 @@ mod tests {
         denied_resource: Option<String>,
     }
 
+    struct StorageViewPolicy {
+        allowed_mount_id: Option<String>,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for StorageViewPolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(match action {
+                "backup.removable.view" => true,
+                "storage.view" => self
+                    .allowed_mount_id
+                    .as_deref()
+                    .is_some_and(|mount_id| resource == format!("storage:volume:{mount_id}")),
+                _ => false,
+            })
+        }
+    }
+
+    fn storage_view_context(allowed_mount_id: Option<&str>) -> InvocationContext {
+        InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(StorageViewPolicy {
+                allowed_mount_id: allowed_mount_id.map(str::to_owned),
+            }),
+        )
+    }
+
     #[async_trait]
     impl InvocationAuthorizer for FileWritePolicy {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
-            Ok(action == "file.write" && self.denied_resource.as_deref() != Some(resource))
+            Ok(match action {
+                "storage.view" => true,
+                "file.write" => self.denied_resource.as_deref() != Some(resource),
+                _ => false,
+            })
         }
     }
 
@@ -2648,6 +2770,9 @@ mod tests {
     #[async_trait]
     impl InvocationAuthorizer for RevokingFileWritePolicy {
         async fn can(&self, _: &str, action: &str) -> Result<bool> {
+            if action == "storage.view" {
+                return Ok(true);
+            }
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(action == "file.write" && call < self.allowed_calls)
         }
@@ -2667,6 +2792,101 @@ mod tests {
         fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
             Ok(Some(test_mount_identity(mount)?))
         }
+    }
+
+    struct NamedRemovableMounts;
+
+    impl RemovableMountInspector for NamedRemovableMounts {
+        fn removable_mount_identity(&self, mount: &Path) -> Result<Option<RemovableMountIdentity>> {
+            match mount.file_name().and_then(|name| name.to_str()) {
+                Some("usb1" | "usb2") => Ok(Some(test_mount_identity(mount)?)),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removable_mount_picker_and_plans_obey_storage_view_acl() {
+        let root = root("authorized-removable-mounts");
+        let source_root = root.join("source");
+        let mount_root = root.join("mounts");
+        fs::create_dir_all(&source_root).unwrap();
+        fs::create_dir_all(mount_root.join("usb1")).unwrap();
+        fs::create_dir_all(mount_root.join("usb2")).unwrap();
+        fs::create_dir_all(mount_root.join("not-removable")).unwrap();
+
+        let plugin = BackupRemovablePlugin::with_mount_inspector(
+            source_root,
+            mount_root.clone(),
+            Arc::new(NamedRemovableMounts),
+        );
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let picker = plugin
+            .invoke_with_context(
+                "available_mounts",
+                serde_json::json!({}),
+                storage_view_context(Some("usb2")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(picker, serde_json::json!([{ "id": "usb2" }]));
+        assert!(!picker.to_string().contains(mount_root.to_str().unwrap()));
+        let non_removable = plugin
+            .invoke_with_context(
+                "available_mounts",
+                serde_json::json!({}),
+                storage_view_context(Some("not-removable")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_removable, serde_json::json!([]));
+
+        let mut denied_plan = plan();
+        denied_plan.mount_id = "usb1".into();
+        let denied = plugin
+            .invoke_with_context(
+                "upsert",
+                serde_json::to_value(&denied_plan).unwrap(),
+                storage_view_context(Some("usb2")),
+            )
+            .await;
+        assert!(denied.is_err());
+        assert!(plugin.plan(&denied_plan.id).is_err());
+
+        let mut allowed_plan = denied_plan.clone();
+        allowed_plan.mount_id = "usb2".into();
+        plugin
+            .invoke_with_context(
+                "upsert",
+                serde_json::to_value(&allowed_plan).unwrap(),
+                storage_view_context(Some("usb2")),
+            )
+            .await
+            .unwrap();
+        let visible = plugin
+            .invoke_with_context(
+                "list",
+                serde_json::json!({}),
+                storage_view_context(Some("usb2")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(visible.as_array().unwrap().len(), 1);
+        assert_eq!(visible[0]["mount_id"], "usb2");
+
+        let hidden = plugin
+            .invoke_with_context("list", serde_json::json!({}), storage_view_context(None))
+            .await
+            .unwrap();
+        assert_eq!(hidden, serde_json::json!([]));
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn test_mount_identity(mount: &Path) -> Result<RemovableMountIdentity> {
@@ -3556,7 +3776,14 @@ mod tests {
             .invoke("upsert", serde_json::to_value(plan()).unwrap())
             .await
             .unwrap();
-        let listed = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        let listed = plugin
+            .invoke_with_context(
+                "list",
+                serde_json::json!({}),
+                storage_view_context(Some("usb1")),
+            )
+            .await
+            .unwrap();
         assert_eq!(listed[0]["mount_id"], "usb1");
         assert!(listed[0].get("mount_path").is_none());
         fs::remove_dir_all(root).unwrap();
@@ -3585,18 +3812,39 @@ mod tests {
             .await
             .unwrap();
 
-        let online = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        let online = plugin
+            .invoke_with_context(
+                "list",
+                serde_json::json!({}),
+                storage_view_context(Some("usb1")),
+            )
+            .await
+            .unwrap();
         assert_eq!(online[0]["mount_available"], true);
         assert_eq!(online[0]["id"], "usb-documents");
 
         inspector.0.store(false, Ordering::Release);
-        let unplugged = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        let unplugged = plugin
+            .invoke_with_context(
+                "list",
+                serde_json::json!({}),
+                storage_view_context(Some("usb1")),
+            )
+            .await
+            .unwrap();
         assert_eq!(unplugged[0]["mount_available"], false);
         assert_eq!(unplugged[0]["id"], "usb-documents");
         assert!(!unplugged.to_string().contains("/mounts/usb1"));
 
         inspector.0.store(true, Ordering::Release);
-        let reconnected = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        let reconnected = plugin
+            .invoke_with_context(
+                "list",
+                serde_json::json!({}),
+                storage_view_context(Some("usb1")),
+            )
+            .await
+            .unwrap();
         assert_eq!(reconnected[0]["mount_available"], true);
         assert_eq!(reconnected[0]["id"], "usb-documents");
         fs::remove_dir_all(root).unwrap();

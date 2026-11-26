@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -1240,6 +1241,157 @@ def main() -> int:
                 raise RuntimeError(
                     f"app list exposed an unauthorized or disabled application: {visible_apps}"
                 )
+            # These valid group names normalize to the same readable UI slug if the
+            # Apps-workspace helper rule uses lossy punctuation replacement. Keep their
+            # grants distinct, then prove that removing each rule changes the real API
+            # authorization without affecting the other group.
+            collision_groups = (
+                ("team:ops", "group-team-ops-apps-core-view"),
+                ("team-ops", "group-team-ops-apps-core-view-1"),
+            )
+            collision_view_rule_ids = ("team-ops-app-view", "team-dash-app-view")
+            for group_name, _rule_id in collision_groups:
+                expect_status(
+                    lambda group_name=group_name: request(
+                        opener,
+                        "/api/v1/groups",
+                        {"name": group_name, "display_name": group_name},
+                        csrf,
+                    ),
+                    201,
+                )
+                expect_status(
+                    lambda group_name=group_name: request(
+                        opener,
+                        f"/api/v1/groups/{urllib.parse.quote(group_name, safe='')}/members",
+                        {"username": "limiteduser", "member": True},
+                        csrf,
+                    ),
+                    200,
+                )
+            for (group_name, rule_id), view_rule_id in zip(
+                collision_groups, collision_view_rule_ids, strict=True
+            ):
+                group_workspace_rule = {
+                    "id": rule_id,
+                    "priority": 100,
+                    "subject": {"group": group_name},
+                    "resource": "plugin:apps.core",
+                    "action": "plugin.view",
+                    "effect": "allow",
+                }
+                expect_status(
+                    lambda group_workspace_rule=group_workspace_rule: request(
+                        opener, "/api/v1/policy/rules", group_workspace_rule, csrf
+                    ),
+                    200,
+                )
+                group_app_rule = {
+                    "id": view_rule_id,
+                    "priority": 100,
+                    "subject": {"group": group_name},
+                    "resource": "app:limited-app",
+                    "action": "app.view",
+                    "effect": "allow",
+                }
+                expect_status(
+                    lambda group_app_rule=group_app_rule: request(
+                        opener, "/api/v1/policy/rules", group_app_rule, csrf
+                    ),
+                    200,
+                )
+            # Remove the original group's rules to isolate the two collision-prone grants.
+            for base_rule_id in ("e2e-view-apps-shell", "e2e-view-limited-app"):
+                expect_status(
+                    lambda base_rule_id=base_rule_id: request(
+                        opener,
+                        f"/api/v1/policy/rules/{urllib.parse.quote(base_rule_id, safe='')}",
+                        csrf=csrf,
+                        method="DELETE",
+                    ),
+                    200,
+                )
+            for (group_name, _workspace_rule_id), view_rule_id in zip(
+                collision_groups, collision_view_rule_ids, strict=True
+            ):
+                with request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/list",
+                    {},
+                    limited_csrf,
+                ) as response:
+                    if [app["id"] for app in json.load(response)] != ["limited-app"]:
+                        raise RuntimeError(
+                            f"Apps access was lost while group {group_name} remained allowed"
+                        )
+                expect_status(
+                    lambda view_rule_id=view_rule_id: request(
+                        opener,
+                        f"/api/v1/policy/rules/{urllib.parse.quote(view_rule_id, safe='')}",
+                        csrf=csrf,
+                        method="DELETE",
+                    ),
+                    200,
+                )
+                if view_rule_id == collision_view_rule_ids[0]:
+                    with request(
+                        limited_opener,
+                        "/api/v1/plugins/apps.core/operations/list",
+                        {},
+                        limited_csrf,
+                    ) as response:
+                        if [app["id"] for app in json.load(response)] != ["limited-app"]:
+                            raise RuntimeError("removing one group ACL revoked the other group's access")
+            with request(
+                limited_opener,
+                "/api/v1/plugins/apps.core/operations/list",
+                {},
+                limited_csrf,
+            ) as response:
+                if json.load(response) != []:
+                    raise RuntimeError("removing both group app rules did not hide the app")
+            for group_name, workspace_rule_id in collision_groups:
+                with request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/list",
+                    {},
+                    limited_csrf,
+                ) as response:
+                    if json.load(response) != []:
+                        raise RuntimeError("workspace access alone exposed an app without app.view")
+                expect_status(
+                    lambda workspace_rule_id=workspace_rule_id: request(
+                        opener,
+                        f"/api/v1/policy/rules/{urllib.parse.quote(workspace_rule_id, safe='')}",
+                        csrf=csrf,
+                        method="DELETE",
+                    ),
+                    200,
+                )
+                if workspace_rule_id == collision_groups[0][1]:
+                    with request(
+                        limited_opener,
+                        "/api/v1/plugins/apps.core/operations/list",
+                        {},
+                        limited_csrf,
+                    ) as response:
+                        if json.load(response) != []:
+                            raise RuntimeError("removing one workspace ACL revoked the app-only boundary")
+            expect_status(
+                lambda: request(
+                    limited_opener,
+                    "/api/v1/plugins/apps.core/operations/list",
+                    {},
+                    limited_csrf,
+                ),
+                403,
+            )
+            # Restore the original rule for the remaining app-management assertions.
+            expect_status(
+                lambda: request(opener, "/api/v1/policy/rules", list_rule, csrf),
+                200,
+            )
+            expect_status(lambda: request(opener, "/api/v1/policy/rules", view_rule, csrf), 200)
             deny_rule = {**allow_rule, "id": "e2e-deny-limited-apps", "effect": "deny"}
             expect_status(lambda: request(opener, "/api/v1/policy/rules", deny_rule, csrf), 200)
             expect_status(

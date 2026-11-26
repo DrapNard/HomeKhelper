@@ -111,6 +111,9 @@ fn compose_migration_transition_allowed(
 }
 
 fn serialize_compose_migration(journal: &ComposeMigrationJournal) -> Result<String> {
+    if let Some(review_state) = &journal.review_state {
+        validate_compose_migration_review_state(review_state, &journal.stack_id, &journal.runtime)?;
+    }
     let serialized = serde_json::to_string(journal)?;
     if serialized.len() > MAX_COMPOSE_MIGRATION_RECORD_BYTES {
         bail!("Compose migration recovery journal exceeds its size limit")
@@ -229,6 +232,64 @@ fn validate_compose_migration_recovery(recovery: &ComposeMigrationRecovery) -> R
         .any(|receipt| !receipt.is_object())
     {
         bail!("Compose migration contains an invalid storage receipt")
+    }
+    Ok(())
+}
+
+fn validate_compose_migration_review_state(
+    review_state: &ComposeMigrationReviewState,
+    stack_id: &str,
+    runtime: &str,
+) -> Result<()> {
+    const MAX_PROXY_ITEMS: usize = 512;
+    let stacks = [
+        review_state.base_stack.as_ref(),
+        review_state.target_stack.as_ref(),
+    ];
+    for stack in stacks.into_iter().flatten() {
+        AppsPlugin::validate_stack(stack)?;
+        if stack.id != stack_id || format!("{:?}", stack.runtime).to_lowercase() != runtime {
+            bail!("Compose review state contains a stack from another transaction")
+        }
+    }
+    if review_state.catalog_entries_before.len() > MAX_CATALOG_IMPORT_ENTRIES
+        || review_state.catalog_entries_after.len() > MAX_CATALOG_IMPORT_ENTRIES
+    {
+        bail!("Compose review state exceeds its workload item limit")
+    }
+    for entry in review_state
+        .catalog_entries_before
+        .iter()
+        .chain(&review_state.catalog_entries_after)
+    {
+        AppsPlugin::validate_catalog(entry)?;
+        if entry.runtime != runtime || !entry.id.starts_with(&format!("{stack_id}-")) {
+            bail!("Compose review state contains a workload from another transaction")
+        }
+    }
+    let proxy_items = review_state
+        .proxy_routes_before
+        .iter()
+        .chain(&review_state.proxy_routes_after)
+        .chain(&review_state.proxy_exposures_before)
+        .chain(&review_state.proxy_exposures_after);
+    let item_count = review_state.proxy_routes_before.len()
+        + review_state.proxy_routes_after.len()
+        + review_state.proxy_exposures_before.len()
+        + review_state.proxy_exposures_after.len();
+    if item_count > MAX_PROXY_ITEMS {
+        bail!("Compose review state exceeds its proxy item limit")
+    }
+    for item in proxy_items {
+        let Some(object) = item.as_object() else {
+            bail!("Compose review state contains a malformed proxy item")
+        };
+        let Some(id) = object.get("id").and_then(serde_json::Value::as_str) else {
+            bail!("Compose review state contains a proxy item without an identifier")
+        };
+        if !portable_identifier(id) || object.len() > 16 {
+            bail!("Compose review state contains an invalid proxy identifier")
+        }
     }
     Ok(())
 }
@@ -371,8 +432,30 @@ struct ComposeMigrationJournal {
     parent_id: Option<uuid::Uuid>,
     #[serde(default)]
     resume: Option<ComposeMigrationResume>,
+    /// Immutable snapshots make interrupted stack/proxy sagas inspectable without replaying them.
+    #[serde(default)]
+    review_state: Option<ComposeMigrationReviewState>,
     #[serde(default)]
     resolution: Option<ComposeMigrationResolution>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ComposeMigrationReviewState {
+    base_stack: Option<AppStack>,
+    target_stack: Option<AppStack>,
+    #[serde(default)]
+    catalog_entries_before: Vec<AppCatalogEntry>,
+    #[serde(default)]
+    catalog_entries_after: Vec<AppCatalogEntry>,
+    #[serde(default)]
+    proxy_routes_before: Vec<serde_json::Value>,
+    #[serde(default)]
+    proxy_routes_after: Vec<serde_json::Value>,
+    #[serde(default)]
+    proxy_exposures_before: Vec<serde_json::Value>,
+    #[serde(default)]
+    proxy_exposures_after: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1440,6 +1523,14 @@ impl AppsPlugin {
             removal_confirmation: String,
             #[serde(default)]
             has_proxy_configurations: bool,
+            /// When supplied by the Compose UI, atomically compare the stack read in preflight
+            /// with the live row before opening the write-ahead journal.
+            #[serde(default)]
+            expected_stack_checked: bool,
+            #[serde(default)]
+            expected_stack: Option<AppStack>,
+            #[serde(default)]
+            review_state: Option<ComposeMigrationReviewState>,
         }
         let request: Request = serde_json::from_value(input)?;
         if !portable_identifier(&request.stack_id)
@@ -1462,6 +1553,9 @@ impl AppsPlugin {
                 || !request.selected_removals.is_empty()
                 || !request.removal_confirmation.is_empty()
                 || request.has_proxy_configurations
+                || request.expected_stack_checked
+                || request.expected_stack.is_some()
+                || request.review_state.is_some()
             {
                 bail!("a Compose retry must reuse its server-stored target intent")
             }
@@ -1506,6 +1600,27 @@ impl AppsPlugin {
         } else {
             None
         };
+        if request.expected_stack_checked {
+            if request
+                .expected_stack
+                .as_ref()
+                .is_some_and(|stack| stack.id != request.stack_id)
+            {
+                bail!("Compose expected stack does not match its transaction identifier")
+            }
+            if let Some(review_state) = &request.review_state {
+                validate_compose_migration_review_state(
+                    review_state,
+                    &request.stack_id,
+                    &request.runtime,
+                )?;
+                if review_state.base_stack != request.expected_stack {
+                    bail!("Compose review state does not match the expected stack snapshot")
+                }
+            }
+        } else if request.expected_stack.is_some() || request.review_state.is_some() {
+            bail!("Compose recovery snapshots require an expected stack check")
+        }
         let now = compose_migration_now();
         let journal = ComposeMigrationJournal {
             version: COMPOSE_MIGRATION_VERSION,
@@ -1520,10 +1635,27 @@ impl AppsPlugin {
             recovery: ComposeMigrationRecovery::default(),
             parent_id: request.resume_of,
             resume,
+            review_state: request.review_state,
             resolution: None,
         };
         let serialized = serialize_compose_migration(&journal)?;
         self.store()?.transaction(|transaction| {
+            if request.expected_stack_checked {
+                let stored: Option<String> = transaction
+                    .query_row(
+                        "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                        (STACKS_NAMESPACE, &journal.stack_id),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let current = stored
+                    .as_deref()
+                    .map(serde_json::from_str::<AppStack>)
+                    .transpose()?;
+                if current != request.expected_stack {
+                    bail!("Compose stack changed since preflight; preview and apply it again")
+                }
+            }
             // Bound journal growth without deleting recoverable work. Only completed records
             // older than 30 days are eligible; needs_attention is retained until an operator
             // explicitly resolves it.
@@ -3447,6 +3579,115 @@ mod tests {
     }
 
     #[test]
+    fn compose_write_ahead_journal_binds_stack_snapshot_and_proxy_recovery_state() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let base_stack = AppStack {
+            manifest_version: 1,
+            id: "media".into(),
+            name: "Media".into(),
+            runtime: AppStackRuntime::Podman,
+            app_ids: vec!["media-web".into()],
+            networks: vec!["media-default".into()],
+            enabled: true,
+        };
+        let target_stack = AppStack {
+            name: "Updated media".into(),
+            ..base_stack.clone()
+        };
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &base_stack.id,
+                &serde_json::to_string(&base_stack).unwrap(),
+            )
+            .unwrap();
+        let before = serde_json::json!({
+            "id":"media-web-vpn",
+            "app_id":"media-web",
+            "provider_id":"vpn.reverse-proxy.caddy",
+            "hostname":"media.home.test",
+            "bind_address":"100.64.0.2",
+            "upstream_port":8080,
+            "mode":"vpn_only"
+        });
+        let after = serde_json::json!({
+            "id":"media-web-vpn",
+            "app_id":"media-web",
+            "provider_id":"vpn.reverse-proxy.caddy",
+            "hostname":"media.home.test",
+            "bind_address":"100.64.0.2",
+            "upstream_port":8181,
+            "mode":"vpn_only"
+        });
+        let begun = plugin
+            .begin_compose_migration(serde_json::json!({
+                "stack_id":"media",
+                "runtime":"podman",
+                "expected_stack_checked":true,
+                "expected_stack":base_stack,
+                "review_state":{
+                    "base_stack":base_stack,
+                    "target_stack":target_stack,
+                    "proxy_routes_before":[before],
+                    "proxy_routes_after":[after],
+                    "proxy_exposures_before":[],
+                    "proxy_exposures_after":[]
+                },
+                "has_proxy_configurations":true
+            }))
+            .unwrap();
+        assert_eq!(begun["revision"], 0);
+        assert_eq!(begun["stack_id"], "media");
+        assert_eq!(
+            begun["review_state"]["proxy_routes_before"][0]["upstream_port"],
+            8080
+        );
+        assert_eq!(
+            begun["review_state"]["proxy_routes_after"][0]["upstream_port"],
+            8181
+        );
+
+        let restarted_plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let journals = restarted_plugin.list_compose_migrations().unwrap();
+        assert_eq!(journals[0].id.to_string(), begun["id"].as_str().unwrap());
+        assert_eq!(
+            journals[0].review_state.as_ref().unwrap().target_stack,
+            Some(target_stack)
+        );
+
+        let changed_stack = AppStack {
+            name: "Changed by another writer".into(),
+            ..base_stack.clone()
+        };
+        store
+            .put(
+                STACKS_NAMESPACE,
+                &changed_stack.id,
+                &serde_json::to_string(&changed_stack).unwrap(),
+            )
+            .unwrap();
+        let stale = restarted_plugin.begin_compose_migration(serde_json::json!({
+            "stack_id":"media",
+            "runtime":"podman",
+            "expected_stack_checked":true,
+            "expected_stack":base_stack,
+            "has_proxy_configurations":true
+        }));
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("changed since preflight")
+        );
+        assert_eq!(restarted_plugin.list_compose_migrations().unwrap().len(), 1);
+    }
+
+    #[test]
     fn compose_migration_attention_is_retained_until_rollback_is_confirmed() {
         let plugin = AppsPlugin {
             state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
@@ -3690,6 +3931,7 @@ mod tests {
             recovery: ComposeMigrationRecovery::default(),
             parent_id: None,
             resume: None,
+            review_state: None,
             resolution: None,
         };
         let old_attention = ComposeMigrationJournal {

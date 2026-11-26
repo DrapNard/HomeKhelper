@@ -31,7 +31,11 @@ struct MigrationRecovery {
     #[serde(default)]
     private_copy_attempts: Vec<VolumeCopy>,
     #[serde(default)]
+    private_copy_receipts: Vec<Value>,
+    #[serde(default)]
     shared_copy_attempts: Vec<VolumeCopy>,
+    #[serde(default)]
+    shared_copy_receipts: Vec<Value>,
     #[serde(default)]
     stopped_consumers: Vec<StoppedConsumer>,
 }
@@ -158,6 +162,13 @@ async fn recover_one(
     let mut copies = recovery.private_copy_attempts.clone();
     copies.extend(recovery.shared_copy_attempts.clone());
 
+    // The journal is an independent durable record of a completed publication. Never infer
+    // "no destination" from an empty helper ledger when the application already checkpointed a
+    // receipt: retain the workload backups and require the explicit elevated recovery flow.
+    let (mut published_copy_needs_elevation, journal_receipt_failures) =
+        inspect_journaled_copy_receipts(&recovery, &copies);
+    failures.extend(journal_receipt_failures);
+
     // First remove only unpublished receive/snapshot staging. The privileged helper validates
     // managed-root IDs and refuses any final-volume or source deletion.
     let mut staging_targets = BTreeSet::new();
@@ -196,7 +207,6 @@ async fn recover_one(
     // Resolve copy responses that the old browser may have lost. A receipt is accepted only when
     // every identity field matches the durable write-ahead intent; the helper repeats the UUID and
     // source-presence checks before deleting the destination.
-    let mut published_copy_needs_elevation = false;
     for copy in &copies {
         match invoke_as_user(
             core,
@@ -431,6 +441,51 @@ fn receipt_identity_matches(receipt: &Value, copy: &VolumeCopy) -> bool {
         && receipt.get("source_root").and_then(Value::as_str) == Some(copy.source_root.as_str())
         && receipt.get("target_root").and_then(Value::as_str) == Some(copy.target_root.as_str())
         && receipt.get("shared_scope").and_then(Value::as_str) == copy.shared_scope.as_deref()
+}
+
+fn inspect_journaled_copy_receipts(
+    recovery: &MigrationRecovery,
+    copies: &[VolumeCopy],
+) -> (bool, Vec<String>) {
+    let receipts = recovery
+        .private_copy_receipts
+        .iter()
+        .chain(&recovery.shared_copy_receipts);
+    let mut has_published_copy = false;
+    let mut failures = Vec::new();
+
+    for receipt in receipts {
+        // A durable receipt means publication may already have happened, even if its fields are
+        // damaged or the privileged helper's own receipt ledger is unavailable.
+        has_published_copy = true;
+        let matching_copies: Vec<_> = copies
+            .iter()
+            .filter(|copy| receipt_identity_matches(receipt, copy))
+            .collect();
+        if matching_copies.len() != 1 {
+            failures.push(
+                "a journaled volume-copy receipt does not match exactly one saved copy intent"
+                    .into(),
+            );
+            continue;
+        }
+
+        let uuid_is_canonical = receipt
+            .get("target_subvolume_uuid")
+            .and_then(Value::as_str)
+            .is_some_and(|uuid| {
+                Uuid::parse_str(uuid)
+                    .is_ok_and(|parsed| !parsed.is_nil() && parsed.to_string() == uuid)
+            });
+        if !uuid_is_canonical {
+            failures.push(format!(
+                "{}/{} journaled destination UUID is invalid",
+                matching_copies[0].container, matching_copies[0].volume
+            ));
+        }
+    }
+
+    (has_published_copy, failures)
 }
 
 fn journal_is_recoverable_for(journal: &MigrationJournal, user_id: Uuid) -> bool {
@@ -748,6 +803,29 @@ mod tests {
         })
     }
 
+    fn copy_intent_record() -> VolumeCopy {
+        serde_json::from_value(json!({
+            "runtime": "podman",
+            "container": "demo-web",
+            "volume": "web-data",
+            "source_root": "volume-source-1",
+            "target_root": "volume-target-1"
+        }))
+        .expect("valid copy intent")
+    }
+
+    fn published_copy_receipt() -> Value {
+        json!({
+            "container": "demo-web",
+            "volume": "web-data",
+            "source_root": "volume-source-1",
+            "target_root": "volume-target-1",
+            "target_subvolume_uuid": "123e4567-e89b-42d3-a456-426614174000",
+            "destination_verified": true,
+            "source_present": true
+        })
+    }
+
     #[test]
     fn only_pre_apply_journals_for_the_initiating_user_are_recoverable() {
         let user_id = Uuid::new_v4();
@@ -774,6 +852,60 @@ mod tests {
         for malformed in [json!({}), json!({"revision": "2"}), json!({"revision": -1})] {
             assert!(claimed_revision(&malformed).is_err(), "{malformed}");
         }
+    }
+
+    #[test]
+    fn journaled_published_receipt_requires_review_even_without_helper_ledger_evidence() {
+        let recovery: MigrationRecovery = serde_json::from_value(json!({
+            "private_copy_attempts": [copy_intent()["private_copy_attempts"][0].clone()],
+            "private_copy_receipts": [published_copy_receipt()]
+        }))
+        .expect("valid recovery receipt");
+
+        let (requires_elevation, failures) =
+            inspect_journaled_copy_receipts(&recovery, &[copy_intent_record()]);
+
+        assert!(requires_elevation);
+        assert!(failures.is_empty());
+    }
+
+    #[test]
+    fn malformed_or_unmatched_journaled_receipts_still_block_automatic_restore() {
+        let mut malformed = published_copy_receipt();
+        malformed["target_subvolume_uuid"] = json!("not-a-uuid");
+        let recovery: MigrationRecovery = serde_json::from_value(json!({
+            "private_copy_receipts": [malformed]
+        }))
+        .expect("receipt is retained for conservative review");
+        let (requires_elevation, failures) =
+            inspect_journaled_copy_receipts(&recovery, &[copy_intent_record()]);
+        assert!(requires_elevation);
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("UUID is invalid"))
+        );
+
+        let mismatched: MigrationRecovery = serde_json::from_value(json!({
+            "shared_copy_receipts": [published_copy_receipt()]
+        }))
+        .expect("receipt is retained for conservative review");
+        let (requires_elevation, failures) = inspect_journaled_copy_receipts(&mismatched, &[]);
+        assert!(requires_elevation);
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("does not match"))
+        );
+    }
+
+    #[test]
+    fn empty_journaled_receipts_do_not_block_prepublication_recovery() {
+        let recovery = MigrationRecovery::default();
+        let (requires_elevation, failures) =
+            inspect_journaled_copy_receipts(&recovery, &[copy_intent_record()]);
+        assert!(!requires_elevation);
+        assert!(failures.is_empty());
     }
 
     #[test]

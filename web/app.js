@@ -4459,15 +4459,20 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
           existing.effect === 'allow',
       );
       if (!hasWorkspaceAccess) {
-        const workspaceId = `${subjectKind}-${subjectValue}-apps-core-view`.replace(
-          /[^A-Za-z0-9._-]/g,
-          '-',
-        );
+        const workspaceIdStem = `${subjectKind}-${subjectValue}-apps-core-view`
+          .replace(/[^A-Za-z0-9._-]/g, '-')
+          .slice(0, 112);
+        const ruleIds = new Set(rules.map((existing) => existing.id));
+        let workspaceId = workspaceIdStem;
+        for (let suffix = 1; ruleIds.has(workspaceId); suffix += 1) {
+          const suffixText = `-${suffix}`;
+          workspaceId = `${workspaceIdStem.slice(0, 128 - suffixText.length)}${suffixText}`;
+        }
         await json('/api/v1/policy/rules', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            id: workspaceId.slice(0, 128),
+            id: workspaceId,
             priority: rule.priority,
             subject: rule.subject,
             resource: 'plugin:apps.core',
@@ -7702,7 +7707,11 @@ function appendComposeMigrationJournalDetails(row, journal) {
   const pre = document.createElement('pre');
   pre.className = 'operation-result-json';
   pre.textContent = JSON.stringify(
-    { recovery: journal.recovery, resolution: journal.resolution || null },
+    {
+      recovery: journal.recovery,
+      review_state: journal.review_state || null,
+      resolution: journal.resolution || null,
+    },
     null,
     2,
   );
@@ -7721,9 +7730,9 @@ async function renderComposeMigrationRecovery(shell) {
   if (!Array.isArray(journals) || !journals.length) return;
   const section = document.createElement('section');
   section.className = 'ui-alert ui-alert--warning';
-  section.setAttribute('aria-label', 'Interrupted Compose migrations');
+  section.setAttribute('aria-label', 'Interrupted Compose operations');
   const title = document.createElement('strong');
-  title.textContent = 'Compose migration recovery';
+  title.textContent = 'Compose operation recovery';
   section.append(title);
   for (const journal of journals) {
     const row = document.createElement('div');
@@ -7738,13 +7747,13 @@ async function renderComposeMigrationRecovery(shell) {
       const detail = document.createElement('p');
       detail.className = 'workspace-intro';
       detail.textContent =
-        'The daemon is resuming safe migration recovery. Any published destination data is preserved for administrator review.';
+        'The service is recovering staged work. Any copied data is preserved for administrator review.';
       row.append(detail);
     } else if (['preparing', 'staging', 'needs_attention'].includes(journal.phase)) {
       const recover = document.createElement('button');
       recover.type = 'button';
       recover.className = 'ui-button ui-button--secondary';
-      recover.textContent = 'Recover staged migration';
+      recover.textContent = 'Recover staged operation';
       recover.onclick = async () => {
         recover.disabled = true;
         try {
@@ -7754,7 +7763,7 @@ async function renderComposeMigrationRecovery(shell) {
           recover.disabled = false;
           const failure = document.createElement('p');
           failure.className = 'ui-alert ui-alert--warning';
-          failure.textContent = errorMessage(error, 'Compose migration recovery failed.');
+          failure.textContent = errorMessage(error, 'Compose operation recovery failed.');
           row.append(failure);
         }
       };
@@ -7791,7 +7800,7 @@ async function renderComposeMigrationRecovery(shell) {
       const detail = document.createElement('p');
       detail.className = 'workspace-intro';
       detail.textContent =
-        'This migration cannot be replayed automatically. Inspect the live workloads, catalog, managed volumes, and proxy routes. Closing this review records your acknowledgement that the result is uncertain and that no rollback was performed.';
+        'This operation cannot be replayed automatically. Inspect the live workloads, saved stack and workload snapshots, managed-volume receipts, and proxy routes. Closing this review records that you checked the live state; HomeKhelper will perform no rollback.';
       row.append(detail);
       appendComposeMigrationJournalDetails(row, journal);
       const review = document.createElement('button');
@@ -13317,7 +13326,7 @@ async function preflightComposeReconciliation(
     }
   }
   onProgress('Compose preflight complete.');
-  return { existingNetworks, missingNetworks, sharedMigrations };
+  return { existingNetworks, missingNetworks, sharedMigrations, proxyStateSnapshot };
 }
 
 async function verifyComposeReconciliationApplied(
@@ -13806,7 +13815,7 @@ async function reconcileComposeWorkloads(
   if (selectedRemovals.size && removalConfirmation !== confirmation) {
     throw new Error(`Confirm deletions by entering ${confirmation}.`);
   }
-  const { existingNetworks, missingNetworks, sharedMigrations } =
+  const { existingNetworks, missingNetworks, sharedMigrations, proxyStateSnapshot } =
     await preflightComposeReconciliation(
       plan,
       selectedRemovals,
@@ -13864,6 +13873,79 @@ async function reconcileComposeWorkloads(
   const journalStoppedConsumers = new Map();
   let stackWriteAttempted = false;
   const nextStack = composeStackAfterSelectedRemovals(plan.nextStack, selectedRemovals);
+  const proxyPlans = plan.actions
+    .flatMap((item) => [
+      ...(item.proxyPlan || []).map((route) => ({
+        id: route.next?.id || route.previous?.id,
+        next: route.next,
+      })),
+      ...(item.proxyCreatePlan || []).map((publication) => ({
+        id: publication.id,
+        next: item.proxyExposurePlan?.some((exposure) => exposure.publication_id === publication.id)
+          ? { ...publication, mode: 'external_tls' }
+          : publication,
+      })),
+    ])
+    .concat(
+      plan.removalCandidates
+        .filter((item) => selectedRemovals.has(item.id))
+        .flatMap((item) =>
+          (item.proxyPlan || []).map((route) => ({
+            id: route.previous?.id || route.next?.id,
+            next: null,
+          })),
+        ),
+    );
+  const exposurePlans = plan.actions
+    .flatMap((item) =>
+      (item.proxyExposurePlan || []).map((exposure) => ({ id: exposure.id, next: exposure })),
+    )
+    .concat(
+      plan.removalCandidates
+        .filter((item) => selectedRemovals.has(item.id))
+        .flatMap((item) =>
+          (item.proxyPlan || [])
+            .filter((route) => route.exposure)
+            .map((route) => ({ id: route.exposure.id, next: null })),
+        ),
+    );
+  const proxyRoutesBefore = composeProxySnapshot(
+    proxyStateSnapshot?.routes || [],
+    composeProxyRouteSnapshot,
+  );
+  const proxyExposuresBefore = composeProxySnapshot(
+    proxyStateSnapshot?.exposures || [],
+    composeExposureSnapshot,
+  );
+  const proxyRoutesAfterById = new Map(proxyRoutesBefore.map((route) => [route.id, route]));
+  for (const route of proxyPlans) {
+    if (!route.id) continue;
+    if (route.next) proxyRoutesAfterById.set(route.id, composeProxyRouteSnapshot(route.next));
+    else proxyRoutesAfterById.delete(route.id);
+  }
+  const proxyExposuresAfterById = new Map(
+    proxyExposuresBefore.map((exposure) => [exposure.id, exposure]),
+  );
+  for (const exposure of exposurePlans) {
+    if (!exposure.id) continue;
+    if (exposure.next)
+      proxyExposuresAfterById.set(exposure.id, composeExposureSnapshot(exposure.next));
+    else proxyExposuresAfterById.delete(exposure.id);
+  }
+  const proxyRoutesAfter = [...proxyRoutesAfterById.values()].sort((left, right) =>
+    left.id.localeCompare(right.id),
+  );
+  const proxyExposuresAfter = [...proxyExposuresAfterById.values()].sort((left, right) =>
+    left.id.localeCompare(right.id),
+  );
+  const hasProxyConfigurations =
+    proxyConfigurations.size > 0 || proxyPlans.length > 0 || exposurePlans.length > 0;
+  const hasMutations =
+    plan.actions.some((item) => item.action !== 'unchanged') ||
+    selectedRemovals.size > 0 ||
+    missingNetworks.length > 0 ||
+    !stackMatches(plan.previousStack, nextStack) ||
+    hasProxyConfigurations;
   let durableJournal = null;
   const checkpointMigration = async (phase = 'staging') => {
     if (!durableJournal) return;
@@ -13920,7 +14002,7 @@ async function reconcileComposeWorkloads(
       durableJournal = committed;
     }
   };
-  if (migrations.length || sharedMigrations.length || resumeOptions?.resume_of) {
+  if (hasMutations || migrations.length || sharedMigrations.length || resumeOptions?.resume_of) {
     durableJournal = await pluginOperation('apps.core', 'begin_compose_migration', {
       stack_id: nextStack?.id || plan.prefix,
       runtime: plan.runtime,
@@ -13932,17 +14014,26 @@ async function reconcileComposeWorkloads(
         : Object.fromEntries(plan.actions.map((item) => [item.id, item.next.name])),
       selected_removals: resumeOptions?.resume_of ? undefined : [...selectedRemovals].sort(),
       removal_confirmation: resumeOptions?.resume_of ? undefined : removalConfirmation,
-      has_proxy_configurations:
-        proxyConfigurations.size > 0 ||
-        plan.actions.some(
-          (item) =>
-            item.proxyPlan?.length ||
-            item.proxyCreatePlan?.length ||
-            item.proxyExposurePlan?.length,
-        ) ||
-        plan.removalCandidates.some(
-          (item) => selectedRemovals.has(item.id) && item.proxyPlan?.length,
-        ),
+      has_proxy_configurations: hasProxyConfigurations,
+      expected_stack_checked: !resumeOptions?.resume_of,
+      expected_stack: resumeOptions?.resume_of ? undefined : plan.previousStack || null,
+      review_state: resumeOptions?.resume_of
+        ? undefined
+        : {
+            base_stack: plan.previousStack || null,
+            target_stack: nextStack || null,
+            catalog_entries_before: [
+              ...plan.actions.map((item) => item.previous).filter(Boolean),
+              ...plan.removalCandidates
+                .filter((item) => selectedRemovals.has(item.id))
+                .map((item) => item.previous),
+            ],
+            catalog_entries_after: plan.actions.map((item) => item.next).filter(Boolean),
+            proxy_routes_before: proxyRoutesBefore,
+            proxy_routes_after: proxyRoutesAfter,
+            proxy_exposures_before: proxyExposuresBefore,
+            proxy_exposures_after: proxyExposuresAfter,
+          },
     });
   }
   try {
@@ -18549,7 +18640,7 @@ function removablePlanFromFields(fields, existing = null) {
   };
 }
 
-function removableBackupPlanEditor(root, existing = null) {
+async function removableBackupPlanEditor(root, existing = null) {
   const editor = document.createElement('section');
   editor.className = 'ui-card ui-animate-in manager-editor';
   const heading = document.createElement('h2');
@@ -18557,9 +18648,29 @@ function removableBackupPlanEditor(root, existing = null) {
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'Choose an existing storage mount ID created by the Storage tools. This plan writes only to a mounted removable device and never mounts or formats a drive.';
+    'Choose a removable volume you are allowed to access. HomeKhelper writes only to an active mount and never mounts or formats a drive.';
   const form = document.createElement('form');
   form.className = 'manager-form';
+  const mountField = document.createElement('label');
+  mountField.className = 'field-label ui-field';
+  mountField.append('Removable volume');
+  const mountSelect = document.createElement('select');
+  mountSelect.name = 'mount_id';
+  mountSelect.required = true;
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Select an authorized removable volume';
+  mountSelect.append(placeholder);
+  mountField.append(mountSelect);
+  const mountHelp = document.createElement('small');
+  mountHelp.className = 'field-hint';
+  mountHelp.textContent =
+    'Only mounted removable volumes permitted by your storage access rules appear here.';
+  mountField.append(mountHelp);
+  const mountLoadError = document.createElement('small');
+  mountLoadError.className = 'login-error';
+  mountLoadError.hidden = true;
+  mountField.append(mountLoadError);
   form.append(
     managerTextField('Plan identifier', 'id', existing?.id || '', {
       required: true,
@@ -18568,11 +18679,7 @@ function removableBackupPlanEditor(root, existing = null) {
       readOnly: Boolean(existing),
     }),
     managerTextField('Name', 'name', existing?.name || '', { required: true }),
-    managerTextField('Storage mount ID', 'mount_id', existing?.mount_id || '', {
-      required: true,
-      pattern: '[A-Za-z0-9][A-Za-z0-9._-]{0,95}',
-      placeholder: 'usb1',
-    }),
+    mountField,
     managerTextField('Managed source folder', 'source', existing?.source || '', {
       required: true,
       placeholder: 'files/documents',
@@ -18611,8 +18718,45 @@ function removableBackupPlanEditor(root, existing = null) {
       renderRemovableBackupsManager(root).catch((error) => renderPluginError(root, error)),
   });
   const save = ui.button('Save plan', { variant: 'primary', type: 'submit' });
+  save.disabled = true;
   actions.append(cancel, save);
   form.append(enabled, feedback, actions);
+  try {
+    const mounts = await pluginOperation('backup.removable', 'available_mounts', {});
+    for (const mount of Array.isArray(mounts) ? mounts : []) {
+      if (!mount || !validRemovableMountIdentifier(mount.id)) continue;
+      const option = document.createElement('option');
+      option.value = mount.id;
+      option.textContent = mount.id;
+      mountSelect.append(option);
+    }
+    if (
+      existing?.mount_id &&
+      ![...mountSelect.children].some((option) => option.value === existing.mount_id)
+    ) {
+      const option = document.createElement('option');
+      option.value = existing.mount_id;
+      option.textContent = `${existing.mount_id} (currently unavailable)`;
+      mountSelect.append(option);
+    }
+    mountSelect.value = existing?.mount_id || '';
+    save.disabled = mountSelect.children.length <= 1;
+    if (!save.disabled) mountLoadError.hidden = true;
+    else {
+      mountLoadError.textContent =
+        'No authorized removable volume is mounted. Connect one and confirm its storage access first.';
+      mountLoadError.hidden = false;
+    }
+  } catch (error) {
+    mountLoadError.textContent = errorMessage(
+      error,
+      'Could not load authorized removable volumes.',
+    );
+    mountLoadError.hidden = false;
+  }
+  mountSelect.onchange = () => {
+    save.disabled = !mountSelect.value;
+  };
   form.onsubmit = async (event) => {
     event.preventDefault();
     let plan;
