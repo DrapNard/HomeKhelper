@@ -564,7 +564,12 @@ impl RecoverableTpmVaultStore {
     const RECOVERY_AAD: &'static [u8] = b"homekhelper-recoverable-tpm-key-v1";
 
     pub fn is_recoverable_root(root: impl AsRef<Path>) -> bool {
-        root.as_ref().join(Self::DIRECTORY).exists()
+        match std::fs::symlink_metadata(root.as_ref().join(Self::DIRECTORY)) {
+            // Do not follow the format marker: even a dangling symlink means the recoverable
+            // format was selected or tampered with and must make backend selection fail closed.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Ok(_) | Err(_) => true,
+        }
     }
 
     /// Create an empty recoverable vault. The destination must be absent; the key itself is
@@ -2718,7 +2723,7 @@ pub fn platform_default_with_tpm_provider(
     #[cfg(target_os = "linux")]
     {
         let root = root.as_ref().to_owned();
-        if root.join(RecoverableTpmVaultStore::DIRECTORY).exists() {
+        if RecoverableTpmVaultStore::is_recoverable_root(&root) {
             return match RecoverableTpmVaultStore::open_with_tpm_provider(root, tpm_provider) {
                 Ok(store) => Box::new(store),
                 Err(_) => Box::new(UnavailableSecretStore),
@@ -2786,6 +2791,35 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         ))
+    }
+
+    #[cfg(all(target_os = "linux", unix))]
+    #[tokio::test]
+    async fn dangling_recoverable_marker_fails_closed_without_creating_a_fallback_store() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_vault_root();
+        create_private_directory(&root).unwrap();
+        symlink(
+            "missing-recoverable-vault",
+            root.join(RecoverableTpmVaultStore::DIRECTORY),
+        )
+        .unwrap();
+
+        assert!(RecoverableTpmVaultStore::is_recoverable_root(&root));
+        let store = platform_default_with_tpm_provider(&root, None);
+        assert!(matches!(store.kind(), SecretBackendKind::Unavailable));
+        assert!(
+            store
+                .put("backup", "credential", b"must-not-downgrade")
+                .await
+                .is_err()
+        );
+        assert!(!root.join(EncryptedVaultStore::MASTER_KEY_FILE).exists());
+        assert!(!root.join("backup").exists());
+
+        std::fs::remove_file(root.join(RecoverableTpmVaultStore::DIRECTORY)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

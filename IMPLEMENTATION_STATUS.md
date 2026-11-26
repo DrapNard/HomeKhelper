@@ -86,6 +86,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   create/run/version/verify/restore operations enforce the volume ACL, and restore rechecks it before
   publication. The UI handles offline configured media without asking users to type a mount ID.
   The complete removable backup suite passes 28 tests; UI, API and JavaScript syntax checks pass.
+- Linux SecretStore selection now treats a dangling or unreadable recovery marker as an existing
+  recoverable format and fails closed instead of creating a different encrypted-vault backend.
+  The isolated dangling-marker regression passes and confirms no fallback key/store is created.
 - These focused changes have not yet been qualified together in a fresh signed VM candidate.
 
 ## Single-node Linux follow-up — 2026-11-26 (continued)
