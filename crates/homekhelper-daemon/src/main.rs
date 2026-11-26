@@ -3887,16 +3887,22 @@ mod tests {
             &payload_path,
             wat::parse_str(
                 r#"(module
+                    (import "homekhelper" "can"
+                        (func $can (param i32 i32 i32 i32) (result i32)))
                     (memory (export "memory") 1)
-                    (func (export "alloc") (param i32) (result i32) i32.const 32)
-                    (func (export "run") (param $pointer i32) (param $length i32) (result i64)
-                        local.get $length
-                        i64.extend_i32_u
-                        i64.const 32
-                        i64.shl
-                        local.get $pointer
-                        i64.extend_i32_u
-                        i64.or))"#,
+                    (data (i32.const 0) "app:media")
+                    (data (i32.const 32) "app.view")
+                    (data (i32.const 64) "true")
+                    (data (i32.const 80) "false")
+                    (func (export "alloc") (param i32) (result i32) i32.const 128)
+                    (func (export "run") (param i32 i32) (result i64)
+                        i32.const 0 i32.const 9 i32.const 32 i32.const 8 call $can
+                        i32.const 1 i32.eq
+                        if (result i64)
+                            i64.const 17179869248
+                        else
+                            i64.const 21474836560
+                        end))"#,
             )
             .unwrap(),
         )
@@ -4026,7 +4032,51 @@ mod tests {
         assert_eq!(requirements.len(), 1);
         assert_eq!(requirements[0].resource, "app:media");
         assert_eq!(requirements[0].action, "app.view");
-        assert_eq!(plugin.invoke("run", input.clone()).await.unwrap(), input);
+        let mut subject = homekhelper_auth::Subject::bootstrap_admin();
+        subject.username = "alice".into();
+        core.policy
+            .upsert_rule(&homekhelper_core::AclRule {
+                id: "signed-wasm-target-allow".into(),
+                priority: 10,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "app:media".into(),
+                action: "app.view".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.policy
+            .upsert_rule(&homekhelper_core::AclRule {
+                id: "signed-wasm-target-deny".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("alice".into()),
+                resource: "app:media".into(),
+                action: "app.view".into(),
+                effect: homekhelper_core::AclEffect::Deny,
+            })
+            .unwrap();
+        let invocation_context = || {
+            homekhelper_plugin_api::InvocationContext::new(
+                subject.clone(),
+                homekhelper_api::core_invocation_authorizer(core.clone(), subject.clone()),
+            )
+        };
+        assert_eq!(
+            plugin
+                .invoke_with_context("run", input.clone(), invocation_context())
+                .await
+                .unwrap(),
+            serde_json::json!(false),
+            "the signed WASM guest must receive the central author's deny decision"
+        );
+        core.policy.remove_rule("signed-wasm-target-deny").unwrap();
+        assert_eq!(
+            plugin
+                .invoke_with_context("run", input.clone(), invocation_context())
+                .await
+                .unwrap(),
+            serde_json::json!(true),
+            "the same signed WASM guest must receive the central author's allow decision"
+        );
         let controller =
             GenerationPluginController::new(Arc::clone(&core), Arc::new(generation)).unwrap();
         let statuses = controller.list().unwrap();

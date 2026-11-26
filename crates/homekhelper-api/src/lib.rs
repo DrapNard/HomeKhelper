@@ -12809,6 +12809,48 @@ mod tests {
         )
         .await;
         assert_eq!(challenge_status, StatusCode::OK);
+
+        let mut csrf_wrong = recovery_headers.clone();
+        csrf_wrong.insert(
+            "x-csrf-token",
+            HeaderValue::from_static("invalid-recovery-csrf"),
+        );
+        let rejected_wrong_csrf = recover_password(
+            State(state.clone()),
+            csrf_wrong,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(rejected_wrong_csrf.status(), StatusCode::UNAUTHORIZED);
+
+        let mut csrf_missing = recovery_headers.clone();
+        csrf_missing.remove("x-csrf-token");
+        let rejected_missing_csrf = recover_password(
+            State(state.clone()),
+            csrf_missing,
+            Json(BrowserRecoveryRequest {
+                username: "admin".into(),
+                recovery_code: recovery_code.clone(),
+                new_password: "a replacement password long enough".into(),
+            }),
+        )
+        .await;
+        assert_eq!(rejected_missing_csrf.status(), StatusCode::FORBIDDEN);
+        assert!(
+            core.auth
+                .authenticate_password("admin", "correct horse battery staple")
+                .is_ok(),
+            "rejected CSRF attempts must not change the password"
+        );
+        assert!(
+            core.auth.authenticate_session(&old_session.token).is_ok(),
+            "rejected CSRF attempts must not revoke the current session"
+        );
+
         let response = recover_password(
             State(state.clone()),
             recovery_headers.clone(),
@@ -12819,21 +12861,6 @@ mod tests {
             }),
         )
         .await;
-
-        let mut csrf_missing = recovery_headers.clone();
-        csrf_missing.remove("x-csrf-token");
-        let rejected_csrf = recover_password(
-            State(state.clone()),
-            csrf_missing,
-            Json(BrowserRecoveryRequest {
-                username: "admin".into(),
-                recovery_code: recovery_code.clone(),
-                new_password: "a replacement password long enough".into(),
-            }),
-        )
-        .await;
-        assert_eq!(rejected_csrf.status(), StatusCode::FORBIDDEN);
-
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
             response
