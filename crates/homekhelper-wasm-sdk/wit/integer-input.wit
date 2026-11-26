@@ -1,0 +1,16 @@
+package homekhelper:guest@1.0.0;
+
+interface integer-operation {
+    record integer-input {
+        signed-byte: s8,
+        signed-word: s16,
+        signed-long: s32,
+        signed-wide: s64,
+        unsigned-byte: u8,
+        unsigned-word: u16,
+        unsigned-long: u32,
+        unsigned-wide: u64,
+        maybe: option<u8>,
+        samples: list<u16>,
+    }
+}

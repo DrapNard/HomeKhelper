@@ -1,0 +1,61 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "maybe": {
+      "format": "uint8",
+      "type": "integer"
+    },
+    "samples": {
+      "items": {
+        "format": "uint16",
+        "type": "integer"
+      },
+      "type": "array"
+    },
+    "signed-byte": {
+      "format": "int8",
+      "type": "integer"
+    },
+    "signed-long": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "signed-wide": {
+      "format": "int64",
+      "type": "integer"
+    },
+    "signed-word": {
+      "format": "int16",
+      "type": "integer"
+    },
+    "unsigned-byte": {
+      "format": "uint8",
+      "type": "integer"
+    },
+    "unsigned-long": {
+      "format": "uint32",
+      "type": "integer"
+    },
+    "unsigned-wide": {
+      "format": "uint64",
+      "type": "integer"
+    },
+    "unsigned-word": {
+      "format": "uint16",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "signed-byte",
+    "signed-word",
+    "signed-long",
+    "signed-wide",
+    "unsigned-byte",
+    "unsigned-word",
+    "unsigned-long",
+    "unsigned-wide",
+    "samples"
+  ],
+  "title": "integer-input",
+  "type": "object"
+}

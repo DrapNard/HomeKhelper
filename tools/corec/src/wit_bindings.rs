@@ -960,6 +960,41 @@ mod tests {
     }
 
     #[test]
+    fn generates_sdk_wit_integer_fixture_with_exact_guest_widths() {
+        let wit = include_str!("../../../crates/homekhelper-wasm-sdk/wit/integer-input.wit");
+        let (rust, schema) = generate_record(wit, "integer-input").unwrap();
+        assert_eq!(
+            rust,
+            include_str!("../../../crates/homekhelper-wasm-sdk/src/generated_integer_input.rs")
+        );
+        assert_eq!(
+            schema.as_slice(),
+            &include_bytes!("../../../crates/homekhelper-wasm-sdk/src/integer-input.schema.json")[..]
+        );
+        for field in [
+            "pub signed_byte: i8",
+            "pub signed_word: i16",
+            "pub signed_long: i32",
+            "pub signed_wide: i64",
+            "pub unsigned_byte: u8",
+            "pub unsigned_word: u16",
+            "pub unsigned_long: u32",
+            "pub unsigned_wide: u64",
+            "pub maybe: Option<u8>",
+            "pub samples: Vec<u16>",
+        ] {
+            assert!(
+                rust.contains(field),
+                "missing generated integer type {field}"
+            );
+        }
+        homekhelper_plugin_api::validate_operation_input_schema(
+            &serde_json::from_slice(&schema).expect("fixture is valid JSON"),
+        )
+        .expect("generated integer schema is accepted by the plugin input validator");
+    }
+
+    #[test]
     fn generates_unicode_scalar_bindings_and_rejects_multi_scalar_values() {
         let wit = "package x:y; interface i { record input { initial: char, optional-mark: option<char>, marks: list<char>, } }";
         let (rust, schema) = generate_record(wit, "input").unwrap();

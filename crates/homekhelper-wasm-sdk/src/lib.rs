@@ -545,6 +545,11 @@ mod generated_enum_input {
 }
 
 #[cfg(test)]
+mod generated_integer_input {
+    include!("generated_integer_input.rs");
+}
+
+#[cfg(test)]
 mod tests {
     extern crate alloc;
 
@@ -734,6 +739,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn generated_wit_integer_guest_binding_round_trips_all_widths_and_bounds() {
+        let json = r#"{"signed-byte":-128,"signed-word":-32768,"signed-long":-2147483648,"signed-wide":-9223372036854775808,"unsigned-byte":255,"unsigned-word":65535,"unsigned-long":4294967295,"unsigned-wide":18446744073709551615,"maybe":0,"samples":[0,65535]}"#;
+        let input =
+            super::decode_json::<super::generated_integer_input::IntegerInput>(json.as_bytes())
+                .expect("valid WIT integer boundaries decode into their exact guest widths");
+        assert_eq!(input.signed_byte, i8::MIN);
+        assert_eq!(input.signed_word, i16::MIN);
+        assert_eq!(input.signed_long, i32::MIN);
+        assert_eq!(input.signed_wide, i64::MIN);
+        assert_eq!(input.unsigned_byte, u8::MAX);
+        assert_eq!(input.unsigned_word, u16::MAX);
+        assert_eq!(input.unsigned_long, u32::MAX);
+        assert_eq!(input.unsigned_wide, u64::MAX);
+        assert_eq!(input.maybe, Some(0));
+        assert_eq!(input.samples, alloc::vec![0, u16::MAX]);
+
+        for invalid in [
+            json.replace("\"signed-byte\":-128", "\"signed-byte\":-129"),
+            json.replace("\"unsigned-byte\":255", "\"unsigned-byte\":256"),
+            json.replace(
+                "\"unsigned-wide\":18446744073709551615",
+                "\"unsigned-wide\":18446744073709551616",
+            ),
+        ] {
+            assert!(
+                super::decode_json::<super::generated_integer_input::IntegerInput>(
+                    invalid.as_bytes()
+                )
+                .is_err(),
+                "out-of-range generated WIT guest input must be rejected: {invalid}"
+            );
+        }
     }
 
     #[test]
