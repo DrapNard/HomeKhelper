@@ -2160,20 +2160,19 @@ async fn main() -> Result<()> {
     core.plugins
         .register(Arc::new(DnsCorePlugin::default()))
         .await?;
-    if let Some(cloudflare_config) = cloudflare_dns_configuration_from_environment()? {
-        let secrets_root = config
-            .state_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("secrets");
-        let secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
-        core.plugins
-            .register(Arc::new(CloudflareDnsPlugin::new(
-                cloudflare_config,
-                secrets,
-            )?))
-            .await?;
-    }
+    let cloudflare_config = cloudflare_dns_configuration_from_environment()?;
+    let secrets_root = config
+        .state_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("secrets");
+    let secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
+    core.plugins
+        .register(Arc::new(CloudflareDnsPlugin::new_with_initial_config(
+            cloudflare_config,
+            secrets,
+        )?))
+        .await?;
     core.plugins
         .register(Arc::new(DnsFilterPlugin::default()))
         .await?;

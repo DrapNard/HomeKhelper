@@ -1,7 +1,26 @@
 # Cloudflare DNS provider
 
-`dns.cloudflare` is an optional provider for `dns.core`. It is disabled unless all three
-server-side settings are present:
+`dns.cloudflare` is an optional provider for `dns.core`. It is registered without configuration;
+it does not contact Cloudflare or change DNS until an administrator explicitly configures and
+uses it from **Network & access → Public DNS**. The page provides guided operations to configure
+the zone, check the connection, inspect provider status, apply desired records, and disable the
+provider.
+
+Store the Cloudflare API token in SecretStore using the local CLI. The web page accepts only the
+SecretStore key reference, never the token itself:
+
+```sh
+sudo -u homekhelper homectl secret put dns.cloudflare public-zone-token \
+  --state-path /var/lib/homekhelper/homekhelper.db
+```
+
+In the Public DNS page, enter the 32-character zone ID, the zone name, and the key name
+`public-zone-token`. The zone name is the DNS suffix the provider may manage. Only the non-secret
+zone ID, zone name, and SecretStore key reference are stored in SQLite. Secret reads require
+`secret.use` on `secret:dns.cloudflare/public-zone-token`.
+
+Existing installations may still provide these three legacy settings on the daemon's first
+startup after upgrading; they seed the same persistent configuration once:
 
 ```text
 HOMEKHELPER_DNS_CLOUDFLARE_ZONE_ID
@@ -9,17 +28,8 @@ HOMEKHELPER_DNS_CLOUDFLARE_ZONE_NAME
 HOMEKHELPER_DNS_CLOUDFLARE_TOKEN_KEY
 ```
 
-The zone ID must be 32 hexadecimal characters. The zone name is the exact DNS suffix the
-provider may manage. The token key is only a SecretStore reference; do not put the token in the
-service environment or SQLite. Store it through the local CLI, for example:
-
-```sh
-sudo -u homekhelper homectl secret put dns.cloudflare public-zone-token \
-  --state-path /var/lib/homekhelper/homekhelper.db
-```
-
-Configure only the non-secret zone ID, zone name, and SecretStore key name in a protected
-systemd drop-in, then restart `homekhelperd` so the optional plugin is registered:
+If using this migration path, configure only the non-secret zone ID, zone name, and SecretStore
+key name in a protected systemd drop-in:
 
 ```ini
 [Service]
@@ -28,11 +38,17 @@ Environment=HOMEKHELPER_DNS_CLOUDFLARE_ZONE_NAME=example.org
 Environment=HOMEKHELPER_DNS_CLOUDFLARE_TOKEN_KEY=public-zone-token
 ```
 
-All three settings must be present together; a partial configuration prevents daemon startup.
+All three settings must be present together; a partial legacy configuration prevents daemon
+startup. After the initial seed, use the web page for changes; saved settings survive daemon
+restarts and do not require editing systemd or restarting the daemon.
 
 Create a Cloudflare API token with DNS edit access limited to this zone, then provide its value
-to the command on standard input. Grant the applying user both `dns.public.publish` on
-`plugin:dns.cloudflare` and `secret.use` on `secret:dns.cloudflare/public-zone-token`.
+to `homectl secret put` on standard input. Provider configuration requires an administrator and
+`dns.public.manage` on `plugin:dns.cloudflare`. Applying records requires `dns.public.publish`
+on `plugin:dns.cloudflare` and `secret.use` on the referenced
+`secret:dns.cloudflare/public-zone-token` resource. Connection checks also require `secret.use`.
+Disabling refuses while HomeKhelper-owned records remain and never deletes remote records as a
+side effect.
 
 To select Cloudflare for the explicit external-exposure publication transaction, set
 `HOMEKHELPER_EXTERNAL_DNS_PROVIDER=dns.cloudflare`. Provider selection is opt-in. The transaction
