@@ -5,9 +5,9 @@ HomeKhelper is pre-alpha. The current vertical slice implements a lightweight Ru
 ## Official starter modules
 
 - `system.core` — platform/system integration surface with read-only generic platform and hostname
-  queries. On Linux, controlled power-off/restart operations appear only when the administrator
-  explicitly enables the restricted privileged provider; each uses its own central capability and
-  an exact confirmation, never a generic command endpoint.
+  queries. The packaged Linux systemd service enables the restricted power provider; standalone
+  daemon runs leave it disabled unless explicitly configured. Reboot and power-off each require
+  their own central capability and exact typed confirmation, never a generic command endpoint.
 - `apps.core` — application model foundation.
 - `shares.core` — SMB/NFS/WebDAV-neutral share model foundation.
 - `notifications.core` — bounded in-memory notification stream with generic, centrally

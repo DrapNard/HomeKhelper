@@ -72,17 +72,18 @@ API discovery and the web UI.
 
 ### Controlled power actions
 
-Server power actions are intentionally unavailable by default. On Linux, an administrator may
-opt in with a systemd drop-in only after the restricted helper is operational:
+The packaged Linux systemd unit enables the typed power provider. Standalone daemon runs leave it
+disabled unless explicitly enabled after the restricted helper is operational:
 
 ```ini
 [Service]
 Environment=HOMEKHELPER_POWER_RUNTIME=true
 ```
 
-The daemon exposes separate `power.shutdown` and `power.reboot` capabilities. The API checks
-central policy before the typed helper request, and the helper independently requires the exact
-action-specific confirmation text before invoking its fixed `systemctl poweroff --no-wall` or
-`systemctl reboot --no-wall` action. There is no arbitrary command, suspend, or shell endpoint.
+The daemon exposes separate `power.shutdown` and `power.reboot` capabilities. Every action remains
+subject to the central ACL, requires the matching typed confirmation in the web UI, and is sent
+through the restricted privileged helper. The helper invokes only its fixed `systemctl poweroff
+--no-wall` or `systemctl reboot --no-wall` action. There is no arbitrary command, suspend, or shell
+endpoint.
 On unsupported platforms the configuration is refused rather than exposing a non-functional
 control.

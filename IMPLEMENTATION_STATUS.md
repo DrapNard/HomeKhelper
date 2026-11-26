@@ -2,6 +2,22 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Linux single-node follow-up — 2026-11-26
+
+- The packaged systemd service now enables the restricted typed host-power provider. Reboot and
+  shutdown remain separate centrally authorized actions; the browser requires the exact action
+  phrase and the privileged helper invokes only the fixed systemd operation. The packaged service
+  contract, UI contract and `homekhelper-config` tests pass (30/30); `homekhelper-buildd` tests pass
+  (12/12), packaging checks pass, and JavaScript/UI checks pass. The change is pushed as `38c1220`.
+- The optional Wasmtime component worker now has a separate CI job, keeping the default daemon
+  build light while ensuring that the feature compiles and its runtime tests stay covered. Current
+  locked/offline one-job validation passes 24 unit tests and one real socket-activated process test;
+  the WIT guest fixture is still explicitly ignored until its guest artifact is generated.
+- Fedora SELinux confinement remains under disposable-VM validation. Its production installer guard
+  remains in place because the dedicated daemon domain has not yet been proven to start and serve
+  health under enforcing mode.
+- No macOS, host-disk, formatting, or external-network test was run in this follow-up.
+
 ## Single-node Linux follow-up — 2026-11-26 (continued)
 
 - `homekhelper-buildd` is already packaged as a per-job systemd worker. The admin generation
