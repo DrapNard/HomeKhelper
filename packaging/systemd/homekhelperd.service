@@ -12,7 +12,9 @@ User=homekhelper
 Group=homekhelper
 SupplementaryGroups=homekhelper-wasm-auth
 UMask=0077
-Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock HOMEKHELPER_WASM_COMPONENT_SOCKET=/run/homekhelper/wasm-component.sock
+# The installed Linux host exposes reboot/shutdown only as typed operations; the API checks the
+# central power.reboot/power.shutdown ACL and records each operation before invoking the helper.
+Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock HOMEKHELPER_WASM_COMPONENT_SOCKET=/run/homekhelper/wasm-component.sock HOMEKHELPER_POWER_RUNTIME=true
 # Optional signed remote-builder client configuration. The file is absent on default installs.
 EnvironmentFile=-/etc/homekhelper/builder-client.env
 # Recover any durable interrupted-activation record with systemd's full service-manager

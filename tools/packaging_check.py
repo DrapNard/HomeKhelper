@@ -47,6 +47,10 @@ def check_systemd() -> None:
         raise RuntimeError("systemd daemon must not run as root")
     if "HOMEKHELPER_DEV_BOOTSTRAP_AUTH" in service.get("Environment", ""):
         raise RuntimeError("systemd unit must not enable development bootstrap authentication")
+    if "HOMEKHELPER_POWER_RUNTIME=true" not in service.get("Environment", ""):
+        raise RuntimeError(
+            "installed Linux daemon must expose typed host power operations through the privileged helper"
+        )
     daemon_unit = (ROOT / "packaging/systemd/homekhelperd.service").read_text()
     startup_steps = [
         "ExecStartPre=+/usr/bin/corec recover-systemd-activation",

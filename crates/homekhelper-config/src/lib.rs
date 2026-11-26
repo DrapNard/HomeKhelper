@@ -61,7 +61,9 @@ pub struct Config {
     pub apple_container_runtime: bool,
     /// Optional privileged host-filesystem provider. It remains absent unless explicitly enabled.
     pub host_files_runtime: bool,
-    /// Controlled host power actions are opt-in and require the restricted helper socket.
+    /// Controlled host power actions require the restricted helper socket. They are enabled by
+    /// the packaged Linux systemd service; central `power.reboot`/`power.shutdown` ACLs remain
+    /// mandatory for every browser/API request.
     pub power_runtime: bool,
     /// Destructive disk formatting remains an explicit optional provider. It requires the same
     /// restricted helper socket as other system mutations and is disabled by default.

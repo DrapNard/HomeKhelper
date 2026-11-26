@@ -1516,7 +1516,11 @@ async function renderServerPower(root) {
     button.className = operation === 'poweroff' ? 'ui-button ui-button--danger' : 'ui-button';
     button.textContent = label;
     button.onclick = async () => {
-      if (!window.confirm(`${label} now? This disconnects every user from this host.`)) return;
+      const typed = window.prompt(`Type ${confirmation} to continue:`, '');
+      if (typed !== confirmation) {
+        if (typed !== null) toast('Confirmation did not match; no action was sent.');
+        return;
+      }
       button.disabled = true;
       try {
         await pluginOperation('system.core', operation, { confirmation });

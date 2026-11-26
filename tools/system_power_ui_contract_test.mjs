@@ -44,7 +44,7 @@ const descriptors = [
 ];
 const classicCalls = [];
 const notices = [];
-let confirmPower = false;
+const classicPrompts = ['incorrect', 'REBOOT THIS HOST', 'POWER OFF THIS HOST'];
 const classic = vm.createContext({
   document: { createElement: (tag) => new ElementStub(tag) },
   visiblePluginIds: new Set(['system.core']),
@@ -56,7 +56,7 @@ const classic = vm.createContext({
     classicCalls.push(args);
     if (args[1] === 'poweroff') throw new Error('power.shutdown denied');
   },
-  window: { confirm: () => confirmPower },
+  window: { prompt: () => classicPrompts.shift() },
   errorMessage: (error) => error.message,
   toast: (message) => notices.push(message),
 });
@@ -72,8 +72,7 @@ assert.deepEqual(
   'the classic settings surface exposes enabled system power operations',
 );
 await buttons[0].onclick();
-assert.equal(classicCalls.length, 0, 'cancelled confirmation does not invoke power');
-confirmPower = true;
+assert.equal(classicCalls.length, 0, 'non-exact confirmation does not invoke power');
 await buttons[0].onclick();
 assert.deepEqual(JSON.parse(JSON.stringify(classicCalls[0])), [
   'system.core',
@@ -82,7 +81,11 @@ assert.deepEqual(JSON.parse(JSON.stringify(classicCalls[0])), [
 ]);
 await buttons[1].onclick();
 assert.equal(buttons[1].disabled, false, 'an ACL denial leaves a denied action retryable');
-assert.deepEqual(notices, ['Server restart scheduled', 'power.shutdown denied']);
+assert.deepEqual(notices, [
+  'Confirmation did not match; no action was sent.',
+  'Server restart scheduled',
+  'power.shutdown denied',
+]);
 
 const nodeModeCalls = [];
 const prompts = ['REBOOT node-b', 'REBOOT NODE node-b', 'SHUT DOWN NODE node-b'];
