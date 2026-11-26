@@ -15,9 +15,12 @@ use homekhelper_plugin_api::{
     PluginTier, ValidatedNativePluginDescriptor, ValidatedNativePluginOperationsV1,
     ValidatedNativePluginOperationsV2, ValidatedNativePluginOperationsV3,
     ValidatedNativePluginOperationsV4, validate_native_plugin_descriptor_v1,
-    validate_native_plugin_operations_v1, validate_native_plugin_operations_v2,
-    validate_native_plugin_operations_v3, validate_native_plugin_operations_v4,
-    validate_native_plugin_response_v1,
+    validate_native_plugin_operation_contracts, validate_native_plugin_operations_v1,
+    validate_native_plugin_operations_v2, validate_native_plugin_operations_v3,
+    validate_native_plugin_operations_v4, validate_native_plugin_response_v1,
+};
+pub use homekhelper_plugin_api::{
+    NativePluginHostCapability, NativePluginOperationContract, NativePluginResourceBinding,
 };
 use libloading::Library;
 use sha2::{Digest, Sha256};
@@ -258,42 +261,6 @@ fn transition_native_plugin_lifecycle(
     }
 }
 
-/// Maps a string field in the untrusted operation JSON to one central-policy resource. The
-/// manifest is expected to be covered by the signed generation just like the native payload.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativePluginResourceBinding {
-    pub json_pointer: String,
-    #[serde(default)]
-    pub resource_prefix: String,
-    pub action: String,
-}
-
-/// Optional native host services a signed operation may receive for this invocation.
-#[derive(
-    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum NativePluginHostCapability {
-    Log,
-    UnixTime,
-}
-
-/// Manifest declaration for a callable native operation. Policy requirements are derived from
-/// typed fields in the submitted JSON, then evaluated by the API before the C callback runs.
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct NativePluginOperationContract {
-    pub operation: PluginOperation,
-    /// Optional services; omitted/empty manifests receive no logging or clock callback.
-    #[serde(default)]
-    pub host_capabilities: Vec<NativePluginHostCapability>,
-    #[serde(default)]
-    pub primary_resource: Option<NativePluginResourceBinding>,
-    #[serde(default)]
-    pub authorization_requirements: Vec<NativePluginResourceBinding>,
-}
-
 /// Adapts a signed native operation contract to the normal plugin API. The C plugin sees only
 /// immutable decisions produced by the API's Authorizer; it cannot call into the database or
 /// assert a decision itself.
@@ -311,46 +278,11 @@ impl NativePluginAdapter {
         if !matches!(plugin.operations, Some(NativeOperationTable::V4(_))) {
             bail!("native resource authorization requires the V4 callback ABI")
         }
-        if contracts.is_empty() || contracts.len() > 128 {
-            bail!("native plugin operation manifest is empty or exceeds limits")
-        }
-        let mut by_id = BTreeMap::new();
-        for contract in contracts {
-            let operation = &contract.operation;
-            if operation.id.is_empty()
-                || operation.id.len() > 128
-                || !operation
-                    .id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-                || operation.title.is_empty()
-                || operation.title.len() > 128
-                || operation.description.len() > 2048
-                || operation.capability.is_empty()
-                || operation.capability.len() > 128
-                || contract.authorization_requirements.len()
-                    > homekhelper_plugin_api::MAX_INVOCATION_AUTHORIZATION_REQUESTS
-            {
-                bail!("native plugin operation metadata is invalid")
-            }
-            if let Some(binding) = &contract.primary_resource {
-                validate_resource_binding(binding)?;
-            }
-            for binding in &contract.authorization_requirements {
-                validate_resource_binding(binding)?;
-            }
-            let mut host_capabilities = BTreeSet::new();
-            if contract
-                .host_capabilities
-                .iter()
-                .any(|capability| !host_capabilities.insert(*capability))
-            {
-                bail!("native plugin host capability is duplicated")
-            }
-            if by_id.insert(operation.id.clone(), contract).is_some() {
-                bail!("native plugin operation id is duplicated")
-            }
-        }
+        validate_native_plugin_operation_contracts(&contracts)?;
+        let by_id = contracts
+            .into_iter()
+            .map(|contract| (contract.operation.id.clone(), contract))
+            .collect();
         Ok(Self {
             plugin,
             contracts: by_id,
@@ -375,22 +307,6 @@ impl NativePluginAdapter {
         request.validate()?;
         Ok(resource)
     }
-}
-
-fn validate_resource_binding(binding: &NativePluginResourceBinding) -> Result<()> {
-    if binding.json_pointer.is_empty()
-        || binding.json_pointer.len() > 512
-        || !binding.json_pointer.starts_with('/')
-        || binding.resource_prefix.len() > 256
-        || binding.resource_prefix.chars().any(char::is_control)
-    {
-        bail!("native plugin resource binding is invalid")
-    }
-    InvocationAuthorizationRequest {
-        resource: format!("{}bound-value", binding.resource_prefix),
-        action: binding.action.clone(),
-    }
-    .validate()
 }
 
 impl LoadedNativePlugin {

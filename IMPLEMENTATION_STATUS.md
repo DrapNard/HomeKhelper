@@ -26,6 +26,30 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   qualification of the entire current worktree. Fedora SELinux Enforcing and a public release
   channel remain outside this evidence.
 
+## Fedora SELinux Enforcing follow-up — 2026-11-26
+
+- A fresh Fedora 45 copy-on-write guest confirmed the custom SELinux types and module are loaded,
+  and `homekhelperd` starts when run directly as the service account. Under the packaged systemd
+  unit it still exits with `Permission denied` after the SSH-agent warning. No AVC was recorded,
+  including with temporary audit-allow diagnostics enabled; the policy lacks a narrowly verified
+  execution transition for the required helper tools. The guest returned to normal enforcing mode,
+  was powered off, and both overlay and backing images passed `qemu-img check`.
+- No broad `bin_t` execution rule was added. Fedora Enforcing installation remains blocked until
+  the exact failing operation and a confined systemd service boundary are demonstrated.
+
+## Signed plugin package contract follow-up — 2026-11-26
+
+- `corec` now accepts bounded WASM resource-to-ACL bindings, validates their JSON Pointers and ABI
+  version, and preserves them in the signed generation manifest. The shared validator lives in
+  `homekhelper-plugin-api` and is reused by the runtime.
+- Native ABI V4 operation contracts now survive signed registry publication and generation
+  assembly. Shared validation rejects malformed or duplicate operations, invalid resource bindings,
+  duplicated host capabilities, and primary-resource actions that differ from the operation's
+  declared capability. Old manifests without the optional field remain readable.
+- Focused tests pass for WASM publish/assembly and ACL-binding validation, plus a native V4 registry
+  publication → signed-generation test with legacy-manifest compatibility. `homekhelper-wasm-runtime`
+  checks and `homekhelper-plugin-runtime` test compilation pass; formatting and diff checks pass.
+
 ## Linux single-node follow-up — 2026-11-26
 
 - The packaged systemd service now enables the restricted typed host-power provider. Reboot and

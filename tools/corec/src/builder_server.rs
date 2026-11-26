@@ -2073,6 +2073,8 @@ mod tests {
             capabilities: Vec::new(),
             fuel: None,
             max_memory_bytes: None,
+            authorization_requirements: Vec::new(),
+            operations: Vec::new(),
             dependencies,
             ui: Vec::new(),
         }
@@ -2826,6 +2828,8 @@ mod tests {
             capabilities: Vec::new(),
             fuel: None,
             max_memory_bytes: None,
+            authorization_requirements: Vec::new(),
+            operations: Vec::new(),
             dependencies: BTreeMap::new(),
             ui: Vec::new(),
         };

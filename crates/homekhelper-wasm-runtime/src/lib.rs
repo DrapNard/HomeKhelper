@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
-    InvocationAuthorizationRequest, MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, Plugin,
-    PluginMetadata, PluginOperation, PluginTier, UiContribution,
+    InvocationAuthorizationRequest, OperationKind, Plugin, PluginMetadata, PluginOperation,
+    PluginTier, UiContribution,
 };
+pub use homekhelper_plugin_api::{WasmPluginResourceBinding, validate_wasm_resource_bindings};
 use homekhelper_state::StateStore;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, RwLock};
 use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
@@ -36,6 +36,9 @@ pub const WASM_GUEST_MAX_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
 pub const WASM_GUEST_MAX_AUTHORIZATION_ACTION_BYTES: usize = 128;
 /// Maximum dynamic authorization queries in one guest invocation.
 pub const WASM_GUEST_MAX_AUTHORIZATION_CALLS: usize =
+    homekhelper_plugin_api::MAX_INVOCATION_AUTHORIZATION_REQUESTS;
+/// Maximum resource ACL bindings declared by one signed WASM plugin manifest.
+pub const WASM_MAX_AUTHORIZATION_REQUIREMENTS: usize =
     homekhelper_plugin_api::MAX_INVOCATION_AUTHORIZATION_REQUESTS;
 /// Maximum persistent entries per plugin and authenticated user.
 pub const WASM_GUEST_MAX_STATE_ENTRIES: usize = 64;
@@ -73,69 +76,6 @@ pub const WASM_MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
 pub const WASM_MAX_UI_CONTRIBUTIONS: usize = 32;
 /// Maximum serialized package-declared UI metadata retained by one WASM plugin.
 pub const WASM_MAX_UI_METADATA_BYTES: usize = 64 * 1024;
-/// Maximum resource ACL bindings declared by one signed WASM plugin manifest.
-pub const WASM_MAX_AUTHORIZATION_REQUIREMENTS: usize = MAX_INVOCATION_AUTHORIZATION_REQUESTS;
-
-/// A signed mapping from one string in the operation JSON to a central ACL resource.
-/// The API evaluates this requirement before calling the WASM guest.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct WasmPluginResourceBinding {
-    pub json_pointer: String,
-    pub resource_prefix: String,
-    pub action: String,
-}
-
-impl WasmPluginResourceBinding {
-    fn validate(&self) -> Result<()> {
-        if self.json_pointer.is_empty()
-            || self.json_pointer.len() > 512
-            || !self.json_pointer.starts_with('/')
-            || self.json_pointer.chars().any(char::is_control)
-            || !valid_json_pointer(&self.json_pointer)
-            || self.resource_prefix.is_empty()
-            || self.resource_prefix.len() > 512
-            || self.resource_prefix.chars().any(char::is_control)
-        {
-            bail!("WASM resource authorization binding is invalid")
-        }
-        InvocationAuthorizationRequest {
-            resource: format!("{}target", self.resource_prefix),
-            action: self.action.clone(),
-        }
-        .validate()
-        .context("WASM resource authorization action or prefix is invalid")
-    }
-}
-
-pub fn validate_wasm_resource_bindings(requirements: &[WasmPluginResourceBinding]) -> Result<()> {
-    if requirements.len() > WASM_MAX_AUTHORIZATION_REQUIREMENTS {
-        bail!("WASM plugin declares too many resource authorization requirements")
-    }
-    let mut unique = BTreeSet::new();
-    for requirement in requirements {
-        requirement.validate()?;
-        if !unique.insert((
-            requirement.json_pointer.clone(),
-            requirement.resource_prefix.clone(),
-            requirement.action.clone(),
-        )) {
-            bail!("WASM plugin has duplicate resource authorization requirements")
-        }
-    }
-    Ok(())
-}
-
-fn valid_json_pointer(pointer: &str) -> bool {
-    let mut chars = pointer.chars();
-    while let Some(character) = chars.next() {
-        if character == '~' && !matches!(chars.next(), Some('0' | '1')) {
-            return false;
-        }
-    }
-    true
-}
-
 /// Capability identifiers exposed to a WASM guest. Grants are checked again at every host call;
 /// they never grant ambient filesystem, network, subprocess, or secret access. Unknown numeric
 /// identifiers are denied.

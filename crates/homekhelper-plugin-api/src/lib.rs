@@ -4,7 +4,7 @@ use homekhelper_auth::Subject;
 use homekhelper_events::EventBus;
 use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The version of the stable C ABI used by trusted native plugins.
@@ -1789,6 +1789,109 @@ pub struct PluginOperation {
     pub input_example: serde_json::Value,
 }
 
+/// A JSON field binding that resolves to a resource checked by the central authorizer before a
+/// native plugin operation runs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePluginResourceBinding {
+    pub json_pointer: String,
+    #[serde(default)]
+    pub resource_prefix: String,
+    pub action: String,
+}
+
+/// Optional host services a signed native operation may receive for one invocation.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativePluginHostCapability {
+    Log,
+    UnixTime,
+}
+
+/// Signed operation metadata for a native ABI V4 plugin.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePluginOperationContract {
+    pub operation: PluginOperation,
+    #[serde(default)]
+    pub host_capabilities: Vec<NativePluginHostCapability>,
+    #[serde(default)]
+    pub primary_resource: Option<NativePluginResourceBinding>,
+    #[serde(default)]
+    pub authorization_requirements: Vec<NativePluginResourceBinding>,
+}
+
+/// Validate the signed native operation contracts independently of loading their library.
+/// The runtime uses the same validator before adapting V4 operations; `corec` uses it before
+/// publishing or signing a generation.
+pub fn validate_native_plugin_operation_contracts(
+    contracts: &[NativePluginOperationContract],
+) -> Result<()> {
+    if contracts.is_empty() || contracts.len() > 128 {
+        return Err(anyhow!(
+            "native plugin operation manifest is empty or exceeds limits"
+        ));
+    }
+    let mut operation_ids = BTreeSet::new();
+    for contract in contracts {
+        let operation = &contract.operation;
+        if operation.id.is_empty()
+            || operation.id.len() > 128
+            || !operation
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            || operation.title.is_empty()
+            || operation.title.len() > 128
+            || operation.description.len() > 2048
+            || operation.capability.is_empty()
+            || operation.capability.len() > 128
+            || contract.authorization_requirements.len() > MAX_INVOCATION_AUTHORIZATION_REQUESTS
+        {
+            return Err(anyhow!("native plugin operation metadata is invalid"));
+        }
+        if let Some(binding) = &contract.primary_resource {
+            validate_native_plugin_resource_binding(binding)?;
+            if binding.action != operation.capability {
+                return Err(anyhow!(
+                    "native plugin primary resource action must match its operation capability"
+                ));
+            }
+        }
+        for binding in &contract.authorization_requirements {
+            validate_native_plugin_resource_binding(binding)?;
+        }
+        let mut host_capabilities = BTreeSet::new();
+        if contract
+            .host_capabilities
+            .iter()
+            .any(|capability| !host_capabilities.insert(*capability))
+        {
+            return Err(anyhow!("native plugin host capability is duplicated"));
+        }
+        if !operation_ids.insert(operation.id.as_str()) {
+            return Err(anyhow!("native plugin operation id is duplicated"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_native_plugin_resource_binding(binding: &NativePluginResourceBinding) -> Result<()> {
+    if binding.json_pointer.is_empty()
+        || binding.json_pointer.len() > 512
+        || !binding.json_pointer.starts_with('/')
+        || binding.resource_prefix.len() > 256
+        || binding.resource_prefix.chars().any(char::is_control)
+    {
+        return Err(anyhow!("native plugin resource binding is invalid"));
+    }
+    InvocationAuthorizationRequest {
+        resource: format!("{}bound-value", binding.resource_prefix),
+        action: binding.action.clone(),
+    }
+    .validate()
+}
+
 /// Validate a JSON value against the bounded plugin operation schema subset used by guest
 /// bindings. Schemas are closed objects and may contain bounded nested closed objects, primitive
 /// fields, and arrays of primitives. This is deliberately narrower than general JSON Schema.
@@ -2374,6 +2477,71 @@ pub const MAX_INVOCATION_AUTHORIZATION_REQUESTS: usize = 64;
 pub const MAX_INVOCATION_AUTHORIZATION_DECISIONS: usize = MAX_INVOCATION_AUTHORIZATION_REQUESTS + 1;
 pub const MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
 pub const MAX_INVOCATION_AUTHORIZATION_ACTION_BYTES: usize = 128;
+
+/// A signed mapping from one string in a WASM operation's JSON input to a central ACL resource.
+/// The API evaluates this requirement before dispatching the guest operation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WasmPluginResourceBinding {
+    pub json_pointer: String,
+    pub resource_prefix: String,
+    pub action: String,
+}
+
+impl WasmPluginResourceBinding {
+    fn validate(&self) -> Result<()> {
+        if self.json_pointer.is_empty()
+            || self.json_pointer.len() > MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES
+            || !self.json_pointer.starts_with('/')
+            || self.json_pointer.chars().any(char::is_control)
+            || !valid_json_pointer(&self.json_pointer)
+            || self.resource_prefix.is_empty()
+            || self.resource_prefix.len() > MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES
+            || self.resource_prefix.chars().any(char::is_control)
+        {
+            return Err(anyhow!("WASM resource authorization binding is invalid"));
+        }
+        InvocationAuthorizationRequest {
+            resource: format!("{}target", self.resource_prefix),
+            action: self.action.clone(),
+        }
+        .validate()
+        .context("WASM resource authorization action or prefix is invalid")
+    }
+}
+
+/// Validate bounded, unique resource bindings before signing or loading a WASM package.
+pub fn validate_wasm_resource_bindings(requirements: &[WasmPluginResourceBinding]) -> Result<()> {
+    if requirements.len() > MAX_INVOCATION_AUTHORIZATION_REQUESTS {
+        return Err(anyhow!(
+            "WASM plugin declares too many resource authorization requirements"
+        ));
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    for requirement in requirements {
+        requirement.validate()?;
+        if !unique.insert((
+            requirement.json_pointer.clone(),
+            requirement.resource_prefix.clone(),
+            requirement.action.clone(),
+        )) {
+            return Err(anyhow!(
+                "WASM plugin has duplicate resource authorization requirements"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_json_pointer(pointer: &str) -> bool {
+    let mut chars = pointer.chars();
+    while let Some(character) = chars.next() {
+        if character == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
+}
 
 impl InvocationAuthorizationRequest {
     pub fn validate(&self) -> Result<()> {
@@ -3568,6 +3736,22 @@ mod tests {
             },
         ];
         assert!(context.with_authorized_decisions(conflicting).is_err());
+    }
+
+    #[test]
+    fn wasm_resource_bindings_reject_bad_json_pointers_and_duplicates() {
+        let valid = WasmPluginResourceBinding {
+            json_pointer: "/share_id".into(),
+            resource_prefix: "share:".into(),
+            action: "share.connect".into(),
+        };
+        assert!(validate_wasm_resource_bindings(std::slice::from_ref(&valid)).is_ok());
+
+        let mut invalid_pointer = valid.clone();
+        invalid_pointer.json_pointer = "/bad~escape".into();
+        assert!(validate_wasm_resource_bindings(&[invalid_pointer]).is_err());
+
+        assert!(validate_wasm_resource_bindings(&[valid.clone(), valid]).is_err());
     }
 
     struct AllowNoneAuthorizer;

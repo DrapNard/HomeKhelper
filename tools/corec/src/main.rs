@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use homekhelper_plugin_api::{UiContribution, validate_plugin_package_version};
+use homekhelper_plugin_api::{
+    NativePluginOperationContract, UiContribution, WasmPluginResourceBinding,
+    validate_native_plugin_operation_contracts, validate_plugin_package_version,
+    validate_wasm_resource_bindings,
+};
 use homekhelper_snapshotfs::{BtrfsSnapshotFs, Snapshot, SnapshotFs};
 use homekhelper_state::StateStore;
 use rusqlite::OptionalExtension;
@@ -411,6 +415,12 @@ struct ExternalPluginSource {
     fuel: Option<u64>,
     #[serde(default)]
     max_memory_bytes: Option<usize>,
+    /// Signed resource ACL bindings resolved from WASM operation input before guest dispatch.
+    #[serde(default)]
+    authorization_requirements: Vec<WasmPluginResourceBinding>,
+    /// Native ABI V4 operation contracts, signed alongside the plugin payload.
+    #[serde(default)]
+    operations: Vec<NativePluginOperationContract>,
     /// Required plugin package versions, keyed by plugin id and expressed as SemVer ranges.
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
@@ -1553,11 +1563,18 @@ fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
                 || !source.capabilities.is_empty()
                 || source.fuel.is_some()
                 || source.max_memory_bytes.is_some()
+                || !source.authorization_requirements.is_empty()
             {
                 bail!("native plugin manifests cannot declare WASM fields")
             }
+            if !source.operations.is_empty() {
+                validate_native_plugin_operation_contracts(&source.operations)?;
+            }
         }
         ExternalPluginKind::Wasm => {
+            if !source.operations.is_empty() {
+                bail!("native operation contracts are not valid for WASM plugins")
+            }
             let export = source.export.as_deref().unwrap_or_default();
             if export.is_empty() || export.len() > 128 {
                 bail!("WASM plugin manifest requires a bounded export name")
@@ -1574,6 +1591,12 @@ fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
             if source.invocation_abi_version == Some(3) && export != "run-ui" {
                 bail!("WASM invocation ABI v3 requires the typed `run-ui` export")
             }
+            if !source.authorization_requirements.is_empty()
+                && !matches!(source.invocation_abi_version, Some(2 | 3))
+            {
+                bail!("WASM resource authorization bindings require invocation ABI v2 or v3")
+            }
+            validate_wasm_resource_bindings(&source.authorization_requirements)?;
             if let Some(schema) = &source.input_schema {
                 if !matches!(source.invocation_abi_version, Some(2 | 3)) {
                     bail!("WASM input schemas require invocation ABI v2 or v3")
@@ -3913,11 +3936,18 @@ fn assemble_generation_from(
                     || !source.capabilities.is_empty()
                     || source.fuel.is_some()
                     || source.max_memory_bytes.is_some()
+                    || !source.authorization_requirements.is_empty()
                 {
                     bail!("native plugin manifests cannot declare WASM fields")
                 }
+                if !source.operations.is_empty() {
+                    validate_native_plugin_operation_contracts(&source.operations)?;
+                }
             }
             ExternalPluginKind::Wasm => {
+                if !source.operations.is_empty() {
+                    bail!("native operation contracts are not valid for WASM plugins")
+                }
                 let export = source.export.as_deref().unwrap_or_default();
                 if export.is_empty() || export.len() > 128 {
                     bail!("WASM plugin manifest requires a bounded export name")
@@ -3931,6 +3961,12 @@ fn assemble_generation_from(
                 {
                     bail!("WASM invocation ABI version is unsupported")
                 }
+                if !source.authorization_requirements.is_empty()
+                    && !matches!(source.invocation_abi_version, Some(2 | 3))
+                {
+                    bail!("WASM resource authorization bindings require invocation ABI v2 or v3")
+                }
+                validate_wasm_resource_bindings(&source.authorization_requirements)?;
                 if let Some(schema) = &source.input_schema {
                     if !matches!(source.invocation_abi_version, Some(2 | 3)) {
                         bail!("WASM input schemas require invocation ABI v2 or v3")
@@ -4513,6 +4549,8 @@ mod tests {
             capabilities: vec![],
             fuel: None,
             max_memory_bytes: None,
+            authorization_requirements: Vec::new(),
+            operations: Vec::new(),
             dependencies: dependencies
                 .iter()
                 .map(|(id, requirement)| ((*id).into(), (*requirement).into()))
@@ -4646,11 +4684,164 @@ mod tests {
     }
 
     #[test]
+    fn native_v4_operation_contract_survives_registry_and_signed_generation() {
+        let root = temp_dir("native-v4-contract-package");
+        let source_dir = root.join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("plugin.so"), b"native payload").unwrap();
+        let mut source = plugin_source("demo.native", "1.0.0", &[]);
+        source.kind = ExternalPluginKind::Native;
+        source.payload = PathBuf::from("plugin.so");
+        source.export = None;
+        source.operations = vec![NativePluginOperationContract {
+            operation: homekhelper_plugin_api::PluginOperation {
+                id: "inspect".into(),
+                title: "Inspect".into(),
+                description: "Read app status".into(),
+                kind: homekhelper_plugin_api::OperationKind::Query,
+                capability: "app.view".into(),
+                input_example: serde_json::json!({"app_id": "media"}),
+            },
+            host_capabilities: vec![homekhelper_plugin_api::NativePluginHostCapability::Log],
+            primary_resource: Some(homekhelper_plugin_api::NativePluginResourceBinding {
+                json_pointer: "/app_id".into(),
+                resource_prefix: "app:".into(),
+                action: "app.view".into(),
+            }),
+            authorization_requirements: Vec::new(),
+        }];
+        assert!(validate_publish_source(&source).is_ok());
+        let mut mismatched_primary_action = source.clone();
+        mismatched_primary_action.operations[0]
+            .primary_resource
+            .as_mut()
+            .unwrap()
+            .action = "app.open".into();
+        assert!(validate_publish_source(&mismatched_primary_action).is_err());
+
+        let source_manifest = source_dir.join("plugin.json");
+        fs::write(&source_manifest, serde_json::to_vec(&source).unwrap()).unwrap();
+        let registry_key = SigningKey::from_bytes(&[29; 32]);
+        let registry_dir = root.join("registry");
+        publish_plugin_registry(
+            std::slice::from_ref(&source_manifest),
+            &registry_key,
+            &registry_dir,
+            3600,
+        )
+        .unwrap();
+        let registry = verify_signed_plugin_registry(
+            &fs::read(registry_dir.join("index.json")).unwrap(),
+            &[registry_key.verifying_key()],
+            registry_now_unix().unwrap(),
+        )
+        .unwrap();
+        let package = &registry.packages[0];
+        let package_manifest_path = registry_dir.join(&package.manifest_path);
+        let published: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(&package_manifest_path).unwrap()).unwrap();
+        assert_eq!(published.operations.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&published.operations).unwrap(),
+            serde_json::to_value(&source.operations).unwrap()
+        );
+        let mut mismatched_binding = published.clone();
+        mismatched_binding.operations[0]
+            .primary_resource
+            .as_mut()
+            .unwrap()
+            .action = "app.restart".into();
+        assert!(validate_publish_source(&mismatched_binding).is_err());
+
+        let legacy_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&package_manifest_path).unwrap()).unwrap();
+        let mut legacy_manifest = legacy_manifest;
+        legacy_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("operations");
+        let legacy: ExternalPluginSource = serde_json::from_value(legacy_manifest).unwrap();
+        assert!(legacy.operations.is_empty());
+
+        let daemon = root.join("homekhelperd");
+        fs::write(&daemon, b"daemon").unwrap();
+        let web = root.join("web");
+        fs::create_dir(&web).unwrap();
+        fs::write(web.join("index.html"), b"ui").unwrap();
+        let generation = root.join("generation");
+        let installed_package = root.join("installed-package");
+        fs::create_dir(&installed_package).unwrap();
+        fs::copy(
+            registry_dir.join(&package.payload_path),
+            installed_package.join("plugin.so"),
+        )
+        .unwrap();
+        let mut installed_manifest = published.clone();
+        installed_manifest.payload = PathBuf::from("plugin.so");
+        let installed_manifest_path = installed_package.join("plugin.json");
+        fs::write(
+            &installed_manifest_path,
+            serde_json::to_vec(&installed_manifest).unwrap(),
+        )
+        .unwrap();
+        assemble_generation_from(&daemon, &web, &generation, &[installed_manifest_path], &[])
+            .unwrap();
+        let bundled_path = generation.join("plugins/demo.native.json");
+        let bundled: ExternalPluginSource =
+            serde_json::from_slice(&fs::read(&bundled_path).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&bundled.operations).unwrap(),
+            serde_json::to_value(&source.operations).unwrap()
+        );
+        let generation_key = SigningKey::from_bytes(&[31; 32]);
+        build(&generation, &generation_key, false).unwrap();
+        let signed = verify_generation(&generation, &generation_key.verifying_key()).unwrap();
+        assert!(
+            signed
+                .unsigned
+                .payload_sha256
+                .contains_key("plugins/demo.native.json")
+        );
+
+        let mut wasm_with_native_contract = source;
+        wasm_with_native_contract.kind = ExternalPluginKind::Wasm;
+        wasm_with_native_contract.export = Some("run".into());
+        assert!(validate_publish_source(&wasm_with_native_contract).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn plugin_manifests_select_only_supported_wasm_invocation_abis() {
         let mut manifest = plugin_source("demo.plugin", "1.2.3", &[]);
         assert!(validate_publish_source(&manifest).is_ok());
         manifest.invocation_abi_version = Some(2);
         assert!(validate_publish_source(&manifest).is_ok());
+        manifest.authorization_requirements = vec![WasmPluginResourceBinding {
+            json_pointer: "/share_id".into(),
+            resource_prefix: "share:".into(),
+            action: "share.connect".into(),
+        }];
+        assert!(validate_publish_source(&manifest).is_ok());
+        manifest.authorization_requirements[0].json_pointer = "/bad~escape".into();
+        assert!(validate_publish_source(&manifest).is_err());
+        manifest.authorization_requirements[0].json_pointer = "/share_id".into();
+        manifest
+            .authorization_requirements
+            .push(manifest.authorization_requirements[0].clone());
+        assert!(validate_publish_source(&manifest).is_err());
+        manifest.authorization_requirements.pop();
+        let mut legacy_with_binding = manifest.clone();
+        legacy_with_binding.invocation_abi_version = None;
+        assert!(validate_publish_source(&legacy_with_binding).is_err());
+        let mut native_with_binding = manifest.clone();
+        native_with_binding.kind = ExternalPluginKind::Native;
+        native_with_binding.export = None;
+        native_with_binding.invocation_abi_version = None;
+        native_with_binding.input_schema = None;
+        native_with_binding.capabilities.clear();
+        native_with_binding.fuel = None;
+        native_with_binding.max_memory_bytes = None;
+        assert!(validate_publish_source(&native_with_binding).is_err());
         manifest.input_schema = Some(serde_json::json!({
             "title": "Plugin Request",
             "type": "object",
@@ -6174,6 +6365,12 @@ mod tests {
                 capabilities: vec![],
                 fuel: Some(123),
                 max_memory_bytes: Some(65_536),
+                authorization_requirements: vec![WasmPluginResourceBinding {
+                    json_pointer: "/share_id".into(),
+                    resource_prefix: "share:".into(),
+                    action: "share.connect".into(),
+                }],
+                operations: Vec::new(),
                 dependencies: BTreeMap::new(),
                 ui: vec![UiContribution::WorkspacePage {
                     workspace_id: "connectivity".into(),
@@ -6200,6 +6397,14 @@ mod tests {
                 .unwrap();
         assert_eq!(bundled.plugin_api_version, EXTERNAL_PLUGIN_API_VERSION);
         assert_eq!(bundled.invocation_abi_version, Some(2));
+        assert_eq!(
+            bundled.authorization_requirements,
+            vec![WasmPluginResourceBinding {
+                json_pointer: "/share_id".into(),
+                resource_prefix: "share:".into(),
+                action: "share.connect".into(),
+            }]
+        );
         assert_eq!(
             bundled.input_schema.as_ref().unwrap()["properties"]["enabled"]["type"],
             "boolean"
@@ -6230,6 +6435,8 @@ mod tests {
                 capabilities: vec![],
                 fuel: None,
                 max_memory_bytes: None,
+                authorization_requirements: Vec::new(),
+                operations: Vec::new(),
                 dependencies: BTreeMap::new(),
                 ui: Vec::new(),
             })
