@@ -30,6 +30,31 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   Rust formatting, and `git diff --check` pass. No host disk, host firewall, external service,
   or macOS test was used.
 
+## Single-node Linux follow-up — 2026-11-26 (UI and SDK fixes)
+
+- The isolated Chromium UI acceptance now passes against a temporary daemon state. It exercises
+  authenticated user, group, ACL and LUKS recovery screens. The run caught a real browser
+  validation defect: recent Chromium applies RegExp `v` semantics to HTML `pattern`, so SecretStore
+  references containing `-` were not validated as intended. Both reference fields now escape the
+  hyphen; the E2E then passed with the invalid reference rejected. The LUKS browser test also now
+  selects the actual success alert class instead of the unrelated `role=alert` selector.
+- The minimal WASM guest example now calls the SDK state and log helpers, reports capability denial
+  separately from success, and no longer claims the host has no state service. It compiles for
+  `wasm32-unknown-unknown` with `CARGO_BUILD_JOBS=1`.
+- The container-removal UI runner now verifies the signed candidate and installed daemon digest
+  before testing. Its cleanup preserves remote runner files after failure and always removes the
+  temporary extracted daemon. A new live Docker/Podman removal run was not possible: the available
+  guest lacks preloaded Chromium, a container runtime, and the pinned image; no packages were
+  downloaded and no container-removal action was attempted.
+- `homekhelper-buildd` remains installed by the signed Debian/Fedora installer as a UUID-scoped
+  systemd oneshot worker. The admin Updates page delegates signed generation and plugin requests
+  through the daemon. An `apt install`/`dnf install` bootstrap repository is not configured, so the
+  production trust key still must be provisioned and fingerprint-confirmed out of band.
+- The prior disposable Debian QCOW was briefly booted directly during runner preflight; no removal
+  test or storage operation ran. It was shut down and `qemu-img check` reported no image errors.
+  Subsequent guest work must use the prepared overlay. No host block device, external network
+  service, or macOS test was used.
+
 ## Single-node hardening follow-up — 2026-11-26
 
 - Firewall rollback now sends an empty managed-rule set to the privileged helper instead of
