@@ -37,6 +37,7 @@ if "$root_directory/packaging/install-from-url.sh" \
 fi
 grep --fixed-strings --quiet 'base URL must be an HTTPS URL' \
     "$temporary_directory/insecure-url.err"
+python3 "$root_directory/tools/install_from_url_test.py"
 cp -- "$root_directory/tools/release_package.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/reproducible_archive.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/release_attest.sh" "$fixture/tools/"

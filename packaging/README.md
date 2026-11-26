@@ -33,11 +33,14 @@ public key must already be provisioned out of band:
 
 ```bash
 sudo packaging/install-from-url.sh \
-  --base-url https://releases.example.invalid/HomeKhelper/v1.0.0 \
-  --version 1.0.0 \
+  --archive-url https://releases.example.invalid/HomeKhelper/v1.0.0/homekhelper-v1.0.0-linux-x86_64.tar \
   --trust-directory /etc/homekhelper/release-trust \
   --enable
 ```
+
+The matching `.manifest` and `.sig` files are fetched beside the archive URL. The older
+`--base-url URL --version VERSION` form remains available for release hosts that group each version
+in a directory.
 
 This installs the daemon and its isolated `homekhelper-buildd@.service` worker. The **Server
 settings → Updates** page then submits signed system generations and trusted plugin builds through

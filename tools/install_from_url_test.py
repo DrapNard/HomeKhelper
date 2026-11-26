@@ -270,6 +270,26 @@ def main() -> None:
             str(trust),
             "--enable",
         ]
+        insecure_archive_url = run(
+            [
+                str(packaging / "install-from-url.sh"),
+                "--archive-url",
+                f"http://127.0.0.1:{tls_server.server_port}/release/{RELEASE}.tar",
+                "--trust-directory",
+                str(trust),
+            ],
+            env=env,
+        )
+        if insecure_archive_url.returncode == 0 or "archive URL must be HTTPS" not in insecure_archive_url.stderr:
+            raise RuntimeError("archive-url form accepted an insecure HTTP URL")
+        archive_command = [
+            str(packaging / "install-from-url.sh"),
+            "--archive-url",
+            f"{base}/release/{RELEASE}.tar",
+            "--trust-directory",
+            str(trust),
+            "--enable",
+        ]
 
         try:
             # Corrupt signature: all bytes arrive over trusted loopback TLS, but the real verifier
@@ -284,7 +304,7 @@ def main() -> None:
 
             # The fully signed HTTPS path reaches only the fixture distro installer, proving URL
             # downloads and the signature-checked extraction wrapper compose end to end.
-            installed = run(command, env=env)
+            installed = run(archive_command, env=env)
             require_ok(installed, "signed HTTPS install path")
             calls = install_log.read_text().splitlines()
             if len(calls) != 1 or not calls[0].endswith("--enable") or "--artifacts " not in calls[0]:
@@ -294,10 +314,8 @@ def main() -> None:
             downgrade = run(
                 [
                     str(packaging / "install-from-url.sh"),
-                    "--base-url",
-                    f"{base}/downgrade",
-                    "--version",
-                    VERSION,
+                    "--archive-url",
+                    f"{base}/downgrade/{RELEASE}.tar",
                     "--trust-directory",
                     str(trust),
                 ],
