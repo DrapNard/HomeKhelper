@@ -48,6 +48,7 @@ packaging-check:
 	python3 tools/installer_health_test.py
 	bash tools/installed_diagnostics_test.sh
 	bash tools/release_inputs_test.sh
+	python3 tools/install_from_url_test.py
 	bash tools/candidate_artifact_test.sh
 	bash tools/verified_install_aarch64_qemu_test.sh
 	bash tools/openvscode_diagnostics_test.sh

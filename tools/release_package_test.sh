@@ -28,6 +28,15 @@ fi
 mkdir -p -- "$fixture/tools" "$fixture/packaging/systemd" "$fixture/packaging/launchd" \
     "$fixture/packaging/reverse-proxy/nginx" \
     "$artifact_directory" "$extraction_directory" "$temporary_directory/trust"
+if "$root_directory/packaging/install-from-url.sh" \
+    --base-url http://releases.example.invalid/v1.2.3 \
+    --version 1.2.3 --trust-directory "$temporary_directory/trust" \
+    > "$temporary_directory/insecure-url.out" 2> "$temporary_directory/insecure-url.err"; then
+    printf '%s\n' 'online installer accepted an insecure HTTP release URL' >&2
+    exit 1
+fi
+grep --fixed-strings --quiet 'base URL must be an HTTPS URL' \
+    "$temporary_directory/insecure-url.err"
 cp -- "$root_directory/tools/release_package.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/reproducible_archive.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/release_attest.sh" "$fixture/tools/"

@@ -30,7 +30,6 @@ while (($#)); do
     esac
 done
 
-[[ $EUID -eq 0 ]] || fail 'run this installer as root'
 [[ -n $base_url && -n $version && -n $trust_directory ]] || { usage >&2; exit 2; }
 [[ $base_url =~ ^https://[A-Za-z0-9._~:/%-]+$ && $base_url != *'@'* ]] \
     || fail 'base URL must be an HTTPS URL without credentials, query, or fragment'
@@ -38,6 +37,7 @@ done
     || fail 'version must match the signed release version format'
 [[ -d $trust_directory && ! -L $trust_directory ]] \
     || fail 'trust directory must already exist as a real directory'
+[[ $EUID -eq 0 ]] || fail 'run this installer as root'
 command -v curl >/dev/null 2>&1 || fail 'curl is required to download the signed release'
 
 case "$(uname -m)" in
