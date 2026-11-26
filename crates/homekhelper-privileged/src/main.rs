@@ -84,6 +84,13 @@ const MANAGED_VOLUME_COPY_RECEIPTS_FILE: &str =
     "/var/lib/homekhelper-privileged/managed-volume-copy-receipts.json";
 const MANAGED_BACKUP_VOLUME_RESTORES_FILE: &str =
     "/var/lib/homekhelper-privileged/managed-backup-volume-restores.json";
+/// Durable recovery intent written before a gracefully consistent app-volume snapshot stops a
+/// running workload. It names both the runtime and full runtime ID so recovery cannot start a
+/// same-name replacement after an interrupted helper request.
+const CONTAINER_SNAPSHOT_QUIESCENCE_FILE: &str =
+    "/var/lib/homekhelper-privileged/container-snapshot-quiescence.json";
+const CONTAINER_SNAPSHOT_QUIESCENCE_LOCK_FILE: &str =
+    "/var/lib/homekhelper-privileged/container-snapshot-quiescence.lock";
 #[cfg(target_os = "linux")]
 const PODMAN_RUNTIME_OVERRIDE_FILE: &str =
     "/etc/systemd/system/homekhelperd.service.d/99-homekhelper-podman.conf";
@@ -3753,6 +3760,7 @@ impl SystemActions for LinuxActions {
     }
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
+        recover_pending_container_snapshot_quiescence()?;
         let operation_locks = if matches!(
             &request.action,
             ContainerAction::Create
@@ -9525,6 +9533,42 @@ fn systemd_container_unit_is_active(unit: &str) -> Result<bool> {
 }
 
 #[cfg(target_os = "linux")]
+fn validate_loaded_container_unit_target(
+    output: &str,
+    runtime: &ContainerRuntime,
+    expected_runtime_id: &str,
+) -> Result<()> {
+    homekhelper_privileged::validate_expected_container_runtime_id(expected_runtime_id)?;
+    let binary = binary_for_container_runtime(runtime);
+    let mut path = None;
+    let mut argv = None;
+    for field in output
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .split(';')
+    {
+        let field = field.trim();
+        if let Some(value) = field.strip_prefix("path=")
+            && path.replace(value.trim()).is_some()
+        {
+            bail!("loaded container service has multiple ExecStart paths")
+        }
+        if let Some(value) = field.strip_prefix("argv[]=")
+            && argv.replace(value.trim()).is_some()
+        {
+            bail!("loaded container service has multiple ExecStart argument lists")
+        }
+    }
+    if path != Some(binary)
+        || argv != Some(format!("{binary} start {expected_runtime_id}").as_str())
+    {
+        bail!("loaded container service does not start the expected runtime object")
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn stop_container_runtime(runtime: &ContainerRuntime, id: &str) -> Result<()> {
     if !valid_container_component(id) {
         bail!("container id is invalid")
@@ -13463,6 +13507,7 @@ fn commit_managed_backup_volume_restore(
         let control = LinuxSnapshotContainerControl {
             runtime: target.runtime.clone(),
             container: &target.container,
+            expected_runtime_id: None,
         };
         with_container_gracefully_stopped(&control, || {
             if control.is_running()? {
@@ -14223,6 +14268,7 @@ fn abort_managed_backup_volume_restore(
             let control = LinuxSnapshotContainerControl {
                 runtime: target.runtime.clone(),
                 container: &target.container,
+                expected_runtime_id: None,
             };
             with_container_gracefully_stopped(&control, || {
                 fs::rename(&volume_path, &stage).context("stage restored volume for rollback")?;
@@ -14425,8 +14471,24 @@ fn create_managed_backup_snapshot(
     source: &ManagedBackupVolumeSource,
     lease_id: &str,
 ) -> Result<ManagedBackupSnapshotLease> {
+    if source.quiesce_runtime.is_some() {
+        return with_container_snapshot_quiescence_lock(|| {
+            recover_pending_container_snapshot_quiescence_locked()?;
+            create_managed_backup_snapshot_inner(source, lease_id)
+        });
+    }
+    create_managed_backup_snapshot_inner(source, lease_id)
+}
+
+fn create_managed_backup_snapshot_inner(
+    source: &ManagedBackupVolumeSource,
+    lease_id: &str,
+) -> Result<ManagedBackupSnapshotLease> {
     homekhelper_privileged::validate_managed_backup_volume_source(source)?;
     homekhelper_privileged::validate_managed_backup_snapshot_lease_id(lease_id)?;
+    // A graceful snapshot caller already holds the global quiescence lock. Acquire this workload
+    // lock second and keep it through identity inspection, stop, snapshot and restart, matching
+    // the global-then-workload order used by crash recovery and container lifecycle requests.
     let _operation_lock = managed_container_operation_lock(&source.app_id)?;
     // A repeated request may be a retry after the first response was lost. Its snapshot is
     // already immutable, so do not stop the workload a second time.
@@ -14445,15 +14507,64 @@ fn create_managed_backup_snapshot(
         return Ok(lease);
     }
     if let Some(runtime) = source.quiesce_runtime.clone() {
-        let control = LinuxSnapshotContainerControl {
-            runtime,
+        let runtime_id = container_runtime_full_id(
+            binary_for_container_runtime(&runtime),
+            &runtime,
+            &source.app_id,
+        )?;
+        let initial_control = LinuxSnapshotContainerControl {
+            runtime: runtime.clone(),
             container: &source.app_id,
+            expected_runtime_id: Some(&runtime_id),
         };
-        with_container_gracefully_stopped(&control, || {
+        if !initial_control.is_running()? {
+            return with_container_volume_registry_lock(|| {
+                create_managed_backup_snapshot_locked(source, lease_id)
+            });
+        }
+        let record = ContainerSnapshotQuiescenceRecord {
+            runtime,
+            container: source.app_id.clone(),
+            runtime_id: runtime_id.clone(),
+        };
+        write_container_snapshot_quiescence_record(&record)?;
+        let control = LinuxSnapshotContainerControl {
+            runtime: initial_control.runtime,
+            container: &source.app_id,
+            expected_runtime_id: Some(&runtime_id),
+        };
+        let operation = with_container_gracefully_stopped(&control, || {
+            control.verify_identity()?;
+            if control.is_running()? {
+                bail!("snapshot workload remained running after quiescing")
+            }
             with_container_volume_registry_lock(|| {
                 create_managed_backup_snapshot_locked(source, lease_id)
             })
-        })
+        });
+        let restored = control
+            .verify_identity()
+            .and_then(|()| control.is_running());
+        match restored {
+            Ok(true) => {
+                clear_container_snapshot_quiescence_record()?;
+                operation
+            }
+            Ok(false) => Err(operation.err().unwrap_or_else(|| {
+                anyhow!("snapshot finished but the original workload remains stopped")
+            })
+            .context("durable snapshot quiescence record retained for exact-ID recovery")),
+            Err(recovery_error) => match operation {
+                Err(operation_error) => Err(operation_error.context(format!(
+                    "could not verify or restore original snapshot workload {}; durable recovery record retained: {recovery_error:#}",
+                    source.app_id
+                ))),
+                Ok(_) => Err(recovery_error.context(format!(
+                    "snapshot completed but could not verify or restore original workload {}; durable recovery record retained",
+                    source.app_id
+                ))),
+            },
+        }
     } else {
         with_container_volume_registry_lock(|| {
             create_managed_backup_snapshot_locked(source, lease_id)
@@ -14828,7 +14939,210 @@ fn validate_managed_backup_snapshot_source(source: &ManagedBackupVolumeSource) -
     ensure_no_nested_btrfs_subvolumes(&volume_path)
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ContainerSnapshotQuiescenceRecord {
+    runtime: ContainerRuntime,
+    container: String,
+    runtime_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SnapshotQuiescenceRecoveryAction {
+    ClearRecovered,
+    StartExactRuntimeId(String),
+}
+
+fn snapshot_quiescence_recovery_action(
+    record: &ContainerSnapshotQuiescenceRecord,
+    observed_runtime_id: Option<&str>,
+    is_running: bool,
+) -> Result<SnapshotQuiescenceRecoveryAction> {
+    let Some(observed_runtime_id) = observed_runtime_id else {
+        bail!("recorded snapshot workload is absent or its identity cannot be inspected")
+    };
+    homekhelper_privileged::validate_expected_container_runtime_id(&record.runtime_id)?;
+    homekhelper_privileged::validate_expected_container_runtime_id(observed_runtime_id)?;
+    if !record.runtime_id.eq_ignore_ascii_case(observed_runtime_id) {
+        bail!("snapshot recovery found a different runtime ID; no workload was started")
+    }
+    Ok(if is_running {
+        SnapshotQuiescenceRecoveryAction::ClearRecovered
+    } else {
+        SnapshotQuiescenceRecoveryAction::StartExactRuntimeId(
+            record.runtime_id.to_ascii_lowercase(),
+        )
+    })
+}
+
+fn validate_container_snapshot_quiescence_record(
+    record: &ContainerSnapshotQuiescenceRecord,
+) -> Result<()> {
+    if !valid_container_component(&record.container) {
+        bail!("snapshot quiescence journal has an invalid container identity")
+    }
+    homekhelper_privileged::validate_expected_container_runtime_id(&record.runtime_id)
+}
+
+fn read_container_snapshot_quiescence_record_at(
+    path: &Path,
+    require_root_owner: bool,
+) -> Result<Option<ContainerSnapshotQuiescenceRecord>> {
+    let Some(parent) = path.parent() else {
+        bail!("snapshot quiescence journal has no parent directory")
+    };
+    match fs::symlink_metadata(parent) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect snapshot quiescence state directory"),
+        Ok(_) => {}
+    }
+    let Some(file) = open_checked_state_file(path, require_root_owner)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > 16 * 1024 {
+        bail!("snapshot quiescence journal exceeds its size limit")
+    }
+    let record: ContainerSnapshotQuiescenceRecord =
+        serde_json::from_slice(&bytes).context("snapshot quiescence journal is malformed")?;
+    validate_container_snapshot_quiescence_record(&record)?;
+    Ok(Some(record))
+}
+
+fn write_container_snapshot_quiescence_record_at(
+    path: &Path,
+    record: &ContainerSnapshotQuiescenceRecord,
+    require_root_owner: bool,
+) -> Result<()> {
+    validate_container_snapshot_quiescence_record(record)?;
+    let bytes = serde_json::to_vec(record)?;
+    if bytes.len() > 16 * 1024 {
+        bail!("snapshot quiescence journal exceeds its size limit")
+    }
+    publish_privileged_state(path, &bytes, require_root_owner)
+}
+
+fn clear_container_snapshot_quiescence_record_at(
+    path: &Path,
+    require_root_owner: bool,
+) -> Result<()> {
+    if read_container_snapshot_quiescence_record_at(path, require_root_owner)?.is_none() {
+        return Ok(());
+    }
+    fs::remove_file(path).context("remove completed snapshot quiescence journal")?;
+    File::open(
+        path.parent()
+            .context("snapshot quiescence journal has no parent")?,
+    )?
+    .sync_all()
+    .context("sync snapshot quiescence journal removal")
+}
+
+fn with_container_snapshot_quiescence_lock<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let path = Path::new(CONTAINER_SNAPSHOT_QUIESCENCE_LOCK_FILE);
+    let parent = path
+        .parent()
+        .context("snapshot quiescence lock has no parent directory")?;
+    validate_root_owned_registry_parent(parent)?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .context("open snapshot quiescence lock")?;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        bail!("snapshot quiescence lock has unsafe ownership or permissions")
+    }
+    // SAFETY: the file remains open for the complete operation, and `flock` does not retain the
+    // descriptor after it is explicitly unlocked below.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock snapshot quiescence state");
+    }
+    let result = operation();
+    // SAFETY: same live descriptor as the successful lock above.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("unlock snapshot quiescence state");
+    }
+    result
+}
+
+fn recover_pending_container_snapshot_quiescence() -> Result<()> {
+    let journal = Path::new(CONTAINER_SNAPSHOT_QUIESCENCE_FILE);
+    let Some(parent) = journal.parent() else {
+        bail!("snapshot quiescence journal has no parent directory")
+    };
+    if matches!(
+        fs::symlink_metadata(parent),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(());
+    }
+    with_container_snapshot_quiescence_lock(recover_pending_container_snapshot_quiescence_locked)
+}
+
+fn recover_pending_container_snapshot_quiescence_locked() -> Result<()> {
+    let Some(record) = read_container_snapshot_quiescence_record_at(
+        Path::new(CONTAINER_SNAPSHOT_QUIESCENCE_FILE),
+        true,
+    )?
+    else {
+        return Ok(());
+    };
+    let _operation_lock = managed_container_operation_lock(&record.container)?;
+    let binary = binary_for_container_runtime(&record.runtime);
+    let actual_runtime_id = container_runtime_full_id(binary, &record.runtime, &record.container)?;
+    let running = container_runtime_is_running(binary, &record.runtime_id)?;
+    match snapshot_quiescence_recovery_action(&record, Some(&actual_runtime_id), running)? {
+        SnapshotQuiescenceRecoveryAction::ClearRecovered => {}
+        SnapshotQuiescenceRecoveryAction::StartExactRuntimeId(expected_runtime_id) => {
+            let control = LinuxSnapshotContainerControl {
+                runtime: record.runtime.clone(),
+                container: &record.container,
+                expected_runtime_id: Some(&expected_runtime_id),
+            };
+            control.start()?;
+            if !control.is_running()? {
+                bail!("original snapshot workload did not resume; recovery journal retained")
+            }
+        }
+    }
+    clear_container_snapshot_quiescence_record_at(
+        Path::new(CONTAINER_SNAPSHOT_QUIESCENCE_FILE),
+        true,
+    )
+    .context("original snapshot workload is restored but its recovery journal remains")
+}
+
+fn write_container_snapshot_quiescence_record(
+    record: &ContainerSnapshotQuiescenceRecord,
+) -> Result<()> {
+    write_container_snapshot_quiescence_record_at(
+        Path::new(CONTAINER_SNAPSHOT_QUIESCENCE_FILE),
+        record,
+        true,
+    )
+}
+
+fn clear_container_snapshot_quiescence_record() -> Result<()> {
+    clear_container_snapshot_quiescence_record_at(
+        Path::new(CONTAINER_SNAPSHOT_QUIESCENCE_FILE),
+        true,
+    )
+}
+
 trait SnapshotContainerControl {
+    /// Verify the logical name still resolves to the exact runtime object being manipulated.
+    fn verify_identity(&self) -> Result<()> {
+        Ok(())
+    }
     fn is_running(&self) -> Result<bool>;
     fn stop_gracefully(&self) -> Result<()>;
     fn last_exit_code(&self) -> Result<i32>;
@@ -14838,10 +15152,25 @@ trait SnapshotContainerControl {
 struct LinuxSnapshotContainerControl<'a> {
     runtime: ContainerRuntime,
     container: &'a str,
+    expected_runtime_id: Option<&'a str>,
 }
 
 impl SnapshotContainerControl for LinuxSnapshotContainerControl<'_> {
+    fn verify_identity(&self) -> Result<()> {
+        if let Some(expected) = self.expected_runtime_id {
+            let actual = container_runtime_full_id(
+                binary_for_container_runtime(&self.runtime),
+                &self.runtime,
+                self.container,
+            )?;
+            verify_container_runtime_identity(expected, &actual)
+                .context("snapshot workload identity changed; refusing to affect a replacement")?;
+        }
+        Ok(())
+    }
+
     fn is_running(&self) -> Result<bool> {
+        self.verify_identity()?;
         match self.inspect("{{.State.Running}}")?.as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
@@ -14850,7 +15179,9 @@ impl SnapshotContainerControl for LinuxSnapshotContainerControl<'_> {
     }
 
     fn stop_gracefully(&self) -> Result<()> {
+        self.verify_identity()?;
         if let Some(unit) = self.supervisor_unit()? {
+            self.validate_supervisor_runtime_id()?;
             if !systemd_container_unit_is_active(&unit)? {
                 bail!(
                     "managed container is running while its HomeKhelper supervisor unit is inactive"
@@ -14858,31 +15189,58 @@ impl SnapshotContainerControl for LinuxSnapshotContainerControl<'_> {
             }
             systemd_container_action("stop", &unit)?;
         } else {
-            let _ = self.run(
-                &["stop", "--time", "120", self.container],
-                Duration::from_secs(130),
-            )?;
+            let target = self.expected_runtime_id.unwrap_or(self.container);
+            self.verify_identity()?;
+            let _ = self.run(&["stop", "--time", "120", target], Duration::from_secs(130))?;
         }
+        self.verify_identity()?;
         Ok(())
     }
 
     fn last_exit_code(&self) -> Result<i32> {
+        self.verify_identity()?;
         self.inspect("{{.State.ExitCode}}")?
             .parse()
             .context("container runtime returned an invalid exit code")
     }
 
     fn start(&self) -> Result<()> {
+        self.verify_identity()?;
         if let Some(unit) = self.supervisor_unit()? {
+            self.validate_supervisor_runtime_id()?;
             systemd_container_action("start", &unit)?;
         } else {
-            let _ = self.run(&["start", self.container], Duration::from_secs(45))?;
+            let target = self.expected_runtime_id.unwrap_or(self.container);
+            let _ = self.run(&["start", target], Duration::from_secs(45))?;
         }
+        self.verify_identity()?;
         Ok(())
     }
 }
 
 impl LinuxSnapshotContainerControl<'_> {
+    fn validate_supervisor_runtime_id(&self) -> Result<()> {
+        let Some(expected) = self.expected_runtime_id else {
+            return Ok(());
+        };
+        let unit = container_supervision::unit_name(self.container)?;
+        let path = Path::new(CONTAINER_SUPERVISION_UNIT_ROOT).join(&unit);
+        let mut store = ContainerSupervisorFileStore;
+        let content = container_supervision::FileStore::read(&mut store, &path)?
+            .context("HomeKhelper supervisor unit disappeared during app-volume snapshot")?;
+        validate_supervised_runtime_content(self.container, &self.runtime, expected, &content)?;
+        let output = system_command("/usr/bin/systemctl")
+            .args(["show", "--property=ExecStart", "--value", &unit])
+            .output()
+            .context("inspect loaded HomeKhelper container service command")?;
+        if !output.status.success() {
+            bail!("could not inspect loaded HomeKhelper container service command")
+        }
+        let output = std::str::from_utf8(&output.stdout)
+            .context("systemd returned a non-UTF-8 container service command")?;
+        validate_loaded_container_unit_target(output, &self.runtime, expected)
+    }
+
     fn supervisor_unit(&self) -> Result<Option<String>> {
         let unit = container_supervision::unit_name(self.container)?;
         let output = system_command("/usr/bin/systemctl")
@@ -14903,8 +15261,10 @@ impl LinuxSnapshotContainerControl<'_> {
     }
 
     fn inspect(&self, format: &str) -> Result<String> {
+        self.verify_identity()?;
+        let target = self.expected_runtime_id.unwrap_or(self.container);
         self.run(
-            &["inspect", "--format", format, self.container],
+            &["inspect", "--format", format, target],
             Duration::from_secs(30),
         )
     }
@@ -16376,6 +16736,12 @@ fn write_reply_then_or_restart(
 fn serve(socket: &Path, allowed_user: &str) -> Result<()> {
     let allowed_uid = uid_for_user(allowed_user)?;
     let allowed_gid = gid_for_user(allowed_user)?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = recover_pending_container_snapshot_quiescence() {
+        eprintln!(
+            "HomeKhelper container snapshot recovery remains pending; exact workload operations will fail closed: {error:#}"
+        );
+    }
     #[cfg(target_os = "macos")]
     prepare_macos_socket_directory(socket)?;
     let listener = bind_socket(socket, allowed_gid)?;
@@ -17002,6 +17368,30 @@ mod tests {
                 Some(b"[Service]\\nExecStart=/usr/bin/docker start unsafe\\n"),
             )
             .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loaded_systemd_unit_must_start_the_exact_expected_runtime_id() {
+        let id = "a".repeat(64);
+        let loaded = format!(
+            "{{ path=/usr/bin/podman ; argv[]=/usr/bin/podman start {id} ; ignore_errors=no ; }}\n"
+        );
+        assert!(
+            validate_loaded_container_unit_target(&loaded, &ContainerRuntime::Podman, &id).is_ok()
+        );
+
+        let replacement = "b".repeat(64);
+        let wrong_identity = format!(
+            "{{ path=/usr/bin/podman ; argv[]=/usr/bin/podman start {replacement} ; ignore_errors=no ; }}\n"
+        );
+        assert!(
+            validate_loaded_container_unit_target(&wrong_identity, &ContainerRuntime::Podman, &id)
+                .is_err()
+        );
+        assert!(
+            validate_loaded_container_unit_target(&loaded, &ContainerRuntime::Docker, &id).is_err()
         );
     }
 
@@ -18675,6 +19065,68 @@ mod tests {
             exit_code,
             calls: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    #[test]
+    fn snapshot_quiescence_journal_round_trips_and_clears_only_after_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-snapshot-quiescence-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let journal = root.join("quiescence.json");
+        let record = ContainerSnapshotQuiescenceRecord {
+            runtime: ContainerRuntime::Podman,
+            container: "media-web".into(),
+            runtime_id: "a".repeat(64),
+        };
+
+        write_container_snapshot_quiescence_record_at(&journal, &record, false).unwrap();
+        assert_eq!(
+            read_container_snapshot_quiescence_record_at(&journal, false).unwrap(),
+            Some(record.clone())
+        );
+        clear_container_snapshot_quiescence_record_at(&journal, false).unwrap();
+        assert_eq!(
+            read_container_snapshot_quiescence_record_at(&journal, false).unwrap(),
+            None
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_snapshot_recovery_never_targets_a_different_or_unknown_runtime_identity() {
+        let record = ContainerSnapshotQuiescenceRecord {
+            runtime: ContainerRuntime::Docker,
+            container: "media-web".into(),
+            runtime_id: "a".repeat(64),
+        };
+        assert_eq!(
+            snapshot_quiescence_recovery_action(&record, Some(&record.runtime_id), true).unwrap(),
+            SnapshotQuiescenceRecoveryAction::ClearRecovered
+        );
+        assert_eq!(
+            snapshot_quiescence_recovery_action(&record, Some(&record.runtime_id), false).unwrap(),
+            SnapshotQuiescenceRecoveryAction::StartExactRuntimeId(record.runtime_id.clone())
+        );
+        assert!(snapshot_quiescence_recovery_action(&record, None, false).is_err());
+        assert!(
+            snapshot_quiescence_recovery_action(&record, Some(&"b".repeat(64)), false).is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_snapshot_quiescence_journal_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-invalid-snapshot-quiescence-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let journal = root.join("quiescence.json");
+        fs::write(&journal, br#"{"runtime":"podman","container":"media-web"}"#).unwrap();
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_container_snapshot_quiescence_record_at(&journal, false).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
