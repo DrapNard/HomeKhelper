@@ -375,7 +375,7 @@ assert.ok(luksEditor.includes('const devicePath = `/dev/${selected.value}`'));
 assert.ok(luksEditor.includes('flow.confirmation(devicePath)'));
 assert.ok(luksEditor.includes('confirmationInput.value !== confirmation'));
 assert.ok(luksEditor.includes('new Set(Object.values(references)).size'));
-assert.ok(luksEditor.includes("pattern = '[A-Za-z0-9._-]{1,128}'"));
+assert.ok(luksEditor.includes("input.pattern = '[A-Za-z0-9._\\\\-]{1,128}'"));
 assert.ok(luksEditor.includes("input.autocomplete = 'off'"));
 assert.ok(luksEditor.includes('raw key material is never requested'));
 assert.ok(!luksEditor.includes("type: 'password'"));

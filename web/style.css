@@ -3056,6 +3056,10 @@ object.file-media-preview__content {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     justify-content: flex-start;
   }
+  #server-users > .section-title > .ui-button,
+  #server-groups > .section-title > .ui-button {
+    min-height: 44px;
+  }
   #server-users .setting-row-actions > button,
   #server-groups .setting-row-actions > button,
   #server-acl .setting-row-actions > button,

@@ -5,9 +5,15 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
-const browserHarness = readFileSync(new URL('./samba_account_browser_e2e.py', import.meta.url), 'utf8');
+const browserHarness = readFileSync(
+  new URL('./samba_account_browser_e2e.py', import.meta.url),
+  'utf8',
+);
 const vmHarness = readFileSync(new URL('./shares_vm_e2e.sh', import.meta.url), 'utf8');
-assert.ok(!browserHarness.includes('selectPluginPage('), 'browser harness must navigate through the UI');
+assert.ok(
+  !browserHarness.includes('selectPluginPage('),
+  'browser harness must navigate through the UI',
+);
 assert.ok(
   browserHarness.indexOf('initial_login = json.loads') <
     browserHarness.indexOf('Reload after establishing the'),
@@ -15,8 +21,8 @@ assert.ok(
 );
 assert.ok(
   browserHarness.includes("document.querySelectorAll('#plugin-tools .plugin-tool-card')") &&
-    browserHarness.includes("sharesCard.closest('[role=\"tabpanel\"]')") &&
-    browserHarness.includes("categoryTab.click()") &&
+    browserHarness.includes('sharesCard.closest(\'[role="tabpanel"]\')') &&
+    browserHarness.includes('categoryTab.click()') &&
     browserHarness.includes("button.textContent.trim() === 'Open tool'"),
   'Samba browser harness selects the Shares card category and opens it through the user-facing tool action',
 );
@@ -25,8 +31,10 @@ const browserFlow = vmHarness.indexOf('PYTHONPATH=');
 const deauthorizeAccount = vmHarness.indexOf('deauthorize_status=');
 const passdbFailure = vmHarness.indexOf('pdbedit_failure_status=');
 assert.ok(
-  shareAuthPassed >= 0 && browserFlow > shareAuthPassed &&
-    deauthorizeAccount > browserFlow && passdbFailure > deauthorizeAccount,
+  shareAuthPassed >= 0 &&
+    browserFlow > shareAuthPassed &&
+    deauthorizeAccount > browserFlow &&
+    passdbFailure > deauthorizeAccount,
   'passdb-failure simulation runs only after real SMB and browser flows, with the user deauthorized',
 );
 assert.ok(
@@ -76,6 +84,7 @@ const requests = [];
 const confirmations = [];
 let accountPlans = [{ username: 'family', password_secret_key: 'family-samba', enabled: true }];
 let guestAllowedByShare = false;
+let oldSecretCleanupPending = false;
 const failures = new Map([
   ['provision_samba_account', 1],
   ['upsert_samba_account', 1],
@@ -164,7 +173,10 @@ const context = vm.createContext({
             ? { ...plan, password_secret_key: input.password_secret_key }
             : plan,
         );
-        return { rotated: input.username };
+        return {
+          rotated: input.username,
+          old_secret_cleanup_pending: oldSecretCleanupPending,
+        };
       case 'remove_samba_account':
         if (input.username === 'guest' && guestAllowedByShare) {
           throw new Error('Samba account is still authorized for one or more SMB shares');
@@ -286,6 +298,25 @@ assert.ok(
   ),
   'rotation sends only the account name and SecretStore reference',
 );
+
+oldSecretCleanupPending = true;
+const rotatedGuest = byText('guest');
+const retryRotation = descendants(rotatedGuest.parent).find(
+  (element) => element.textContent === 'Change password reference',
+);
+retryRotation.onclick();
+const retryRotationForm = descendants(rotatedGuest.parent).find(
+  (element) => element.tagName === 'FORM',
+);
+setField(retryRotationForm, 'password_secret_key', 'guest-samba-key-v3');
+await submit(retryRotationForm);
+assert.ok(
+  messages.includes(
+    'Samba password rotated; previous SecretStore key guest-samba-key-v2 still needs cleanup.',
+  ),
+  'a successful rotation with failed old-key cleanup is not reported as fully clean',
+);
+oldSecretCleanupPending = false;
 
 const refreshedGuest = byText('guest');
 const remove = descendants(refreshedGuest.parent).find(

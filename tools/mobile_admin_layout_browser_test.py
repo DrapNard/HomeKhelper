@@ -41,6 +41,7 @@ def function_source(name: str) -> str:
 
 
 RENDER_USERS = function_source("renderServerUsers")
+RENDER_GROUPS = function_source("renderServerGroups")
 HTML = f"""<!doctype html>
 <html lang="en">
   <head>
@@ -59,6 +60,9 @@ HTML = f"""<!doctype html>
             <section id="settings-users" class="settings-section">
               <div id="server-users" class="settings-list"></div>
             </section>
+            <section id="settings-groups" class="settings-section">
+              <div id="server-groups" class="settings-list"></div>
+            </section>
           </form>
         </dialog>
       </main>
@@ -66,11 +70,14 @@ HTML = f"""<!doctype html>
     <script>
       let serverGroups = [];
       let serverUsers = [];
+      let serverDirectoryAccess = {{ users: true, groups: true }};
       {RENDER_USERS}
+      {RENDER_GROUPS}
       renderServerUsers([{{
         username: 'casey', display_name: 'Casey Home', enabled: true,
         roles: ['administrator'], groups: []
       }}]);
+      renderServerGroups([{{ name: 'family', display_name: 'Family' }}]);
     </script>
   </body>
 </html>"""
@@ -106,6 +113,8 @@ def inspect_viewport(devtools, width: int) -> dict:
               const row = document.querySelector('#server-users .setting-row');
               const actions = row?.querySelector('.setting-row-actions');
               const buttons = actions ? [...actions.querySelectorAll('button')] : [];
+              const createUser = document.querySelector('#server-users > .section-title > button');
+              const createGroup = document.querySelector('#server-groups > .section-title > button');
               return JSON.stringify({
                 viewport: innerWidth,
                 rowPresent: Boolean(row),
@@ -114,6 +123,8 @@ def inspect_viewport(devtools, width: int) -> dict:
                 actionsWidth: actions?.clientWidth ?? null,
                 actionsScrollWidth: actions?.scrollWidth ?? null,
                 buttonHeights: buttons.map(button => button.getBoundingClientRect().height),
+                createUserHeight: createUser?.getBoundingClientRect().height ?? null,
+                createGroupHeight: createGroup?.getBoundingClientRect().height ?? null,
                 skipTarget: document.querySelector('.skip-link')?.getAttribute('href'),
                 skipTargetExists: Boolean(document.querySelector('#main-content')),
               });
@@ -126,6 +137,8 @@ def inspect_viewport(devtools, width: int) -> dict:
         "actionsPresent": True,
         "buttonCount": 6,
         "actionsScrollWidth": result["actionsWidth"],
+        "createUserHeight": 44,
+        "createGroupHeight": 44,
         "skipTarget": "#main-content",
         "skipTargetExists": True,
     }
