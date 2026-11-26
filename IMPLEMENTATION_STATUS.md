@@ -134,6 +134,24 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   proxy changes still require the documented elevated/manual recovery flow; they are intentionally
   not rolled back automatically after a crash.
 
+## Single-node Linux catalog exposure update — 2026-11-26
+
+- Docker Hub/catalog deployment now sends public HTTPS routes through the same typed external
+  exposure coordinator used by Compose. The form requires a public WAN IPv4 and a private LAN
+  proxy address, checks DNS/firewall/proxy provider availability before image pull, and commits
+  route plus DNS/firewall/NAT intent through the coordinator's write-ahead recovery path. VPN-only
+  publication remains independent. An uncertain recovery keeps the workload available for safe
+  reconciliation instead of deleting a potentially live public app.
+- Focused UI/source checks cover exposure construction, provider preflight, bind-all rejection,
+  coordinator response-loss reconciliation, pending-recovery refusal, and workload preservation.
+  JavaScript syntax, `web_elevation_test.mjs`, Prettier and diff checks pass. This web change is not
+  included in the preceding signed `d440bf8` candidate; live deployment with configured DNS,
+  firewall and proxy providers remains to be exercised.
+- Linux removable-backup hotplug propagation is already implemented: the plugin listens for
+  block-device kernel events without polling and the active Backups workspace refreshes over the
+  authorized event stream. Focused source checks exist; testing with a real removable device is
+  still pending.
+
 ## Exact signed single-node Linux candidate on Btrfs — 2026-11-26
 
 - Candidate `/var/tmp/homekhelper-v1-fbb4ee5` was built from exact clean commit
