@@ -146,6 +146,11 @@ assert.ok(
   resumeSource.includes("!id.startsWith(prefix + '-')"),
   'saved removals cannot escape their stack prefix',
 );
+assert.ok(
+  resumeSource.indexOf('await confirmAdministratorElevation();') <
+    resumeSource.indexOf("pluginOperation('apps.core', 'list_catalog'"),
+  'resuming after a daemon interruption requires fresh administrator elevation',
+);
 const recoveryUiResumeSource = source.slice(
   recoveryEnd,
   source.indexOf('\nasync function renderAppsManager(', recoveryEnd),
@@ -159,6 +164,70 @@ assert.ok(
   recoveryUiResumeSource.includes('resumeComposeApplyingJournal(journal)'),
   'Apps UI exposes explicit validated resume',
 );
+const applyingJournal = {
+  id: '10000000-0000-4000-8000-000000000001',
+  stack_id: 'media',
+  runtime: 'podman',
+  phase: 'applying',
+  revision: 7,
+  recovery: {
+    private_copy_attempts: [
+      { container: 'media-web', volume: 'web-data' },
+      { container: 'media-db', volume: 'db-data' },
+    ],
+    shared_copy_attempts: [],
+  },
+  resume: {
+    entries: [{ id: 'media-web' }, { id: 'media-db' }],
+    selected_removals: [],
+    launcher_urls: {},
+    display_names: {},
+  },
+};
+const uiElement = (tagName) => ({
+  tagName,
+  children: [],
+  append(...children) {
+    this.children.push(...children);
+  },
+  setAttribute() {},
+});
+const recoveredResumeCalls = [];
+const recoveryUiContext = vm.createContext({
+  document: { createElement: uiElement },
+  pluginOperation: async (plugin, operation) => {
+    assert.equal(plugin, 'apps.core');
+    assert.equal(operation, 'list_compose_migrations');
+    return [applyingJournal];
+  },
+  resumeComposeApplyingJournal: async (journal) => {
+    recoveredResumeCalls.push(journal);
+    return { created: 0, updated: 2, unchanged: 0 };
+  },
+  toast: () => {},
+  renderAppsManager: async () => {},
+  errorMessage: () => 'resume failed',
+});
+vm.runInContext(
+  `${recoveryUiResumeSource}; globalThis.renderComposeMigrationRecovery = renderComposeMigrationRecovery;`,
+  recoveryUiContext,
+);
+const recoveryShell = uiElement('main');
+await recoveryUiContext.renderComposeMigrationRecovery(recoveryShell);
+const resumeButton = recoveryShell.children[0]?.children[1]?.children.find(
+  (child) => child.tagName === 'button',
+);
+assert.ok(resumeButton, 'a fresh Apps page offers explicit resume for a persisted applying journal');
+assert.equal(resumeButton.textContent, 'Rebuild plan and resume');
+assert.match(
+  recoveryShell.children[0].children[1].children[0].textContent,
+  /2 volume copy attempt\(s\)/,
+  'the interrupted transaction still exposes both services after a daemon restart',
+);
+await resumeButton.onclick();
+assert.equal(recoveredResumeCalls.length, 1, 'resume runs only after the administrator clicks');
+assert.equal(recoveredResumeCalls[0].id, applyingJournal.id);
+assert.equal(recoveredResumeCalls[0].resume.entries.length, 2);
 const beginStart = source.indexOf(
   "pluginOperation('apps.core', 'begin_compose_migration'",
   source.indexOf('async function reconcileComposeWorkloads('),
