@@ -1351,6 +1351,7 @@ async fn main() -> Result<()> {
                     "services": import.services.iter().map(|service| serde_json::json!({
                         "id": service.id,
                         "image": service.image,
+                        "description": service.description,
                         "container_name": service.container_name,
                         "networks": service.networks,
                         "ports": service.ports,

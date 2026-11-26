@@ -45,6 +45,10 @@ const catalogDeploymentProxyHelpers = source.slice(
   source.indexOf('function catalogDeploymentProxyPlan('),
   source.indexOf('function renderCatalogDeploymentEditor('),
 );
+const catalogDeploymentUi = source.slice(
+  source.indexOf('function renderCatalogDeploymentEditor('),
+  source.indexOf('function deploymentEditorControl('),
+);
 const composeProxyCleanup = source.slice(
   source.indexOf('async function removeComposeProxyPublications('),
   source.indexOf('async function createComposeWorkload('),
@@ -236,6 +240,12 @@ assert.ok(
       'if (proxyEditor) proxyConfigurations.set(item.id, proxyEditor.read())',
     ),
   'Compose reconciliation preview must let existing services without routes create an authorized route, while retaining existing routes',
+);
+assert.ok(
+  catalogDeploymentUi.includes('typeof entry.description === \'string\'') &&
+    catalogDeploymentUi.includes('description.textContent = entry.description') &&
+    !catalogDeploymentUi.includes('description.innerHTML'),
+  'deployment review must show the Compose service description as safe text',
 );
 assert.ok(download.includes("fileOperation('read_chunk'"));
 assert.ok(managedMedia.includes("fileOperation('read_chunk'"));

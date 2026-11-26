@@ -9717,6 +9717,12 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   help.textContent =
     'Review the immutable image and launcher before HomeKhelper creates and starts this workload.';
   editor.append(title, help);
+  if (typeof entry.description === 'string' && entry.description.trim()) {
+    const description = document.createElement('p');
+    description.className = 'workspace-intro';
+    description.textContent = entry.description;
+    editor.append(description);
+  }
   if (unsupported.length) {
     const warning = document.createElement('p');
     warning.className = 'ui-alert ui-alert--danger';

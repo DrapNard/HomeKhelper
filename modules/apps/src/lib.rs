@@ -706,6 +706,7 @@ pub struct ComposeImport {
 pub struct ComposeService {
     pub id: String,
     pub image: String,
+    pub description: Option<String>,
     pub container_name: Option<String>,
     pub networks: Vec<String>,
     pub depends_on: Vec<String>,
@@ -881,6 +882,10 @@ impl ComposeServiceNetworksInput {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ComposeServiceOptions {
+    /// Human-readable app description copied into the HomeKhelper catalog. It is text only and is
+    /// rendered with textContent by the browser shell.
+    #[serde(default)]
+    description: Option<String>,
     #[serde(default)]
     secret_environment: BTreeMap<String, String>,
     /// Explicit host device nodes. Each entry becomes a one-use administrator-approved device
@@ -1068,6 +1073,13 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             return Err(anyhow!("Compose service managed volumes are invalid"));
         }
         let homekhelper_options = service.homekhelper.unwrap_or_default();
+        if homekhelper_options
+            .description
+            .as_ref()
+            .is_some_and(|description| description.trim().is_empty() || description.len() > 2048)
+        {
+            bail!("Compose service description must contain 1 to 2048 bytes")
+        }
         let devices = homekhelper_options.devices;
         validate_compose_devices(&devices)?;
         let secret_environment = homekhelper_options
@@ -1089,6 +1101,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
         services.push(ComposeService {
             id,
             image: service.image,
+            description: homekhelper_options.description,
             container_name: service.container_name,
             networks: service_networks,
             depends_on: service.depends_on.service_names()?,
@@ -1316,7 +1329,9 @@ fn compose_catalog_entries(
                 id: format!("{prefix}-{}", service.id),
                 name: service.container_name.unwrap_or(service.id),
                 runtime: runtime.into(),
-                description: format!("Imported Compose service in {prefix}"),
+                description: service
+                    .description
+                    .unwrap_or_else(|| format!("Imported Compose service in {prefix}")),
                 package: Some(AppPackage {
                     format_version: APP_PACKAGE_FORMAT_VERSION,
                     image: service.image,
@@ -5037,6 +5052,34 @@ mod tests {
         let custom_driver = valid.replace("private: {}", "private: { driver: bridge }");
         assert!(parse_compose_subset(&custom_driver).is_err());
         assert!(parse_compose_subset("services:\n  web:\n    image: alpine:latest\n").is_err());
+    }
+
+    #[test]
+    fn compose_homekhelper_description_is_preserved_and_bounded() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let document = format!(
+            "services:\n  media:\n    image: {image}\n    x-homekhelper:\n      description: Family media server\n"
+        );
+
+        let parsed = parse_compose_subset(&document).unwrap();
+        assert_eq!(
+            parsed.services[0].description.as_deref(),
+            Some("Family media server")
+        );
+
+        let entries = compose_catalog_entries("podman", "family", &document).unwrap();
+        assert_eq!(entries[0].description, "Family media server");
+
+        let invalid = format!(
+            "services:\n  media:\n    image: {image}\n    x-homekhelper:\n      description: {}\n",
+            "x".repeat(2049)
+        );
+        assert!(
+            parse_compose_subset(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("description must contain 1 to 2048 bytes")
+        );
     }
 
     #[test]
