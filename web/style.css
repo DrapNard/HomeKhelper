@@ -1001,6 +1001,29 @@ dialog form {
   gap: 8px;
   margin: 0;
 }
+.firewall-provider-settings {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.firewall-provider-settings h3,
+.firewall-provider-settings p {
+  margin: 0;
+}
+.firewall-provider-settings .ui-inline {
+  align-items: center;
+}
+.firewall-provider-settings select {
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: inherit;
+  background: var(--surface);
+}
 .customize-heading {
   margin: 20px 2px 4px;
   font-size: 13px;

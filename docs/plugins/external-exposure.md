@@ -30,8 +30,11 @@ addresses are rejected. The privileged helper checks the live address inventory 
 the firewall; wildcard, temporary, tentative, deprecated, dynamic, link-local, ULA and unassigned
 addresses are refused. External HTTPS requires a configured host firewall provider: on Linux enable the
 privileged iptables or nftables adapter with
-`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables`. Preflight refuses external publication with an actionable
-error while the provider is unavailable. The coordinator applies the complete HomeKhelper-managed
+`iptables` or `nftables` in **Server settings → Network**, or use the legacy
+`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` / `nftables` daemon setting to lock the selection. Saving
+the UI selection does not change host rules; applying or rolling back firewall rules remains a
+separate operation with fresh administrator elevation. Preflight refuses external publication with
+an actionable error while the provider is unavailable. The coordinator applies the complete HomeKhelper-managed
 firewall binding set; failures restore the previous set and preserve existing exposure bindings.
 Disabling an exposure restores its proxy route to VPN-only mode, removes only that exposure’s
 firewall binding and DNS record, and removes its PCP mapping when PCP is enabled. Other DNS records

@@ -8,7 +8,7 @@ const appSource = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8'
 const backendSource = readFileSync(new URL('../modules/apps/src/lib.rs', import.meta.url), 'utf8');
 const renderSource = appSource.slice(
   appSource.indexOf('async function renderServerApps('),
-  appSource.indexOf('function renderServerNetwork('),
+  appSource.indexOf('async function renderServerNetwork('),
 );
 
 assert.notEqual(renderSource.indexOf('async function renderServerApps('), -1);

@@ -32,6 +32,8 @@ const DNS_SNAPSHOT_NAMESPACE: &str = "network.external-exposures.dns-snapshots";
 const PCP_AUTO_RENEW_NAMESPACE: &str = "network.external-exposures.pcp-auto-renew";
 const COMPOSE_RECOVERY_NAMESPACE: &str = "network.external-exposures.compose-recovery";
 const COMPOSE_RECOVERY_KEY: &str = "pending";
+pub const FIREWALL_PROVIDER_NAMESPACE: &str = "network.external-exposures.firewall";
+pub const FIREWALL_PROVIDER_KEY: &str = "provider";
 const MAX_EXPOSURES: usize = 128;
 const PCP_AUTO_RENEW_VERSION: u32 = 1;
 const MIN_PCP_AUTO_RENEW_CONSENT_SECONDS: u64 = 3_600;
@@ -737,6 +739,50 @@ pub trait FirewallProvider: Send + Sync {
     }
     async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()>;
     fn id(&self) -> &'static str;
+    fn can_configure(&self) -> bool {
+        false
+    }
+    fn environment_override(&self) -> bool {
+        false
+    }
+    fn configure(&self, _: FirewallProviderSelection) -> Result<()> {
+        bail!("this firewall provider cannot be changed through HomeKhelper")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallProviderSelection {
+    Disabled,
+    Iptables,
+    Nftables,
+}
+
+impl FirewallProviderSelection {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "disabled" => Ok(Self::Disabled),
+            "iptables" => Ok(Self::Iptables),
+            "nftables" => Ok(Self::Nftables),
+            _ => bail!("unknown external firewall provider"),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Disabled => "firewall.disabled",
+            Self::Iptables => "linux.iptables",
+            Self::Nftables => "linux.nftables",
+        }
+    }
+
+    fn config_value(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Iptables => "iptables",
+            Self::Nftables => "nftables",
+        }
+    }
 }
 
 /// Safe default: configuration can be reviewed, but no router/firewall is contacted.
@@ -772,13 +818,13 @@ impl FirewallProvider for ReadOnlyFirewallProvider {
             return Ok(());
         }
         bail!(
-            "external HTTPS needs a configured host firewall provider; set HOMEKHELPER_EXTERNAL_FIREWALL=iptables or nftables on Linux"
+            "external HTTPS needs a host firewall provider; select one in Server settings → Network, or configure HOMEKHELPER_EXTERNAL_FIREWALL on Linux"
         )
     }
 
     async fn apply(&self, _: Vec<ExternalFirewallBinding>) -> Result<()> {
         bail!(
-            "Linux external firewall provider is disabled; set HOMEKHELPER_EXTERNAL_FIREWALL=iptables or nftables to enable it"
+            "Linux external firewall provider is disabled; select iptables or nftables in Server settings → Network"
         )
     }
     fn id(&self) -> &'static str {
@@ -789,28 +835,44 @@ impl FirewallProvider for ReadOnlyFirewallProvider {
 /// Linux-only adapter which asks the root helper to apply the exact managed HTTPS rule set.
 pub struct UnixSocketFirewallProvider {
     socket: PathBuf,
-    backend: ExternalFirewallBackend,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExternalFirewallBackend {
-    Iptables,
-    Nftables,
+    backend: RwLock<Option<FirewallProviderSelection>>,
+    environment_override: bool,
 }
 
 impl UnixSocketFirewallProvider {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
-            backend: ExternalFirewallBackend::Iptables,
+            backend: RwLock::new(Some(FirewallProviderSelection::Iptables)),
+            environment_override: false,
         }
     }
 
     pub fn new_nftables(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
-            backend: ExternalFirewallBackend::Nftables,
+            backend: RwLock::new(Some(FirewallProviderSelection::Nftables)),
+            environment_override: false,
         }
+    }
+
+    pub fn new_configurable(
+        socket: impl Into<PathBuf>,
+        selection: Option<FirewallProviderSelection>,
+        environment_override: bool,
+    ) -> Self {
+        Self {
+            socket: socket.into(),
+            backend: RwLock::new(selection),
+            environment_override,
+        }
+    }
+
+    fn backend(&self) -> Result<Option<FirewallProviderSelection>> {
+        self.backend
+            .read()
+            .map(|backend| *backend)
+            .map_err(|_| anyhow!("external firewall configuration lock poisoned"))
     }
 
     async fn call_helper(&self, request: PrivilegedRequest) -> Result<()> {
@@ -850,39 +912,88 @@ impl UnixSocketFirewallProvider {
 #[async_trait]
 impl FirewallProvider for UnixSocketFirewallProvider {
     fn prepare(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
+        let Some(backend) = self.backend()? else {
+            if bindings.is_empty() {
+                return Ok(());
+            }
+            bail!(
+                "select a host firewall provider in Network & access before publishing external HTTPS"
+            )
+        };
+        if backend == FirewallProviderSelection::Disabled {
+            if bindings.is_empty() {
+                return Ok(());
+            }
+            bail!("the host firewall provider is disabled in Network & access")
+        }
         homekhelper_privileged::validate_external_firewall_bindings(bindings)
     }
 
     async fn preflight(&self, bindings: &[ExternalFirewallBinding]) -> Result<()> {
         self.prepare(bindings)?;
-        let request = match self.backend {
-            ExternalFirewallBackend::Iptables => PrivilegedRequest::CheckExternalFirewall {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let backend = self
+            .backend()?
+            .context("external firewall provider is not configured")?;
+        let request = match backend {
+            FirewallProviderSelection::Iptables => PrivilegedRequest::CheckExternalFirewall {
                 bindings: bindings.to_vec(),
             },
-            ExternalFirewallBackend::Nftables => PrivilegedRequest::CheckExternalNftables {
+            FirewallProviderSelection::Nftables => PrivilegedRequest::CheckExternalNftables {
                 bindings: bindings.to_vec(),
             },
+            FirewallProviderSelection::Disabled => bail!("the host firewall provider is disabled"),
         };
         self.call_helper(request).await
     }
 
     async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()> {
         self.prepare(&bindings)?;
-        let request = match self.backend {
-            ExternalFirewallBackend::Iptables => {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let backend = self
+            .backend()?
+            .context("external firewall provider is not configured")?;
+        let request = match backend {
+            FirewallProviderSelection::Iptables => {
                 PrivilegedRequest::ApplyExternalFirewall { bindings }
             }
-            ExternalFirewallBackend::Nftables => {
+            FirewallProviderSelection::Nftables => {
                 PrivilegedRequest::ApplyExternalNftables { bindings }
             }
+            FirewallProviderSelection::Disabled => bail!("the host firewall provider is disabled"),
         };
         self.call_helper(request).await
     }
     fn id(&self) -> &'static str {
-        match self.backend {
-            ExternalFirewallBackend::Iptables => "linux.iptables",
-            ExternalFirewallBackend::Nftables => "linux.nftables",
+        self.backend()
+            .ok()
+            .flatten()
+            .map(FirewallProviderSelection::id)
+            .unwrap_or("firewall.unconfigured")
+    }
+
+    fn can_configure(&self) -> bool {
+        !self.environment_override
+    }
+
+    fn environment_override(&self) -> bool {
+        self.environment_override
+    }
+
+    fn configure(&self, selection: FirewallProviderSelection) -> Result<()> {
+        if self.environment_override {
+            bail!("the daemon environment overrides firewall selection")
         }
+        *self
+            .backend
+            .write()
+            .map_err(|_| anyhow!("external firewall configuration lock poisoned"))? =
+            Some(selection);
+        Ok(())
     }
 }
 
@@ -2737,6 +2848,8 @@ impl Plugin for ExternalExposurePlugin {
             PluginOperation { id: "enable_pcp_auto_renew".into(), title: "Enable scheduled PCP renewal".into(), description: "Grant a bounded, exposure-specific consent for automatic PCP lease renewal. Requires fresh administrator step-up.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","consent_seconds":86400}) },
             PluginOperation { id: "disable_pcp_auto_renew".into(), title: "Revoke scheduled PCP renewal".into(), description: "Revoke your consent and cancel its pending one-shot renewal job.".into(), kind: OperationKind::Command, capability: "network.exposure.manage".into(), input_example: serde_json::json!({"id":"photos"}) },
             PluginOperation { id: "renew_pcp".into(), title: "Renew one PCP mapping".into(), description: "Renew exactly one previously consented PCP mapping; the scheduler rechecks current ACL and consent.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos","provider_scope":"router.pcp|gateway=192.168.1.1|client=192.168.1.20|owner=homekhelper","mapping":{"exposure_id":"photos","protocol":"tcp","public_address":"8.8.8.8","external_port":443,"internal_address":"192.168.1.10","internal_port":443},"lease_expires_at_unix":1893456000,"consent_expires_at_unix":1896048000}) },
+            PluginOperation { id: "firewall_status".into(), title: "Host firewall provider".into(), description: "Show which Linux firewall provider is selected. Selecting a provider does not change host rules; use the separately elevated apply action after reviewing the plan.".into(), kind: OperationKind::Query, capability: "network.exposure.view".into(), input_example: serde_json::json!({}) },
+            PluginOperation { id: "configure_firewall".into(), title: "Select host firewall provider".into(), description: "Choose disabled, iptables, or nftables for future external HTTPS rules. This saves the selection only. HomeKhelper refuses a backend switch while any external firewall bindings remain, to avoid orphaning managed rules.".into(), kind: OperationKind::Command, capability: "network.firewall.manage".into(), input_example: serde_json::json!({"provider":"nftables"}) },
             PluginOperation { id: "apply_firewall".into(), title: "Apply host firewall rules".into(), description: "Apply the exact private-address TCP 443 rules through the explicitly enabled Linux firewall provider.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "rollback_firewall".into(), title: "Remove managed host firewall rules".into(), description: "Remove only HomeKhelper-managed external HTTPS host firewall rules; administrator-owned rules remain untouched.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({}) },
             PluginOperation { id: "apply".into(), title: "Publish external service".into(), description: "Apply the selected reverse-proxy publication, optional PCP mapping, and public DNS record through configured providers.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos"}) },
@@ -2744,11 +2857,39 @@ impl Plugin for ExternalExposurePlugin {
             PluginOperation { id: "disable".into(), title: "Disable external service".into(), description: "Remove its optional PCP mapping and managed public DNS record, then return the proxy publication to VPN-only mode.".into(), kind: OperationKind::Command, capability: "network.exposure.apply".into(), input_example: serde_json::json!({"id":"photos"}) },
         ]
     }
+    fn operation_input_schema(&self, operation: &str) -> Option<serde_json::Value> {
+        (operation == "configure_firewall").then(|| {
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["provider"],
+                "properties": {
+                    "provider": {
+                        "type": "string",
+                        "enum": ["disabled", "iptables", "nftables"],
+                        "description": "Linux host firewall backend for HomeKhelper-managed external HTTPS rules."
+                    }
+                }
+            })
+        })
+    }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "plan" | "apply_nat" | "apply_firewall" | "rollback_firewall"
+            "list" | "plan" | "firewall_status" | "apply_nat" | "apply_firewall"
+            | "rollback_firewall"
                 if input == &serde_json::json!({}) =>
             {
+                Ok("plugin:network.external-exposure".into())
+            }
+            "configure_firewall" => {
+                let provider = input
+                    .get("provider")
+                    .and_then(serde_json::Value::as_str)
+                    .context("firewall provider is required")?;
+                FirewallProviderSelection::parse(provider)?;
+                if input.as_object().is_none_or(|object| object.len() != 1) {
+                    bail!("firewall provider selection contains unsupported fields")
+                }
                 Ok("plugin:network.external-exposure".into())
             }
             "list_compose_recoveries" if input == &serde_json::json!({}) => {
@@ -2884,12 +3025,19 @@ impl Plugin for ExternalExposurePlugin {
             | "enable_pcp_auto_renew"
             | "disable_pcp_auto_renew"
             | "renew_pcp"
+            | "configure_firewall"
             | "apply_firewall"
             | "rollback_firewall" => Some(self.operation_gate.lock().await),
             _ => None,
         };
         match operation {
             "list" if input == serde_json::json!({}) => Ok(serde_json::to_value(self.list()?)?),
+            "firewall_status" if input == serde_json::json!({}) => Ok(serde_json::json!({
+                "provider": self.firewall.id(),
+                "configurable": self.firewall.can_configure(),
+                "environment_override": self.firewall.environment_override(),
+                "selection_only": true
+            })),
             "list_compose_recoveries" if input == serde_json::json!({}) => Ok(
                 serde_json::json!({
                     "pending": load_compose_recovery(&self.store()?)?,
@@ -2915,6 +3063,9 @@ impl Plugin for ExternalExposurePlugin {
                 self.firewall.preflight(&[]).await?;
                 self.firewall.apply(Vec::new()).await?;
                 Ok(serde_json::json!({"rolled_back":true,"provider":self.firewall.id()}))
+            }
+            "configure_firewall" => {
+                bail!("firewall provider selection requires the central administrator invocation context")
             }
             "preflight_upsert" => {
                 let item: ExternalExposure = serde_json::from_value(input)?;
@@ -2975,6 +3126,7 @@ impl Plugin for ExternalExposurePlugin {
                         operation,
                         "list"
                             | "plan"
+                            | "firewall_status"
                             | "preflight_apply"
                             | "preflight_upsert"
                             | "list_compose_recoveries"
@@ -3017,6 +3169,44 @@ impl Plugin for ExternalExposurePlugin {
                 if operation == "renew_pcp" {
                     let _operation_guard = self.operation_gate.lock().await;
                     return self.renew_pcp(input, &context).await;
+                }
+                if operation == "configure_firewall" {
+                    let _operation_guard = self.operation_gate.lock().await;
+                    if !context.subject.roles.contains("administrator") {
+                        bail!("firewall provider settings require an administrator")
+                    }
+                    if !context
+                        .revalidate("plugin:network.external-exposure", "network.firewall.manage")
+                        .await?
+                    {
+                        bail!("not authorized to configure the host firewall provider")
+                    }
+                    if !self.firewall.can_configure() {
+                        bail!("the daemon environment overrides host firewall provider settings")
+                    }
+                    let provider = input
+                        .get("provider")
+                        .and_then(serde_json::Value::as_str)
+                        .context("firewall provider is required")?;
+                    if input.as_object().is_none_or(|object| object.len() != 1) {
+                        bail!("firewall provider selection contains unsupported fields")
+                    }
+                    let selection = FirewallProviderSelection::parse(provider)?;
+                    if !self.plan()?.firewall_bindings.is_empty() {
+                        bail!("disable all external HTTPS publications before switching the firewall backend")
+                    }
+                    let store = self.store()?;
+                    store.put(
+                        FIREWALL_PROVIDER_NAMESPACE,
+                        FIREWALL_PROVIDER_KEY,
+                        selection.config_value(),
+                    )?;
+                    self.firewall.configure(selection)?;
+                    return Ok(serde_json::json!({
+                        "provider": selection.id(),
+                        "configured": true,
+                        "rules_applied": false
+                    }));
                 }
                 if operation == "preflight_apply" {
                     let (exposure, publication) = self.preflight_target(&input)?;
@@ -3109,6 +3299,7 @@ fn unix_time_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use homekhelper_auth::Subject;
     use homekhelper_core::Core;
     use homekhelper_events::EventBus;
     use homekhelper_module_reverse_proxy::ReverseProxyPlugin;
@@ -3443,6 +3634,163 @@ mod tests {
         fn id(&self) -> &'static str {
             "test.mock-firewall"
         }
+    }
+
+    #[tokio::test]
+    async fn firewall_provider_selection_persists_without_applying_host_rules() {
+        struct AllowFirewallManage;
+        #[async_trait]
+        impl InvocationAuthorizer for AllowFirewallManage {
+            async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+                Ok(resource == "plugin:network.external-exposure"
+                    && action == "network.firewall.manage")
+            }
+        }
+
+        let state = StateStore::open(":memory:").unwrap();
+        let socket = std::env::temp_dir().join(format!(
+            "homekhelper-firewall-selection-no-helper-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!socket.exists());
+        let firewall = Arc::new(UnixSocketFirewallProvider::new_configurable(
+            &socket, None, false,
+        ));
+        let plugin =
+            ExternalExposurePlugin::with_firewall(Arc::new(ReadOnlyNatProvider), firewall.clone());
+        plugin
+            .init(homekhelper_plugin_api::PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let admin =
+            InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowFirewallManage));
+        let configured = plugin
+            .invoke_with_context(
+                "configure_firewall",
+                serde_json::json!({"provider":"nftables"}),
+                admin,
+            )
+            .await
+            .unwrap();
+        assert_eq!(configured["provider"], "linux.nftables");
+        assert_eq!(configured["rules_applied"], false);
+        assert_eq!(firewall.id(), "linux.nftables");
+        assert_eq!(
+            state
+                .get(FIREWALL_PROVIDER_NAMESPACE, FIREWALL_PROVIDER_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("nftables")
+        );
+        assert!(
+            !socket.exists(),
+            "selection must not contact the privileged helper"
+        );
+
+        let mut administrator = Subject::bootstrap_admin();
+        administrator.roles.clear();
+        let denied = plugin
+            .invoke_with_context(
+                "configure_firewall",
+                serde_json::json!({"provider":"disabled"}),
+                InvocationContext::new(administrator, Arc::new(AllowFirewallManage)),
+            )
+            .await;
+        assert!(
+            denied.is_err(),
+            "non-admin must not configure firewall provider"
+        );
+        assert_eq!(firewall.id(), "linux.nftables");
+
+        struct DenyFirewallManage;
+        #[async_trait]
+        impl InvocationAuthorizer for DenyFirewallManage {
+            async fn can(&self, _: &str, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        let acl_denied = plugin
+            .invoke_with_context(
+                "configure_firewall",
+                serde_json::json!({"provider":"iptables"}),
+                InvocationContext::new(Subject::bootstrap_admin(), Arc::new(DenyFirewallManage)),
+            )
+            .await;
+        assert!(acl_denied.is_err(), "central ACL denial must be enforced");
+        assert_eq!(firewall.id(), "linux.nftables");
+
+        let environment_locked = Arc::new(UnixSocketFirewallProvider::new_configurable(
+            &socket,
+            Some(FirewallProviderSelection::Iptables),
+            true,
+        ));
+        let locked_plugin = ExternalExposurePlugin::with_firewall(
+            Arc::new(ReadOnlyNatProvider),
+            environment_locked.clone(),
+        );
+        locked_plugin
+            .init(homekhelper_plugin_api::PluginContext {
+                events: EventBus::default(),
+                state: state.clone(),
+            })
+            .await
+            .unwrap();
+        let override_denied = locked_plugin
+            .invoke_with_context(
+                "configure_firewall",
+                serde_json::json!({"provider":"nftables"}),
+                InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowFirewallManage)),
+            )
+            .await;
+        assert!(
+            override_denied.is_err(),
+            "environment override must lock settings"
+        );
+        assert_eq!(environment_locked.id(), "linux.iptables");
+
+        let mut publication = compose_publication(2283);
+        publication.mode = ExposureMode::ExternalTls;
+        state
+            .put(
+                PROXY_NAMESPACE,
+                &publication.id,
+                &serde_json::to_string(&publication).unwrap(),
+            )
+            .unwrap();
+        state
+            .put(
+                NAMESPACE,
+                "photos",
+                &serde_json::to_string(&exposure()).unwrap(),
+            )
+            .unwrap();
+        let blocked_switch = plugin
+            .invoke_with_context(
+                "configure_firewall",
+                serde_json::json!({"provider":"iptables"}),
+                InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowFirewallManage)),
+            )
+            .await;
+        assert!(
+            blocked_switch.is_err(),
+            "switching backend while external bindings exist could strand helper-managed rules"
+        );
+        assert_eq!(firewall.id(), "linux.nftables");
+        assert_eq!(
+            state
+                .get(FIREWALL_PROVIDER_NAMESPACE, FIREWALL_PROVIDER_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("nftables")
+        );
+        assert!(!socket.exists());
     }
 
     fn exposure() -> ExternalExposure {

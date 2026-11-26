@@ -1,8 +1,11 @@
 # Managed Linux external firewall rules
 
-The Linux external firewall provider is disabled by default. Enable one provider explicitly with
-`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables` in the daemon's service environment. The daemon also
-needs its configured privileged-helper socket. The exposed operation accepts only the reviewed
+The Linux external firewall provider is disabled by default. An administrator can select
+`iptables`, `nftables`, or `disabled` in **Server settings → Network**. This setting is persisted
+in HomeKhelper state; saving it does not touch host firewall rules. The legacy
+`HOMEKHELPER_EXTERNAL_FIREWALL=iptables` or `HOMEKHELPER_EXTERNAL_FIREWALL=nftables` setting takes
+precedence and locks the UI selection until it is removed. The daemon also needs its configured
+privileged-helper socket. The exposed operation accepts only the reviewed
 HomeKhelper external HTTPS bindings: private LAN addresses or exact global IPv6 destinations
 currently assigned to this host, TCP 443, and portable exposure identifiers. It does not accept
 wildcards, arbitrary ports, chains, commands, or rule fragments. IPv6 addresses are checked through
@@ -25,6 +28,9 @@ services and before the daemon starts. This makes the managed set survive reboot
 to administrator firewall configuration. To retire the saved set, use **Remove managed firewall
 rules** while the provider is enabled; that persists an empty set as well as removing current
 rules. Unsetting the environment option alone does not erase already applied rules or saved state.
+HomeKhelper refuses to change the selected backend while its external HTTPS plan contains any
+firewall bindings. Disable the affected publications and remove their managed rules first, so the
+previous backend has an empty HomeKhelper-managed set before selection changes.
 
 Before publishing an exposure, the daemon asks the helper to run a read-only provider preflight.
 It validates the requested bindings, confirms any global IPv6 destinations are stable local

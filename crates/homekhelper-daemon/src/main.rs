@@ -46,8 +46,9 @@ use homekhelper_module_dns_unbound::{UnboundPlugin, UnixSocketUnboundApplier, un
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_docker_hub::DockerHubStorePlugin;
 use homekhelper_module_external_exposure::{
-    ExternalExposurePlugin, FirewallProvider, NatProvider, ReadOnlyFirewallProvider,
-    ReadOnlyNatProvider, UnixSocketFirewallProvider,
+    ExternalExposurePlugin, FIREWALL_PROVIDER_KEY, FIREWALL_PROVIDER_NAMESPACE, FirewallProvider,
+    FirewallProviderSelection, NatProvider, ReadOnlyFirewallProvider, ReadOnlyNatProvider,
+    UnixSocketFirewallProvider,
 };
 use homekhelper_module_files::FilesPlugin;
 use homekhelper_module_files_host::{HostFilesPlugin, UnixSocketHostFilesystemApplier};
@@ -2219,27 +2220,44 @@ async fn main() -> Result<()> {
     let integration_nat_provider = nat_provider.clone();
     let public_dns_provider = external_public_dns_provider_from_environment()?;
     let external_firewall_provider = external_firewall_provider_from_environment()?;
-    let firewall_provider: Arc<dyn FirewallProvider> = if let Some(provider) =
-        external_firewall_provider
-    {
+    let firewall_selection = if let Some(provider) = external_firewall_provider {
+        Some(FirewallProviderSelection::parse(provider)?)
+    } else {
+        state_store
+            .get(FIREWALL_PROVIDER_NAMESPACE, FIREWALL_PROVIDER_KEY)?
+            .map(|provider| FirewallProviderSelection::parse(&provider))
+            .transpose()?
+    };
+    let firewall_provider: Arc<dyn FirewallProvider> = {
         #[cfg(target_os = "linux")]
         {
-            let socket = config
-                .privileged_socket
-                .clone()
-                .context("external firewall provider requires the privileged helper socket")?;
-            match provider {
-                "iptables" => Arc::new(UnixSocketFirewallProvider::new(socket)),
-                "nftables" => Arc::new(UnixSocketFirewallProvider::new_nftables(socket)),
-                _ => unreachable!("environment provider was validated above"),
+            if let Some(socket) = config.privileged_socket.clone() {
+                Arc::new(UnixSocketFirewallProvider::new_configurable(
+                    socket,
+                    firewall_selection,
+                    external_firewall_provider.is_some(),
+                ))
+            } else {
+                if external_firewall_provider.is_some() {
+                    return Err(anyhow::anyhow!(
+                        "external firewall provider requires the privileged helper socket"
+                    ));
+                }
+                if firewall_selection.is_some() {
+                    tracing::warn!(
+                        "saved external firewall provider is unavailable without the privileged helper socket"
+                    );
+                }
+                Arc::new(ReadOnlyFirewallProvider)
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            anyhow::bail!("the {provider} external firewall provider is available only on Linux")
+            if external_firewall_provider.is_some() {
+                anyhow::bail!("external host firewall providers are available only on Linux")
+            }
+            Arc::new(ReadOnlyFirewallProvider)
         }
-    } else {
-        Arc::new(ReadOnlyFirewallProvider)
     };
     let external_exposure =
         ExternalExposurePlugin::with_firewall(nat_provider, firewall_provider.clone());

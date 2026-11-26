@@ -2647,7 +2647,7 @@ async function renderServerApps(root) {
   }
 }
 
-function renderServerNetwork(root) {
+async function renderServerNetwork(root) {
   root.replaceChildren();
   const heading = document.createElement('div');
   heading.className = 'section-title';
@@ -2659,6 +2659,95 @@ function renderServerNetwork(root) {
   intro.textContent =
     'Open only installed providers. Provider pages expose their declarative plans and privileged apply actions through the same server-side policy checks.';
   root.append(heading, intro);
+  if (visiblePluginIds?.has('network.external-exposure')) {
+    const firewall = document.createElement('section');
+    firewall.className = 'firewall-provider-settings';
+    const firewallHeading = document.createElement('h3');
+    firewallHeading.textContent = 'Linux host firewall';
+    const firewallDescription = document.createElement('p');
+    firewallDescription.className = 'hint';
+    firewallDescription.textContent =
+      'Choose which provider HomeKhelper will use for future external HTTPS rules. Saving only selects the provider; host firewall rules change only after a separate, explicitly confirmed apply action.';
+    firewall.append(firewallHeading, firewallDescription);
+    try {
+      const status = await pluginOperation('network.external-exposure', 'firewall_status', {});
+      const selected = status.provider?.split('.').at(-1);
+      const statusLine = document.createElement('p');
+      statusLine.className = 'hint';
+      statusLine.textContent = `Current provider: ${selected || 'unconfigured'}${status.environment_override ? ' (fixed by daemon environment)' : ''}.`;
+      firewall.append(statusLine);
+      if (currentSubject?.roles?.includes('administrator') && status.configurable) {
+        const controls = document.createElement('div');
+        controls.className = 'ui-inline';
+        const provider = document.createElement('select');
+        provider.className = 'ui-select';
+        provider.setAttribute('aria-label', 'Linux host firewall provider');
+        for (const [value, label] of [
+          ['disabled', 'Disabled'],
+          ['iptables', 'iptables'],
+          ['nftables', 'nftables'],
+        ]) {
+          const option = document.createElement('option');
+          option.value = value;
+          option.textContent = label;
+          provider.append(option);
+        }
+        provider.value = ['disabled', 'iptables', 'nftables'].includes(selected)
+          ? selected
+          : 'disabled';
+        const save = document.createElement('button');
+        save.type = 'button';
+        save.className = 'ui-button';
+        save.textContent = 'Save provider';
+        save.onclick = async () => {
+          if (
+            !window.confirm(
+              `Select ${provider.value} as the host firewall provider? This does not apply or remove host rules. Existing external HTTPS publications must be disabled before changing providers.`,
+            )
+          )
+            return;
+          save.disabled = true;
+          try {
+            const result = await pluginOperation(
+              'network.external-exposure',
+              'configure_firewall',
+              {
+                provider: provider.value,
+              },
+            );
+            toast(`Firewall provider saved: ${result.provider}. No host rules were changed.`);
+            await renderServerNetwork(root);
+          } catch (error) {
+            toast(errorMessage(error, 'Firewall provider could not be saved.'));
+            save.disabled = false;
+          }
+        };
+        controls.append(provider, save);
+        firewall.append(controls);
+      } else if (status.environment_override) {
+        const override = document.createElement('p');
+        override.className = 'hint';
+        override.textContent =
+          'Provider selection is fixed by HOMEKHELPER_EXTERNAL_FIREWALL in the daemon environment.';
+        firewall.append(override);
+      } else if (!status.configurable) {
+        const unavailable = document.createElement('p');
+        unavailable.className = 'hint';
+        unavailable.textContent =
+          'Provider selection is unavailable because the privileged firewall provider is not configured on this host.';
+        firewall.append(unavailable);
+      }
+    } catch (error) {
+      const unavailable = document.createElement('p');
+      unavailable.className = error?.status === 403 ? 'hint' : 'ui-alert';
+      unavailable.textContent =
+        error?.status === 403
+          ? 'You do not have permission to view firewall settings.'
+          : `Firewall settings are unavailable: ${errorMessage(error, 'Request failed.')}`;
+      firewall.append(unavailable);
+    }
+    root.append(firewall);
+  }
   const providerNames = {
     'vpn.tailnet': 'Tailscale / Headscale',
     'vpn.wireguard': 'WireGuard',
