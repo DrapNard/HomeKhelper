@@ -14,10 +14,11 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   restoration, and boot recovery after an interrupted activation. The generation gate formats only
   its dedicated blank guest QCOW2 and refuses non-Btrfs signatures. These gates ran in disposable
   Debian guests and did not touch host block devices.
-- Current HEAD `6fede27` passes the candidate-artifact tamper/source-inventory test, packaging checks,
-  documentation checks, shell syntax and `git diff --check`. The buildd service/API/UI path needed no
-  product-code change; its generic HTTPS installer continues to require an independently provisioned
-  trust key because no release channel or public key has been configured.
+- At `6fede27`, the source passed candidate-artifact tamper/source-inventory, packaging, documentation,
+  shell syntax and diff checks. The later signed plugin-contract commits `e8a8b01` and `8b43fd5` pass
+  focused `corec`, plugin API, native runtime and WASM runtime tests plus strict targeted Clippy. The
+  buildd service/API/UI path needed no product-code change; its generic HTTPS installer still requires
+  an independently provisioned trust key because no release channel or public key is configured.
 - SnapshotFS now revalidates the actual Btrfs subvolume and `ro=true` property before deletion or
   restore, rather than trusting only the serialized snapshot flag. The crate passes 7 unit tests,
   its opt-in Btrfs integration target compiles (the real Btrfs VM path was not rerun after this
@@ -47,8 +48,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   duplicated host capabilities, and primary-resource actions that differ from the operation's
   declared capability. Old manifests without the optional field remain readable.
 - Focused tests pass for WASM publish/assembly and ACL-binding validation, plus a native V4 registry
-  publication → signed-generation test with legacy-manifest compatibility. `homekhelper-wasm-runtime`
-  checks and `homekhelper-plugin-runtime` test compilation pass; formatting and diff checks pass.
+  publication → signed-generation test with legacy-manifest compatibility and malformed JSON Pointer
+  rejection. `corec` has 110 passing unit tests; plugin API has 31, native runtime 10 and WASM runtime
+  36. Strict targeted Clippy, formatting, documentation and diff checks pass.
 
 ## Linux single-node follow-up — 2026-11-26
 
