@@ -13,7 +13,7 @@ const requestEnd = source.indexOf('\n\nfunction focusAdminRowAction', requestSta
 assert.ok(handlerStart >= 0 && requestStart > handlerStart && requestEnd > requestStart);
 const handler = source.slice(handlerStart, requestStart);
 const requestFunction = source.slice(requestStart, requestEnd);
-const jsonStart = source.indexOf('async function json(url, options = {})');
+const jsonStart = source.indexOf('async function json(url, options = {}, onRequestProgress = null)');
 const jsonEnd = source.indexOf('\n\nasync function optionalJson', jsonStart);
 assert.ok(jsonStart >= 0 && jsonEnd > jsonStart);
 const jsonFunction = source.slice(jsonStart, jsonEnd);

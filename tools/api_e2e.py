@@ -151,6 +151,144 @@ def expect_authenticated_websocket(cookies: http.cookiejar.CookieJar) -> None:
         raise RuntimeError(f"authenticated WebSocket handshake failed: {response.splitlines()[0]}")
 
 
+def run_cloudflare_dns_api_e2e() -> None:
+    """Exercise Cloudflare configuration persistence without contacting Cloudflare."""
+    global BASE_URL, SERVER_PORT
+    SERVER_PORT = reserve_loopback_port()
+    BASE_URL = f"http://127.0.0.1:{SERVER_PORT}"
+    config = {
+        "zone_id": "0123456789abcdef0123456789abcdef",
+        "zone_name": "example.test",
+        "token_secret_key": "isolated-test-token",
+    }
+    with tempfile.TemporaryDirectory(prefix="homekhelper-cloudflare-api-e2e-") as state_dir:
+        cookies = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+
+        @contextmanager
+        def healthy_daemon():
+            with isolated_daemon(state_dir) as (process, stderr):
+                wait_for_health(process, stderr)
+                yield
+
+        def bootstrap_or_login():
+            with request(opener, "/api/v1/auth/status") as response:
+                has_users = json.load(response).get("has_users")
+            if has_users is False:
+                expect_status(
+                    lambda: request(
+                        opener,
+                        "/api/v1/auth/bootstrap",
+                        {
+                            "username": "dns-e2e-admin",
+                            "display_name": "DNS E2E Administrator",
+                            "password": "dns-e2e-password-is-long-enough",
+                        },
+                    ),
+                    201,
+                )
+            with request(
+                opener,
+                "/api/v1/auth/login",
+                {"username": "dns-e2e-admin", "password": "dns-e2e-password-is-long-enough"},
+            ) as response:
+                login = json.load(response)
+            csrf = login.get("csrf_token")
+            if not isinstance(csrf, str) or not csrf:
+                raise RuntimeError("Cloudflare DNS API E2E could not establish an admin session")
+            return csrf
+
+        with healthy_daemon():
+            csrf = bootstrap_or_login()
+            with request(opener, "/api/v1/plugins") as response:
+                plugins = json.load(response)
+            if not any(plugin.get("id") == "dns.cloudflare" for plugin in plugins):
+                raise RuntimeError("unconfigured Cloudflare provider is missing from the plugin registry")
+            with request(opener, "/api/v1/plugins/dns.cloudflare/operations") as response:
+                operations = json.load(response)
+            descriptors = {operation.get("id"): operation for operation in operations}
+            expected_operations = {"status", "configure", "test_connection", "disable", "apply"}
+            if not expected_operations.issubset(descriptors):
+                raise RuntimeError("Cloudflare DNS operations are incomplete in the API")
+            configure_schema = descriptors["configure"].get("input_schema")
+            if (
+                not isinstance(configure_schema, dict)
+                or configure_schema.get("additionalProperties") is not False
+                or "api_token" in configure_schema.get("properties", {})
+            ):
+                raise RuntimeError("Cloudflare configuration API does not reject raw token fields")
+
+            def invoke(operation: str, payload: dict):
+                with request(
+                    opener,
+                    f"/api/v1/plugins/dns.cloudflare/operations/{operation}",
+                    payload,
+                    csrf,
+                ) as response:
+                    return json.load(response)
+
+            if invoke("status", {}).get("configured") is not False:
+                raise RuntimeError("new isolated Cloudflare provider was unexpectedly configured")
+            configured = invoke("configure", config)
+            if configured.get("configured") is not True:
+                raise RuntimeError("Cloudflare configuration operation did not persist settings")
+            raw_token_payload = dict(config, api_token="must-not-be-accepted")
+            expect_status(
+                lambda: request(
+                    opener,
+                    "/api/v1/plugins/dns.cloudflare/operations/configure",
+                    raw_token_payload,
+                    csrf,
+                ),
+                400,
+            )
+            status = invoke("status", {})
+            if (
+                status.get("configured") is not True
+                or any(status.get(key) != value for key, value in config.items())
+                or "api_token" in status
+                or "token" in status
+            ):
+                raise RuntimeError(
+                    "Cloudflare status did not safely report the saved reference-only configuration"
+                )
+
+        with healthy_daemon():
+            csrf = bootstrap_or_login()
+            with request(
+                opener,
+                "/api/v1/plugins/dns.cloudflare/operations/status",
+                {},
+                csrf,
+            ) as response:
+                status = json.load(response)
+            if status.get("configured") is not True or any(
+                status.get(key) != value for key, value in config.items()
+            ):
+                raise RuntimeError("Cloudflare configuration did not survive a daemon restart")
+            with request(
+                opener,
+                "/api/v1/plugins/dns.cloudflare/operations/disable",
+                {},
+                csrf,
+            ) as response:
+                disabled = json.load(response)
+            if disabled.get("disabled") is not True or disabled.get("removed_records") != 0:
+                raise RuntimeError("Cloudflare disable did not safely remove the unused configuration")
+
+        with healthy_daemon():
+            csrf = bootstrap_or_login()
+            with request(
+                opener,
+                "/api/v1/plugins/dns.cloudflare/operations/status",
+                {},
+                csrf,
+            ) as response:
+                status = json.load(response)
+            if status != {"configured": False}:
+                raise RuntimeError("Cloudflare disable state did not survive a daemon restart")
+
+
 def main() -> int:
     global BASE_URL, SERVER_PORT
     if not BINARY.exists():
@@ -213,14 +351,15 @@ def main() -> int:
                     raise RuntimeError("web shell is missing ACL management behavior")
                 if (
                     "Group deleted" not in source
-                    or "/api/v1/groups/${encodeURIComponent(group.name)}" not in source
+                    or "deleteDirectoryRecordAndConfirm('group', group.name)" not in source
+                    or "User deleted" not in source
+                    or "deleteDirectoryRecordAndConfirm('user', user.username)" not in source
+                    or "async function deleteDirectoryRecordAndConfirm(kind, identifier)" not in source
+                    or "const collection = kind === 'user' ? 'users' : 'groups';" not in source
+                    or "`/api/v1/${collection}/${encodeURIComponent(identifier)}`" not in source
+                    or "method: 'DELETE'" not in source
                 ):
-                    raise RuntimeError("web shell is missing group deletion behavior")
-                if (
-                    "User deleted" not in source
-                    or "/api/v1/users/${encodeURIComponent(user.username)}" not in source
-                ):
-                    raise RuntimeError("web shell is missing user deletion behavior")
+                    raise RuntimeError("web shell is missing directory deletion behavior")
                 if "User disabled" not in source or 'method: \'PATCH\'' not in source:
                     raise RuntimeError("web shell is missing user enablement behavior")
                 if "function loadOidcProvider" not in source:
@@ -1180,11 +1319,13 @@ def main() -> int:
             with urllib.request.urlopen(f"{BASE_URL}/", timeout=2) as response:
                 if response.headers.get("Strict-Transport-Security") != "max-age=15552000":
                     raise RuntimeError("external TLS deployment did not send HSTS")
+    run_cloudflare_dns_api_e2e()
     print(
         "API E2E passed: auth, browser CSRF and WebSocket restore, bearer/browser isolation, "
         "ACL-checked file chunks, operations, safe NFS rejection, ACL deny precedence, preferences, "
         "verified backup interruption recovery, first-run bootstrap, "
-        "logout, user safety, throttle, audit log, and external-TLS HSTS"
+        "logout, user safety, throttle, audit log, external-TLS HSTS, and Cloudflare DNS "
+        "configuration/disable persistence without external traffic"
     )
     return 0
 
