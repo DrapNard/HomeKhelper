@@ -1,0 +1,187 @@
+policy_module(homekhelper, 1.0.0)
+
+require {
+    type init_t;
+    type var_lib_t;
+    type var_run_t;
+    attribute port_type;
+    class tcp_socket { name_bind create listen accept getattr setopt read write shutdown };
+    class unix_stream_socket { create bind listen accept getattr read write shutdown connectto };
+    class sock_file { create unlink getattr setattr read write };
+    class lnk_file { create getattr read rename unlink };
+    class dir { add_name create getattr open read remove_name search setattr write };
+    class file { append create getattr ioctl lock open read rename setattr unlink write map execute execute_no_trans entrypoint };
+    class process { getattr signal getcap setrlimit };
+    class process2 nnp_transition;
+    class capability { dac_override dac_read_search net_bind_service };
+}
+
+type homekhelperd_t;
+type homekhelperd_exec_t;
+init_daemon_domain(homekhelperd_t, homekhelperd_exec_t)
+
+type homekhelper_privileged_t;
+type homekhelper_privileged_exec_t;
+init_daemon_domain(homekhelper_privileged_t, homekhelper_privileged_exec_t)
+
+type homekhelperd_state_t;
+files_type(homekhelperd_state_t)
+
+type homekhelperd_generation_t;
+files_type(homekhelperd_generation_t)
+
+type homekhelperd_container_t;
+files_type(homekhelperd_container_t)
+
+type homekhelperd_wasm_auth_t;
+files_type(homekhelperd_wasm_auth_t)
+
+type homekhelperd_runtime_link_t;
+files_type(homekhelperd_runtime_link_t)
+
+type homekhelperd_resolver_t;
+type homekhelperd_resolver_exec_t;
+init_daemon_domain(homekhelperd_resolver_t, homekhelperd_resolver_exec_t)
+
+type homekhelper_corec_recovery_t;
+type homekhelper_corec_recovery_exec_t;
+init_daemon_domain(homekhelper_corec_recovery_t, homekhelper_corec_recovery_exec_t)
+domain_auto_trans(homekhelperd_t, homekhelper_corec_recovery_exec_t, homekhelper_corec_recovery_t)
+
+type homekhelper_corec_lock_t;
+files_type(homekhelper_corec_lock_t)
+
+type homekhelper_corec_journal_t;
+files_type(homekhelper_corec_journal_t)
+
+type homekhelper_corec_pointer_t;
+files_type(homekhelper_corec_pointer_t)
+
+type homekhelper_corec_trust_t;
+files_type(homekhelper_corec_trust_t)
+
+type homekhelper_privileged_state_t;
+files_type(homekhelper_privileged_state_t)
+
+type homekhelper_privileged_legacy_t;
+files_type(homekhelper_privileged_legacy_t)
+
+type homekhelper_privileged_runtime_t;
+files_type(homekhelper_privileged_runtime_t)
+
+type homekhelper_privileged_socket_t;
+files_type(homekhelper_privileged_socket_t)
+
+type homekhelper_port_t;
+corenet_port(homekhelper_port_t)
+
+# Keep the systemd daemon's NoNewPrivileges boundary while permitting only the reviewed
+# transitions needed to enter the resolver, launch the daemon, and start the typed helper.
+allow init_t homekhelperd_resolver_t:process2 nnp_transition;
+allow homekhelperd_resolver_t homekhelperd_t:process2 nnp_transition;
+allow init_t homekhelper_privileged_t:process2 nnp_transition;
+
+# The resolver and selected generation daemon binary share this entrypoint label.
+# No generic bin_t execution is granted to either service domain.
+allow homekhelperd_t homekhelperd_exec_t:file { execute execute_no_trans getattr ioctl map open read };
+allow homekhelperd_resolver_t homekhelperd_exec_t:file { getattr ioctl map open read };
+domain_auto_trans(homekhelperd_resolver_t, homekhelperd_exec_t, homekhelperd_t)
+allow homekhelperd_resolver_t homekhelper_corec_recovery_exec_t:file { execute execute_no_trans getattr ioctl map open read };
+
+# Only corec's startup recovery command gets a separate domain. Its access is limited to reading
+# generation payloads/journal, the root-owned recovery lock, and current/previous pointer files.
+allow homekhelper_corec_recovery_t homekhelperd_generation_t:dir { add_name getattr open read remove_name search write };
+allow homekhelper_corec_recovery_t homekhelperd_generation_t:file { getattr ioctl map open read };
+allow homekhelper_corec_recovery_t homekhelper_corec_lock_t:file { create getattr ioctl lock open read setattr write };
+allow homekhelper_corec_recovery_t homekhelper_corec_journal_t:file { getattr ioctl open read unlink };
+allow homekhelper_corec_recovery_t homekhelper_corec_pointer_t:file { create getattr ioctl lock open read rename setattr unlink write };
+allow homekhelper_corec_recovery_t homekhelper_corec_trust_t:file { getattr ioctl map open read };
+type_transition homekhelper_corec_recovery_t homekhelperd_generation_t:file homekhelper_corec_lock_t ".corec-activation.lock";
+type_transition homekhelper_corec_recovery_t homekhelperd_generation_t:file homekhelper_corec_journal_t "activation-recovery.json";
+type_transition homekhelper_corec_recovery_t homekhelperd_generation_t:file homekhelper_corec_pointer_t;
+
+# SQLite and explicitly managed daemon state. The filesystem's Unix ownership/ACL checks remain
+# active; SELinux only recognizes the dedicated managed-state tree.
+allow homekhelperd_t homekhelperd_state_t:dir { add_name create getattr open read remove_name search setattr write };
+allow homekhelperd_t homekhelperd_state_t:file { append create getattr ioctl lock map open read rename setattr unlink write };
+allow homekhelperd_t homekhelperd_generation_t:dir { getattr open read search };
+allow homekhelperd_t homekhelperd_generation_t:file { getattr ioctl map open read };
+allow homekhelperd_t homekhelper_corec_pointer_t:file { getattr ioctl map open read };
+allow homekhelperd_t homekhelperd_container_t:dir { add_name create getattr open read remove_name search setattr write };
+allow homekhelperd_t homekhelperd_container_t:file { append create getattr ioctl lock map open read rename setattr unlink write };
+allow homekhelperd_t homekhelperd_wasm_auth_t:dir { add_name create getattr open read remove_name search setattr write };
+allow homekhelperd_t homekhelperd_wasm_auth_t:file { append create getattr ioctl lock map open read rename setattr unlink write };
+files_search_var_lib(homekhelperd_t)
+
+# The API listens only on the separately mapped TCP 9080 port type.
+allow homekhelperd_t homekhelper_port_t:tcp_socket name_bind;
+allow homekhelperd_t self:tcp_socket { create listen accept getattr setopt read write shutdown };
+
+# The helper owns the typed Unix socket; the daemon may connect only to this helper domain.
+allow homekhelperd_t homekhelper_privileged_socket_t:sock_file { getattr open read write };
+allow homekhelperd_t homekhelper_privileged_t:unix_stream_socket connectto;
+allow homekhelperd_t homekhelper_privileged_runtime_t:dir { getattr search };
+allow homekhelperd_t homekhelperd_runtime_link_t:lnk_file { getattr read };
+
+# The root-run generation resolver owns the one mutable runtime link. It receives write access
+# only to the named helper runtime directory and never receives the helper socket file permission.
+allow homekhelperd_resolver_t homekhelper_privileged_runtime_t:dir { add_name getattr open read remove_name search write };
+allow homekhelperd_resolver_t homekhelperd_generation_t:dir { getattr open read search };
+allow homekhelperd_resolver_t homekhelperd_generation_t:file { getattr ioctl map open read };
+allow homekhelperd_resolver_t homekhelper_corec_pointer_t:file { getattr ioctl map open read };
+allow homekhelperd_resolver_t homekhelper_corec_trust_t:file { getattr ioctl map open read };
+allow homekhelperd_resolver_t homekhelperd_runtime_link_t:lnk_file { create getattr read rename unlink };
+allow homekhelperd_resolver_t homekhelperd_exec_t:file { getattr ioctl map open read };
+allow homekhelperd_resolver_t homekhelperd_state_t:dir { getattr open read search };
+type_transition homekhelperd_resolver_t homekhelper_privileged_runtime_t:lnk_file homekhelperd_runtime_link_t;
+allow homekhelper_privileged_t self:unix_stream_socket { accept bind create getattr listen read write shutdown };
+allow homekhelper_privileged_t homekhelper_privileged_runtime_t:dir { add_name getattr open read remove_name search write };
+allow homekhelper_privileged_t homekhelper_privileged_socket_t:sock_file { create getattr setattr unlink };
+type_transition homekhelper_privileged_t homekhelper_privileged_runtime_t:sock_file homekhelper_privileged_socket_t "privileged.sock";
+
+# The helper's private persistent registry is separate from daemon SQLite state.
+allow homekhelper_privileged_t homekhelper_privileged_state_t:dir { add_name create getattr open read remove_name search setattr write };
+allow homekhelper_privileged_t homekhelper_privileged_state_t:file { append create getattr ioctl lock map open read rename setattr unlink write };
+allow homekhelper_privileged_t homekhelper_privileged_legacy_t:dir { getattr open read search };
+allow homekhelper_privileged_t homekhelper_privileged_legacy_t:file { getattr ioctl open read unlink };
+allow homekhelper_privileged_t homekhelperd_state_t:dir { getattr open read search };
+files_search_var_lib(homekhelper_privileged_t)
+
+# Basic process startup and dynamic runtime access. These interfaces do not grant execution of
+# generic binaries or access to privileged host devices.
+libs_use_ld_so(homekhelperd_t)
+libs_read_lib_files(homekhelperd_t)
+miscfiles_read_localization(homekhelperd_t)
+files_read_etc_files(homekhelperd_t)
+dev_read_urand(homekhelperd_t)
+auth_use_nsswitch(homekhelperd_t)
+
+libs_use_ld_so(homekhelperd_resolver_t)
+libs_read_lib_files(homekhelperd_resolver_t)
+miscfiles_read_localization(homekhelperd_resolver_t)
+dev_read_urand(homekhelperd_resolver_t)
+files_search_var_lib(homekhelperd_resolver_t)
+
+libs_use_ld_so(homekhelper_corec_recovery_t)
+libs_read_lib_files(homekhelper_corec_recovery_t)
+miscfiles_read_localization(homekhelper_corec_recovery_t)
+dev_read_urand(homekhelper_corec_recovery_t)
+files_search_var_lib(homekhelper_corec_recovery_t)
+
+libs_use_ld_so(homekhelper_privileged_t)
+libs_read_lib_files(homekhelper_privileged_t)
+miscfiles_read_localization(homekhelper_privileged_t)
+files_read_etc_files(homekhelper_privileged_t)
+dev_read_urand(homekhelper_privileged_t)
+auth_use_nsswitch(homekhelper_privileged_t)
+
+# Startup mount discovery needs read-only process mount metadata. It does not grant mount,
+# device, capability, or arbitrary subprocess access; those provider paths remain gated.
+kernel_read_system_state(homekhelper_privileged_t)
+
+# PID 1 creates RuntimeDirectory before the helper runs; let the service manage only its own
+# socket files after the directory has received the dedicated file context.
+allow init_t homekhelper_privileged_runtime_t:dir { add_name create getattr open read remove_name search setattr write };
+allow init_t homekhelper_privileged_socket_t:sock_file { getattr unlink };
+
+# Port binding for the default UI/API listener. No generic port classes are allowed.

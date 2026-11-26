@@ -59,6 +59,10 @@ Current Fedora 45 validation found no AVCs with the stock targeted policy becaus
 these services as `unconfined_service_t`. That verifies startup under enforcing mode only; it is
 not evidence of an application-specific SELinux confinement policy, so enforcing installs remain
 blocked until a reviewed policy is shipped.
+An unshipped policy prototype in `selinux/` compiles on Fedora 45 and has only passed daemon-start,
+health, and read-only-helper checks in a disposable guest. Its installer activation guard remains
+hard-disabled, and it is not included in signed packages. It does not change Fedora enforcing-mode
+support or the fail-closed installer behavior.
 `--allow-unsupported-filesystem` is available only to explicitly exercise installs on disposable
 development/test guests without Btrfs; it disables the managed-state filesystem guarantee and
 must not be used for production installations. The installer also requires `python3` for
