@@ -219,15 +219,18 @@ verified installer:
 
 ```bash
 sudo packaging/install-from-url.sh \
-  --base-url https://releases.example.invalid/HomeKhelper/v1.0.0 \
-  --version 1.0.0 \
+  --archive-url https://releases.example.invalid/HomeKhelper/v1.0.0/homekhelper-v1.0.0-linux-x86_64.tar \
   --trust-directory /etc/homekhelper/release-trust --enable
 ```
 
-This is a deployment convenience, not a new trust root: the release public key must be pinned
-independently before running it. The installer supports Debian and Fedora dispatch from the signed
-package and installs `homekhelper-buildd` with its per-job systemd unit. Admin updates and plugin
-installation remain available through **Server settings → Updates**.
+Use the matching `linux-aarch64` filename on ARM64 hosts. The same command supports Debian 13 and
+Fedora; it detects the host architecture, then the verified package wrapper selects the distro
+installer. The matching `.manifest` and `.sig` are fetched beside the archive. This is a deployment
+convenience, not a new trust root: the release public key must be pinned independently before
+running it. The package installs `homekhelper-buildd` with its `homekhelper-buildd@.service` template.
+That root-owned unit is started once per accepted deployment job and remains inactive otherwise; it
+is not enabled as a permanent background service. Admin updates and plugin installation remain
+available through **Server settings → Updates**.
 
 The lower-level `packaging/install-debian.sh --artifacts DIRECTORY` path is for isolated
 development and VM integration tests. It does not authenticate release evidence and must not be

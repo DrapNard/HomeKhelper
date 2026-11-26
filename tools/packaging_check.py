@@ -76,7 +76,12 @@ def check_systemd() -> None:
     for key, value in expected_buildd.items():
         if buildd.get(key) != value:
             raise RuntimeError(f"buildd unit must set {key}={value}")
+    buildd_unit = (ROOT / "packaging/systemd/homekhelper-buildd@.service").read_text()
+    if "[Install]" in buildd_unit or "WantedBy=" in buildd_unit:
+        raise RuntimeError("buildd must remain a per-job unit, not a boot-enabled service")
     installer = (ROOT / "packaging/install-debian.sh").read_text()
+    if "systemctl enable homekhelper-buildd@" in installer:
+        raise RuntimeError("the installer must not enable the per-job buildd template at boot")
     verify_block = installer.split("systemd-analyze verify", 1)[1].split("\nif [[", 1)[0]
     if '"$unit_directory/homekhelper-buildd@.service"' not in verify_block:
         raise RuntimeError("Debian installer must validate the signed-generation worker unit")
@@ -1083,6 +1088,7 @@ def check_verified_debian_release_path() -> None:
     ) < wrapper.index('"$verify_helper"'):
         raise RuntimeError("release inputs must be size-checked and bounded before verification")
     for expected in (
+        "--archive-url HTTPS_TAR_URL",
         "--proto '=https' --proto-redir '=https'",
         "--max-filesize",
         "--trust-directory",
@@ -1091,6 +1097,15 @@ def check_verified_debian_release_path() -> None:
     ):
         if expected not in online_installer:
             raise RuntimeError(f"HTTPS release installer is missing a security guard: {expected}")
+    release_readiness = (ROOT / "docs/operations/release-readiness.md").read_text()
+    for expected in (
+        "--archive-url https://releases.example.invalid/HomeKhelper/v1.0.0/homekhelper-v1.0.0-linux-x86_64.tar",
+        "Use the matching `linux-aarch64` filename on ARM64 hosts.",
+        "the release public key must be pinned independently",
+        "started once per accepted deployment job and remains inactive otherwise",
+    ):
+        if expected not in release_readiness:
+            raise RuntimeError(f"Linux release instructions omit a required bootstrap detail: {expected}")
     if "curl --location" in online_installer or "curl -L" in online_installer:
         if "--proto-redir '=https'" not in online_installer:
             raise RuntimeError("HTTPS release redirects must remain HTTPS")
