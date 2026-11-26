@@ -187,7 +187,7 @@ impl Plugin for NodesPrimarySecondaryPlugin {
                 .ok_or_else(|| anyhow!("primary-secondary mode is not configured"))?;
             let receipt = self
                 .authority_registry
-                .restore_current_activation(&configuration.local_node_id)
+                .restore_current_activation(&state, &configuration.local_node_id)
                 .await?;
             Ok(serde_json::json!({
                 "provider_id": receipt.provider_id,

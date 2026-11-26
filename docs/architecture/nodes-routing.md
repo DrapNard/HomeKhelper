@@ -113,6 +113,15 @@ quorum/fencing or cluster-activation provider is registered, so automatic/crash 
 unsupported. The voluntary handover rejects clusters with enforcing provider leases configured
 rather than mixing authority models.
 
+Each node now stores the highest verified cluster activation epoch, activation ID, and membership
+revision/digest in its own SQLite state before exposing the activation to policy checks. This
+prevents a stale provider response from moving one node backwards across an ordinary daemon
+restart, and rejects conflicting activations at the same epoch or a membership revision rollback.
+The record intentionally excludes provider proof material. Since SQLite can itself be restored or
+cloned, this is only a local replay guard; it is not the external rollback-resistant activation
+log required for cross-host transfer or crash failover. The provider must still own the committed
+activation and verify that it remains current at every policy boundary.
+
 The primary-secondary status response keeps `crash_failover_supported` and `transfer_supported`
 false and includes `crash_failover_blockers` so the UI/API names the missing safety conditions.
 Provider registration alone is not sufficient: the reported blockers include cluster-wide policy

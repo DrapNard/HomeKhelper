@@ -15,7 +15,7 @@ use homekhelper_plugin_api::{
 };
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
-use rusqlite::Transaction;
+use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -64,6 +64,8 @@ const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
 const PENDING_IDENTITY_SECRET_KEY: &str = "identity-ed25519-pending";
 const CLUSTER_ANCHOR_NAMESPACE: &str = "nodes.cluster-anchor";
 const CLUSTER_ANCHOR_KEY: &str = "current";
+const ACTIVATION_HIGH_WATER_NAMESPACE: &str = "nodes.activation-high-water";
+const ACTIVATION_HIGH_WATER_KEY: &str = "current";
 const MEMBERSHIP_REVISION_NAMESPACE: &str = "nodes.membership-revisions";
 const MEMBERSHIP_REVISION_KEY: &str = "current";
 const TRANSPORT_SECRET_NAMESPACE: &str = "nodes.transport";
@@ -844,6 +846,97 @@ pub struct PrimaryClusterActivationReceipt {
     pub provider_proof: String,
 }
 
+/// Local durable replay guard for provider activations. This is deliberately only a high-water
+/// mark: it cannot replace the provider's rollback-resistant current-state check or authorize
+/// failover if the SQLite database itself is restored from an old backup.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ActivationHighWaterMark {
+    version: u32,
+    provider_id: String,
+    cluster_id: String,
+    activation_id: String,
+    activation_epoch: u64,
+    primary_node_id: String,
+    membership_revision: u64,
+    membership_digest: String,
+}
+
+impl From<&PrimaryClusterActivationReceipt> for ActivationHighWaterMark {
+    fn from(receipt: &PrimaryClusterActivationReceipt) -> Self {
+        Self {
+            version: 1,
+            provider_id: receipt.provider_id.clone(),
+            cluster_id: receipt.cluster_id.clone(),
+            activation_id: receipt.activation_id.clone(),
+            activation_epoch: receipt.activation_epoch,
+            primary_node_id: receipt.primary_node_id.clone(),
+            membership_revision: receipt.membership_revision,
+            membership_digest: receipt.membership_digest.to_ascii_lowercase(),
+        }
+    }
+}
+
+fn persist_activation_high_water(
+    state: &StateStore,
+    receipt: &PrimaryClusterActivationReceipt,
+) -> Result<()> {
+    validate_provider_id(&receipt.provider_id)?;
+    validate_node_id(&receipt.cluster_id)?;
+    validate_node_id(&receipt.primary_node_id)?;
+    if receipt.activation_epoch == 0
+        || receipt.membership_revision == 0
+        || receipt.membership_digest.len() != 64
+        || !receipt
+            .membership_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("verified activation high-water fields are invalid")
+    }
+    let next = ActivationHighWaterMark::from(receipt);
+    state.transaction(|transaction| {
+        let previous: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (ACTIVATION_HIGH_WATER_NAMESPACE, ACTIVATION_HIGH_WATER_KEY),
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(previous) = previous {
+            let previous: ActivationHighWaterMark = serde_json::from_str(&previous)
+                .context("stored activation high-water mark is invalid")?;
+            if previous.version != 1
+                || previous.provider_id != next.provider_id
+                || previous.cluster_id != next.cluster_id
+                || next.activation_epoch < previous.activation_epoch
+                || next.membership_revision < previous.membership_revision
+                || (next.activation_epoch > previous.activation_epoch
+                    && next.activation_id == previous.activation_id)
+                || (next.membership_revision == previous.membership_revision
+                    && next.membership_digest != previous.membership_digest)
+            {
+                bail!("provider activation does not advance the persisted cluster high-water mark")
+            }
+            if next.activation_epoch == previous.activation_epoch {
+                if next != previous {
+                    bail!("provider returned a conflicting activation at the persisted epoch")
+                }
+                return Ok(());
+            }
+        }
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+            (
+                ACTIVATION_HIGH_WATER_NAMESPACE,
+                ACTIVATION_HIGH_WATER_KEY,
+                serde_json::to_string(&next)?,
+            ),
+        )?;
+        Ok(())
+    })
+}
+
 impl PrimaryClusterActivationReceipt {
     pub fn validate_binding(
         &self,
@@ -1319,6 +1412,7 @@ impl PrimaryAuthorityRegistry {
     /// primary is fenced.
     pub async fn activate_planned_cluster(
         &self,
+        state: &StateStore,
         proposal: &PrimaryClusterActivationProposal,
         acknowledgements: &[PrimaryClusterActivationAcknowledgement],
         enrolled_member_keys: &BTreeMap<String, String>,
@@ -1360,6 +1454,7 @@ impl PrimaryAuthorityRegistry {
             &proposal.membership_digest,
             local_node_id,
         )?;
+        persist_activation_high_water(state, &receipt)?;
         *self
             .current_activation
             .write()
@@ -1374,6 +1469,7 @@ impl PrimaryAuthorityRegistry {
     /// accept it before policy operations can use it.
     pub async fn restore_current_activation(
         &self,
+        state: &StateStore,
         local_node_id: &str,
     ) -> Result<PrimaryClusterActivationReceipt> {
         validate_node_id(local_node_id)?;
@@ -1412,6 +1508,7 @@ impl PrimaryAuthorityRegistry {
             &receipt.membership_digest,
             local_node_id,
         )?;
+        persist_activation_high_water(state, &receipt)?;
         *self
             .current_activation
             .write()
@@ -1548,7 +1645,7 @@ impl PrimaryAuthorityRegistry {
             transfer_state: transfer_state.to_owned(),
             reason: reason.to_owned(),
             crash_failover_blockers: vec![
-                "Typed all-member acknowledgements and a registered activation contract do not prove that production nodes persist and verify activation/member rollout."
+                "Nodes now persist a local activation high-water mark to reject stale provider replies after daemon restart, but it lives in rollbackable SQLite and does not prove provider-owned cluster-wide activation/member rollout."
                     .to_owned(),
                 "No registered provider proves a majority-backed lease with rollback-resistant expiry across daemon restarts."
                     .to_owned(),
@@ -1556,7 +1653,7 @@ impl PrimaryAuthorityRegistry {
                     .to_owned(),
                 "Consul KV CAS primitives are not a quorum lease provider and do not detect restored Consul history."
                     .to_owned(),
-                "Policy enforcement has no runtime-wired current-activation check on every node, so a promoted or stale primary cannot yet be safely excluded."
+                "The provider contract for current activation is enforced at policy boundaries, but no production provider is wired to validate and roll out activation across every member."
                     .to_owned(),
             ],
         })
@@ -2227,7 +2324,8 @@ mod primary_transfer_contract_tests {
         stale
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
             .unwrap();
-        register_and_activate_test_cluster(&stale, "node-b").await;
+        let stale_state = StateStore::open(":memory:").unwrap();
+        register_and_activate_test_cluster(&stale, &stale_state, "node-b").await;
         assert!(
             stale
                 .check_policy_mutation(&policy_context(Some(7)))
@@ -2244,7 +2342,8 @@ mod primary_transfer_contract_tests {
         fenced
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: true }))
             .unwrap();
-        register_and_activate_test_cluster(&fenced, "node-b").await;
+        let fenced_state = StateStore::open(":memory:").unwrap();
+        register_and_activate_test_cluster(&fenced, &fenced_state, "node-b").await;
         assert!(
             fenced
                 .check_policy_mutation(&policy_context(Some(7)))
@@ -2267,7 +2366,8 @@ mod primary_transfer_contract_tests {
                 .is_err()
         );
         assert!(!valid.readiness().unwrap().mutation_guard_ready);
-        register_and_activate_test_cluster(&valid, "node-b").await;
+        let valid_state = StateStore::open(":memory:").unwrap();
+        register_and_activate_test_cluster(&valid, &valid_state, "node-b").await;
         valid
             .check_policy_mutation(&policy_context(Some(7)))
             .unwrap();
@@ -2323,7 +2423,7 @@ mod primary_transfer_contract_tests {
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
             .unwrap();
         if activate_cluster {
-            register_and_activate_test_cluster(&registry, "node-a").await;
+            register_and_activate_test_cluster(&registry, &state, "node-a").await;
         }
         let policy = PolicyEngine::new(state);
         registry.install_policy_guard(&policy).unwrap();
@@ -2748,6 +2848,7 @@ mod primary_transfer_contract_tests {
 
     async fn register_and_activate_test_cluster(
         registry: &PrimaryAuthorityRegistry,
+        state: &StateStore,
         local_node_id: &str,
     ) -> PrimaryClusterActivationReceipt {
         let proposal = activation_proposal();
@@ -2780,6 +2881,7 @@ mod primary_transfer_contract_tests {
             .unwrap();
         registry
             .activate_planned_cluster(
+                state,
                 &proposal,
                 &acknowledgements,
                 &member_keys,
@@ -2908,6 +3010,7 @@ mod primary_transfer_contract_tests {
             .zip(keys.iter())
             .map(|(node_id, key)| activation_acknowledgement(&proposal, node_id, key, now))
             .collect::<Vec<_>>();
+        let state = StateStore::open(":memory:").unwrap();
         let activation_calls = Arc::new(AtomicUsize::new(0));
         let current_checks = Arc::new(AtomicUsize::new(0));
         let registry = PrimaryAuthorityRegistry::default();
@@ -2930,6 +3033,7 @@ mod primary_transfer_contract_tests {
         assert!(
             registry
                 .activate_planned_cluster(
+                    &state,
                     &proposal,
                     &acknowledgements[..2],
                     &member_keys,
@@ -2942,12 +3046,25 @@ mod primary_transfer_contract_tests {
         assert_eq!(activation_calls.load(Ordering::SeqCst), 0);
 
         let receipt = registry
-            .activate_planned_cluster(&proposal, &acknowledgements, &member_keys, "node-a", now)
+            .activate_planned_cluster(
+                &state,
+                &proposal,
+                &acknowledgements,
+                &member_keys,
+                "node-a",
+                now,
+            )
             .await
             .unwrap();
         assert_eq!(receipt.activation_epoch, 4);
         assert_eq!(activation_calls.load(Ordering::SeqCst), 1);
         assert_eq!(current_checks.load(Ordering::SeqCst), 1);
+        assert!(
+            state
+                .get(ACTIVATION_HIGH_WATER_NAMESPACE, ACTIVATION_HIGH_WATER_KEY)
+                .unwrap()
+                .is_some()
+        );
         registry
             .check_policy_mutation(&policy_context(Some(7)))
             .expect("policy write requires the provider's current activation proof");
@@ -2973,6 +3090,7 @@ mod primary_transfer_contract_tests {
 
     #[tokio::test]
     async fn registry_restores_only_provider_verified_current_activation_after_restart() {
+        let state = StateStore::open(":memory:").unwrap();
         let activation_calls = Arc::new(AtomicUsize::new(0));
         let current_checks = Arc::new(AtomicUsize::new(0));
         let registry = PrimaryAuthorityRegistry::default();
@@ -2984,7 +3102,7 @@ mod primary_transfer_contract_tests {
             .unwrap();
 
         let receipt = registry
-            .restore_current_activation("node-b")
+            .restore_current_activation(&state, "node-b")
             .await
             .expect("restore provider-owned activation after daemon restart");
 
@@ -3000,6 +3118,7 @@ mod primary_transfer_contract_tests {
 
     #[tokio::test]
     async fn registry_refuses_restored_activation_for_non_member() {
+        let state = StateStore::open(":memory:").unwrap();
         let registry = PrimaryAuthorityRegistry::default();
         registry
             .register_activation_provider(Arc::new(TestActivationProvider {
@@ -3010,10 +3129,79 @@ mod primary_transfer_contract_tests {
 
         assert!(
             registry
-                .restore_current_activation("node-outsider")
+                .restore_current_activation(&state, "node-outsider")
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn activation_high_water_survives_restart_and_rejects_replayed_provider_state() {
+        let database = std::env::temp_dir().join(format!(
+            "homekhelper-nodes-activation-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let receipt = PrimaryClusterActivationReceipt {
+            version: 1,
+            provider_id: "activation.test".into(),
+            cluster_id: "family-home".into(),
+            activation_id: "activation-3".into(),
+            activation_epoch: 4,
+            primary_node_id: "node-a".into(),
+            membership_revision: 3,
+            membership_digest: "ab".repeat(32),
+            active_member_ids: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+            issued_at_unix_seconds: 1_900_000_000,
+            provider_proof: "test-provider-proof".into(),
+        };
+
+        {
+            let state = StateStore::open(&database).unwrap();
+            persist_activation_high_water(&state, &receipt).unwrap();
+        }
+
+        {
+            let state = StateStore::open(&database).unwrap();
+            let mut stale = receipt.clone();
+            stale.activation_epoch = 3;
+            assert!(persist_activation_high_water(&state, &stale).is_err());
+
+            let mut conflicting_same_epoch = receipt.clone();
+            conflicting_same_epoch.activation_id = "activation-stale".into();
+            assert!(persist_activation_high_water(&state, &conflicting_same_epoch).is_err());
+
+            let mut reused_id = receipt.clone();
+            reused_id.activation_epoch = 5;
+            assert!(persist_activation_high_water(&state, &reused_id).is_err());
+
+            let mut regressed_membership = receipt.clone();
+            regressed_membership.activation_epoch = 5;
+            regressed_membership.activation_id = "activation-4".into();
+            regressed_membership.membership_revision = 2;
+            assert!(persist_activation_high_water(&state, &regressed_membership).is_err());
+
+            let mut next = receipt.clone();
+            next.activation_epoch = 5;
+            next.activation_id = "activation-4".into();
+            next.membership_revision = 4;
+            next.membership_digest = "cd".repeat(32);
+            persist_activation_high_water(&state, &next).unwrap();
+
+            let stored: ActivationHighWaterMark = serde_json::from_str(
+                &state
+                    .get(ACTIVATION_HIGH_WATER_NAMESPACE, ACTIVATION_HIGH_WATER_KEY)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stored.activation_epoch, 5);
+            assert_eq!(stored.membership_revision, 4);
+            assert_eq!(stored.activation_id, "activation-4");
+        }
+
+        let _ = std::fs::remove_file(&database);
+        let _ = std::fs::remove_file(database.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(database.with_extension("sqlite-shm"));
     }
 
     #[test]
