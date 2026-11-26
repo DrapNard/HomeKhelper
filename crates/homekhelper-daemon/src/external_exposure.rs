@@ -1331,7 +1331,7 @@ mod tests {
         .unwrap_err()
         .to_string();
 
-        assert!(error.contains("configured host firewall provider"));
+        assert!(error.contains("external HTTPS needs a host firewall provider"));
         assert!(fixture.events.lock().unwrap().is_empty());
         assert!(fixture.dns.lock().unwrap().is_empty());
         assert_eq!(*fixture.dns_applies.lock().unwrap(), 0);

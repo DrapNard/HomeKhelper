@@ -1350,6 +1350,8 @@ mod tests {
         )]);
         let loaded =
             NativePluginLoader::load(&library_path, &TrustedDigestVerifier::new(trusted)).unwrap();
+        loaded.init().unwrap();
+        loaded.start().unwrap();
         let input = serde_json::json!({"resource":"worker", "target":"private"});
         let adapter = NativePluginAdapter::new(
             std::sync::Arc::new(loaded),
@@ -1532,6 +1534,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        adapter.plugin.stop().unwrap();
         drop(adapter);
         fs::remove_dir_all(directory).unwrap();
     }
