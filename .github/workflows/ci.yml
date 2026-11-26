@@ -43,7 +43,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
         with:
           toolchain: 1.97.1
+          targets: wasm32-unknown-unknown
       - run: cargo test --locked --jobs 1 -p homekhelper-wasm-component-worker --features worker
+      - run: tools/wasm_component_sdk_ui_test.sh
 
   windows-portability:
     # Windows host-management support is intentionally future work. Enable this portability probe

@@ -11,8 +11,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   (12/12), packaging checks pass, and JavaScript/UI checks pass. The change is pushed as `38c1220`.
 - The optional Wasmtime component worker now has a separate CI job, keeping the default daemon
   build light while ensuring that the feature compiles and its runtime tests stay covered. Current
-  locked/offline one-job validation passes 24 unit tests and one real socket-activated process test;
-  the WIT guest fixture is still explicitly ignored until its guest artifact is generated.
+  locked/offline one-job validation passes 24 unit tests and one real socket-activated process test.
+  The CI job also builds the typed WIT SDK guest and runs the formerly ignored guest integration
+  test (1/1), using the repository's bounded component memory/input contracts.
 - Fedora SELinux confinement remains under disposable-VM validation. Its production installer guard
   remains in place because the dedicated daemon domain has not yet been proven to start and serve
   health under enforcing mode.
