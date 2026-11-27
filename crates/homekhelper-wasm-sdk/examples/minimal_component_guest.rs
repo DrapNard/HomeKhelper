@@ -14,7 +14,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use homekhelper_wasm_sdk::{
-    BadgeTone, Component, LogLevel, StackDirection, TextTone,
+    BadgeTone, Component, FormField, FormFieldType, LogLevel, SelectOption, StackDirection,
+    TextTone,
     component_model::{self, ComponentTree, Guest},
     serde::{Deserialize, Serialize},
 };
@@ -123,6 +124,41 @@ impl Guest for Plugin {
                         Component::Text {
                             text: format!("Typed WIT state delete: {delete_status}"),
                             tone: TextTone::Body,
+                        },
+                    ],
+                },
+                Component::Button {
+                    label: String::from("Refresh"),
+                    operation: String::from("status.refresh"),
+                    input: serde_json::json!({"scope": "all", "include_apps": true}),
+                },
+                Component::Form {
+                    title: String::from("Display settings"),
+                    submit_label: String::from("Save settings"),
+                    operation: String::from("settings.update"),
+                    fields: vec![
+                        FormField {
+                            name: String::from("density"),
+                            label: String::from("Density"),
+                            field_type: FormFieldType::Select,
+                            value: serde_json::json!("comfortable"),
+                            options: vec![
+                                SelectOption {
+                                    label: String::from("Comfortable"),
+                                    value: String::from("comfortable"),
+                                },
+                                SelectOption {
+                                    label: String::from("Compact"),
+                                    value: String::from("compact"),
+                                },
+                            ],
+                        },
+                        FormField {
+                            name: String::from("show_details"),
+                            label: String::from("Show details"),
+                            field_type: FormFieldType::Checkbox,
+                            value: serde_json::json!(true),
+                            options: vec![],
                         },
                     ],
                 },

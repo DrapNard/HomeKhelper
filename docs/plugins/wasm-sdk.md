@@ -48,8 +48,11 @@ constructing an unchecked recursive WIT value; the worker independently rejects 
 duplicate parents, cycles, unreachable nodes, over-deep trees and oversized output.
 
 `examples/minimal_component_guest.rs` implements the generated `Guest::run_ui` export, reads and
-updates invocation-scoped plugin state, and returns a typed card with a badge and text. Component
-guests select `export: "run-ui"` and
+updates invocation-scoped plugin state, and returns a typed card containing status text, a button
+bound to `status.refresh`, and a select/checkbox form bound to `settings.update`. The worker's
+ignored end-to-end fixture checks that these operation IDs, defaults, and field metadata survive
+generated WIT bindings and typed-tree conversion as data-only UI. Component guests select
+`export: "run-ui"` and
 `invocation_abi_version: 3` in the signed manifest. Existing ABI v2 component plugins keep using
 the JSON-string `run` export. This SDK feature supplies guest bindings and a source example; it does
 not package or sign the component artifact, which remains the generation builder's responsibility.

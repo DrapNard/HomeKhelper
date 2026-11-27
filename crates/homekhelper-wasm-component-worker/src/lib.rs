@@ -709,11 +709,15 @@ fn validate_form_fields(value: Option<&serde_json::Value>) -> Result<()> {
                     bail!("component tree form text default is invalid")
                 }
             }
-            "number" if !value.as_f64().is_some_and(f64::is_finite) => {
-                bail!("component tree form number default is invalid")
+            "number" => {
+                if !value.as_f64().is_some_and(f64::is_finite) {
+                    bail!("component tree form number default is invalid")
+                }
             }
-            "checkbox" if !value.is_boolean() => {
-                bail!("component tree form checkbox default is invalid")
+            "checkbox" => {
+                if !value.is_boolean() {
+                    bail!("component tree form checkbox default is invalid")
+                }
             }
             "select" => {
                 let selected = value
@@ -2083,6 +2087,43 @@ mod tests {
             serde_json::Value::String("Typed WIT state delete: deleted".into())
         );
         assert_eq!(
+            result["component_tree"]["children"][2],
+            serde_json::json!({
+                "type": "button",
+                "label": "Refresh",
+                "operation": "status.refresh",
+                "input": {"scope": "all", "include_apps": true}
+            })
+        );
+        assert_eq!(
+            result["component_tree"]["children"][3],
+            serde_json::json!({
+                "type": "form",
+                "title": "Display settings",
+                "submit_label": "Save settings",
+                "operation": "settings.update",
+                "fields": [
+                    {
+                        "name": "density",
+                        "label": "Density",
+                        "type": "select",
+                        "value": "comfortable",
+                        "options": [
+                            {"label": "Comfortable", "value": "comfortable"},
+                            {"label": "Compact", "value": "compact"}
+                        ]
+                    },
+                    {
+                        "name": "show_details",
+                        "label": "Show details",
+                        "type": "checkbox",
+                        "value": true,
+                        "options": []
+                    }
+                ]
+            })
+        );
+        assert_eq!(
             mutations,
             Some(vec![
                 PluginStateMutation {
@@ -2118,7 +2159,9 @@ mod tests {
                     {"type":"table", "columns":["Name"], "rows":[["data"]]},
                     {"type":"button", "label":"Refresh", "operation":"refresh_status", "input":{}},
                     {"type":"form", "title":"Policy", "submit_label":"Save", "operation":"set_policy", "fields":[
-                        {"name":"mode", "label":"Mode", "type":"select", "value":"balanced", "options":[{"label":"Balanced", "value":"balanced"}]}
+                        {"name":"mode", "label":"Mode", "type":"select", "value":"balanced", "options":[{"label":"Balanced", "value":"balanced"}]},
+                        {"name":"priority", "label":"Priority", "type":"number", "value":2},
+                        {"name":"enabled", "label":"Enabled", "type":"checkbox", "value":true}
                     ]},
                     {"type":"tabs", "items":[{"label":"Overview", "children":[{"type":"text", "text":"Ready", "tone":"muted"}]}]}
                 ]

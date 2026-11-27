@@ -160,7 +160,7 @@ mod capability_tests {
 
 #[cfg(test)]
 mod authorization_tests {
-    use super::HostAuthorizationError;
+    use crate::HostAuthorizationError;
 
     #[test]
     fn component_authorization_query_validation_is_bounded_and_subjectless() {
@@ -170,11 +170,11 @@ mod authorization_tests {
         );
         assert_eq!(
             crate::validate_authorization_query(&"r".repeat(513), "file.read"),
-            Err(HostAuthorizationError::Invalid)
+            Err(HostAuthorizationError::InvalidRequest)
         );
         assert_eq!(
             crate::validate_authorization_query("file:/private", "file.read\n"),
-            Err(HostAuthorizationError::Invalid)
+            Err(HostAuthorizationError::InvalidRequest)
         );
         let wit = include_str!("../wit/homekhelper-guest.wit");
         assert!(wit.contains("can: func(target-resource: string, action: string)"));
@@ -553,7 +553,10 @@ fn valid_name(value: &str, maximum: usize) -> bool {
 mod tests {
     use alloc::{string::String, vec};
 
-    use crate::ui::{BadgeTone, Component, ComponentTreeError, StackDirection, TextTone};
+    use crate::ui::{
+        BadgeTone, Component, ComponentTreeError, FormField, FormFieldType, SelectOption,
+        StackDirection, TextTone,
+    };
 
     use super::{build_component_tree, input_number, wit};
 
@@ -611,6 +614,62 @@ mod tests {
                 ));
             }
             _ => panic!("expected button node"),
+        }
+    }
+
+    #[test]
+    fn builder_preserves_declared_button_and_form_operation_data() {
+        let component = Component::Card {
+            title: String::from("Controls"),
+            children: vec![
+                Component::Button {
+                    label: String::from("Refresh"),
+                    operation: String::from("status.refresh"),
+                    input: serde_json::json!({"scope": "all", "include_apps": true}),
+                },
+                Component::Form {
+                    title: String::from("Display settings"),
+                    submit_label: String::from("Save settings"),
+                    operation: String::from("settings.update"),
+                    fields: vec![FormField {
+                        name: String::from("density"),
+                        label: String::from("Density"),
+                        field_type: FormFieldType::Select,
+                        value: serde_json::json!("comfortable"),
+                        options: vec![
+                            SelectOption {
+                                label: String::from("Comfortable"),
+                                value: String::from("comfortable"),
+                            },
+                            SelectOption {
+                                label: String::from("Compact"),
+                                value: String::from("compact"),
+                            },
+                        ],
+                    }],
+                },
+            ],
+        };
+
+        let tree = build_component_tree(&component).expect("bounded operation controls");
+        assert_eq!(tree.root, 2);
+        match &tree.nodes[0] {
+            wit::ComponentNode::Button(button) => {
+                assert_eq!(button.operation, "status.refresh");
+                assert_eq!(button.input.len(), 2);
+                assert_eq!(button.input[0].name, "include_apps");
+                assert_eq!(button.input[1].name, "scope");
+            }
+            _ => panic!("expected a typed operation button"),
+        }
+        match &tree.nodes[1] {
+            wit::ComponentNode::Form(form) => {
+                assert_eq!(form.operation, "settings.update");
+                assert_eq!(form.fields.len(), 1);
+                assert_eq!(form.fields[0].name, "density");
+                assert_eq!(form.fields[0].options.len(), 2);
+            }
+            _ => panic!("expected a typed operation form"),
         }
     }
 

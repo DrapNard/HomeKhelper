@@ -17,8 +17,8 @@ pub use serde;
 
 mod ui;
 pub use ui::{
-    BadgeTone, Component, ComponentTreeError, FormField, FormFieldType, StackDirection, TabItem,
-    TextTone, encode_component_tree_result,
+    BadgeTone, Component, ComponentTreeError, FormField, FormFieldType, SelectOption,
+    StackDirection, TabItem, TextTone, encode_component_tree_result,
 };
 
 /// Optional canonical-ABI bindings for the component-model `plugin-ui` WIT world.
