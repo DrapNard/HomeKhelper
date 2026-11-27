@@ -2592,7 +2592,7 @@ impl Plugin for BackupRemovablePlugin {
         // revocation during the copy cannot still write the restored tree.
         let storage_resource = format!("storage:volume:{}", plan.mount_id);
         let storage_allowed = context
-            .can(&storage_resource, "storage.view")
+            .revalidate(&storage_resource, "storage.view")
             .await
             .with_context(|| format!("revalidate removable restore access for {storage_resource}"));
         match storage_allowed {
@@ -2607,9 +2607,12 @@ impl Plugin for BackupRemovablePlugin {
             }
         }
         for resource in &resources {
-            let decision = context.can(resource, "file.write").await.with_context(|| {
-                format!("revalidate removable restore authorization for {resource}")
-            });
+            let decision = context
+                .revalidate(resource, "file.write")
+                .await
+                .with_context(|| {
+                    format!("revalidate removable restore authorization for {resource}")
+                });
             match decision {
                 Ok(true) => {}
                 Ok(false) => {
@@ -4070,11 +4073,21 @@ mod tests {
             .unwrap();
 
         let policy = Arc::new(RevokingFileWritePolicy {
-            calls: AtomicUsize::new(0),
-            // The two preflight resource checks pass; the first post-stage recheck is denied.
+            // Simulate the invocation's original ACL preflight having consumed two policy
+            // evaluations. The cached grants below must not survive the post-stage revalidation.
+            calls: AtomicUsize::new(2),
             allowed_calls: 2,
         });
-        let context = InvocationContext::new(Subject::bootstrap_admin(), policy.clone());
+        let authorized = restore_acl_resources("restored-copy", &manifest.files).unwrap();
+        let context = InvocationContext::new(Subject::bootstrap_admin(), policy.clone())
+            .with_authorized_decisions(authorized.into_iter().map(|resource| {
+                homekhelper_plugin_api::InvocationAuthorizationDecision {
+                    resource,
+                    action: "file.write".into(),
+                    allowed: true,
+                }
+            }))
+            .unwrap();
         let error = plugin
             .invoke_with_context(
                 "restore",

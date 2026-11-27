@@ -1600,7 +1600,9 @@ pub struct CaddyPublication {
 /// One narrowly scoped host-firewall exception for an externally published HTTPS proxy.
 /// The helper accepts private LAN addresses or an exact global IPv6 destination already assigned
 /// to this host, and TCP 443 only. It never accepts a wildcard, arbitrary port, or command
-/// fragment. IPv4 and IPv6 are applied through their respective iptables frontends.
+/// fragment. One exposure ID can name only one receiving address per complete rule set; dual-stack
+/// publications use separate exposure IDs. IPv4 and IPv6 are applied through their respective
+/// iptables frontends.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalFirewallBinding {
@@ -2520,7 +2522,7 @@ impl Default for HelperPaths {
     fn default() -> Self {
         Self {
             managed_share_root: PathBuf::from("/srv/homekhelper/shares"),
-            samba_include: PathBuf::from("/etc/samba/smb.conf.d/homekhelper.conf"),
+            samba_include: PathBuf::from("/etc/samba/homekhelper.d/shares.conf"),
             samba_main: PathBuf::from("/etc/samba/smb.conf"),
             nfs_exports: PathBuf::from("/etc/exports.d/homekhelper.exports"),
             webdav_config: PathBuf::from("/etc/homekhelper/webdav.json"),
@@ -2533,7 +2535,7 @@ impl Default for HelperPaths {
             unbound_include: PathBuf::from("/etc/unbound/unbound.conf.d/homekhelper.conf"),
             unbound_main: PathBuf::from("/etc/unbound/unbound.conf"),
             openvpn_runtime_directory: PathBuf::from("/run/homekhelper/openvpn"),
-            backup_directory: PathBuf::from("/var/lib/homekhelper/privileged-backups"),
+            backup_directory: PathBuf::from("/var/lib/homekhelper-privileged/provider-backups"),
             openvscode_workspace_root: PathBuf::from("/var/lib/homekhelper/files/openvscode"),
             openvscode_uid: 1000,
             openvscode_gid: 1000,
@@ -5482,7 +5484,7 @@ pub fn validate_external_firewall_bindings(bindings: &[ExternalFirewallBinding])
     if bindings.len() > 128 {
         bail!("external firewall binding limit exceeded")
     }
-    let mut keys = BTreeSet::new();
+    let mut exposure_ids = BTreeSet::new();
     for binding in bindings {
         if !portable_identifier(&binding.exposure_id) || binding.port != 443 {
             bail!("external firewall binding identity or port is invalid")
@@ -5496,8 +5498,8 @@ pub fn validate_external_firewall_bindings(bindings: &[ExternalFirewallBinding])
                 "external firewall binding address must be a private LAN address or exact global IPv6 unicast address"
             )
         }
-        if !keys.insert((binding.exposure_id.as_str(), binding.address)) {
-            bail!("external firewall bindings must be unique")
+        if !exposure_ids.insert(binding.exposure_id.as_str()) {
+            bail!("external firewall exposure IDs must be unique")
         }
     }
     Ok(())
@@ -8276,6 +8278,16 @@ mod tests {
             port: 443,
         };
         assert!(validate_external_firewall_bindings(std::slice::from_ref(&binding)).is_ok());
+        let duplicate_exposure_destination = ExternalFirewallBinding {
+            address: "192.168.1.11".parse().unwrap(),
+            ..binding.clone()
+        };
+        assert!(
+            validate_external_firewall_bindings(
+                &[binding.clone(), duplicate_exposure_destination,]
+            )
+            .is_err()
+        );
         let global_ipv6 = ExternalFirewallBinding {
             exposure_id: "photos-v6".into(),
             address: "2606:4700::20".parse().unwrap(),

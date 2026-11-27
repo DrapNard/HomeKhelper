@@ -102,6 +102,16 @@ impl Guest for Plugin {
             Ok(()) => "deleted",
             Err(_) => "denied",
         };
+        let photo_access = match component_model::can("share:photos", "share.connect") {
+            Ok(true) => "allowed",
+            Ok(false) => "denied",
+            Err(_) => "unavailable",
+        };
+        let private_access = match component_model::can("share:private", "share.connect") {
+            Ok(true) => "allowed",
+            Ok(false) => "denied",
+            Err(_) => "unavailable",
+        };
 
         let tree = Component::Card {
             title: String::from("HomeKhelper component plugin"),
@@ -123,6 +133,14 @@ impl Guest for Plugin {
                         },
                         Component::Text {
                             text: format!("Typed WIT state delete: {delete_status}"),
+                            tone: TextTone::Body,
+                        },
+                        Component::Text {
+                            text: format!("Central ACL share:photos: {photo_access}"),
+                            tone: TextTone::Body,
+                        },
+                        Component::Text {
+                            text: format!("Central ACL share:private: {private_access}"),
                             tone: TextTone::Body,
                         },
                     ],

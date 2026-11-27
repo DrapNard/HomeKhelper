@@ -91,6 +91,16 @@ pub struct Response {
 }
 
 pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
+    decode_request_component_in(
+        request,
+        std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY),
+    )
+}
+
+fn decode_request_component_in(
+    request: &Request,
+    authorization_socket_directory: &std::path::Path,
+) -> Result<Vec<u8>> {
     use base64::Engine as _;
     if request.fuel == 0
         || !matches!(request.invocation_abi_version, 2 | 3)
@@ -114,7 +124,7 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
         || request
             .authorization_rpc
             .as_ref()
-            .is_some_and(|rpc| !valid_authorization_rpc(rpc))
+            .is_some_and(|rpc| !valid_authorization_rpc_in(rpc, authorization_socket_directory))
         || request.plugin_state.as_ref().is_some_and(|state| {
             !request.capabilities.contains(&1)
                 || state.entries.len() > MAX_PLUGIN_STATE_ENTRIES
@@ -155,6 +165,7 @@ pub fn decode_request_component(request: &Request) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn valid_authorization_rpc(rpc: &AuthorizationRpc) -> bool {
     valid_authorization_rpc_in(rpc, std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY))
 }
@@ -239,19 +250,6 @@ struct AuthorizationReply {
 }
 
 #[cfg(feature = "worker")]
-fn authorize_over_private_socket(
-    rpc: &AuthorizationRpc,
-    resource: &str,
-    action: &str,
-) -> std::result::Result<bool, AuthorizationCallError> {
-    authorize_over_private_socket_in(
-        rpc,
-        std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY),
-        resource,
-        action,
-    )
-}
-
 #[cfg(feature = "worker")]
 fn authorize_over_private_socket_in(
     rpc: &AuthorizationRpc,
@@ -784,6 +782,7 @@ struct HostState {
     capabilities: std::collections::BTreeSet<i32>,
     plugin_state: Option<PluginStateSession>,
     authorization_rpc: Option<AuthorizationRpc>,
+    authorization_socket_directory: std::path::PathBuf,
 }
 
 #[cfg(feature = "worker")]
@@ -901,7 +900,13 @@ impl bindings::homekhelper::guest::host::Host for HostState {
             return Err(Error::Invalid);
         }
         let rpc = self.authorization_rpc.as_ref().ok_or(Error::Unavailable)?;
-        authorize_over_private_socket(rpc, &resource, &action).map_err(|error| match error {
+        authorize_over_private_socket_in(
+            rpc,
+            &self.authorization_socket_directory,
+            &resource,
+            &action,
+        )
+        .map_err(|error| match error {
             AuthorizationCallError::Invalid => Error::Invalid,
             AuthorizationCallError::Unavailable => Error::Unavailable,
             AuthorizationCallError::TooManyRequests => Error::TooManyRequests,
@@ -1006,7 +1011,13 @@ impl ui_bindings::homekhelper::guest::host::Host for HostState {
             return Err(Error::Invalid);
         }
         let rpc = self.authorization_rpc.as_ref().ok_or(Error::Unavailable)?;
-        authorize_over_private_socket(rpc, &resource, &action).map_err(|error| match error {
+        authorize_over_private_socket_in(
+            rpc,
+            &self.authorization_socket_directory,
+            &resource,
+            &action,
+        )
+        .map_err(|error| match error {
             AuthorizationCallError::Invalid => Error::Invalid,
             AuthorizationCallError::Unavailable => Error::Unavailable,
             AuthorizationCallError::TooManyRequests => Error::TooManyRequests,
@@ -1509,15 +1520,26 @@ pub fn execute_component(request: &Request) -> Result<serde_json::Value> {
 pub fn execute_component_with_state(
     request: &Request,
 ) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
+    execute_component_with_state_in(
+        request,
+        std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY),
+    )
+}
+
+#[cfg(feature = "worker")]
+fn execute_component_with_state_in(
+    request: &Request,
+    authorization_socket_directory: &std::path::Path,
+) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
     if request.invocation_abi_version == 3 {
-        return execute_typed_ui_component(request);
+        return execute_typed_ui_component(request, authorization_socket_directory);
     }
 
     use wasmtime::component::{Component, HasSelf, Linker};
     use wasmtime::error::Context as WasmtimeContext;
     use wasmtime::{Config, Engine, Store, StoreLimitsBuilder};
 
-    let bytes = decode_request_component(request)?;
+    let bytes = decode_request_component_in(request, authorization_socket_directory)?;
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.consume_fuel(true);
@@ -1537,6 +1559,7 @@ pub fn execute_component_with_state(
             capabilities: request.capabilities.iter().copied().collect(),
             plugin_state: request.plugin_state.clone().map(PluginStateSession::new),
             authorization_rpc: request.authorization_rpc.clone(),
+            authorization_socket_directory: authorization_socket_directory.to_path_buf(),
         },
     );
     store.limiter(|state| &mut state.limits);
@@ -1579,6 +1602,7 @@ pub fn execute_component_with_state(
 #[cfg(feature = "worker")]
 fn execute_typed_ui_component(
     request: &Request,
+    authorization_socket_directory: &std::path::Path,
 ) -> Result<(serde_json::Value, Option<Vec<PluginStateMutation>>)> {
     use wasmtime::component::{Component, HasSelf, Linker};
     use wasmtime::error::Context as WasmtimeContext;
@@ -1587,7 +1611,7 @@ fn execute_typed_ui_component(
     if request.invocation_abi_version != 3 {
         bail!("typed UI component executor requires invocation ABI v3")
     }
-    let bytes = decode_request_component(request)?;
+    let bytes = decode_request_component_in(request, authorization_socket_directory)?;
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.consume_fuel(true);
@@ -1607,6 +1631,7 @@ fn execute_typed_ui_component(
             capabilities: request.capabilities.iter().copied().collect(),
             plugin_state: request.plugin_state.clone().map(PluginStateSession::new),
             authorization_rpc: request.authorization_rpc.clone(),
+            authorization_socket_directory: authorization_socket_directory.to_path_buf(),
         },
     );
     store.limiter(|state| &mut state.limits);
@@ -2021,6 +2046,10 @@ mod tests {
     #[test]
     #[ignore = "build the SDK WIT guest first with tools/wasm_component_sdk_ui_test.sh"]
     fn sdk_wit_guest_executes_typed_ui_and_capability_scoped_state() {
+        use std::io::{BufRead as _, Write as _};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
         let guest_path = std::env::var_os("HOMEKHELPER_TYPED_UI_GUEST_WASM")
             .expect("test script sets HOMEKHELPER_TYPED_UI_GUEST_WASM");
         let guest_module = std::fs::read(guest_path).expect("read compiled SDK guest module");
@@ -2059,8 +2088,56 @@ mod tests {
                 },
             ],
         });
+        let authorization_directory =
+            std::env::temp_dir().join(format!("hkwa-{}", std::process::id()));
+        std::fs::create_dir(&authorization_directory).unwrap();
+        std::fs::set_permissions(
+            &authorization_directory,
+            std::fs::Permissions::from_mode(0o2750),
+        )
+        .unwrap();
+        let token = "12345678-1234-4234-8234-123456789abc";
+        let authorization_socket =
+            authorization_directory.join(format!("homekhelper-wasm-auth-{token}.sock"));
+        let listener = UnixListener::bind(&authorization_socket).unwrap();
+        std::fs::set_permissions(
+            &authorization_socket,
+            std::fs::Permissions::from_mode(0o660),
+        )
+        .unwrap();
+        request.authorization_rpc = Some(AuthorizationRpc {
+            socket_path: authorization_socket.to_string_lossy().into_owned(),
+            token: token.into(),
+        });
+        assert!(valid_authorization_rpc_in(
+            request.authorization_rpc.as_ref().unwrap(),
+            &authorization_directory
+        ));
+        let authorization_server = std::thread::spawn(move || {
+            for (resource, allowed) in [("share:photos", true), ("share:private", false)] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut frame = Vec::new();
+                std::io::BufReader::new(stream.try_clone().unwrap())
+                    .read_until(b'\n', &mut frame)
+                    .unwrap();
+                let query: serde_json::Value =
+                    serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
+                assert_eq!(query["token"], token);
+                assert_eq!(query["resource"], resource);
+                assert_eq!(query["action"], "share.connect");
+                assert!(query.get("subject").is_none());
+                let mut response =
+                    serde_json::to_vec(&serde_json::json!({"allowed":allowed,"error":null}))
+                        .unwrap();
+                response.push(b'\n');
+                stream.write_all(&response).unwrap();
+                stream.flush().unwrap();
+            }
+        });
         let (result, mutations) =
-            execute_component_with_state(&request).expect("execute typed run-ui export");
+            execute_component_with_state_in(&request, &authorization_directory)
+                .expect("execute typed run-ui export");
+        authorization_server.join().unwrap();
 
         assert_eq!(
             result["component_tree"]["type"],
@@ -2085,6 +2162,14 @@ mod tests {
         assert_eq!(
             result["component_tree"]["children"][1]["children"][2]["text"],
             serde_json::Value::String("Typed WIT state delete: deleted".into())
+        );
+        assert_eq!(
+            result["component_tree"]["children"][1]["children"][3]["text"],
+            serde_json::Value::String("Central ACL share:photos: allowed".into())
+        );
+        assert_eq!(
+            result["component_tree"]["children"][1]["children"][4]["text"],
+            serde_json::Value::String("Central ACL share:private: denied".into())
         );
         assert_eq!(
             result["component_tree"]["children"][2],
@@ -2136,6 +2221,8 @@ mod tests {
                 },
             ])
         );
+        std::fs::remove_file(authorization_socket).unwrap();
+        std::fs::remove_dir(authorization_directory).unwrap();
     }
 
     #[test]
@@ -2441,6 +2528,9 @@ mod tests {
             capabilities: std::collections::BTreeSet::new(),
             plugin_state: None,
             authorization_rpc: None,
+            authorization_socket_directory: std::path::PathBuf::from(
+                AUTHORIZATION_SOCKET_DIRECTORY,
+            ),
         };
         assert_ne!(state.log(3, "backup finished".into()), 0);
         state.capabilities.insert(3);
@@ -2459,6 +2549,9 @@ mod tests {
             capabilities: std::collections::BTreeSet::new(),
             plugin_state: None,
             authorization_rpc: None,
+            authorization_socket_directory: std::path::PathBuf::from(
+                AUTHORIZATION_SOCKET_DIRECTORY,
+            ),
         };
         assert_eq!(
             state.can("file:/private".into(), "file.read".into()),
