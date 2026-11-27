@@ -21,6 +21,10 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   health check, and recovered an interrupted activation from the Btrfs snapshot during systemd
   startup. The guest received the candidate payload without source code or its signing key. All
   test QCOW2 images passed `qemu-img check`; the pinned Debian base image SHA-256 remained unchanged.
+- `tools/buildd_vm_e2e.sh` also passed with that candidate on the installed Debian guest: cookie/CSRF
+  job submission, signed generation verification, installation by the UUID-scoped systemd worker,
+  durable completion and idempotent replay. The VM was shut down cleanly and both attached QCOW2
+  images passed `qemu-img check` afterward.
 
 The active release focus is Debian single-node. Fedora SELinux qualification and SFTP recovery
 remain historical follow-up evidence, but are deferred and are not current Debian V1 blockers.
