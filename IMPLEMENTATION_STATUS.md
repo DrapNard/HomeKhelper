@@ -2,6 +2,22 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Fresh signed Debian installer candidate — 2026-11-27
+
+- Exact source commit `159e961b101884a6815f77fdd8af87239e16d792` was built into a fresh signed
+  candidate and passed `tools/verified_install_candidate_vm_e2e.sh` in a disposable Debian 13
+  single-vCPU QEMU guest. The archive SHA-256 is
+  `6f47fe682885b5175d6a80f3db0e56387072f8854a51d22dc42952598eabdc03`.
+- The run passed first install, same-payload upgrade, installed diagnostics, tampered-artifact
+  rejection, failed-upgrade rollback, and recovery of an interrupted installer transaction. The
+  guest service returned healthy after each recovery path. The guest root is ext4 and the test uses
+  the explicit unsupported-filesystem override; this is installer evidence only and does not claim
+  SnapshotFS support on ext4.
+- The guest overlay passed `qemu-img check`; the pinned Debian base image SHA-256 remained
+  `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`. The guest had restricted
+  QEMU networking during the candidate test. No host block device or macOS target was used. Full
+  evidence is retained at `/var/tmp/homekhelper-verified-candidate.RW82gpli`.
+
 ## Current signed-install, generation and buildd follow-up — 2026-11-26
 
 - The current-source buildd integration passed on commit `6fede27` in a Debian 13 QEMU copy-on-write
