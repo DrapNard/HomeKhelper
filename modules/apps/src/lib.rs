@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
@@ -7,6 +7,7 @@ use homekhelper_plugin_api::{
 use homekhelper_state::StateStore;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::Digest as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::RwLock,
@@ -16,6 +17,7 @@ const APPS_NAMESPACE: &str = "apps";
 const CATALOG_NAMESPACE: &str = "apps.catalog";
 const STACKS_NAMESPACE: &str = "apps.stacks";
 const COMPOSE_MIGRATIONS_NAMESPACE: &str = "apps.compose_migrations";
+const VOLUME_RETIREMENTS_NAMESPACE: &str = "apps.volume_retirements";
 const COMPOSE_MIGRATION_VERSION: u32 = 2;
 const MAX_COMPOSE_MIGRATION_RECORD_BYTES: usize = 512 * 1024;
 pub const APP_MANIFEST_VERSION: u32 = 1;
@@ -2016,9 +2018,7 @@ impl AppsPlugin {
                 read_transaction_namespace::<AppCatalogEntry>(transaction, CATALOG_NAMESPACE)?;
             let stacks = read_transaction_namespace::<AppStack>(transaction, STACKS_NAMESPACE)?;
 
-            if apps.iter().any(|app| app.id == entry.id)
-                && let Some(previous) = catalog.iter().find(|current| current.id == entry.id)
-            {
+            if let Some(previous) = catalog.iter().find(|current| current.id == entry.id) {
                 let previous_volumes = previous
                     .package
                     .as_ref()
@@ -2040,7 +2040,7 @@ impl AppsPlugin {
                                 })
                         }) {
                             bail!(
-                                "managed volume {} is still declared by installed workload {}; remove the workload before removing its data declaration",
+                                "managed volume {} is still declared by app {}; use the helper-receipted retirement flow before removing its data declaration",
                                 previous_volume.name,
                                 entry.id
                             )
@@ -2068,6 +2068,182 @@ impl AppsPlugin {
             Ok(())
         })?;
         Ok(serde_json::to_value(entry)?)
+    }
+
+    /// Internal final stage for the API-owned helper purge saga. This operation is intentionally
+    /// absent from the public operation table and is rejected by `invoke_with_context`; the API
+    /// calls it only after central ACL, step-up, and helper-receipt verification.
+    fn commit_catalog_volume_retirement(
+        &self,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            request_id: uuid::Uuid,
+            actor_id: uuid::Uuid,
+            app_id: String,
+            volume_name: String,
+            expected_revision: String,
+            expected_entry: AppCatalogEntry,
+            updated_entry: AppCatalogEntry,
+            helper_receipt: serde_json::Value,
+        }
+        let request: Request = serde_json::from_value(input)?;
+        if request.request_id.is_nil()
+            || request.actor_id.is_nil()
+            || !portable_identifier(&request.app_id)
+            || !portable_identifier(&request.volume_name)
+            || request.expected_entry.id != request.app_id
+            || request.updated_entry.id != request.app_id
+            || request.expected_revision.len() != 64
+            || !request
+                .expected_revision
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("managed-volume retirement identity is invalid")
+        }
+        Self::validate_catalog(&request.expected_entry)?;
+        Self::validate_catalog(&request.updated_entry)?;
+        let previous_volumes = request
+            .expected_entry
+            .package
+            .as_ref()
+            .and_then(|package| package.deployment.as_ref())
+            .map(|deployment| &deployment.volumes)
+            .context("catalog entry has no managed-volume declaration")?;
+        let removed = previous_volumes
+            .iter()
+            .find(|volume| volume.name == request.volume_name)
+            .context("target managed volume was not declared by this app")?;
+        let mut expected_updated = request.expected_entry.clone();
+        let Some(deployment) = expected_updated
+            .package
+            .as_mut()
+            .and_then(|package| package.deployment.as_mut())
+        else {
+            bail!("catalog entry has no managed-volume declaration")
+        };
+        deployment
+            .volumes
+            .retain(|volume| volume.name != request.volume_name);
+        if expected_updated != request.updated_entry {
+            bail!("retirement may remove exactly the selected volume declaration")
+        }
+        let receipt = &request.helper_receipt;
+        let receipt_volumes = receipt
+            .get("volumes")
+            .and_then(serde_json::Value::as_array)
+            .context("helper purge receipt has no volume evidence")?;
+        let state = receipt_volumes
+            .first()
+            .and_then(|volume| volume["state"].as_str());
+        let identity_valid = match state {
+            Some("already_absent") => true,
+            Some("removed") => {
+                receipt_volumes[0]["device"]
+                    .as_u64()
+                    .is_some_and(|value| value > 0)
+                    && receipt_volumes[0]["inode"]
+                        .as_u64()
+                        .is_some_and(|value| value > 0)
+                    && receipt_volumes[0]["subvolume_uuid"]
+                        .as_str()
+                        .is_none_or(|value| {
+                            uuid::Uuid::parse_str(value)
+                                .is_ok_and(|parsed| parsed.to_string() == value)
+                        })
+            }
+            _ => false,
+        };
+        let evidence_matches = receipt_volumes.len() == 1
+            && identity_valid
+            && receipt["complete"] == serde_json::Value::Bool(true)
+            && receipt["request_id"] == serde_json::Value::String(request.request_id.to_string())
+            && receipt["container"] == serde_json::Value::String(request.app_id.clone())
+            && receipt["runtime"]
+                == serde_json::Value::String(request.expected_entry.runtime.clone())
+            && receipt["receipt_id"]
+                .as_str()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_some_and(|id| !id.is_nil())
+            && receipt_volumes[0]["name"] == request.volume_name
+            && receipt_volumes[0]["mount_path"] == removed.mount_path
+            && receipt_volumes[0]["storage_root"] == serde_json::to_value(&removed.storage_root)?
+            && receipt_volumes[0]["shared_scope"] == serde_json::to_value(&removed.shared_scope)?
+            && matches!(state, Some("removed" | "already_absent"));
+        if !evidence_matches {
+            bail!("helper purge receipt does not match the selected catalog volume")
+        }
+
+        let serialized_updated = serde_json::to_string(&request.updated_entry)?;
+        let journal = serde_json::json!({
+            "request_id": request.request_id,
+            "actor_id": request.actor_id,
+            "app_id": request.app_id,
+            "volume_name": request.volume_name,
+            "expected_revision": request.expected_revision,
+            "expected_entry": request.expected_entry,
+            "updated_entry": request.updated_entry,
+            "helper_receipt": request.helper_receipt,
+            "phase": "catalog_updated"
+        });
+        let serialized_journal = serde_json::to_string(&journal)?;
+        self.store()?.transaction(|transaction| {
+            let existing_journal: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (VOLUME_RETIREMENTS_NAMESPACE, request.request_id.to_string()),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = existing_journal {
+                let existing: serde_json::Value = serde_json::from_str(&existing)?;
+                if existing != journal {
+                    bail!("managed-volume retirement request ID is already bound to different data")
+                }
+                return Ok(());
+            }
+            let apps = read_transaction_namespace::<App>(transaction, APPS_NAMESPACE)?;
+            if apps.iter().any(|app| app.id == request.app_id) {
+                bail!("remove the workload before retiring its managed-volume declaration")
+            }
+            let current: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (CATALOG_NAMESPACE, &request.app_id),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current = current.context("app catalog entry disappeared before retirement")?;
+            let current_entry: AppCatalogEntry = serde_json::from_str(&current)?;
+            if current_entry != request.updated_entry {
+                let canonical_current = serde_json::to_value(&current_entry)?;
+                let current_revision = hex::encode(sha2::Sha256::digest(serde_json::to_vec(
+                    &canonical_current,
+                )?));
+                if current_revision != request.expected_revision
+                    || current_entry != request.expected_entry
+                {
+                    bail!("app catalog changed while the volume retirement was in progress")
+                }
+                transaction.execute(
+                    "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                    (CATALOG_NAMESPACE, &request.app_id, serialized_updated),
+                )?;
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (
+                    VOLUME_RETIREMENTS_NAMESPACE,
+                    request.request_id.to_string(),
+                    serialized_journal,
+                ),
+            )?;
+            Ok(())
+        })?;
+        Ok(journal)
     }
 
     /// Persist an imported Compose project as one all-or-nothing catalog transition.
@@ -2268,6 +2444,24 @@ impl AppsPlugin {
             let apps = read_transaction_namespace::<App>(transaction, APPS_NAMESPACE)?;
             if apps.iter().any(|app| app.id == app_id) {
                 bail!("catalog entry {app_id} is installed; remove the workload and launcher first")
+            }
+            let current: Option<String> = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (CATALOG_NAMESPACE, app_id),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(current) = current {
+                let entry: AppCatalogEntry = serde_json::from_str(&current)?;
+                let has_managed_volumes = entry
+                    .package
+                    .as_ref()
+                    .and_then(|package| package.deployment.as_ref())
+                    .is_some_and(|deployment| !deployment.volumes.is_empty());
+                if has_managed_volumes {
+                    bail!("catalog entry {app_id} still declares managed volumes; retire each volume before removing the entry")
+                }
             }
             let stacks = read_transaction_namespace::<AppStack>(transaction, STACKS_NAMESPACE)?;
             if let Some(stack) = stacks
@@ -3154,6 +3348,9 @@ impl Plugin for AppsPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
+        if operation == "commit_catalog_volume_retirement" {
+            bail!("catalog-volume retirement commit is an internal API operation")
+        }
         if operation == "begin_compose_migration" {
             return self.begin_compose_migration_for(input, Some(context.subject.id));
         }
@@ -3309,6 +3506,7 @@ impl Plugin for AppsPlugin {
                 }
                 self.upsert_catalog_entry(entry)
             }
+            "commit_catalog_volume_retirement" => self.commit_catalog_volume_retirement(input),
             "import_catalog" => {
                 let bundle: CatalogImport = serde_json::from_value(input)?;
                 for entry in &bundle.entries {
@@ -4570,6 +4768,248 @@ mod tests {
             ..data_volume
         }]);
         assert!(plugin.upsert_catalog_entry(changed_mount).is_ok());
+    }
+
+    #[test]
+    fn uninstalled_catalog_volume_removal_still_requires_receipted_retirement() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let original = catalog_entry_with_volumes(vec![ManagedVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            shared_scope: None,
+            read_only: false,
+            storage_root: None,
+            btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
+            apfs: None,
+        }]);
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &original.id,
+                &serde_json::to_string(&original).unwrap(),
+            )
+            .unwrap();
+        let mut removed = original.clone();
+        removed
+            .package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .volumes
+            .clear();
+        assert!(plugin.upsert_catalog_entry(removed).is_err());
+        assert!(
+            plugin
+                .remove_uninstalled_catalog_entry(&original.id)
+                .is_err()
+        );
+        assert_eq!(plugin.catalog().unwrap(), vec![original]);
+    }
+
+    #[test]
+    fn managed_volume_retirement_commit_is_receipt_bound_atomic_and_idempotent() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let old = catalog_entry_with_volumes(vec![ManagedVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            shared_scope: None,
+            read_only: false,
+            storage_root: None,
+            btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
+            apfs: None,
+        }]);
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &old.id,
+                &serde_json::to_string(&old).unwrap(),
+            )
+            .unwrap();
+        let revision = hex::encode(sha2::Sha256::digest(
+            serde_json::to_vec(&serde_json::to_value(&old).unwrap()).unwrap(),
+        ));
+        let mut updated = old.clone();
+        updated
+            .package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .volumes
+            .clear();
+        let request_id = uuid::Uuid::new_v4();
+        let input = serde_json::json!({
+            "request_id":request_id,
+            "actor_id":uuid::Uuid::new_v4(),
+            "app_id":old.id,
+            "volume_name":"config",
+            "expected_revision":revision,
+            "expected_entry":old,
+            "updated_entry":updated,
+            "helper_receipt":{
+                "request_id":request_id,
+                "receipt_id":uuid::Uuid::new_v4(),
+                "runtime":"docker",
+                "container":"jellyfin",
+                "complete":true,
+                "volumes":[{
+                    "name":"config","mount_path":"/config","shared_scope":null,
+                    "storage_root":null,"subvolume_uuid":null,"device":1,"inode":2,
+                    "state":"removed"
+                }]
+            }
+        });
+        let first = plugin
+            .commit_catalog_volume_retirement(input.clone())
+            .unwrap();
+        let replay = plugin
+            .commit_catalog_volume_retirement(input.clone())
+            .unwrap();
+        assert_eq!(first, replay);
+        let concurrent_request_id = uuid::Uuid::new_v4();
+        let mut concurrent = input;
+        concurrent["request_id"] = serde_json::json!(concurrent_request_id);
+        concurrent["actor_id"] = serde_json::json!(uuid::Uuid::new_v4());
+        concurrent["helper_receipt"]["request_id"] = serde_json::json!(concurrent_request_id);
+        concurrent["helper_receipt"]["receipt_id"] = serde_json::json!(uuid::Uuid::new_v4());
+        concurrent["helper_receipt"]["volumes"][0]["state"] = serde_json::json!("already_absent");
+        plugin.commit_catalog_volume_retirement(concurrent).unwrap();
+        assert!(
+            store
+                .get(
+                    VOLUME_RETIREMENTS_NAMESPACE,
+                    &concurrent_request_id.to_string()
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            plugin.catalog().unwrap()[0]
+                .package
+                .as_ref()
+                .unwrap()
+                .deployment
+                .as_ref()
+                .unwrap()
+                .volumes
+                .is_empty()
+        );
+        assert!(
+            store
+                .get(VOLUME_RETIREMENTS_NAMESPACE, &request_id.to_string())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn managed_volume_retirement_rejects_uninstalled_check_and_forged_receipt() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let old = catalog_entry_with_volumes(vec![ManagedVolume {
+            name: "config".into(),
+            mount_path: "/config".into(),
+            shared_scope: None,
+            read_only: false,
+            storage_root: None,
+            btrfs_compression: None,
+            owner_uid: None,
+            owner_gid: None,
+            apfs: None,
+        }]);
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &old.id,
+                &serde_json::to_string(&old).unwrap(),
+            )
+            .unwrap();
+        let request_id = uuid::Uuid::new_v4();
+        let mut updated = old.clone();
+        updated
+            .package
+            .as_mut()
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap()
+            .volumes
+            .clear();
+        let receipt = serde_json::json!({
+            "request_id":request_id,"receipt_id":uuid::Uuid::new_v4(),"runtime":"docker",
+            "container":"jellyfin","complete":true,"volumes":[{
+                "name":"wrong","mount_path":"/config","shared_scope":null,
+                "storage_root":null,"state":"removed"
+            }]
+        });
+        let request = serde_json::json!({
+            "request_id":request_id,"actor_id":uuid::Uuid::new_v4(),"app_id":old.id,
+            "volume_name":"config",
+            "expected_revision":hex::encode(sha2::Sha256::digest(serde_json::to_vec(&serde_json::to_value(&old).unwrap()).unwrap())),
+            "expected_entry":old,"updated_entry":updated,"helper_receipt":receipt
+        });
+        assert!(plugin.commit_catalog_volume_retirement(request).is_err());
+        assert_eq!(
+            plugin.catalog().unwrap()[0]
+                .package
+                .as_ref()
+                .unwrap()
+                .deployment
+                .as_ref()
+                .unwrap()
+                .volumes
+                .len(),
+            1
+        );
+
+        let installed = app("https://media.example");
+        store
+            .put(
+                APPS_NAMESPACE,
+                &installed.id,
+                &serde_json::to_string(&installed).unwrap(),
+            )
+            .unwrap();
+        let valid = serde_json::json!({
+            "request_id":uuid::Uuid::new_v4(),"actor_id":uuid::Uuid::new_v4(),"app_id":"jellyfin",
+            "volume_name":"config","expected_revision":"0".repeat(64),
+            "expected_entry":plugin.catalog().unwrap()[0],"updated_entry":updated,
+            "helper_receipt":{
+                "request_id":request_id,"receipt_id":uuid::Uuid::new_v4(),"runtime":"docker",
+                "container":"jellyfin","complete":true,"volumes":[{
+                    "name":"config","mount_path":"/config","shared_scope":null,
+                    "storage_root":null,"state":"removed"
+                }]
+            }
+        });
+        assert!(plugin.commit_catalog_volume_retirement(valid).is_err());
+        assert_eq!(
+            plugin.catalog().unwrap()[0]
+                .package
+                .as_ref()
+                .unwrap()
+                .deployment
+                .as_ref()
+                .unwrap()
+                .volumes
+                .len(),
+            1
+        );
     }
 
     #[test]

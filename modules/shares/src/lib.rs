@@ -162,6 +162,8 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
         | PrivilegedResponse::LuksBootUnlockDisabled { .. }
         | PrivilegedResponse::ApfsVolumeManaged { .. }
         | PrivilegedResponse::ManagedVolumeRoots { .. }
+        | PrivilegedResponse::ManagedVolumesPurged { .. }
+        | PrivilegedResponse::ManagedVolumePurgeAcknowledged { .. }
         | PrivilegedResponse::ManagedVolumeCopies { .. }
         | PrivilegedResponse::ManagedVolumeCopied { .. }
         | PrivilegedResponse::ManagedVolumeCopyPreflight { .. }

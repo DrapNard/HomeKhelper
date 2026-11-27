@@ -1334,6 +1334,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "hex",
  "homekhelper-auth",
  "homekhelper-plugin-api",
  "homekhelper-state",
@@ -1341,6 +1342,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2",
  "url",
  "uuid",
 ]
@@ -1593,6 +1595,7 @@ dependencies = [
  "homekhelper-secrets",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1839,6 +1842,7 @@ dependencies = [
  "homekhelper-secrets",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

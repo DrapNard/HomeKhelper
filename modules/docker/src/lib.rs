@@ -13,6 +13,7 @@ use homekhelper_secrets::SecretStore;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -40,6 +41,83 @@ impl DockerPlugin {
         Self {
             socket: socket.into(),
             secrets: Some(secrets),
+        }
+    }
+
+    async fn purge_managed_volumes_with_receipt(
+        &self,
+        request_id: uuid::Uuid,
+        container: &str,
+        volumes: Vec<ContainerVolume>,
+        confirmation: &str,
+    ) -> Result<serde_json::Value> {
+        let request = serde_json::to_vec(&PrivilegedRequest::PurgeManagedVolumes {
+            runtime: ContainerRuntime::Docker,
+            request_id,
+            container: container.to_owned(),
+            volumes,
+            confirmation: confirmation.to_owned(),
+        })?;
+        let response = tokio::time::timeout(
+            homekhelper_privileged::container_action_timeout(&ContainerAction::PurgeManagedVolumes),
+            async {
+                let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+                stream.write_all(&request).await?;
+                stream.shutdown().await?;
+                let mut bytes = Vec::new();
+                stream
+                    .take(homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                if bytes.len() > homekhelper_privileged::MAX_CONTAINER_OUTPUT_BYTES {
+                    bail!("privileged container response exceeds its limit")
+                }
+                Ok::<_, anyhow::Error>(serde_json::from_slice::<PrivilegedResponse>(&bytes)?)
+            },
+        )
+        .await
+        .map_err(|_| anyhow!("privileged container helper timed out"))??;
+        match response {
+            PrivilegedResponse::ManagedVolumesPurged { receipt } => {
+                Ok(serde_json::json!({"receipt":receipt}))
+            }
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged managed-volume purge rejected: {message}")
+            }
+            _ => bail!("unexpected privileged managed-volume purge response"),
+        }
+    }
+
+    async fn acknowledge_managed_volume_purge(
+        &self,
+        request_id: uuid::Uuid,
+        receipt_id: uuid::Uuid,
+    ) -> Result<()> {
+        let request = serde_json::to_vec(&PrivilegedRequest::AcknowledgeManagedVolumePurge {
+            request_id,
+            receipt_id,
+        })?;
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket).await?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut bytes = Vec::new();
+            stream.take(4097).read_to_end(&mut bytes).await?;
+            if bytes.len() > 4096 {
+                bail!("privileged acknowledgement response exceeds its limit")
+            }
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<PrivilegedResponse>(&bytes)?)
+        })
+        .await
+        .map_err(|_| anyhow!("privileged container helper timed out"))??;
+        match response {
+            PrivilegedResponse::ManagedVolumePurgeAcknowledged {
+                request_id: acknowledged,
+            } if acknowledged == request_id => Ok(()),
+            PrivilegedResponse::Rejected { message } => {
+                bail!("privileged purge acknowledgement rejected: {message}")
+            }
+            _ => bail!("unexpected privileged purge acknowledgement response"),
         }
     }
     // This mirrors the fixed typed helper schema exactly. Keep these fields separate rather than
@@ -564,6 +642,23 @@ impl Plugin for DockerPlugin {
         }
     }
     async fn invoke(&self, operation: &str, input: serde_json::Value) -> Result<serde_json::Value> {
+        if operation == "acknowledge_managed_volume_purge" {
+            let request_id: uuid::Uuid = serde_json::from_value(
+                input
+                    .get("request_id")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("request id is required"))?,
+            )?;
+            let receipt_id: uuid::Uuid = serde_json::from_value(
+                input
+                    .get("receipt_id")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("receipt id is required"))?,
+            )?;
+            self.acknowledge_managed_volume_purge(request_id, receipt_id)
+                .await?;
+            return Ok(serde_json::json!({"acknowledged":request_id}));
+        }
         if !managed_volume_resources(operation, &input)?.is_empty() {
             bail!("managed volume operations require an authorized invocation context")
         }
@@ -1026,6 +1121,23 @@ impl DockerPlugin {
                 .await
             }
             "purge_managed_volumes" => {
+                if let Some(request_id) = input.get("request_id") {
+                    let request_id: uuid::Uuid = serde_json::from_value(request_id.clone())?;
+                    let container = id
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("container id is required"))?;
+                    let confirmation = confirmation
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("purge confirmation is required"))?;
+                    return self
+                        .purge_managed_volumes_with_receipt(
+                            request_id,
+                            container,
+                            volumes,
+                            confirmation,
+                        )
+                        .await;
+                }
                 self.call_with_confirmation(
                     ContainerAction::PurgeManagedVolumes,
                     id,

@@ -23,7 +23,8 @@ use homekhelper_privileged::{
     ManagedBackupVolumeRestoreConsumer, ManagedBackupVolumeRestoreLease,
     ManagedBackupVolumeRestoreSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
     ManagedStorageMount, ManagedTreeBackupRoot, ManagedVolumeCopy, ManagedVolumeCopyReceiptSummary,
-    ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumeRetirement,
+    ManagedVolumeCopyRecovery, ManagedVolumeCopyRollback, ManagedVolumePurgeReceipt,
+    ManagedVolumePurgeReceiptEntry, ManagedVolumePurgeState, ManagedVolumeRetirement,
     ManagedVolumeRoot, MdRaidAssembleCommand, MdRaidCreateCommand, MdRaidMemberIdentity,
     OPENVSCODE_HELPER_ACTION_TIMEOUT, OpenVpnClientApply, OpenVpnClientDnsApply,
     OpenVpnServerApply, OpenVsCodeAction, OpenVsCodeCommand, OpenVsCodeEndpoint, PowerAction,
@@ -82,6 +83,8 @@ const DEFAULT_CONTAINER_VOLUME_ROOT: &str = "/var/lib/homekhelper-privileged/con
 /// before publishing the destination so a retry after a lost response can identify it safely.
 const MANAGED_VOLUME_COPY_RECEIPTS_FILE: &str =
     "/var/lib/homekhelper-privileged/managed-volume-copy-receipts.json";
+const MANAGED_VOLUME_PURGE_RECEIPTS_FILE: &str =
+    "/var/lib/homekhelper-privileged/managed-volume-purge-receipts.json";
 const MANAGED_BACKUP_VOLUME_RESTORES_FILE: &str =
     "/var/lib/homekhelper-privileged/managed-backup-volume-restores.json";
 /// Durable recovery intent written before a gracefully consistent app-volume snapshot stops a
@@ -95,6 +98,7 @@ const CONTAINER_SNAPSHOT_QUIESCENCE_LOCK_FILE: &str =
 const PODMAN_RUNTIME_OVERRIDE_FILE: &str =
     "/etc/systemd/system/homekhelperd.service.d/99-homekhelper-podman.conf";
 const MAX_MANAGED_VOLUME_COPY_RECEIPTS: usize = 4096;
+const MAX_MANAGED_VOLUME_PURGE_RECEIPTS: usize = 1024;
 /// Root-owned records for transient mounts created by the optional storage.mount provider.
 const STORAGE_MOUNTS_FILE: &str = "/etc/homekhelper/storage-mounts.json";
 const STORAGE_MOUNT_ROOT: &str = "/mnt/homekhelper/storage";
@@ -169,6 +173,37 @@ struct ManagedVolumeCopyReceipt {
 struct ManagedVolumeCopyReceiptLedger {
     version: u32,
     receipts: BTreeMap<String, ManagedVolumeCopyReceipt>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManagedVolumePurgeReceiptRecord {
+    runtime: ContainerRuntime,
+    request_id: uuid::Uuid,
+    container: String,
+    requested_volumes: Vec<ContainerVolume>,
+    receipt: ManagedVolumePurgeReceipt,
+    #[serde(default)]
+    acknowledged: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManagedVolumePurgeReceiptLedger {
+    version: u32,
+    receipts: BTreeMap<String, ManagedVolumePurgeReceiptRecord>,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for ManagedVolumePurgeReceiptLedger {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            receipts: BTreeMap::new(),
+        }
+    }
 }
 
 impl Default for ManagedVolumeCopyReceiptLedger {
@@ -3265,6 +3300,36 @@ fn set_samba_account_enabled_with_compensation(
 }
 
 impl SystemActions for LinuxActions {
+    fn purge_managed_volumes(
+        &self,
+        runtime: &ContainerRuntime,
+        request_id: uuid::Uuid,
+        container: &str,
+        volumes: &[ContainerVolume],
+        confirmation: &str,
+    ) -> Result<ManagedVolumePurgeReceipt> {
+        purge_managed_volume_request(
+            Path::new(MANAGED_VOLUME_PURGE_RECEIPTS_FILE),
+            runtime,
+            request_id,
+            container,
+            volumes,
+            confirmation,
+        )
+    }
+
+    fn acknowledge_managed_volume_purge(
+        &self,
+        request_id: uuid::Uuid,
+        receipt_id: uuid::Uuid,
+    ) -> Result<()> {
+        acknowledge_managed_volume_purge_receipt(
+            Path::new(MANAGED_VOLUME_PURGE_RECEIPTS_FILE),
+            request_id,
+            receipt_id,
+        )
+    }
+
     fn set_podman_runtime_enabled(&self, enabled: bool) -> Result<()> {
         if enabled && !Path::new("/usr/bin/podman").is_file() {
             bail!("Podman is not installed at the reviewed system path")
@@ -11460,6 +11525,222 @@ fn write_container_volume_root_registry(roots: &BTreeMap<String, PathBuf>) -> Re
 /// retains data, so this is only reached after a separately-confirmed purge request.  On Btrfs
 /// every immediate managed volume is a child subvolume; deleting children before the container
 /// subvolume avoids recursive delete semantics and refuses unexpected layouts.
+fn purge_managed_volume_request(
+    ledger_path: &Path,
+    runtime: &ContainerRuntime,
+    request_id: uuid::Uuid,
+    container: &str,
+    volumes: &[ContainerVolume],
+    confirmation: &str,
+) -> Result<ManagedVolumePurgeReceipt> {
+    homekhelper_privileged::validate_managed_volume_purge_request(
+        request_id,
+        container,
+        volumes,
+        confirmation,
+    )?;
+
+    with_container_volume_registry_lock(|| {
+        let key = request_id.to_string();
+        let mut ledger = read_managed_volume_purge_receipt_ledger_at(ledger_path)?;
+        if let Some(existing) = ledger.receipts.get(&key) {
+            if existing.runtime != *runtime
+                || existing.container != container
+                || existing.requested_volumes != volumes
+            {
+                bail!("managed-volume purge request ID was reused with different workload data")
+            }
+            if existing.receipt.complete {
+                return Ok(existing.receipt.clone());
+            }
+        } else {
+            make_room_for_managed_volume_purge_receipt(&mut ledger)?;
+            // Both runtime inventories are checked because a shared host path may have a
+            // consumer from the other runtime even when this request names only one runtime.
+            if container_runtime_has_id(restore_runtime_binary(runtime), container)? {
+                bail!("remove the workload before purging its managed volumes")
+            }
+            let targets = plan_managed_volume_purge(container, volumes)?;
+            for target in &targets {
+                ensure_managed_volume_unmounted(&target.path, managed_volume_is_mounted)
+                    .context("refuse to purge a managed volume still used by Docker or Podman")?;
+            }
+            let mut entries = Vec::with_capacity(volumes.len());
+            for volume in volumes {
+                let root = managed_volume_root(volume.storage_root.as_deref())?;
+                let (_, expected_parent) =
+                    managed_volume_container_root(&root, container, volume.shared_scope.as_deref());
+                let target = targets.iter().find(|target| {
+                    target.container_parent == expected_parent
+                        && target.path.file_name().and_then(|name| name.to_str())
+                            == Some(volume.name.as_str())
+                });
+                let Some(target) = target else {
+                    entries.push(ManagedVolumePurgeReceiptEntry {
+                        name: volume.name.clone(),
+                        mount_path: volume.mount_path.clone(),
+                        shared_scope: volume.shared_scope.clone(),
+                        storage_root: volume.storage_root.clone(),
+                        subvolume_uuid: None,
+                        device: 0,
+                        inode: 0,
+                        state: ManagedVolumePurgeState::AlreadyAbsent,
+                    });
+                    continue;
+                };
+                let metadata = fs::symlink_metadata(&target.path)?;
+                let subvolume_uuid = if target.is_btrfs_subvolume {
+                    Some(btrfs_subvolume_uuid(&target.path)?)
+                } else {
+                    None
+                };
+                entries.push(ManagedVolumePurgeReceiptEntry {
+                    name: volume.name.clone(),
+                    mount_path: volume.mount_path.clone(),
+                    shared_scope: volume.shared_scope.clone(),
+                    storage_root: volume.storage_root.clone(),
+                    subvolume_uuid,
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    state: ManagedVolumePurgeState::Pending,
+                });
+            }
+            let receipt = ManagedVolumePurgeReceipt {
+                request_id,
+                receipt_id: uuid::Uuid::new_v4(),
+                runtime: runtime.clone(),
+                container: container.to_owned(),
+                complete: false,
+                volumes: entries,
+            };
+            ledger.receipts.insert(
+                key.clone(),
+                ManagedVolumePurgeReceiptRecord {
+                    runtime: runtime.clone(),
+                    request_id,
+                    container: container.to_owned(),
+                    requested_volumes: volumes.to_vec(),
+                    receipt,
+                    acknowledged: false,
+                },
+            );
+            // Durable intent and identities must exist before the first irreversible delete.
+            write_managed_volume_purge_receipt_ledger_at(ledger_path, &ledger)?;
+        }
+
+        let mut record = ledger
+            .receipts
+            .get(&key)
+            .cloned()
+            .context("managed-volume purge receipt disappeared")?;
+        if container_runtime_has_id(restore_runtime_binary(runtime), container)? {
+            bail!("workload identity changed before managed-volume purge")
+        }
+        for index in 0..record.receipt.volumes.len() {
+            if record.receipt.volumes[index].state != ManagedVolumePurgeState::Pending {
+                continue;
+            }
+            let expected = record.receipt.volumes[index].clone();
+            let declaration = volumes
+                .iter()
+                .find(|volume| {
+                    volume.name == expected.name
+                        && volume.mount_path == expected.mount_path
+                        && volume.shared_scope == expected.shared_scope
+                        && volume.storage_root == expected.storage_root
+                })
+                .context("purge receipt no longer matches its declaration")?;
+            let targets = plan_managed_volume_purge(container, std::slice::from_ref(declaration))?;
+            let Some(target) = targets.first() else {
+                // A prior attempt may have deleted the target and crashed before persisting its
+                // completion. The original inode/subvolume identity proves this is that target.
+                record.receipt.volumes[index].state = ManagedVolumePurgeState::Removed;
+                ledger.receipts.insert(key.clone(), record.clone());
+                write_managed_volume_purge_receipt_ledger_at(ledger_path, &ledger)?;
+                continue;
+            };
+            let metadata = fs::symlink_metadata(&target.path)?;
+            if metadata.dev() != expected.device || metadata.ino() != expected.inode {
+                bail!("managed volume identity changed after purge was prepared")
+            }
+            if let Some(expected_uuid) = expected.subvolume_uuid.as_deref()
+                && btrfs_subvolume_uuid(&target.path)? != expected_uuid
+            {
+                bail!("managed Btrfs subvolume identity changed after purge was prepared")
+            }
+            ensure_managed_volume_unmounted(&target.path, managed_volume_is_mounted)
+                .context("refuse to purge a managed volume still used by Docker or Podman")?;
+            execute_managed_volume_purge_targets(vec![ManagedVolumePurgeTarget {
+                container_root: target.container_root.clone(),
+                container_parent: target.container_parent.clone(),
+                path: target.path.clone(),
+                is_btrfs_subvolume: target.is_btrfs_subvolume,
+            }])?;
+            record.receipt.volumes[index].state = ManagedVolumePurgeState::Removed;
+            ledger.receipts.insert(key.clone(), record.clone());
+            write_managed_volume_purge_receipt_ledger_at(ledger_path, &ledger)?;
+        }
+        record.receipt.complete = true;
+        ledger.receipts.insert(key, record.clone());
+        write_managed_volume_purge_receipt_ledger_at(ledger_path, &ledger)?;
+        Ok(record.receipt)
+    })
+}
+
+fn acknowledge_managed_volume_purge_receipt(
+    ledger_path: &Path,
+    request_id: uuid::Uuid,
+    receipt_id: uuid::Uuid,
+) -> Result<()> {
+    if request_id.is_nil() || receipt_id.is_nil() {
+        bail!("managed-volume purge acknowledgement identifiers are invalid")
+    }
+    with_container_volume_registry_lock(|| {
+        let mut ledger = read_managed_volume_purge_receipt_ledger_at(ledger_path)?;
+        if mark_managed_volume_purge_acknowledged(&mut ledger, request_id, receipt_id)? {
+            write_managed_volume_purge_receipt_ledger_at(ledger_path, &ledger)?;
+        }
+        Ok(())
+    })
+}
+
+/// Returns whether the ledger changed. Missing and already-acknowledged entries are idempotent
+/// no-ops; a present receipt with a different identity remains a hard rejection.
+fn mark_managed_volume_purge_acknowledged(
+    ledger: &mut ManagedVolumePurgeReceiptLedger,
+    request_id: uuid::Uuid,
+    receipt_id: uuid::Uuid,
+) -> Result<bool> {
+    let key = request_id.to_string();
+    let Some(record) = ledger.receipts.get(&key) else {
+        return Ok(false);
+    };
+    if !record.receipt.complete || record.receipt.receipt_id != receipt_id {
+        bail!("managed-volume purge receipt is incomplete or does not match")
+    }
+    if record.acknowledged {
+        return Ok(false);
+    }
+    ledger
+        .receipts
+        .get_mut(&key)
+        .context("managed-volume purge receipt disappeared")?
+        .acknowledged = true;
+    Ok(true)
+}
+
+fn make_room_for_managed_volume_purge_receipt(
+    ledger: &mut ManagedVolumePurgeReceiptLedger,
+) -> Result<()> {
+    if ledger.receipts.len() >= MAX_MANAGED_VOLUME_PURGE_RECEIPTS {
+        ledger.receipts.retain(|_, record| !record.acknowledged);
+    }
+    if ledger.receipts.len() >= MAX_MANAGED_VOLUME_PURGE_RECEIPTS {
+        bail!("managed-volume purge receipt ledger is full; reconcile pending receipts first")
+    }
+    Ok(())
+}
+
 fn purge_managed_container_volumes(container: &str, volumes: &[ContainerVolume]) -> Result<()> {
     if volumes.is_empty() {
         bail!("managed-volume purge requires explicit volume declarations")
@@ -12273,6 +12554,69 @@ fn read_managed_volume_copy_receipt_ledger_at(
         }
     }
     Ok(ledger)
+}
+
+fn read_managed_volume_purge_receipt_ledger_at(
+    path: &Path,
+) -> Result<ManagedVolumePurgeReceiptLedger> {
+    let Some(mut file) = open_checked_state_file(path, true)? else {
+        return Ok(ManagedVolumePurgeReceiptLedger::default());
+    };
+    let length = file.metadata()?.len();
+    if length > homekhelper_privileged::MAX_REQUEST_BYTES {
+        bail!("managed-volume purge receipt ledger exceeds its size limit")
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.read_to_end(&mut bytes)
+        .context("read managed-volume purge receipt ledger")?;
+    let ledger: ManagedVolumePurgeReceiptLedger =
+        serde_json::from_slice(&bytes).context("decode managed-volume purge receipt ledger")?;
+    if ledger.version != 1 || ledger.receipts.len() > MAX_MANAGED_VOLUME_PURGE_RECEIPTS {
+        bail!("managed-volume purge receipt ledger version or size is invalid")
+    }
+    for (key, record) in &ledger.receipts {
+        let receipt = &record.receipt;
+        if key != &record.request_id.to_string()
+            || record.request_id != receipt.request_id
+            || record.runtime != receipt.runtime
+            || record.container != receipt.container
+            || receipt.receipt_id.is_nil()
+            || receipt.volumes.len() != record.requested_volumes.len()
+            || receipt
+                .volumes
+                .iter()
+                .zip(&record.requested_volumes)
+                .any(|(evidence, requested)| {
+                    evidence.name != requested.name
+                        || evidence.mount_path != requested.mount_path
+                        || evidence.shared_scope != requested.shared_scope
+                        || evidence.storage_root != requested.storage_root
+                })
+        {
+            bail!("managed-volume purge receipt ledger record is inconsistent")
+        }
+        homekhelper_privileged::validate_managed_volume_purge_request(
+            record.request_id,
+            &record.container,
+            &record.requested_volumes,
+            &format!("PURGE MANAGED VOLUMES {}", record.container),
+        )?;
+    }
+    Ok(ledger)
+}
+
+fn write_managed_volume_purge_receipt_ledger_at(
+    path: &Path,
+    ledger: &ManagedVolumePurgeReceiptLedger,
+) -> Result<()> {
+    if ledger.version != 1 || ledger.receipts.len() > MAX_MANAGED_VOLUME_PURGE_RECEIPTS {
+        bail!("managed-volume purge receipt ledger version or size is invalid")
+    }
+    let bytes = serde_json::to_vec(ledger)?;
+    if bytes.len() > homekhelper_privileged::MAX_REQUEST_BYTES as usize {
+        bail!("managed-volume purge receipt ledger exceeds its size limit")
+    }
+    publish_privileged_state(path, &bytes, true)
 }
 
 fn write_managed_volume_copy_receipt_ledger_at(
@@ -16921,7 +17265,9 @@ fn main() -> Result<()> {
                 response @ PrivilegedResponse::ManagedVolumeCopies { .. } => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
-                response @ (PrivilegedResponse::ManagedVolumeCopyPreflight { .. }
+                response @ (PrivilegedResponse::ManagedVolumesPurged { .. }
+                | PrivilegedResponse::ManagedVolumePurgeAcknowledged { .. }
+                | PrivilegedResponse::ManagedVolumeCopyPreflight { .. }
                 | PrivilegedResponse::ManagedVolumeCopied { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
@@ -16979,6 +17325,95 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_volume_purge_ledger_prunes_only_acknowledged_receipts_at_capacity() {
+        let mut ledger = ManagedVolumePurgeReceiptLedger::default();
+        for index in 0..MAX_MANAGED_VOLUME_PURGE_RECEIPTS {
+            let request_id = uuid::Uuid::new_v4();
+            let receipt_id = uuid::Uuid::new_v4();
+            ledger.receipts.insert(
+                request_id.to_string(),
+                ManagedVolumePurgeReceiptRecord {
+                    runtime: ContainerRuntime::Docker,
+                    request_id,
+                    container: format!("app-{index}"),
+                    requested_volumes: Vec::new(),
+                    receipt: ManagedVolumePurgeReceipt {
+                        request_id,
+                        receipt_id,
+                        runtime: ContainerRuntime::Docker,
+                        container: format!("app-{index}"),
+                        complete: true,
+                        volumes: Vec::new(),
+                    },
+                    acknowledged: index != 0,
+                },
+            );
+        }
+        make_room_for_managed_volume_purge_receipt(&mut ledger).unwrap();
+        assert_eq!(ledger.receipts.len(), 1);
+        assert!(!ledger.receipts.values().next().unwrap().acknowledged);
+        make_room_for_managed_volume_purge_receipt(&mut ledger).unwrap();
+        assert_eq!(ledger.receipts.len(), 1);
+    }
+
+    #[test]
+    fn managed_volume_purge_acknowledgement_is_idempotent_before_and_after_pruning() {
+        let mut ledger = ManagedVolumePurgeReceiptLedger::default();
+        let request_id = uuid::Uuid::new_v4();
+        let receipt_id = uuid::Uuid::new_v4();
+        ledger.receipts.insert(
+            request_id.to_string(),
+            ManagedVolumePurgeReceiptRecord {
+                runtime: ContainerRuntime::Docker,
+                request_id,
+                container: "app".into(),
+                requested_volumes: Vec::new(),
+                receipt: ManagedVolumePurgeReceipt {
+                    request_id,
+                    receipt_id,
+                    runtime: ContainerRuntime::Docker,
+                    container: "app".into(),
+                    complete: true,
+                    volumes: Vec::new(),
+                },
+                acknowledged: false,
+            },
+        );
+        assert!(
+            mark_managed_volume_purge_acknowledged(&mut ledger, request_id, receipt_id).unwrap()
+        );
+        assert!(
+            !mark_managed_volume_purge_acknowledged(&mut ledger, request_id, receipt_id).unwrap()
+        );
+
+        for index in 0..MAX_MANAGED_VOLUME_PURGE_RECEIPTS {
+            let id = uuid::Uuid::new_v4();
+            ledger.receipts.entry(id.to_string()).or_insert_with(|| {
+                ManagedVolumePurgeReceiptRecord {
+                    runtime: ContainerRuntime::Docker,
+                    request_id: id,
+                    container: "pending".into(),
+                    requested_volumes: Vec::new(),
+                    receipt: ManagedVolumePurgeReceipt {
+                        request_id: id,
+                        receipt_id: uuid::Uuid::new_v4(),
+                        runtime: ContainerRuntime::Docker,
+                        container: "pending".into(),
+                        complete: false,
+                        volumes: Vec::new(),
+                    },
+                    acknowledged: index == 0,
+                }
+            });
+        }
+        make_room_for_managed_volume_purge_receipt(&mut ledger).unwrap();
+        assert!(!ledger.receipts.contains_key(&request_id.to_string()));
+        assert!(
+            !mark_managed_volume_purge_acknowledged(&mut ledger, request_id, receipt_id).unwrap()
+        );
+    }
 
     #[test]
     fn managed_state_backup_export_keeps_only_the_selected_tree() {

@@ -8037,6 +8037,88 @@ async function renderAppsManager(root) {
       update.onclick = () => renderCatalogImageUpdateEditor(root, entry);
       update.hidden = !installed;
       const managedVolumes = entry.package?.deployment?.volumes || [];
+      const retirementRetryPrefix = `homekhelper.volume-retirement.${entry.id}.`;
+      const pendingRetirementNames = Array.from({ length: sessionStorage.length }, (_, index) =>
+        sessionStorage.key(index),
+      )
+        .filter((key) => key?.startsWith(retirementRetryPrefix))
+        .map((key) => key.slice(retirementRetryPrefix.length));
+      const retirementVolumeNames = [
+        ...new Set([...managedVolumes.map((volume) => volume.name), ...pendingRetirementNames]),
+      ];
+      const retireData = document.createElement('button');
+      retireData.type = 'button';
+      retireData.className = 'ui-button ui-button--danger';
+      retireData.textContent = 'Retire data…';
+      retireData.hidden =
+        !currentSubject?.roles?.includes('administrator') ||
+        installed ||
+        !['docker', 'podman'].includes(entry.runtime) ||
+        !retirementVolumeNames.length;
+      retireData.title =
+        'Permanently remove an uninstalled app’s managed volume and its catalog declaration.';
+      retireData.onclick = async () => {
+        if (!currentSubject?.roles?.includes('administrator')) {
+          toast('Administrator access is required to retire app data.');
+          return;
+        }
+        try {
+          await confirmAdministratorElevation();
+          for (const volumeName of retirementVolumeNames) {
+            const phrase = `RETIRE MANAGED VOLUME ${entry.id}/${volumeName}`;
+            const typed = window.prompt(
+              `This permanently deletes the managed data for ${entry.name} (${volumeName}) and removes its declaration. Type exactly:\n\n${phrase}`,
+            );
+            if (typed !== phrase) throw new Error('Volume retirement was cancelled.');
+            const currentCatalog = await pluginOperation('apps.core', 'list_catalog', {});
+            const currentEntry = currentCatalog.find((candidate) => candidate.id === entry.id);
+            if (!currentEntry) throw new Error('This app catalog entry no longer exists.');
+            const retryKey = `${retirementRetryPrefix}${volumeName}`;
+            let retry = null;
+            try {
+              retry = JSON.parse(sessionStorage.getItem(retryKey) || 'null');
+            } catch {
+              retry = null;
+            }
+            const currentVolume = currentEntry.package?.deployment?.volumes?.find(
+              (volume) => volume.name === volumeName,
+            );
+            if (!currentVolume && !retry?.expected_entry)
+              throw new Error('This volume declaration has already changed.');
+            const requestId = retry?.request_id || crypto.randomUUID();
+            const expectedEntry = retry?.expected_entry || currentEntry;
+            sessionStorage.setItem(
+              retryKey,
+              JSON.stringify({ request_id: requestId, expected_entry: expectedEntry }),
+            );
+            await json(
+              `/api/v1/apps/catalog/${encodeURIComponent(entry.id)}/volumes/${encodeURIComponent(volumeName)}/retire`,
+              {
+                method: 'POST',
+                headers: {
+                  'content-type': 'application/json',
+                  'x-homekhelper-host-access-token': sessionStorage.getItem(hostAccessTokenKey),
+                },
+                body: JSON.stringify({
+                  request_id: requestId,
+                  expected_entry: expectedEntry,
+                  confirmation: phrase,
+                }),
+              },
+            );
+            sessionStorage.removeItem(retryKey);
+          }
+          toast(`Managed data retired for ${entry.name}.`);
+          await renderAppsManager(root);
+        } catch (error) {
+          toast(
+            errorMessage(
+              error,
+              'Could not retire app data. Retry with the same request if the result is uncertain.',
+            ),
+          );
+        }
+      };
       const retireSources = document.createElement('button');
       retireSources.type = 'button';
       retireSources.className = 'ui-button ui-button--ghost';
@@ -8062,7 +8144,7 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(deploy, edit, update, retireSources, remove);
+      controls.append(deploy, edit, update, retireData, retireSources, remove);
       card.append(name, metadata, description, controls);
       catalogGrid.append(card);
     }

@@ -744,6 +744,43 @@ pub struct ContainerVolume {
     pub owner_gid: Option<u32>,
 }
 
+/// Helper-created evidence for a destructive managed-volume retirement. The request identifier
+/// is supplied by the daemon for retry correlation; `receipt_id` and every filesystem identity
+/// are generated or observed by the privileged helper and persisted in its root-owned ledger.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedVolumePurgeReceipt {
+    pub request_id: Uuid,
+    pub receipt_id: Uuid,
+    pub runtime: ContainerRuntime,
+    pub container: String,
+    pub complete: bool,
+    pub volumes: Vec<ManagedVolumePurgeReceiptEntry>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedVolumePurgeState {
+    Pending,
+    Removed,
+    AlreadyAbsent,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedVolumePurgeReceiptEntry {
+    pub name: String,
+    pub mount_path: String,
+    pub shared_scope: Option<String>,
+    pub storage_root: Option<String>,
+    /// Btrfs subvolume UUID when the target is Btrfs; otherwise the helper-observed device and
+    /// inode pair is used as a bounded identity in the receipt.
+    pub subvolume_uuid: Option<String>,
+    pub device: u64,
+    pub inode: u64,
+    pub state: ManagedVolumePurgeState,
+}
+
 /// A managed workload root registered by an administrator. `mount_path` identifies a live,
 /// exact Btrfs mountpoint; `directory` is the fixed HomeKhelper directory derived by the helper.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1952,6 +1989,18 @@ pub enum PrivilegedRequest {
         #[serde(default)]
         expected_runtime_state: Option<ContainerRuntimeState>,
     },
+    /// Destructive managed-volume deletion with helper-owned durable retry receipts.
+    PurgeManagedVolumes {
+        runtime: ContainerRuntime,
+        request_id: Uuid,
+        container: String,
+        volumes: Vec<ContainerVolume>,
+        confirmation: String,
+    },
+    AcknowledgeManagedVolumePurge {
+        request_id: Uuid,
+        receipt_id: Uuid,
+    },
     /// OpenVSCode uses a dedicated allowlisted profile and fixed workspace root. This protocol
     /// cannot express devices, arbitrary mounts, env, networking, capabilities or extra flags.
     OpenVsCode {
@@ -2180,6 +2229,12 @@ pub enum PrivilegedResponse {
     },
     Containers {
         output: String,
+    },
+    ManagedVolumesPurged {
+        receipt: ManagedVolumePurgeReceipt,
+    },
+    ManagedVolumePurgeAcknowledged {
+        request_id: Uuid,
     },
     ManagedVolumeRoots {
         roots: Vec<ManagedVolumeRoot>,
@@ -2675,6 +2730,21 @@ pub trait SystemActions {
         bail!("local Tailnet split DNS is unavailable")
     }
     fn manage_container(&self, command: ContainerCommand<'_>) -> Result<String>;
+    fn purge_managed_volumes(
+        &self,
+        runtime: &ContainerRuntime,
+        request_id: Uuid,
+        container: &str,
+        volumes: &[ContainerVolume],
+        confirmation: &str,
+    ) -> Result<ManagedVolumePurgeReceipt> {
+        let _ = (runtime, request_id, container, volumes, confirmation);
+        bail!("managed-volume purge receipts are unavailable")
+    }
+    fn acknowledge_managed_volume_purge(&self, request_id: Uuid, receipt_id: Uuid) -> Result<()> {
+        let _ = (request_id, receipt_id);
+        bail!("managed-volume purge receipt acknowledgement is unavailable")
+    }
     fn manage_openvscode(&self, _: OpenVsCodeCommand<'_>) -> Result<String> {
         bail!("OpenVSCode runtime is unavailable")
     }
@@ -3280,6 +3350,83 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
+        PrivilegedRequest::PurgeManagedVolumes {
+            runtime,
+            request_id,
+            container,
+            volumes,
+            confirmation,
+        } => match validate_managed_volume_purge_request(
+            *request_id,
+            container,
+            volumes,
+            confirmation,
+        ) {
+            Ok(()) => match actions.purge_managed_volumes(
+                runtime,
+                *request_id,
+                container,
+                volumes,
+                confirmation,
+            ) {
+                Ok(receipt)
+                    if receipt.request_id == *request_id
+                        && receipt.runtime == *runtime
+                        && receipt.container == *container
+                        && receipt.complete
+                        && !receipt.receipt_id.is_nil()
+                        && receipt.volumes.len() == volumes.len()
+                        && receipt.volumes.iter().zip(volumes.iter()).all(|(evidence, requested)| {
+                            evidence.name == requested.name
+                                && evidence.mount_path == requested.mount_path
+                                && evidence.shared_scope == requested.shared_scope
+                                && evidence.storage_root == requested.storage_root
+                                && matches!(
+                                    evidence.state,
+                                    ManagedVolumePurgeState::Removed
+                                        | ManagedVolumePurgeState::AlreadyAbsent
+                                )
+                                && (evidence.state != ManagedVolumePurgeState::Removed
+                                    || (evidence.device > 0
+                                        && evidence.inode > 0
+                                        && evidence.subvolume_uuid.as_ref().is_none_or(|subvolume_uuid| {
+                                            uuid::Uuid::parse_str(subvolume_uuid)
+                                                .is_ok_and(|parsed| parsed.to_string() == *subvolume_uuid)
+                                        })))
+                        }) =>
+                {
+                    PrivilegedResponse::ManagedVolumesPurged { receipt }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "helper returned incomplete or mismatched volume purge evidence".into(),
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::AcknowledgeManagedVolumePurge {
+            request_id,
+            receipt_id,
+        } => {
+            if request_id.is_nil() || receipt_id.is_nil() {
+                PrivilegedResponse::Rejected {
+                    message: "managed-volume purge receipt identity is invalid".into(),
+                }
+            } else {
+                match actions.acknowledge_managed_volume_purge(*request_id, *receipt_id) {
+                    Ok(()) => PrivilegedResponse::ManagedVolumePurgeAcknowledged {
+                        request_id: *request_id,
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                }
+            }
+        }
         PrivilegedRequest::OpenVsCode { runtime, command } => {
             match validate_openvscode_action(command) {
                 Ok(()) => match actions.manage_openvscode(OpenVsCodeCommand {
@@ -4998,6 +5145,32 @@ fn validate_container_request_with_new_id_and_confirmation(
         }
         _ => bail!("invalid typed container request"),
     }
+}
+
+pub fn validate_managed_volume_purge_request(
+    request_id: Uuid,
+    container: &str,
+    volumes: &[ContainerVolume],
+    confirmation: &str,
+) -> Result<()> {
+    if request_id.is_nil() || !valid_container_identifier(container) {
+        bail!("managed-volume purge request identity is invalid")
+    }
+    if volumes.is_empty() || volumes.len() > 32 {
+        bail!("managed-volume purge requires between 1 and 32 volumes")
+    }
+    validate_container_volumes(volumes)?;
+    let mut unique = BTreeSet::new();
+    for volume in volumes {
+        let key = (volume.shared_scope.as_deref(), volume.name.as_str());
+        if !unique.insert(key) {
+            bail!("managed-volume purge contains duplicate volume identity")
+        }
+    }
+    if confirmation != format!("PURGE MANAGED VOLUMES {container}") {
+        bail!("managed-volume purge confirmation does not match")
+    }
+    Ok(())
 }
 
 fn compression_name(compression: &ContainerVolumeBtrfsCompression) -> &'static str {
