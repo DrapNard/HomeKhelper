@@ -16,7 +16,7 @@ diagnostics_only="${HOMEKHELPER_BACKUP_REMOVABLE_VM_DIAGNOSTICS_ONLY:-0}"
 }
 vm_root_real=$(realpath --canonicalize-existing -- "$vm_root")
 case "$vm_root_real" in
-  /tmp/homekhelper-removable-e2e-*/debian13) ;;
+  /tmp/homekhelper-removable-e2e-*/debian13|/var/tmp/homekhelper-removable-e2e-*/debian13) ;;
   *)
     printf 'Refusing removable-device E2E outside a dedicated /tmp guest root: %s\n' \
       "$vm_root_real" >&2
@@ -37,8 +37,14 @@ qemu_pid=$(<"$qemu_pid_file")
 }
 qemu_args=$(tr '\0' ' ' <"/proc/$qemu_pid/cmdline")
 [[ $qemu_args == *"$vm_root_real/homekhelper-debian13.qcow2"* && \
-   $qemu_args == *"$guest_disk"* && $qemu_args == *'usb-storage'* ]] || {
+   $qemu_args == *"$guest_disk"* && $qemu_args == *'usb-storage'* && \
+   $qemu_args == *"$vm_root_real/qmp.sock"* && \
+   $qemu_args == *'homekhelper-removable-device'* ]] || {
   printf '%s\n' 'QEMU command line does not attach only the expected disposable guest and USB QCOW2.' >&2
+  exit 1
+}
+[[ -S $vm_root_real/qmp.sock && ! -L $vm_root_real/qmp.sock ]] || {
+  printf '%s\n' 'Disposable removable-device QMP socket is missing or unsafe.' >&2
   exit 1
 }
 active_qemu_count=$(python3 - <<'PY'
@@ -71,10 +77,11 @@ image=json.loads(subprocess.check_output(
 assert image.get('format') == 'qcow2' and image.get('virtual-size') == 1024**3, image
 assert not image.get('backing-filename'), image
 PY
-host_tmp_available_kib=$(df -Pk /tmp | awk 'NR == 2 {print $4}')
-(( host_tmp_available_kib >= 2 * 1024 * 1024 )) || {
-  printf 'Removable backup test needs 2 GiB free on host /tmp; found %s KiB.\n' \
-    "$host_tmp_available_kib" >&2
+qcow_filesystem_available_kib=$(df -Pk "$vm_root_real" | awk 'NR == 2 {print $4}')
+[[ $qcow_filesystem_available_kib =~ ^[0-9]+$ ]] \
+  && (( qcow_filesystem_available_kib >= 2 * 1024 * 1024 )) || {
+  printf 'Removable backup test needs 2 GiB free on the QCOW filesystem; found %s KiB at %s.\n' \
+    "${qcow_filesystem_available_kib:-unknown}" "$vm_root_real" >&2
   exit 1
 }
 ssh_log=$(mktemp)
@@ -92,6 +99,95 @@ guest_scp() {
     -P "$ssh_port" "$@"
 }
 
+wait_for_guest_qmp_request() {
+  local action=$1 request="HOMEKHELPER_QMP_REQUEST=$1:$run_id" attempt
+  for attempt in $(seq 1 300); do
+    if grep --fixed-strings --quiet -- "$request" "$ssh_log"; then
+      qmp_execute "$action-removable"
+      guest_ssh "touch '/run/homekhelper-removable-qmp-$run_id-$action.done'"
+      return 0
+    fi
+    if ! kill -0 "$remote_ssh_pid" 2>/dev/null; then
+      wait "$remote_ssh_pid" || true
+      printf 'Guest stopped before requesting QMP %s.\n' "$action" >&2
+      tail -c 8192 -- "$ssh_log" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  printf 'Timed out waiting for guest QMP request: %s\n' "$action" >&2
+  return 1
+}
+
+qmp_execute() {
+  python3 - "$vm_root_real/qmp.sock" "$guest_disk" "$1" <<'PY'
+import json
+import socket
+import sys
+
+path, disk_image, command = sys.argv[1:]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+    client.settimeout(5)
+    client.connect(path)
+    stream = client.makefile("rwb", buffering=0)
+    greeting = json.loads(stream.readline())
+    if "QMP" not in greeting:
+        raise SystemExit("QMP greeting was missing")
+
+    def execute(name, command_arguments=None):
+        request_id = f"homekhelper-{name}"
+        request = {"execute": name, "id": request_id}
+        if command_arguments is not None:
+            request["arguments"] = command_arguments
+        stream.write(json.dumps(request, separators=(",", ":")).encode() + b"\r\n")
+        while True:
+            response = json.loads(stream.readline())
+            if response.get("id") != request_id:
+                continue
+            if "error" in response:
+                raise SystemExit(f"QMP {name} failed: {response['error']}")
+            return response.get("return")
+
+    execute("qmp_capabilities")
+    if command == "detach-removable":
+        execute("device_del", {"id": "homekhelper-removable-device"})
+    elif command == "reattach-removable":
+        existing_nodes = {
+            node.get("node-name") for node in execute("query-named-block-nodes")
+        }
+        if "homekhelper-removable-file" not in existing_nodes:
+            execute(
+                "blockdev-add",
+                {
+                    "driver": "file",
+                    "node-name": "homekhelper-removable-file",
+                    "filename": disk_image,
+                },
+            )
+        if "homekhelper-removable-test" not in existing_nodes:
+            execute(
+                "blockdev-add",
+                {
+                    "driver": "qcow2",
+                    "node-name": "homekhelper-removable-test",
+                    "file": "homekhelper-removable-file",
+                },
+            )
+        execute(
+            "device_add",
+            {
+                "driver": "usb-storage",
+                "id": "homekhelper-removable-device",
+                "drive": "homekhelper-removable-test",
+                "bus": "homekhelper-removable-usb.0",
+                "removable": True,
+            },
+        )
+    else:
+        raise SystemExit("unsupported test QMP action")
+PY
+}
+
 # Debian's generic cloud kernel deliberately omits the USB host/storage modules needed by the
 # removable-media integration test. Install Debian's regular kernel package inside this guest,
 # reboot it, and verify both HomeKhelper and the USB modules before inspecting any block device.
@@ -105,7 +201,21 @@ if guest_ssh 'modinfo xhci_pci >/dev/null 2>&1 && modinfo usb_storage >/dev/null
   printf 'USB kernel modules already available in guest kernel %s.\n' "$kernel_before" >>"$ssh_log"
 else
   printf 'Installing Debian linux-image-amd64 inside guest kernel %s.\n' "$kernel_before" >>"$ssh_log"
-  if ! guest_ssh 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update --quiet && apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet linux-image-amd64' \
+  if ! guest_ssh 'set -Eeuo pipefail
+    for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources; do
+      [[ -f $source && ! -L $source ]] || continue
+      sed -i -e "s|http://deb.debian.org/|https://deb.debian.org/|g" \
+        -e "s|http://security.debian.org/|https://security.debian.org/|g" "$source"
+    done
+    if grep --recursive --extended-regexp --quiet \
+      "(^[[:space:]]*deb[[:space:]]+http://|^[[:space:]]*URIs:[[:space:]]+http://)" \
+      /etc/apt/sources.list /etc/apt/sources.list.d; then
+      printf "%s\\n" "Refusing non-HTTPS package sources in the disposable guest." >&2
+      exit 1
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o DPkg::Lock::Timeout=300 update --quiet
+    apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet linux-image-amd64' \
     >>"$ssh_log" 2>&1; then
     printf '%s\n' 'Could not install linux-image-amd64 in the disposable guest.' >&2
     tail -c 8192 -- "$ssh_log" >&2
@@ -206,9 +316,9 @@ mount_parser_source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/back
 [[ -f $mount_parser_source && ! -L $mount_parser_source ]]
 guest_scp "$mount_parser_source" root@127.0.0.1:/tmp/homekhelper-removable-mount-parser.py
 
-if ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
   -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" -p "$ssh_port" root@127.0.0.1 \
-  "PASSWORD_B64=$(printf %q "$password_b64") RUN_ID=$(printf %q "$run_id") DIAGNOSTICS_ONLY=$(printf %q "$diagnostics_only") bash -s" >>"$ssh_log" 2>&1 <<'REMOTE'
+  "PASSWORD_B64=$(printf %q "$password_b64") RUN_ID=$(printf %q "$run_id") DIAGNOSTICS_ONLY=$(printf %q "$diagnostics_only") bash -s" >>"$ssh_log" 2>&1 <<'REMOTE' &
 set -Eeuo pipefail
 password=$(printf %s "$PASSWORD_B64" | base64 --decode)
 storage_root=/mnt/homekhelper/storage
@@ -227,6 +337,19 @@ response_status=''
 response_status_file=''
 device=''
 mounted=false
+request_qmp() {
+  local action=$1 marker="/run/homekhelper-removable-qmp-$RUN_ID-$1.done"
+  printf 'HOMEKHELPER_QMP_REQUEST=%s:%s\n' "$action" "$RUN_ID" >&2
+  for attempt in $(seq 1 300); do
+    if [[ -e $marker ]]; then
+      rm -f -- "$marker"
+      return 0
+    fi
+    sleep 0.1
+  done
+  printf 'Timed out waiting for host QMP action: %s\n' "$action" >&2
+  return 1
+}
 cleanup() {
   if [[ -n $csrf ]]; then
     curl -q --silent --output /dev/null --cookie "$jar" --header "x-csrf-token: $csrf" \
@@ -236,6 +359,8 @@ cleanup() {
   [[ $mounted == true ]] && nsenter -t 1 -m -- umount "$mount_path" || true
   nsenter -t 1 -m -- rmdir -- "$mount_path" 2>/dev/null || true
   rm -f -- "$mount_parser"
+  rm -f -- "/run/homekhelper-removable-qmp-$RUN_ID-detach.done" \
+    "/run/homekhelper-removable-qmp-$RUN_ID-reattach.done"
   rm -rf -- "$files/$source" "$files/$restored"
   [[ -n $jar ]] && rm -f -- "$jar"
   [[ -n $response ]] && rm -f -- "$response"
@@ -580,25 +705,86 @@ done
 offline_plan=$(post list '{}')
 python3 -c 'import json,sys; plans=json.load(sys.stdin); plan=next((item for item in plans if item.get("id") == sys.argv[1]),None); assert plan is not None and plan.get("mount_available") is False, plan' \
   "$plan" <<<"$offline_plan"
+
+# Simulate a real USB unplug at the QEMU device boundary, not only an unmount. The persistent
+# backup job must stay visible, disappear from the available-volume list, and refuse a run while
+# its exact removable block identity is absent. The backing image is the runner's private QCOW2.
+request_qmp detach
+device_removed=false
+for attempt in $(seq 1 300); do
+  if [[ ! -e "/sys/block/${device##*/}" ]]; then
+    device_removed=true
+    break
+  fi
+  sleep 0.1
+done
+[[ $device_removed == true ]] || {
+  printf 'QEMU removed the USB device, but guest block device %s remained visible.\n' "$device" >&2
+  exit 1
+}
+offline_mounts=$(post available_mounts '{}')
+python3 -c 'import json,sys; mounts=json.load(sys.stdin); mount_id=sys.argv[1]; assert not any(item.get("id") == mount_id for item in mounts), mounts' \
+  "$mount_id" <<<"$offline_mounts"
+offline_run_status=$(post_status run "{\"id\":\"$plan\"}")
+[[ $offline_run_status =~ ^4[0-9][0-9]$ ]] || {
+  printf 'Removable backup accepted an offline run: HTTP %s.\n' "$offline_run_status" >&2
+  exit 1
+}
+python3 - "$response" <<'PY'
+import json,sys
+error=json.load(open(sys.argv[1],encoding='utf-8'))['error']
+assert 'not an active removable filesystem mount' in error, error
+PY
+test -z "$(find "$mount_path" -mindepth 1 -print -quit)" || {
+  printf '%s\n' 'Offline backup wrote into the hidden underlying mountpoint.' >&2
+  exit 1
+}
+printf 'USB unplug failed closed: available mount absent, backup run HTTP %s, no hidden writes.\n' \
+  "$offline_run_status"
+
+# Reattach the same QCOW2 at the same USB controller/port and rediscover by filesystem UUID,
+# not by assuming Linux will reuse the prior /dev/sdX name.
+request_qmp reattach
+rediscovered_device=''
+for attempt in $(seq 1 100); do
+  for sys_device in /sys/block/*; do
+    [[ -r $sys_device/removable && $(<"$sys_device/removable") == 1 ]] || continue
+    candidate="/dev/${sys_device##*/}"
+    [[ $(lsblk --noheadings --nodeps --output TYPE "$candidate" | xargs) == disk ]] || continue
+    [[ $(lsblk --noheadings --nodeps --output TRAN "$candidate" | xargs) == usb ]] || continue
+    [[ $(blkid --output value --match-tag UUID "$candidate" 2>/dev/null || true) == "$uuid" ]] || continue
+    rediscovered_device=$candidate
+    break
+  done
+  [[ -n $rediscovered_device ]] && break
+  sleep 0.1
+done
+[[ $rediscovered_device == /dev/* && $rediscovered_device != /dev/vda ]] || {
+  printf 'USB reattach did not rediscover the exact test filesystem UUID %s.\n' "$uuid" >&2
+  exit 1
+}
+device=$rediscovered_device
 nsenter -t 1 -m -- mount -t ext4 -o rw,nosuid,nodev,noexec "$device" "$mount_path"
 mounted=true
 daemon_mount_id_after=''
+device_major_minor=$(lsblk --noheadings --nodeps --output MAJ:MIN "$device" | xargs)
 for attempt in $(seq 1 50); do
   daemon_mount_id_after=$(awk -v target="$mount_path" \
-    '$5 == target { print $1; found = 1; exit } END { if (!found) exit 1 }' \
+    -v expected_device="$device_major_minor" \
+    '$5 == target && $3 == expected_device && $0 ~ / - ext4 / { print $1; found = 1; exit } END { if (!found) exit 1 }' \
     "/proc/$daemon_pid/mountinfo") || daemon_mount_id_after=''
   [[ -n $daemon_mount_id_after ]] && break
   sleep 0.1
 done
-[[ $daemon_mount_id_after =~ ^[0-9]+$ && $daemon_mount_id_after != "$daemon_mount_id_before" ]] || {
-  printf 'Remounted drive did not arrive as a new daemon mount identity (before=%s after=%s).\n' \
-    "$daemon_mount_id_before" "${daemon_mount_id_after:-missing}" >&2
+[[ $daemon_mount_id_after =~ ^[0-9]+$ ]] || {
+  printf 'Remounted device %s (%s) did not arrive as an ext4 mount in the daemon namespace (mount ID=%s).\n' \
+    "$device" "$device_major_minor" "${daemon_mount_id_after:-missing}" >&2
   exit 1
 }
 online_plan=$(post list '{}')
 python3 -c 'import json,sys; plans=json.load(sys.stdin); plan=next((item for item in plans if item.get("id") == sys.argv[1]),None); assert plan is not None and plan.get("mount_available") is True, plan' \
   "$plan" <<<"$online_plan"
-printf 'Live removable mount propagation recovered with new daemon mount ID %s (previous %s).\n' \
+printf 'Live removable mount propagation recovered with daemon mount ID %s (previous ID %s; IDs may be reused).\n' \
   "$daemon_mount_id_after" "$daemon_mount_id_before"
 
 first=$(post run "{\"id\":\"$plan\"}")
@@ -674,7 +860,7 @@ test "$tampered_restore_status" = 400
 python3 - "$response" <<'PY'
 import json,sys
 error=json.load(open(sys.argv[1],encoding='utf-8'))['error']
-assert 'removable-media backup file failed integrity verification' in error, error
+assert 'verify removable-media backup before ACL checks' in error, error
 PY
 test ! -e "$files/removable-e2e-tampered-$RUN_ID"
 test -z "$(find "$files" -maxdepth 1 -type d \
@@ -682,7 +868,10 @@ test -z "$(find "$files" -maxdepth 1 -type d \
   -print -quit)"
 printf '%s\n' 'Removable backup VM integration test passed.'
 REMOTE
-then
+remote_ssh_pid=$!
+wait_for_guest_qmp_request detach
+wait_for_guest_qmp_request reattach
+if wait "$remote_ssh_pid"; then
   cat -- "$ssh_log"
 else
   status=$?

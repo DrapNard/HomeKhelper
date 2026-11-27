@@ -207,6 +207,8 @@ class AcceptanceHarnessTests(unittest.TestCase):
         )
         self.assertIn('published_path="$upload_root/$published_version"', scenario)
         self.assertIn(')" = "$published_path"', scenario)
+        self.assertIn('test "$(cat "$foreign_archive/sentinel.txt")"', scenario)
+        self.assertIn('test "$(cat "$foreign_stage/sentinel.txt")"', scenario)
         self.assertEqual(scenario.count('wc -l)" -eq 3'), 2)
         self.assertIn("= '[]'", scenario)
         self.assertIn('test -f "$published_path/.homekhelper-manifest.json"', scenario)

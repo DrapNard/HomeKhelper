@@ -663,6 +663,13 @@ fault_stage_expected=false
 # then closes the SFTP channel without forwarding that response. The immediate read-after-write
 # check fails once. After daemon restart, the durable journal must validate the
 # signed immutable version and return that report without creating a duplicate version.
+foreign_archive="$upload_root/unrelated-archive"
+foreign_stage="$upload_root/.homekhelper-staging-a0000000-0000-4000-8000-000000000001"
+install --directory --owner="$ACCOUNT" --group="$ACCOUNT" --mode=0700 \
+    "$foreign_archive" "$foreign_stage"
+printf 'pre-existing published data must survive recovery\n' > "$foreign_archive/sentinel.txt"
+printf 'pre-existing foreign staging data must survive recovery\n' > "$foreign_stage/sentinel.txt"
+chown "$ACCOUNT:$ACCOUNT" "$foreign_archive/sentinel.txt" "$foreign_stage/sentinel.txt"
 rm -f -- "$fault_trace"
 printf 'rename-response-loss\n' > "$fault_marker"
 failure_response=$(mktemp)
@@ -719,8 +726,13 @@ print(json.dumps({'id': sys.argv[1]}))
 PY
 )")" = '[]'
 test "$(cat "$published_path/payload/payload.txt")" = 'third transfer must not publish'
-if find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name '.homekhelper-staging-*' -print -quit | grep --quiet .; then
-    printf '%s\n' 'SFTP restart recovery left a known staging directory behind' >&2
+test "$(cat "$foreign_archive/sentinel.txt")" = 'pre-existing published data must survive recovery'
+test "$(cat "$foreign_stage/sentinel.txt")" = 'pre-existing foreign staging data must survive recovery'
+unexpected_stage=$(find "$upload_root" -mindepth 1 -maxdepth 1 -type d \
+    -name '.homekhelper-staging-*' ! -path "$foreign_stage" -print -quit)
+if [ -n "$unexpected_stage" ]; then
+    printf 'SFTP restart recovery left a known staging directory behind: %s\n' \
+        "$unexpected_stage" >&2
     exit 1
 fi
 
@@ -796,7 +808,8 @@ test "$mkdir_retry_version" != "$mkdir_pending_version"
 test ! -e "$mkdir_stage_path"
 test -d "$unowned_stage"
 test "$(cat "$unowned_stage/sentinel.txt")" = 'must remain untouched by recovery'
-test "$(find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name '.homekhelper-staging-*' | wc -l)" -eq 1
+test "$(find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name '.homekhelper-staging-*' | wc -l)" -eq 2
+test "$(cat "$foreign_stage/sentinel.txt")" = 'pre-existing foreign staging data must survive recovery'
 test "$(find "$upload_root" -mindepth 1 -maxdepth 1 -type d -name 'version-*' | wc -l)" -eq 4
 test "$(cat "$mkdir_retry_path/payload/payload.txt")" = 'fourth transfer must recover after mkdir'
 test "$(post 'backup.sftp/operations/staging_status' "$(python3 - "$PLAN" <<'PY'

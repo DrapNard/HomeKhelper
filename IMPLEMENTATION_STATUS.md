@@ -42,6 +42,14 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   SFTP operation still fails while starting `ssh-keyscan`. A dedicated SELinux domain was tested
   and removed because it did not change the failure and produced no actionable AVC. No generic
   `bin_t` execute permission was added; the installer guard remains closed.
+- Real Debian/OpenSSH SFTP recovery now covers lost final-rename response, failed immediate
+  read-back, daemon `SIGKILL`, restart and idempotent replay. The same test verifies that unrelated
+  published data and an unowned staging directory with sentinel files remain untouched.
+- Real removable-media acceptance now performs a QEMU USB detach/re-attach against a dedicated
+  QCOW2, verifies missing-volume backup refusal without hidden mountpoint writes, rediscovers the
+  same filesystem by UUID, and then completes backup/verify/restore, no-overwrite, retention and
+  tamper checks. The test runner synchronizes QMP on the host side and exposes QMP only for this
+  explicitly attached guest device.
 - All CPU-bound commands were limited to one logical core. No physical host disk, external host
   network, or macOS test was used. These focused source/browser tests are not a new signed candidate
   covering every change in this subsection.

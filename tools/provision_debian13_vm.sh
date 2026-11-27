@@ -44,6 +44,7 @@ readonly serial_console_log="$vm_root/serial-console.log"
 readonly qemu_trace_log="$vm_root/qemu-block-trace.log"
 readonly qemu_trace_events_file="$vm_root/qemu-block-trace-events"
 readonly qemu_stderr_log="$vm_root/qemu-stderr.log"
+readonly qmp_socket="$vm_root/qmp.sock"
 readonly pid_file="$vm_root/qemu.pid"
 readonly tpm_state="$vm_root/swtpm-state"
 readonly tpm_socket="$vm_root/swtpm.sock"
@@ -319,7 +320,8 @@ start_vm() {
         qemu_args+=(
             -drive "file=$removable_image,format=qcow2,if=none,id=homekhelper-removable-test"
             -device qemu-xhci,id=homekhelper-removable-usb
-            -device usb-storage,drive=homekhelper-removable-test,bus=homekhelper-removable-usb.0,removable=on
+            -device usb-storage,id=homekhelper-removable-device,drive=homekhelper-removable-test,bus=homekhelper-removable-usb.0,removable=on
+            -qmp "unix:$qmp_socket,server=on,wait=off"
         )
     fi
     if [[ $enable_tpm2 == 1 ]]; then
