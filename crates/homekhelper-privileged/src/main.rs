@@ -10325,6 +10325,14 @@ fn managed_volume_path_under_registry_lock(
         )? {
             set_btrfs_compression(path.to_str().context("managed volume path")?, algorithm)?;
         }
+        // The caller immediately publishes this path as a Docker/Podman bind mount. Flush the
+        // Btrfs transaction first when this request created either the workload subvolume or its
+        // named volume, so a power loss cannot leave a successfully created workload pointing at
+        // directory entries that were never committed. Existing-volume starts avoid the sync.
+        if btrfs && !created.is_empty() {
+            sync_managed_filesystem(&path)
+                .context("persist newly created managed Btrfs volume before workload creation")?;
+        }
         Ok(path)
     })();
     match result {
