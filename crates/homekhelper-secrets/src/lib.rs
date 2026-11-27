@@ -300,16 +300,30 @@ fn default_tpm_credential_provider() -> Option<Arc<dyn TpmCredentialProvider>> {
 pub fn linux_tpm_credentials_backend_detected() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let systemd_creds_available = Command::new("systemd-creds")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success());
+        // Backend selection only needs to know whether the packaged helper is present. Executing
+        // it here used to make the unprivileged daemon probe `systemd-creds --version`, which
+        // both crossed the SELinux execute boundary and duplicated work: actual TPM operations
+        // are delegated to the privileged helper. Inspect the fixed distro paths instead.
+        let systemd_creds_available = [
+            Path::new("/usr/bin/systemd-creds"),
+            Path::new("/bin/systemd-creds"),
+        ]
+        .into_iter()
+        .any(is_executable_file);
         systemd_creds_available && Path::new("/sys/class/tpm/tpm0").exists()
     }
     #[cfg(not(target_os = "linux"))]
     {
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 #[async_trait]
@@ -2761,6 +2775,16 @@ pub fn platform_default_with_tpm_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executable_probe_checks_metadata_without_running_a_program() {
+        assert!(is_executable_file(&std::env::current_exe().unwrap()));
+        assert!(!is_executable_file(Path::new("/")));
+        assert!(!is_executable_file(Path::new(
+            "/homekhelper-missing-systemd-creds"
+        )));
+    }
 
     #[test]
     fn foreign_byte_copy_accepts_empty_data_with_a_null_pointer() {
