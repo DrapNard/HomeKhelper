@@ -201,7 +201,9 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   candidate have focused UI/packaging coverage but still need one current signed-candidate run.
   An interrupted migration without a safe replay target can now be closed only through an elevated,
   stack-bound manual review that records uncertainty and explicitly states no rollback occurred;
-  safe replayable journals retain their explicit resume path.
+  interrupted operations are not automatically replayed, even when a legacy journal contains a
+  saved resume target. The UI exposes manual review only; verify this recovery path on the next
+  exact-head signed candidate.
 - **Partial:** users/groups/admin UI supports group membership, persistent resource ACL editing,
   administrator password resets/session revocation, role promotion/demotion with final-admin
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and
