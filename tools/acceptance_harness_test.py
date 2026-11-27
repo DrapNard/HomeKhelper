@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tempfile
@@ -37,6 +38,12 @@ COMPOSE_STARTUP_RECOVERY_GATE = (
 ).read_text()
 COMPOSE_STARTUP_RECOVERY_GUEST = (
     Path(__file__).parent / "compose_startup_recovery_vm_e2e.py"
+).read_text()
+SNAPSHOT_QUIESCENCE_VM_GATE = (
+    Path(__file__).parent / "snapshot_quiescence_vm_e2e.sh"
+).read_text()
+SNAPSHOT_QUIESCENCE_VM_GUEST = (
+    Path(__file__).parent / "snapshot_quiescence_vm_e2e.py"
 ).read_text()
 SFTP_VM_GATE = (Path(__file__).parent / "sftp_vm_e2e.sh").read_text()
 EXTERNAL_FIREWALL_GATE = (Path(__file__).parent / "external_firewall_vm_e2e.sh").read_text()
@@ -239,6 +246,45 @@ class AcceptanceHarnessTests(unittest.TestCase):
         docs = (Path(__file__).parents[1] / "docs/operations/linux-v0-acceptance.md").read_text()
         self.assertIn("Compose daemon-crash recovery", docs)
         self.assertIn("published volume copies", docs)
+
+    def test_snapshot_quiescence_vm_gate_is_signed_exact_and_guest_btrfs_only(self):
+        gate = SNAPSHOT_QUIESCENCE_VM_GATE
+        guest = SNAPSHOT_QUIESCENCE_VM_GUEST
+        self.assertIn("HOMEKHELPER_RUN_SNAPSHOT_QUIESCENCE_VM_E2E", gate)
+        self.assertIn('candidate_artifact.sh" verify "$candidate_directory"', gate)
+        self.assertIn('git -C "$project_root" rev-parse HEAD', gate)
+        self.assertIn("candidate signed worktree inventory does not exactly match this checkout", gate)
+        self.assertIn("/var/tmp/homekhelper-runtime-cc6efc0-btrfs-20261126", gate)
+        self.assertIn("qemu-img create --quiet -f qcow2 -F qcow2 -b", gate)
+        self.assertIn("qemu-img check --", gate)
+        self.assertIn("-smp 1", gate)
+        self.assertIn("restrict=on,hostfwd=tcp:127.0.0.1:", gate)
+        self.assertNotRegex(gate, r"(?m)^\s*(mkfs|parted|fdisk|wipefs)\b")
+        self.assertNotRegex(guest, r'(?m)^\s*command\(\["podman", "pull"')
+        self.assertIn('source.startswith("/dev/vdb")', guest)
+        self.assertIn('"--network",\n                "none"', guest)
+        self.assertEqual(len(re.findall(r'command\(\s*\[\s*"podman",\s*"create"', guest)), 1)
+        self.assertEqual(len(re.findall(r'command\(\["podman",\s*"start"', guest)), 1)
+        self.assertEqual(len(re.findall(r'command\(\["podman",\s*"rm",\s*"--force"', guest)), 1)
+        self.assertNotIn("mkfs.", guest)
+        self.assertNotIn("apt-get", guest)
+        self.assertIn('"quiesce_runtime": "podman"', guest)
+        self.assertIn('journal.get("runtime") == "podman"', guest)
+        self.assertIn('str(journal.get("runtime_id", "")).lower() == runtime_id', guest)
+        self.assertIn("def response_reports_snapshot_success(output: str)", guest)
+        self.assertNotIn("request_process.returncode == 0 or", guest)
+        self.assertIn('"--kill-whom=all"', guest)
+        self.assertIn('"--signal=SIGKILL"', guest)
+        self.assertIn("systemd restart and exact-ID workload recovery", guest)
+        self.assertIn("refusing to clean up a replacement Podman container", guest)
+        self.assertNotIn("-no-reboot", gate)
+        self.assertIn("-device VGA", gate)
+        self.assertIn('"VGA"]', gate)
+
+        makefile = (Path(__file__).parents[1] / "Makefile").read_text()
+        self.assertIn("snapshot-quiescence-vm-e2e:", makefile)
+        docs = (Path(__file__).parents[1] / "docs/operations/linux-v0-acceptance.md").read_text()
+        self.assertIn("Snapshot-helper SIGKILL recovery", docs)
 
     def _create_signed_archive_only_candidate(self, candidate: Path) -> bytes:
         payloads = {

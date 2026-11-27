@@ -1,4 +1,4 @@
-.PHONY: check test security-audit api-e2e plugins-generation-e2e plugin-builder-service-e2e vm-provision install-vm-e2e verified-install-vm-e2e verified-install-aarch64-qemu-e2e verified-install-candidate-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e storage-roots-vm-e2e storage-mount-vm-e2e storage-migration-vm-e2e storage-migration-ui-vm-e2e podman-compose-migration-ui-vm-e2e compose-startup-recovery-vm-e2e container-removal-ui-vm-e2e luks-vm-e2e luks-boot-unlock-vm-e2e generation-vm-e2e buildd-vm-e2e builder-setup-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e openvscode-vm-e2e wasm-component-vm-e2e webdav-vm-e2e shares-vm-e2e shares-browser-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e backup-removable-vm-e2e backup-s3-garage-vm-e2e ui-vm-e2e ui-candidate-vm-e2e sftp-workspace-ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e traefik-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check reproducibility-check release-preflight linux-ci-local
+.PHONY: check test security-audit api-e2e plugins-generation-e2e plugin-builder-service-e2e vm-provision install-vm-e2e verified-install-vm-e2e verified-install-aarch64-qemu-e2e verified-install-candidate-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e storage-roots-vm-e2e storage-mount-vm-e2e storage-migration-vm-e2e storage-migration-ui-vm-e2e podman-compose-migration-ui-vm-e2e compose-startup-recovery-vm-e2e snapshot-quiescence-vm-e2e snapshot-quiescence-vm-e2e-static container-removal-ui-vm-e2e luks-vm-e2e luks-boot-unlock-vm-e2e generation-vm-e2e buildd-vm-e2e builder-setup-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e openvscode-vm-e2e wasm-component-vm-e2e webdav-vm-e2e shares-vm-e2e shares-browser-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e backup-removable-vm-e2e backup-s3-garage-vm-e2e ui-vm-e2e ui-candidate-vm-e2e sftp-workspace-ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e traefik-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check reproducibility-check release-preflight linux-ci-local
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -127,6 +127,16 @@ podman-compose-migration-ui-vm-e2e:
 # multi-container Podman migration. The signed candidate and preloaded guest image are required.
 compose-startup-recovery-vm-e2e:
 	HOMEKHELPER_RUN_COMPOSE_STARTUP_RECOVERY_VM_E2E=1 tools/compose_startup_recovery_vm_e2e.sh
+
+# Crash the signed candidate privileged helper while a Podman/Btrfs snapshot is journaled.
+# Starts only the prepared Debian/Btrfs fixture as one-vCPU QCOW2 overlays with loopback SSH.
+snapshot-quiescence-vm-e2e:
+	HOMEKHELPER_RUN_SNAPSHOT_QUIESCENCE_VM_E2E=1 tools/snapshot_quiescence_vm_e2e.sh
+
+snapshot-quiescence-vm-e2e-static:
+	bash -n tools/snapshot_quiescence_vm_e2e.sh
+	python3 -c 'import ast; ast.parse(open("tools/snapshot_quiescence_vm_e2e.py", encoding="utf-8").read())'
+	python3 tools/acceptance_harness_test.py -k snapshot_quiescence_vm_gate
 
 # Run individual Docker/Podman workload-removal UI checks in an already-running Debian 13 KVM VM.
 # Requires HOMEKHELPER_VM_ROOT, HOMEKHELPER_VM_ADMIN_PASSWORD, and a preloaded digest-pinned image.
