@@ -337,13 +337,25 @@ create_power_test_user() {
     local vm_root=$1 ssh_port=$2 admin_token=$3 username=$4 password=$5
     ssh_vm "$vm_root" "$ssh_port" "TOKEN=$(printf '%q' "$admin_token") USERNAME=$(printf '%q' "$username") PASSWORD=$(printf '%q' "$password") bash -s" <<'REMOTE'
 set -euo pipefail
-curl --fail --silent --show-error --header "Authorization: Bearer $TOKEN" \
+response=$(mktemp)
+trap 'rm -f -- "$response"' EXIT
+status=$(curl --silent --show-error --output "$response" --write-out '%{http_code}' \
+  --header "Authorization: Bearer $TOKEN" \
   --header 'content-type: application/json' \
   --data "$(python3 - "$USERNAME" "$PASSWORD" <<'PY'
 import json, sys
 print(json.dumps({'username': sys.argv[1], 'display_name': sys.argv[1], 'password': sys.argv[2], 'administrator': False}))
 PY
-)" http://127.0.0.1:9080/api/v1/users | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"], end="")'
+ )" http://127.0.0.1:9080/api/v1/users)
+if [[ ! $status =~ ^2[0-9][0-9]$ ]]; then
+    printf 'creating the test user returned HTTP %s; response body: ' "$status" >&2
+    cat "$response" >&2
+    exit 1
+fi
+python3 - "$response" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1], encoding='utf-8'))['id'], end='')
+PY
 REMOTE
 }
 
@@ -536,10 +548,11 @@ ssh_vm "$vm_b_root" "$vm_b_port" \
 post_vm "$vm_a_root" "$vm_a_port" send_enrollment '{"node_id":"node-b"}' | grep --quiet 'node-a'
 
 # Promote A to the primary and B to a secondary, then deliver a signed policy snapshot over the
-# same transport. Empty rules are intentional: they prove the control path without altering ACLs.
+# same transport. The event-driven sync may already have reserved an earlier sequence, so ask the
+# plugin to allocate the next durable sequence instead of guessing one in this integration test.
 post_vm "$vm_a_root" "$vm_a_port" configure '{"mode":"master_slave","local_node_id":"node-a","master_node_id":"node-a"}' >/dev/null
 post_vm "$vm_b_root" "$vm_b_port" configure '{"mode":"master_slave","local_node_id":"node-b","master_node_id":"node-a"}' >/dev/null
-post_vm "$vm_a_root" "$vm_a_port" sync_policy_to_peer '{"node_id":"node-b","sequence":1}' | grep --quiet '"authority_node_id":"node-a"'
+post_vm "$vm_a_root" "$vm_a_port" sync_policy_to_secondaries '{}' | grep --quiet '"complete":true'
 
 # Endpoint discovery is advisory only. Verify delivery, selection by the receiving node, and the
 # explicit failure signal that withdraws it without changing enrollment or policy.

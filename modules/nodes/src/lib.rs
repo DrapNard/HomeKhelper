@@ -117,6 +117,10 @@ const MAX_POLICY_SNAPSHOT_RULES: usize = 4_096;
 /// A node message is a short signed control-plane document, never a bulk-transfer channel.
 /// Bound replies even when a peer sends a chunked response without a Content-Length header.
 const MAX_TRANSPORT_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Error responses are diagnostics only. Read at most this amount and expose only a short JSON
+/// `error` string, never arbitrary peer response bodies or headers.
+const MAX_TRANSPORT_ERROR_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_TRANSPORT_ERROR_DETAIL_CHARS: usize = 256;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -431,6 +435,46 @@ impl HttpsNodeTransport {
     }
 }
 
+fn bounded_transport_error_detail(body: &[u8]) -> Option<String> {
+    if body.len() > MAX_TRANSPORT_ERROR_RESPONSE_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?.as_str()?;
+    let detail: String = error
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_TRANSPORT_ERROR_DETAIL_CHARS)
+        .collect();
+    (!detail.is_empty()).then_some(detail)
+}
+
+async fn read_bounded_transport_error_detail(response: &mut reqwest::Response) -> Option<String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_TRANSPORT_ERROR_RESPONSE_BYTES as u64)
+    {
+        return None;
+    }
+
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let Some(new_len) = body.len().checked_add(chunk.len()) else {
+                    return None;
+                };
+                if new_len > MAX_TRANSPORT_ERROR_RESPONSE_BYTES {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return bounded_transport_error_detail(&body),
+            Err(_) => return None,
+        }
+    }
+}
+
 #[async_trait]
 impl NodeTransport for HttpsNodeTransport {
     async fn invoke(
@@ -454,6 +498,13 @@ impl NodeTransport for HttpsNodeTransport {
             .context("send nodes peer request")?;
         let status = response.status();
         if !status.is_success() {
+            if let Some(detail) = read_bounded_transport_error_detail(&mut response).await {
+                bail!(
+                    "nodes peer request failed with HTTP {}: {}",
+                    status.as_u16(),
+                    detail
+                )
+            }
             bail!("nodes peer request failed with HTTP {}", status.as_u16())
         }
         if response
@@ -11807,6 +11858,41 @@ mod tests {
             );
         }
         assert!(HttpsNodeTransport::operation_url(&endpoint, "unrelated_operation").is_err());
+    }
+
+    #[test]
+    fn https_transport_error_details_are_json_only_and_bounded() {
+        assert_eq!(
+            bounded_transport_error_detail(
+                br#"{"error":"enrollment rejected","debug":"must not be exposed"}"#
+            )
+            .as_deref(),
+            Some("enrollment rejected")
+        );
+        assert_eq!(
+            bounded_transport_error_detail(br#"{"error":"first\nsecond"}"#).as_deref(),
+            Some("firstsecond"),
+            "control characters must not create multiline diagnostics"
+        );
+        assert_eq!(
+            bounded_transport_error_detail(
+                format!(
+                    "{{\"error\":\"{}\"}}",
+                    "x".repeat(MAX_TRANSPORT_ERROR_DETAIL_CHARS + 50)
+                )
+                .as_bytes()
+            )
+            .unwrap()
+            .chars()
+            .count(),
+            MAX_TRANSPORT_ERROR_DETAIL_CHARS
+        );
+        assert!(
+            bounded_transport_error_detail(&vec![b' '; MAX_TRANSPORT_ERROR_RESPONSE_BYTES + 1])
+                .is_none()
+        );
+        assert!(bounded_transport_error_detail(b"not json").is_none());
+        assert!(bounded_transport_error_detail(br#"{"error":42}"#).is_none());
     }
 
     #[test]
