@@ -877,6 +877,67 @@ impl OpenVsCodeSessions {
         Ok(())
     }
 
+    /// Reissue a single-use editor launch ticket after the user returns to the dashboard. This
+    /// binds the ticket to the same owner and rechecks both file permissions using the new
+    /// request context before any ticket is created.
+    pub async fn relaunch(
+        &self,
+        id: Uuid,
+        subject: &str,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
+    ) -> Result<OpenVsCodeSession> {
+        let selected_file = {
+            let sessions = self.sessions.lock().await;
+            let entry = sessions
+                .get(&id)
+                .context("OpenVSCode session is unavailable")?;
+            if entry.subject != subject
+                || entry.container_removed
+                || Instant::now() >= entry.expires_at
+            {
+                bail!("OpenVSCode session is unavailable")
+            }
+            entry.selected_file.clone()
+        };
+        let resource = format!("file:/{selected_file}");
+        for action in ["file.read", "file.write"] {
+            if !authorizer
+                .can_with_context(&resource, action, &context)
+                .await
+                .with_context(|| format!("authorize OpenVSCode relaunch {action}"))?
+            {
+                bail!("OpenVSCode file access is unavailable")
+            }
+        }
+
+        let mut sessions = self.sessions.lock().await;
+        let entry = sessions
+            .get_mut(&id)
+            .context("OpenVSCode session is unavailable")?;
+        if entry.subject != subject
+            || entry.container_removed
+            || Instant::now() >= entry.expires_at
+            || entry.selected_file != selected_file
+        {
+            bail!("OpenVSCode session is unavailable")
+        }
+        let launch_token = opaque_token();
+        let expires_in_seconds = entry
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        entry.authorizer = authorizer;
+        entry.trusted_policy_context = context;
+        entry.launch_token = Some(launch_token.clone());
+        Ok(OpenVsCodeSession {
+            id,
+            origin: entry.origin.clone(),
+            launch_token,
+            expires_in_seconds,
+        })
+    }
+
     pub async fn commit(
         &self,
         id: Uuid,
@@ -1129,6 +1190,24 @@ impl homekhelper_api::OpenVsCodeApiController for OpenVsCodeSessions {
     ) -> Result<homekhelper_api::OpenVsCodeApiSession> {
         let session =
             OpenVsCodeSessions::start(self, subject, selected_file, authorizer, context).await?;
+        Ok(homekhelper_api::OpenVsCodeApiSession {
+            id: session.id.to_string(),
+            launch_url: format!("{}/?__hk_ticket={}", session.origin, session.launch_token),
+            origin: session.origin,
+            launch_token: session.launch_token,
+            expires_in_seconds: session.expires_in_seconds,
+        })
+    }
+
+    async fn relaunch(
+        &self,
+        id: &str,
+        subject: &str,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
+    ) -> Result<homekhelper_api::OpenVsCodeApiSession> {
+        let id = Uuid::parse_str(id).context("invalid OpenVSCode session id")?;
+        let session = OpenVsCodeSessions::relaunch(self, id, subject, authorizer, context).await?;
         Ok(homekhelper_api::OpenVsCodeApiSession {
             id: session.id.to_string(),
             launch_url: format!("{}/?__hk_ticket={}", session.origin, session.launch_token),
@@ -1732,13 +1811,59 @@ mod tests {
             "single-session provider must reject a concurrent session"
         );
         assert!(session.origin.starts_with("https://"));
+        assert!(
+            manager
+                .relaunch(
+                    session.id,
+                    "another-user",
+                    Arc::new(AllowAll),
+                    TrustedPolicyContext::default(),
+                )
+                .await
+                .is_err(),
+            "a different account cannot receive a launch ticket for this private workspace"
+        );
+        assert!(
+            manager
+                .relaunch(
+                    session.id,
+                    "user-1",
+                    Arc::new(DenyWrite),
+                    TrustedPolicyContext::default(),
+                )
+                .await
+                .is_err(),
+            "the current file.write permission is checked before a fresh ticket is issued"
+        );
+        let relaunched = manager
+            .relaunch(
+                session.id,
+                "user-1",
+                Arc::new(AllowAll),
+                TrustedPolicyContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(session.launch_token, relaunched.launch_token);
         let editor_host = format!("{}.editor.homekhelper.example:8443", session.id);
+        assert!(
+            manager
+                .exchange_proxy_ticket(
+                    session.id,
+                    &editor_host,
+                    &session.origin,
+                    &session.launch_token,
+                )
+                .await
+                .is_none(),
+            "relaunch invalidates the previous unconsumed launch ticket"
+        );
         let (cookie, upstream) = manager
             .exchange_proxy_ticket(
                 session.id,
                 &editor_host,
-                &session.origin,
-                &session.launch_token,
+                &relaunched.origin,
+                &relaunched.launch_token,
             )
             .await
             .unwrap();

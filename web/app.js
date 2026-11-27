@@ -3425,6 +3425,17 @@ function openPasswordReset(user) {
   dialog.showModal();
 }
 
+function clearResetPasswordForm() {
+  const dialog = document.querySelector('#reset-user-password-dialog');
+  document.querySelector('#reset-user-password-form').reset();
+  document.querySelector('#reset-user-password-error').hidden = true;
+  delete dialog.dataset.username;
+}
+
+document
+  .querySelector('#reset-user-password-dialog')
+  .addEventListener('close', clearResetPasswordForm);
+
 function openDirectoryDisplayNameEditor(kind, identifier, displayName) {
   const dialog = document.querySelector('#edit-directory-label-dialog');
   const input = document.querySelector('#directory-label-input');
@@ -3518,7 +3529,10 @@ async function submitDirectoryDisplayNameEdit(event) {
 document.querySelector('#edit-directory-label-form').onsubmit = submitDirectoryDisplayNameEdit;
 
 document.querySelectorAll('[data-action="close-reset-password"]').forEach((button) => {
-  button.onclick = () => document.querySelector('#reset-user-password-dialog').close();
+  button.onclick = () => {
+    clearResetPasswordForm();
+    document.querySelector('#reset-user-password-dialog').close();
+  };
 });
 document.querySelector('#reset-user-password-form').onsubmit = async (event) => {
   event.preventDefault();
@@ -3537,6 +3551,7 @@ document.querySelector('#reset-user-password-form').onsubmit = async (event) => 
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ password: form.get('password') }),
     });
+    clearResetPasswordForm();
     dialog.close();
     toast('Password reset and existing sessions revoked.');
   } catch (reason) {
@@ -5920,9 +5935,32 @@ function renderOpenVsCodeSession(root, path, launchUrl = null) {
     actions.append(launch);
   } else {
     const unavailable = document.createElement('p');
-    unavailable.textContent =
-      'This session is already open or its one-time launch link has expired.';
-    actions.append(unavailable);
+    unavailable.textContent = 'The one-time launch link is no longer available.';
+    const reopen = ui.button('Reopen editor', {
+      variant: 'primary',
+      onClick: async () => {
+        const editorWindow = window.open('about:blank', '_blank');
+        if (!editorWindow) {
+          toast('Allow a new tab to reopen the editor.');
+          return;
+        }
+        editorWindow.opener = null;
+        reopen.disabled = true;
+        try {
+          const session = await json(
+            `/api/v1/openvscode/sessions/${encodeURIComponent(openVsCodeSessionState.id)}/launch`,
+            { method: 'POST' },
+          );
+          editorWindow.location.replace(session.launch_url);
+        } catch (error) {
+          editorWindow.close();
+          toast(errorMessage(error, 'Could not reopen the editor session.'));
+        } finally {
+          reopen.disabled = false;
+        }
+      },
+    });
+    actions.append(unavailable, reopen);
   }
   const save = ui.button('Publish changes', {
     variant: 'primary',

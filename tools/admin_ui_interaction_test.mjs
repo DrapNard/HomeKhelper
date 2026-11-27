@@ -212,6 +212,10 @@ async function resetPasswordRequiresMatchingConfirmation() {
   const submit = { disabled: false };
   const form = {
     values: { password: 'new secure password', password_confirmation: 'mistyped password' },
+    reset() {
+      this.values.password = '';
+      this.values.password_confirmation = '';
+    },
     querySelector: () => submit,
   };
   const dialog = {
@@ -237,7 +241,7 @@ async function resetPasswordRequiresMatchingConfirmation() {
     errorMessage: (reason) => reason.message,
   });
   vm.runInContext(
-    `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#reset-user-password-form').onsubmit", 'function renderAuditLog(')}\nthis.submit = document.querySelector('#reset-user-password-form').onsubmit;`,
+    `${functionSource('focusAdminError')}\n${functionSource('clearResetPasswordForm')}\n${assignmentSource("document.querySelector('#reset-user-password-form').onsubmit", 'function renderAuditLog(')}\nthis.submit = document.querySelector('#reset-user-password-form').onsubmit;\nthis.clear = clearResetPasswordForm;`,
     context,
   );
   const event = { currentTarget: form, preventDefault() {} };
@@ -252,7 +256,16 @@ async function resetPasswordRequiresMatchingConfirmation() {
   assert.equal(dialog.closed, true);
   assert.equal(requests.length, 1);
   assert.deepEqual(JSON.parse(requests[0][1].body), { password: 'new secure password' });
+  assert.deepEqual(form.values, { password: '', password_confirmation: '' });
+  assert.equal('username' in dialog.dataset, false);
   assert.equal(submit.disabled, false);
+
+  form.values.password = 'cancelled secret';
+  form.values.password_confirmation = 'cancelled secret';
+  dialog.dataset.username = 'casey';
+  context.clear();
+  assert.deepEqual(form.values, { password: '', password_confirmation: '' });
+  assert.equal('username' in dialog.dataset, false);
 }
 
 async function createIdentityReadbackUsesCanonicalIds() {

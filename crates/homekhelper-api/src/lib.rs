@@ -190,6 +190,15 @@ pub trait OpenVsCodeApiController: Send + Sync {
         authorizer: Arc<dyn InvocationAuthorizer>,
         context: TrustedPolicyContext,
     ) -> anyhow::Result<OpenVsCodeApiSession>;
+    async fn relaunch(
+        &self,
+        _id: &str,
+        _subject: &str,
+        _authorizer: Arc<dyn InvocationAuthorizer>,
+        _context: TrustedPolicyContext,
+    ) -> anyhow::Result<OpenVsCodeApiSession> {
+        anyhow::bail!("OpenVSCode session relaunch is unavailable")
+    }
     async fn stop(&self, id: &str, subject: &str) -> anyhow::Result<bool>;
     async fn commit(
         &self,
@@ -1745,6 +1754,49 @@ async fn stop_openvscode(
         }
         Err(error) => {
             ApiErrorResponse::new(StatusCode::FORBIDDEN, error.to_string()).into_response()
+        }
+    }
+}
+
+async fn relaunch_openvscode(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(controller) = state.openvscode.clone() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OpenVSCode is not configured")
+            .into_response();
+    };
+    let subject = match authorize_mutating(&state, &headers, "openvscode", "openvscode.start").await
+    {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let authorizer = Arc::new(ApiInvocationAuthorizer {
+        core: Arc::clone(&state.core),
+        subject: subject.clone(),
+    });
+    let context = TrustedPolicyContext::from_verified(trusted_policy_context(&headers));
+    match controller
+        .relaunch(&id, &subject.username, authorizer, context)
+        .await
+    {
+        Ok(session) => {
+            if let Err(error) =
+                record_operation_outcome(&state, &subject, "openvscode", "openvscode.start", true)
+            {
+                return error.into_response();
+            }
+            Json(session).into_response()
+        }
+        Err(_) => {
+            let _ =
+                record_operation_outcome(&state, &subject, "openvscode", "openvscode.start", false);
+            ApiErrorResponse::new(
+                StatusCode::NOT_FOUND,
+                "OpenVSCode session is unavailable or file access was revoked",
+            )
+            .into_response()
         }
     }
 }
@@ -8347,6 +8399,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/apps/{app_id}/open", post(app_open))
         .route("/api/v1/openvscode/sessions", post(start_openvscode))
         .route("/api/v1/openvscode/status", get(openvscode_status))
+        .route(
+            "/api/v1/openvscode/sessions/{id}/launch",
+            post(relaunch_openvscode),
+        )
         .route("/api/v1/openvscode/sessions/{id}", delete(stop_openvscode))
         .route(
             "/api/v1/openvscode/sessions/{id}/commit",
@@ -10227,6 +10283,7 @@ mod tests {
     struct OpenVsCodeControllerTestDouble {
         starts: AtomicUsize,
         stops: AtomicUsize,
+        launches: AtomicUsize,
         commits: AtomicUsize,
         outcome: Mutex<OpenVsCodeCommitOutcome>,
     }
@@ -10253,6 +10310,23 @@ mod tests {
         async fn stop(&self, _id: &str, _subject: &str) -> anyhow::Result<bool> {
             self.stops.fetch_add(1, Ordering::SeqCst);
             Ok(true)
+        }
+
+        async fn relaunch(
+            &self,
+            id: &str,
+            _subject: &str,
+            _authorizer: Arc<dyn InvocationAuthorizer>,
+            _context: TrustedPolicyContext,
+        ) -> anyhow::Result<OpenVsCodeApiSession> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(OpenVsCodeApiSession {
+                id: id.into(),
+                origin: "https://editor.example.test".into(),
+                launch_url: "https://editor.example.test/?__hk_ticket=reissued-token".into(),
+                launch_token: "reissued-token".into(),
+                expires_in_seconds: 60,
+            })
         }
 
         async fn commit(
@@ -11364,6 +11438,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openvscode_relaunch_requires_csrf_and_returns_a_fresh_single_use_url() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let _user = core
+            .auth
+            .create_user(
+                "editor-user",
+                "Editor User",
+                "editor-user-password-long-enough",
+                false,
+            )
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("editor-user", "editor-user-password-long-enough")
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "editor-user-launch".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("editor-user".into()),
+                resource: "openvscode".into(),
+                action: "openvscode.start".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        let controller = Arc::new(OpenVsCodeControllerTestDouble {
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
+            commits: AtomicUsize::new(0),
+            outcome: Mutex::new(OpenVsCodeCommitOutcome::Saved),
+        });
+        let state = State(ApiState::new(core, false, false).with_openvscode(controller.clone()));
+        let id = "00000000-0000-4000-8000-000000000001".to_owned();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("homekhelper_session={}", session.token)
+                .parse()
+                .unwrap(),
+        );
+
+        let missing_csrf =
+            relaunch_openvscode(state.clone(), Path(id.clone()), headers.clone()).await;
+        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+        assert_eq!(controller.launches.load(Ordering::SeqCst), 0);
+
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let response = relaunch_openvscode(state, Path(id), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            payload["launch_url"],
+            "https://editor.example.test/?__hk_ticket=reissued-token"
+        );
+        assert_eq!(controller.launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn openvscode_commit_requires_csrf_and_reports_conflicts() {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
         let user = core
@@ -11392,6 +11531,7 @@ mod tests {
         let controller = Arc::new(OpenVsCodeControllerTestDouble {
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
             commits: AtomicUsize::new(0),
             outcome: Mutex::new(OpenVsCodeCommitOutcome::Conflict),
         });
@@ -11454,6 +11594,7 @@ mod tests {
         let controller = Arc::new(OpenVsCodeControllerTestDouble {
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
             commits: AtomicUsize::new(0),
             outcome: Mutex::new(OpenVsCodeCommitOutcome::Saved),
         });
@@ -11532,6 +11673,7 @@ mod tests {
         let controller = Arc::new(OpenVsCodeControllerTestDouble {
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
             commits: AtomicUsize::new(0),
             outcome: Mutex::new(OpenVsCodeCommitOutcome::Saved),
         });
