@@ -16,6 +16,11 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   retained SHA-256 `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`. No host disk
   was accessed. Full evidence is retained at
   `/var/tmp/homekhelper-verified-candidate.gcORhWeq/verified-install-vm-e2e.log`.
+- The same signed candidate then passed `tools/generation_vm_e2e.sh` in a Debian 13 VM with a
+  separate disposable Btrfs QCOW2. It activated a healthy signed generation, rolled back a failed
+  health check, and recovered an interrupted activation from the Btrfs snapshot during systemd
+  startup. The guest received the candidate payload without source code or its signing key. All
+  test QCOW2 images passed `qemu-img check`; the pinned Debian base image SHA-256 remained unchanged.
 
 The active release focus is Debian single-node. Fedora SELinux qualification and SFTP recovery
 remain historical follow-up evidence, but are deferred and are not current Debian V1 blockers.
