@@ -1471,6 +1471,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "homekhelper-auth",
  "homekhelper-backup-source",
  "homekhelper-events",
  "homekhelper-plugin-api",

@@ -2354,7 +2354,7 @@ impl BackupSftpPlugin {
             // A remote download may take a long time. Revalidate every resource after the bytes
             // have arrived and immediately before publication so an ACL revocation during the
             // transfer cannot still publish data into a now-forbidden destination.
-            authorize_restore_resources(context, &acl_resources)
+            revalidate_restore_resources(context, &acl_resources)
                 .await
                 .context("revalidate SFTP restore authorization before publication")?;
             sync_and_publish_restore(&payload, &target.path)
@@ -2573,6 +2573,24 @@ async fn authorize_restore_resources(
                 bail!("SFTP restore is not authorized for every directory and file in the manifest")
             }
             Err(error) => return Err(error).context("authorize SFTP restore manifest path"),
+        }
+    }
+    Ok(())
+}
+
+async fn revalidate_restore_resources(
+    context: &InvocationContext,
+    resources: &[String],
+) -> Result<()> {
+    let (destination, files) = resources
+        .split_first()
+        .context("SFTP restore authorization resources are empty")?;
+    if !context.revalidate(destination, "file.write").await? {
+        bail!("SFTP restore destination permission was revoked before publication")
+    }
+    for resource in files {
+        if !context.revalidate(resource, "file.write").await? {
+            bail!("SFTP restore file.write permission was revoked before publication")
         }
     }
     Ok(())
@@ -3284,7 +3302,9 @@ impl Plugin for BackupSftpPlugin {
 mod tests {
     use super::*;
     use homekhelper_events::EventBus;
-    use homekhelper_plugin_api::{InvocationAuthorizer, InvocationContext, PluginContext};
+    use homekhelper_plugin_api::{
+        InvocationAuthorizationDecision, InvocationAuthorizer, InvocationContext, PluginContext,
+    };
     use homekhelper_secrets::SecretBackendKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5047,7 +5067,20 @@ for line in batch.read_text(encoding='utf-8').splitlines():
         let context = InvocationContext::new(
             homekhelper_auth::Subject::bootstrap_admin(),
             authorizer.clone(),
-        );
+        )
+        .with_authorized_decisions([
+            InvocationAuthorizationDecision {
+                resource: "file:/restored".into(),
+                action: "file.write".into(),
+                allowed: true,
+            },
+            InvocationAuthorizationDecision {
+                resource: "file:/restored/backup.txt".into(),
+                action: "file.write".into(),
+                allowed: true,
+            },
+        ])
+        .unwrap();
         let result = plugin
             .invoke_with_context(
                 "restore",
@@ -5062,7 +5095,7 @@ for line in batch.read_text(encoding='utf-8').splitlines():
             .await;
 
         assert!(result.is_err());
-        assert_eq!(authorizer.checks.load(Ordering::SeqCst), 4);
+        assert_eq!(authorizer.checks.load(Ordering::SeqCst), 2);
         assert!(!files_root.join("restored").exists());
         assert!(fs::read_dir(&files_root).unwrap().next().is_none());
         fs::remove_dir_all(root).unwrap();

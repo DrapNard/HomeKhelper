@@ -1269,6 +1269,7 @@ struct ResolvedSmbVersion {
     path: PinnedDirectory,
 }
 
+#[cfg(test)]
 fn restore_smb_backup(
     mount_root: &Path,
     inspector: &dyn SmbMountInspector,
@@ -1277,6 +1278,38 @@ fn restore_smb_backup(
     files_root: &Path,
     destination: &str,
 ) -> Result<serde_json::Value> {
+    let prepared = prepare_smb_restore(
+        mount_root,
+        inspector,
+        plan,
+        version,
+        files_root,
+        destination,
+    )?;
+    publish_prepared_smb_restore(prepared, inspector)
+}
+
+struct PreparedSmbRestore {
+    parent: PinnedDirectory,
+    staging: PathBuf,
+    target: PathBuf,
+    mount_path: PathBuf,
+    mount_identity: String,
+    plan_id: String,
+    version: String,
+    destination: String,
+    files: u64,
+    bytes: u64,
+}
+
+fn prepare_smb_restore(
+    mount_root: &Path,
+    inspector: &dyn SmbMountInspector,
+    plan: &SmbBackupPlan,
+    version: &str,
+    files_root: &Path,
+    destination: &str,
+) -> Result<PreparedSmbRestore> {
     let relative = destination
         .strip_prefix("files/")
         .context("SMB restore destination must be below files/")?;
@@ -1351,25 +1384,61 @@ fn restore_smb_backup(
         sync_directory_tree(&staging).context("synchronize restored SMB data")?;
         apply_restore_modes(&staging, &manifest)?;
         mount_check()?;
-        publish_no_replace(&staging, &target)
-            .context("publish SMB restore atomically without replacement")?;
-        sync_directory(&parent_path).context("synchronize SMB restore publication")?;
-        Ok(serde_json::json!({
-            "id": plan.id,
-            "version": version,
-            "destination": destination,
-            "files_restored": files,
-            "bytes_restored": bytes,
-            "overwrite_policy": "never",
-        }))
+        Ok(PreparedSmbRestore {
+            parent,
+            staging: staging.clone(),
+            target: target.clone(),
+            mount_path: resolved_version.mount_path.clone(),
+            mount_identity: resolved_version.mount_identity.clone(),
+            plan_id: plan.id.clone(),
+            version: version.to_owned(),
+            destination: destination.to_owned(),
+            files,
+            bytes,
+        })
     })();
     match staged {
-        Ok(report) => Ok(report),
+        Ok(prepared) => Ok(prepared),
         Err(error) => match cleanup_restore_staging(&parent_path, &staging) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(error.context(format!(
                 "SMB restore failed; staging cleanup also failed at {}: {cleanup:#}",
                 staging.display()
+            ))),
+        },
+    }
+}
+
+fn discard_prepared_smb_restore(prepared: PreparedSmbRestore) -> Result<()> {
+    cleanup_restore_staging(&prepared.parent.path(), &prepared.staging)
+}
+
+fn publish_prepared_smb_restore(
+    prepared: PreparedSmbRestore,
+    inspector: &dyn SmbMountInspector,
+) -> Result<serde_json::Value> {
+    let parent_path = prepared.parent.path();
+    let publication = (|| {
+        verify_cifs_mount_identity(&prepared.mount_path, &prepared.mount_identity, inspector)?;
+        publish_no_replace(&prepared.staging, &prepared.target)
+            .context("publish SMB restore atomically without replacement")?;
+        sync_directory(&parent_path).context("synchronize SMB restore publication")?;
+        Ok(serde_json::json!({
+            "id": prepared.plan_id,
+            "version": prepared.version,
+            "destination": prepared.destination,
+            "files_restored": prepared.files,
+            "bytes_restored": prepared.bytes,
+            "overwrite_policy": "never",
+        }))
+    })();
+    match publication {
+        Ok(result) => Ok(result),
+        Err(error) => match cleanup_restore_staging(&parent_path, &prepared.staging) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!(
+                "SMB restore failed; staging cleanup also failed at {}: {cleanup:#}",
+                prepared.staging.display()
             ))),
         },
     }
@@ -1899,7 +1968,7 @@ impl Plugin for BackupSmbPlugin {
             .as_ref()
             .context("managed file-explorer restore root is unavailable")?
             .clone();
-        let target = resolve_restore_target(&files_root, relative)?;
+        let _target = resolve_restore_target(&files_root, relative)?;
         let target_relative = manifest_relative_path(Path::new(relative))?;
         let plan = self.plan(id)?;
         let mount_root = self.mount_root.clone();
@@ -1928,18 +1997,20 @@ impl Plugin for BackupSmbPlugin {
         })
         .await
         .map_err(|_| anyhow!("SMB backup verification worker terminated unexpectedly"))??;
-        for resource in smb_restore_acl_resources(&target_relative, &manifest.files)? {
-            if !context.can(&resource, "file.write").await? {
+        let acl_resources = smb_restore_acl_resources(&target_relative, &manifest.files)?;
+        for resource in &acl_resources {
+            if !context.can(resource, "file.write").await? {
                 bail!("SMB restore is not authorized for its destination, directories, and files")
             }
         }
         let mount_root = self.mount_root.clone();
-        let files_root = files_root.clone();
         let inspector = self.inspector.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            restore_smb_backup(
+        let files_root = files_root.clone();
+        let prepare_inspector = inspector.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            prepare_smb_restore(
                 &mount_root,
-                inspector.as_ref(),
+                prepare_inspector.as_ref(),
                 &plan,
                 &version,
                 &files_root,
@@ -1947,8 +2018,64 @@ impl Plugin for BackupSmbPlugin {
             )
         })
         .await
-        .map_err(|_| anyhow!("SMB backup restore worker terminated unexpectedly"))??;
-        let _ = target;
+        .map_err(|_| anyhow!("SMB backup restore staging worker terminated unexpectedly"))??;
+
+        let backup_resource = format!("backup.smb:{id}");
+        let mut authorization_error = match context
+            .revalidate(&backup_resource, "backup.restore")
+            .await
+            .with_context(|| {
+                format!("revalidate SMB backup restore permission for {backup_resource}")
+            }) {
+            Ok(true) => None,
+            Ok(false) => Some(anyhow!(
+                "SMB backup.restore permission was revoked before publication"
+            )),
+            Err(error) => Some(error),
+        };
+        for resource in &acl_resources {
+            if authorization_error.is_some() {
+                break;
+            }
+            match context
+                .revalidate(resource, "file.write")
+                .await
+                .with_context(|| format!("revalidate SMB restore authorization for {resource}"))
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    authorization_error = Some(anyhow!(
+                        "SMB restore file.write permission was revoked before publication"
+                    ));
+                    break;
+                }
+                Err(error) => {
+                    authorization_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(error) = authorization_error {
+            let cleanup =
+                tokio::task::spawn_blocking(move || discard_prepared_smb_restore(prepared))
+                    .await
+                    .map_err(|_| {
+                        anyhow!("SMB backup restore cleanup worker terminated unexpectedly")
+                    })?;
+            return match cleanup {
+                Ok(()) => Err(error),
+                Err(cleanup_error) => Err(error.context(format!(
+                    "SMB restore authorization failed and staging cleanup also failed: {cleanup_error:#}"
+                ))),
+            };
+        }
+
+        let publish_inspector = inspector.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            publish_prepared_smb_restore(prepared, publish_inspector.as_ref())
+        })
+        .await
+        .map_err(|_| anyhow!("SMB backup restore publish worker terminated unexpectedly"))??;
         Ok(result)
     }
 }
@@ -1988,6 +2115,7 @@ fn smb_restore_acl_resources(
 mod tests {
     use super::*;
     use homekhelper_events::EventBus;
+    use homekhelper_plugin_api::InvocationAuthorizer;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct Mounted;
@@ -2016,6 +2144,34 @@ mod tests {
                 "mount-after-replacement"
             };
             Ok(Some(identity.to_owned()))
+        }
+    }
+
+    struct RevokingSmbRestorePolicy {
+        file_write_checks: AtomicUsize,
+        allowed_file_write_checks: usize,
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for RevokingSmbRestorePolicy {
+        async fn can(&self, _: &str, action: &str) -> Result<bool> {
+            match action {
+                "backup.restore" => Ok(true),
+                "file.write" => {
+                    let check = self.file_write_checks.fetch_add(1, Ordering::SeqCst);
+                    Ok(check < self.allowed_file_write_checks)
+                }
+                _ => Ok(false),
+            }
+        }
+    }
+
+    struct AllowSmbRestorePolicy;
+
+    #[async_trait]
+    impl InvocationAuthorizer for AllowSmbRestorePolicy {
+        async fn can(&self, _: &str, action: &str) -> Result<bool> {
+            Ok(matches!(action, "backup.restore" | "file.write"))
         }
     }
 
@@ -2432,6 +2588,108 @@ mod tests {
                 & 0o777,
             0o750
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn smb_restore_rechecks_acl_after_staging_and_retry_never_replaces_data() {
+        let root = root("restore-acl-recheck");
+        let source_root = root.join("source");
+        let source = source_root.join("documents/nested");
+        let mount_root = root.join("mounts");
+        let files_root = root.join("files");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(mount_root.join("nas")).unwrap();
+        fs::create_dir_all(&files_root).unwrap();
+        fs::write(source.join("note.txt"), b"verified SMB backup").unwrap();
+        let plan = plan();
+        let backup = run_smb_backup(
+            source_root.clone(),
+            mount_root.clone(),
+            Arc::new(Mounted),
+            plan.clone(),
+        )
+        .unwrap();
+        let version = backup["version"].as_str().unwrap().to_owned();
+        let state = StateStore::open(":memory:").unwrap();
+        state
+            .put(
+                PLANS_NAMESPACE,
+                &plan.id,
+                &serde_json::to_string(&plan).unwrap(),
+            )
+            .unwrap();
+        let plugin =
+            BackupSmbPlugin::with_mount_inspector(&source_root, &mount_root, Arc::new(Mounted))
+                .with_files_root(&files_root);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state,
+            })
+            .await
+            .unwrap();
+
+        let revoking = Arc::new(RevokingSmbRestorePolicy {
+            file_write_checks: AtomicUsize::new(0),
+            // Destination, nested directory, and file pass preflight. The next check is the
+            // post-staging revalidation immediately before the atomic publish.
+            allowed_file_write_checks: 3,
+        });
+        let denied = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":plan.id,
+                    "version":version,
+                    "destination":"files/restored"
+                }),
+                InvocationContext::new(
+                    homekhelper_auth::Subject::bootstrap_admin(),
+                    revoking.clone(),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{denied:#}").contains("permission was revoked before publication"));
+        assert_eq!(revoking.file_write_checks.load(Ordering::SeqCst), 4);
+        assert!(!files_root.join("restored").exists());
+        assert!(fs::read_dir(&files_root).unwrap().next().is_none());
+
+        let allow = || {
+            InvocationContext::new(
+                homekhelper_auth::Subject::bootstrap_admin(),
+                Arc::new(AllowSmbRestorePolicy),
+            )
+        };
+        let restored = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":plan.id,
+                    "version":version,
+                    "destination":"files/restored"
+                }),
+                allow(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored["files_restored"], 1);
+        let restored_file = files_root.join("restored/nested/note.txt");
+        fs::write(&restored_file, b"user data to preserve").unwrap();
+        let duplicate = plugin
+            .invoke_with_context(
+                "restore",
+                serde_json::json!({
+                    "id":plan.id,
+                    "version":version,
+                    "destination":"files/restored"
+                }),
+                allow(),
+            )
+            .await;
+        assert!(duplicate.is_err());
+        assert_eq!(fs::read(&restored_file).unwrap(), b"user data to preserve");
         fs::remove_dir_all(root).unwrap();
     }
 
