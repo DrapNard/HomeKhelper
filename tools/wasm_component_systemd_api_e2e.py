@@ -36,6 +36,7 @@ def http_request(opener, path: str, body: dict, csrf: str | None = None):
 def worker_request(component: bytes, capabilities: list[int]) -> dict:
     return {
         "component_base64": base64.b64encode(component).decode("ascii"),
+        "invocation_abi_version": 2,
         "input": {},
         "fuel": 100_000,
         "max_memory_bytes": 64 * 1024,
