@@ -165,7 +165,7 @@ fn decode_request_component_in(
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "worker"))]
 fn valid_authorization_rpc(rpc: &AuthorizationRpc) -> bool {
     valid_authorization_rpc_in(rpc, std::path::Path::new(AUTHORIZATION_SOCKET_DIRECTORY))
 }

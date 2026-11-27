@@ -461,9 +461,7 @@ async fn read_bounded_transport_error_detail(response: &mut reqwest::Response) -
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                let Some(new_len) = body.len().checked_add(chunk.len()) else {
-                    return None;
-                };
+                let new_len = body.len().checked_add(chunk.len())?;
                 if new_len > MAX_TRANSPORT_ERROR_RESPONSE_BYTES {
                     return None;
                 }
