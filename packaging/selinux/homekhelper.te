@@ -7,6 +7,7 @@ require {
     type systemd_systemctl_exec_t;
     type samba_unit_file_t;
     type smbd_t;
+    type ssh_keygen_exec_t;
     attribute port_type;
     class tcp_socket { name_bind create listen accept getattr setopt read write shutdown };
     class unix_stream_socket { create bind listen accept getattr read write shutdown connectto };
@@ -121,6 +122,10 @@ allow homekhelperd_t homekhelperd_container_t:dir { add_name create getattr open
 allow homekhelperd_t homekhelperd_container_t:file { append create getattr ioctl lock map open read rename setattr unlink write };
 allow homekhelperd_t homekhelperd_wasm_auth_t:dir { add_name create getattr open read remove_name search setattr write };
 allow homekhelperd_t homekhelperd_wasm_auth_t:file { append create getattr ioctl lock map open read rename setattr unlink write };
+# The optional SFTP provider checks whether OpenSSH key utilities are installed at startup. Permit
+# only metadata inspection of the fixed ssh-keygen executable; invoking it remains unavailable
+# until a complete, separately validated SFTP transition is implemented.
+allow homekhelperd_t ssh_keygen_exec_t:file getattr;
 files_search_var_lib(homekhelperd_t)
 
 # The API listens only on the separately mapped TCP 9080 port type.
