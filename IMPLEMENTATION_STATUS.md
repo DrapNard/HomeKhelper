@@ -18,6 +18,34 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   QEMU networking during the candidate test. No host block device or macOS target was used. Full
   evidence is retained at `/var/tmp/homekhelper-verified-candidate.RW82gpli`.
 
+## Single-node Linux vertical follow-up — 2026-11-27
+
+- The App Store now waits for the first installed-plugin inventory before rendering Apps. A real
+  Chromium run against the Debian guest exercised Docker Hub search, immutable digest resolution,
+  Podman selection, catalog save, launcher creation and live container start; `podman inspect`
+  confirmed the exact pinned Nginx image. The test cleaned its workload, launcher, catalog entry,
+  image, VM overlay and credentials. The base QCOW2 digest remained unchanged. The UI race has a
+  regression test and a reusable `make docker-hub-store-browser-vm-e2e` target; ACL denial remains
+  covered by the separate existing API/UI contract test.
+- Compose now hides external HTTPS exposure choices until `network.external-exposure` is installed,
+  while server-side authorization/preflight remains authoritative. Its 9 focused Compose UI/runtime
+  fixtures pass. Local backup retention now requires confirmation before enabling a finite limit or
+  lowering the existing limit; increasing or clearing retention does not prompt. The new retention
+  fixture, Compose fixture, JavaScript syntax and Prettier checks pass.
+- The packaged WASM component-worker E2E passed in a disposable Debian 13 guest: socket activation,
+  daemon-to-WIT invocation, oversized request and unknown-capability rejection, memory cap, and
+  worker reactivation after crash. The fixture now includes the required `invocation_abi_version`.
+- SecretStore tests pass 42/42, covering TPM-loss recovery, replacement-TPM rebind, rollback and
+  tamper rejection. A live VM attempt stopped at its preflight because the installed `swtpm` does
+  not expose AES-128-CFB required by `systemd-creds`; no host TPM or secret was used.
+- Fedora Enforcing remains blocked: the packaged service starts and health is 200, but the real
+  SFTP operation still fails while starting `ssh-keyscan`. A dedicated SELinux domain was tested
+  and removed because it did not change the failure and produced no actionable AVC. No generic
+  `bin_t` execute permission was added; the installer guard remains closed.
+- All CPU-bound commands were limited to one logical core. No physical host disk, external host
+  network, or macOS test was used. These focused source/browser tests are not a new signed candidate
+  covering every change in this subsection.
+
 ## Current signed-install, generation and buildd follow-up — 2026-11-26
 
 - The current-source buildd integration passed on commit `6fede27` in a Debian 13 QEMU copy-on-write
