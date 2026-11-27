@@ -64,6 +64,8 @@ const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
 const PENDING_IDENTITY_SECRET_KEY: &str = "identity-ed25519-pending";
 const CLUSTER_ANCHOR_NAMESPACE: &str = "nodes.cluster-anchor";
 const CLUSTER_ANCHOR_KEY: &str = "current";
+const PRIMARY_MEMBERSHIP_TRUST_NAMESPACE: &str = "nodes.primary-membership-trust";
+const PRIMARY_MEMBERSHIP_TRUST_KEY: &str = "current";
 const ACTIVATION_HIGH_WATER_NAMESPACE: &str = "nodes.activation-high-water";
 const ACTIVATION_HIGH_WATER_KEY: &str = "current";
 const MEMBERSHIP_REVISION_NAMESPACE: &str = "nodes.membership-revisions";
@@ -677,6 +679,169 @@ impl PrimaryClusterActivationProposal {
     }
 }
 
+/// A node-local, administrator-bootstrapped proof that the member keys belong to one
+/// primary-signed membership revision. The latest signer key is retained so a later immediate
+/// successor (including a cross-signed primary key transition) can be verified without trusting
+/// a new key supplied by the caller.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PrimaryMembershipTrustRecord {
+    version: u32,
+    bootstrap_primary_public_key: String,
+    current_primary_public_key: String,
+    revision: ConsulMembershipRevision,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustPrimaryMembershipInput {
+    revision: ConsulMembershipRevision,
+    /// The administrator-approved primary identity key supplied out-of-band at initial trust.
+    bootstrap_primary_public_key: String,
+}
+
+fn persist_verified_primary_membership(
+    state: &StateStore,
+    revision: &ConsulMembershipRevision,
+    bootstrap_primary_public_key: &str,
+    local_node_id: &str,
+    local_identity_public_key: &str,
+) -> Result<BTreeMap<String, String>> {
+    validate_node_id(local_node_id)?;
+    validate_public_key(bootstrap_primary_public_key)?;
+    validate_public_key(local_identity_public_key)?;
+    let bootstrap_primary_public_key = bootstrap_primary_public_key.to_ascii_lowercase();
+    let local_identity_public_key = local_identity_public_key.to_ascii_lowercase();
+    let members = revision.public_keys()?;
+    if members.len() > MAX_PRIMARY_ACTIVATION_MEMBERS {
+        bail!("signed membership exceeds the node membership limit")
+    }
+    if members.get(local_node_id) != Some(&local_identity_public_key) {
+        bail!("signed membership does not bind this node ID to its local identity key")
+    }
+
+    state.transaction(|transaction| {
+        let existing: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (PRIMARY_MEMBERSHIP_TRUST_NAMESPACE, PRIMARY_MEMBERSHIP_TRUST_KEY),
+                |row| row.get(0),
+            )
+            .optional()?;
+        let next_record = if let Some(existing) = existing {
+            let previous: PrimaryMembershipTrustRecord = serde_json::from_str(&existing)
+                .context("stored signed membership trust record is invalid")?;
+            if previous.version != 1
+                || previous.revision.cluster_id != revision.cluster_id
+                || previous.revision.authority_node_id != revision.authority_node_id
+                || previous.bootstrap_primary_public_key != bootstrap_primary_public_key
+            {
+                bail!("signed membership does not match this node's administrator-approved trust anchor")
+            }
+            previous.revision.verify(
+                &previous.revision.cluster_id,
+                &previous.revision.authority_node_id,
+                &previous.current_primary_public_key,
+            )?;
+            let previous_keys = previous.revision.public_keys()?;
+            let previous_primary = previous_keys
+                .get(&previous.revision.authority_node_id)
+                .context("stored signed membership omits its authority key")?;
+            if previous.current_primary_public_key != *previous_primary {
+                bail!("stored signed membership current key does not match its signer")
+            }
+
+            if revision.revision == previous.revision.revision {
+                if revision != &previous.revision {
+                    bail!("conflicting signed membership revision at the persisted high-water")
+                }
+                previous
+            } else {
+                revision.verify_successor(
+                    &previous.revision,
+                    &previous.current_primary_public_key,
+                )?;
+                let current_primary_public_key = revision
+                    .public_keys()?
+                    .get(&revision.authority_node_id)
+                    .context("signed membership omits its authority key")?
+                    .clone();
+                PrimaryMembershipTrustRecord {
+                    version: 1,
+                    bootstrap_primary_public_key,
+                    current_primary_public_key,
+                    revision: revision.clone(),
+                }
+            }
+        } else {
+            revision.verify(
+                &revision.cluster_id,
+                &revision.authority_node_id,
+                &bootstrap_primary_public_key,
+            )?;
+            let current_primary_public_key = members
+                .get(&revision.authority_node_id)
+                .context("signed membership omits its authority key")?
+                .clone();
+            PrimaryMembershipTrustRecord {
+                version: 1,
+                bootstrap_primary_public_key,
+                current_primary_public_key,
+                revision: revision.clone(),
+            }
+        };
+        transaction.execute(
+            "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+            (
+                PRIMARY_MEMBERSHIP_TRUST_NAMESPACE,
+                PRIMARY_MEMBERSHIP_TRUST_KEY,
+                serde_json::to_string(&next_record)?,
+            ),
+        )?;
+        Ok(())
+    })?;
+    Ok(members)
+}
+
+fn verify_accepted_primary_membership(
+    state: &StateStore,
+    revision: &ConsulMembershipRevision,
+    local_node_id: &str,
+    local_identity_public_key: &str,
+) -> Result<BTreeMap<String, String>> {
+    validate_node_id(local_node_id)?;
+    validate_public_key(local_identity_public_key)?;
+    let local_identity_public_key = local_identity_public_key.to_ascii_lowercase();
+    let serialized = state
+        .get(
+            PRIMARY_MEMBERSHIP_TRUST_NAMESPACE,
+            PRIMARY_MEMBERSHIP_TRUST_KEY,
+        )?
+        .ok_or_else(|| anyhow!("this node has no administrator-approved signed membership"))?;
+    let trust: PrimaryMembershipTrustRecord = serde_json::from_str(&serialized)
+        .context("stored signed membership trust record is invalid")?;
+    if trust.version != 1
+        || trust.revision != *revision
+        || trust.revision.cluster_id != revision.cluster_id
+        || trust.revision.authority_node_id != revision.authority_node_id
+    {
+        bail!("activation does not use this node's current trusted membership revision")
+    }
+    revision.verify(
+        &revision.cluster_id,
+        &revision.authority_node_id,
+        &trust.current_primary_public_key,
+    )?;
+    let members = revision.public_keys()?;
+    if members.get(&revision.authority_node_id) != Some(&trust.current_primary_public_key) {
+        bail!("trusted membership signer key does not match its persisted membership entry")
+    }
+    if members.get(local_node_id) != Some(&local_identity_public_key) {
+        bail!("trusted membership does not bind this node to its local identity key")
+    }
+    Ok(members)
+}
+
 /// Signature from one currently enrolled member acknowledging the exact activation proposal.
 /// Acknowledgements are not themselves a quorum/anti-rollback proof; the external activation
 /// provider must durably publish and attest the rollout.
@@ -754,6 +919,37 @@ impl PrimaryClusterActivationAcknowledgement {
 /// membership snapshot. A stale or missing acknowledgement prevents activation; a request may
 /// not supply or replace those public keys.
 pub fn validate_primary_cluster_activation_acknowledgements(
+    proposal: &PrimaryClusterActivationProposal,
+    signed_membership: &ConsulMembershipRevision,
+    trusted_primary_public_key: &str,
+    acknowledgements: &[PrimaryClusterActivationAcknowledgement],
+    now: u64,
+) -> Result<()> {
+    proposal.validate()?;
+    signed_membership.verify(
+        &proposal.cluster_id,
+        &proposal.primary_node_id,
+        trusted_primary_public_key,
+    )?;
+    let member_keys = signed_membership.public_keys()?;
+    if signed_membership.revision != proposal.membership_revision
+        || !signed_membership
+            .membership_digest
+            .eq_ignore_ascii_case(&proposal.membership_digest)
+        || member_keys.keys().cloned().collect::<Vec<_>>().as_slice()
+            != proposal.active_member_ids.as_slice()
+    {
+        bail!("activation proposal does not match its signed membership revision")
+    }
+    validate_primary_cluster_activation_acknowledgements_with_keys(
+        proposal,
+        acknowledgements,
+        &member_keys,
+        now,
+    )
+}
+
+fn validate_primary_cluster_activation_acknowledgements_with_keys(
     proposal: &PrimaryClusterActivationProposal,
     acknowledgements: &[PrimaryClusterActivationAcknowledgement],
     enrolled_member_keys: &BTreeMap<String, String>,
@@ -1308,6 +1504,13 @@ pub struct PrimaryRecoveryStatus {
     pub safe_next_actions: Vec<String>,
 }
 
+/// The local identity context used when validating signed cluster activation.
+#[derive(Clone, Copy, Debug)]
+pub struct PrimaryActivationLocalIdentity<'a> {
+    pub node_id: &'a str,
+    pub identity_public_key: &'a str,
+}
+
 /// Injectable registry shared by nodes.core, nodes.primary-secondary, and the central
 /// `PolicyEngine`. It registers independently implemented fencing and quorum providers, exposes
 /// honest readiness, and enforces signed lease/fence checks on ACL writes when provisioned.
@@ -1406,31 +1609,58 @@ impl PrimaryAuthorityRegistry {
     /// Validate and publish a planned cluster activation without promoting a primary.
     ///
     /// This is the safe first step toward planned transfer: it requires a verified acknowledgement
-    /// from every member in the immutable membership proposal, persists through the registered
-    /// provider, verifies the provider receipt, then checks that this node observes that exact
-    /// activation as current. The method does not grant an authority lease or claim that the old
-    /// primary is fenced.
+    /// from every member in the primary-signed membership revision, persists the revision and its
+    /// local identity binding, persists through the registered provider, verifies the provider
+    /// receipt, then checks that this node observes that exact activation as current. The trusted
+    /// primary key must come from administrator-approved bootstrap material; the member key map is
+    /// always derived from the signed revision, never accepted separately from the caller. This
+    /// does not grant an authority lease or claim that the old primary is fenced.
     pub async fn activate_planned_cluster(
         &self,
         state: &StateStore,
         proposal: &PrimaryClusterActivationProposal,
+        signed_membership: &ConsulMembershipRevision,
+        local_identity: PrimaryActivationLocalIdentity<'_>,
         acknowledgements: &[PrimaryClusterActivationAcknowledgement],
-        enrolled_member_keys: &BTreeMap<String, String>,
-        local_node_id: &str,
         now: u64,
     ) -> Result<PrimaryClusterActivationReceipt> {
-        validate_node_id(local_node_id)?;
+        validate_node_id(local_identity.node_id)?;
+        proposal.validate()?;
+        if signed_membership.cluster_id != proposal.cluster_id
+            || signed_membership.authority_node_id != proposal.primary_node_id
+            || signed_membership.revision != proposal.membership_revision
+            || !signed_membership
+                .membership_digest
+                .eq_ignore_ascii_case(&proposal.membership_digest)
+        {
+            bail!("activation proposal does not match its signed membership revision")
+        }
+        let enrolled_member_keys = verify_accepted_primary_membership(
+            state,
+            signed_membership,
+            local_identity.node_id,
+            local_identity.identity_public_key,
+        )?;
+        if enrolled_member_keys
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .as_slice()
+            != proposal.active_member_ids.as_slice()
+        {
+            bail!("activation proposal member IDs do not match the signed membership revision")
+        }
         if !proposal
             .active_member_ids
             .iter()
-            .any(|member| member == local_node_id)
+            .any(|member| member == local_identity.node_id)
         {
             bail!("local node is not part of the proposed cluster activation")
         }
-        validate_primary_cluster_activation_acknowledgements(
+        validate_primary_cluster_activation_acknowledgements_with_keys(
             proposal,
             acknowledgements,
-            enrolled_member_keys,
+            &enrolled_member_keys,
             now,
         )?;
         let provider = self
@@ -1452,7 +1682,7 @@ impl PrimaryAuthorityRegistry {
             receipt.activation_epoch,
             proposal.membership_revision,
             &proposal.membership_digest,
-            local_node_id,
+            local_identity.node_id,
         )?;
         persist_activation_high_water(state, &receipt)?;
         *self
@@ -1645,7 +1875,7 @@ impl PrimaryAuthorityRegistry {
             transfer_state: transfer_state.to_owned(),
             reason: reason.to_owned(),
             crash_failover_blockers: vec![
-                "Nodes now persist a local activation high-water mark to reject stale provider replies after daemon restart, but it lives in rollbackable SQLite and does not prove provider-owned cluster-wide activation/member rollout."
+                "Each node can persist and verify an administrator-bootstrapped primary-signed membership revision, but no runtime distribution protocol ensures every member has accepted the same current revision before activation."
                     .to_owned(),
                 "No registered provider proves a majority-backed lease with rollback-resistant expiry across daemon restarts."
                     .to_owned(),
@@ -1653,7 +1883,7 @@ impl PrimaryAuthorityRegistry {
                     .to_owned(),
                 "Consul KV CAS primitives are not a quorum lease provider and do not detect restored Consul history."
                     .to_owned(),
-                "The provider contract for current activation is enforced at policy boundaries, but no production provider is wired to validate and roll out activation across every member."
+                "Nodes persist local membership and activation high-water marks in rollbackable SQLite; neither replaces provider-owned rollback-resistant activation and member rollout."
                     .to_owned(),
             ],
         })
@@ -2118,7 +2348,7 @@ mod primary_transfer_contract_tests {
                 || activation_id != "activation-3"
                 || activation_epoch != 4
                 || membership_revision != 3
-                || membership_digest != "ab".repeat(32)
+                || membership_digest != activation_proposal().membership_digest
                 || !["node-a", "node-b", "node-c"].contains(&local_node_id)
             {
                 bail!("test activation is not current for this member")
@@ -2813,15 +3043,42 @@ mod primary_transfer_contract_tests {
     }
 
     fn activation_proposal() -> PrimaryClusterActivationProposal {
+        let membership = activation_membership_revision();
         PrimaryClusterActivationProposal {
             version: 1,
-            cluster_id: "family-home".into(),
-            primary_node_id: "node-a".into(),
-            membership_revision: 3,
-            membership_digest: "ab".repeat(32),
-            active_member_ids: vec!["node-a".into(), "node-b".into(), "node-c".into()],
+            cluster_id: membership.cluster_id.clone(),
+            primary_node_id: membership.authority_node_id.clone(),
+            membership_revision: membership.revision,
+            membership_digest: membership.membership_digest.clone(),
+            active_member_ids: membership
+                .members
+                .iter()
+                .map(|member| member.node_id.clone())
+                .collect(),
             activation_id: "activation-3".into(),
         }
+    }
+
+    fn activation_member_signing_keys() -> [SigningKey; 3] {
+        [
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+            SigningKey::from_bytes(&[3; 32]),
+        ]
+    }
+
+    fn activation_membership_revision() -> ConsulMembershipRevision {
+        let keys = activation_member_signing_keys();
+        let members = ["node-a", "node-b", "node-c"]
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(node_id, key)| ConsulMembershipMember {
+                node_id: node_id.into(),
+                identity_public_key: hex_encode(&key.verifying_key().to_bytes()),
+            })
+            .collect();
+        ConsulMembershipRevision::sign("family-home".into(), "node-a".into(), 3, members, &keys[0])
+            .unwrap()
     }
 
     fn activation_acknowledgement(
@@ -2852,21 +3109,22 @@ mod primary_transfer_contract_tests {
         local_node_id: &str,
     ) -> PrimaryClusterActivationReceipt {
         let proposal = activation_proposal();
-        let keys = [
-            SigningKey::from_bytes(&[1; 32]),
-            SigningKey::from_bytes(&[2; 32]),
-            SigningKey::from_bytes(&[3; 32]),
-        ];
-        let member_keys = ["node-a", "node-b", "node-c"]
-            .into_iter()
-            .zip(keys.iter())
-            .map(|(node_id, key)| {
-                (
-                    node_id.to_owned(),
-                    hex_encode(&key.verifying_key().to_bytes()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
+        let membership = activation_membership_revision();
+        let keys = activation_member_signing_keys();
+        let trusted_primary_key = hex_encode(&keys[0].verifying_key().to_bytes());
+        let local_identity_key = membership
+            .public_keys()
+            .unwrap()
+            .remove(local_node_id)
+            .expect("local node key is in signed membership");
+        persist_verified_primary_membership(
+            state,
+            &membership,
+            &trusted_primary_key,
+            local_node_id,
+            &local_identity_key,
+        )
+        .unwrap();
         let now = now_unix_seconds().expect("current time");
         let acknowledgements = ["node-a", "node-b", "node-c"]
             .into_iter()
@@ -2883,9 +3141,12 @@ mod primary_transfer_contract_tests {
             .activate_planned_cluster(
                 state,
                 &proposal,
+                &membership,
+                PrimaryActivationLocalIdentity {
+                    node_id: local_node_id,
+                    identity_public_key: &local_identity_key,
+                },
                 &acknowledgements,
-                &member_keys,
-                local_node_id,
                 now,
             )
             .await
@@ -2895,21 +3156,9 @@ mod primary_transfer_contract_tests {
     #[test]
     fn cluster_activation_requires_fresh_signed_ack_from_every_active_member() {
         let proposal = activation_proposal();
-        let keys = [
-            SigningKey::from_bytes(&[1; 32]),
-            SigningKey::from_bytes(&[2; 32]),
-            SigningKey::from_bytes(&[3; 32]),
-        ];
-        let member_keys = ["node-a", "node-b", "node-c"]
-            .into_iter()
-            .zip(keys.iter())
-            .map(|(node_id, key)| {
-                (
-                    node_id.to_owned(),
-                    hex_encode(&key.verifying_key().to_bytes()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
+        let membership = activation_membership_revision();
+        let keys = activation_member_signing_keys();
+        let trusted_primary_key = hex_encode(&keys[0].verifying_key().to_bytes());
         let now = 1_900_000_000;
         let acknowledgements = ["node-a", "node-b", "node-c"]
             .into_iter()
@@ -2919,8 +3168,9 @@ mod primary_transfer_contract_tests {
 
         validate_primary_cluster_activation_acknowledgements(
             &proposal,
+            &membership,
+            &trusted_primary_key,
             &acknowledgements,
-            &member_keys,
             now,
         )
         .unwrap();
@@ -2940,8 +3190,9 @@ mod primary_transfer_contract_tests {
         assert!(
             validate_primary_cluster_activation_acknowledgements(
                 &proposal,
+                &membership,
+                &trusted_primary_key,
                 &acknowledgements[..2],
-                &member_keys,
                 now,
             )
             .is_err()
@@ -2952,8 +3203,9 @@ mod primary_transfer_contract_tests {
         assert!(
             validate_primary_cluster_activation_acknowledgements(
                 &proposal,
+                &membership,
+                &trusted_primary_key,
                 &stale,
-                &member_keys,
                 now,
             )
             .is_err()
@@ -2964,8 +3216,9 @@ mod primary_transfer_contract_tests {
         assert!(
             validate_primary_cluster_activation_acknowledgements(
                 &wrong_membership,
+                &membership,
+                &trusted_primary_key,
                 &acknowledgements,
-                &member_keys,
                 now,
             )
             .is_err()
@@ -2977,8 +3230,9 @@ mod primary_transfer_contract_tests {
         assert!(
             validate_primary_cluster_activation_acknowledgements(
                 &proposal,
+                &membership,
+                &trusted_primary_key,
                 &unenrolled,
-                &member_keys,
                 now,
             )
             .is_err()
@@ -2988,29 +3242,27 @@ mod primary_transfer_contract_tests {
     #[tokio::test]
     async fn registry_runs_planned_activation_only_after_all_acknowledgements_and_keeps_failover_off()
      {
+        let state = StateStore::open(":memory:").unwrap();
         let proposal = activation_proposal();
-        let keys = [
-            SigningKey::from_bytes(&[1; 32]),
-            SigningKey::from_bytes(&[2; 32]),
-            SigningKey::from_bytes(&[3; 32]),
-        ];
-        let member_keys = ["node-a", "node-b", "node-c"]
-            .into_iter()
-            .zip(keys.iter())
-            .map(|(node_id, key)| {
-                (
-                    node_id.to_owned(),
-                    hex_encode(&key.verifying_key().to_bytes()),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
+        let membership = activation_membership_revision();
+        let keys = activation_member_signing_keys();
+        let member_keys = membership.public_keys().unwrap();
+        let trusted_primary_key = hex_encode(&keys[0].verifying_key().to_bytes());
+        let local_identity_key = member_keys.get("node-a").unwrap().clone();
+        persist_verified_primary_membership(
+            &state,
+            &membership,
+            &trusted_primary_key,
+            "node-a",
+            &local_identity_key,
+        )
+        .unwrap();
         let now = 1_900_000_000;
         let acknowledgements = ["node-a", "node-b", "node-c"]
             .into_iter()
             .zip(keys.iter())
             .map(|(node_id, key)| activation_acknowledgement(&proposal, node_id, key, now))
             .collect::<Vec<_>>();
-        let state = StateStore::open(":memory:").unwrap();
         let activation_calls = Arc::new(AtomicUsize::new(0));
         let current_checks = Arc::new(AtomicUsize::new(0));
         let registry = PrimaryAuthorityRegistry::default();
@@ -3030,14 +3282,56 @@ mod primary_transfer_contract_tests {
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
             .unwrap();
 
+        let mut wrong_key_acknowledgements = acknowledgements.clone();
+        wrong_key_acknowledgements[1] =
+            activation_acknowledgement(&proposal, "node-b", &SigningKey::from_bytes(&[9; 32]), now);
         assert!(
             registry
                 .activate_planned_cluster(
                     &state,
                     &proposal,
+                    &membership,
+                    PrimaryActivationLocalIdentity {
+                        node_id: "node-a",
+                        identity_public_key: &local_identity_key,
+                    },
+                    &wrong_key_acknowledgements,
+                    now,
+                )
+                .await
+                .is_err()
+        );
+        let wrong_local_key =
+            hex_encode(&SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes());
+        assert!(
+            registry
+                .activate_planned_cluster(
+                    &state,
+                    &proposal,
+                    &membership,
+                    PrimaryActivationLocalIdentity {
+                        node_id: "node-a",
+                        identity_public_key: &wrong_local_key,
+                    },
+                    &acknowledgements,
+                    now,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(activation_calls.load(Ordering::SeqCst), 0);
+
+        assert!(
+            registry
+                .activate_planned_cluster(
+                    &state,
+                    &proposal,
+                    &membership,
+                    PrimaryActivationLocalIdentity {
+                        node_id: "node-a",
+                        identity_public_key: &local_identity_key,
+                    },
                     &acknowledgements[..2],
-                    &member_keys,
-                    "node-a",
                     now,
                 )
                 .await
@@ -3049,9 +3343,12 @@ mod primary_transfer_contract_tests {
             .activate_planned_cluster(
                 &state,
                 &proposal,
+                &membership,
+                PrimaryActivationLocalIdentity {
+                    node_id: "node-a",
+                    identity_public_key: &local_identity_key,
+                },
                 &acknowledgements,
-                &member_keys,
-                "node-a",
                 now,
             )
             .await
@@ -3086,6 +3383,189 @@ mod primary_transfer_contract_tests {
                 .iter()
                 .any(|item| item.contains("privileged persistent fence"))
         );
+    }
+
+    #[test]
+    fn signed_membership_keys_are_persisted_and_successors_are_verified_on_each_node() {
+        let database = std::env::temp_dir().join(format!(
+            "homekhelper-node-membership-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let keys = activation_member_signing_keys();
+        let bootstrap_key = hex_encode(&keys[0].verifying_key().to_bytes());
+        let local_key = hex_encode(&keys[1].verifying_key().to_bytes());
+        let initial = activation_membership_revision();
+
+        {
+            let state = StateStore::open(&database).unwrap();
+            let unrelated_key =
+                hex_encode(&SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes());
+            assert!(
+                persist_verified_primary_membership(
+                    &state,
+                    &initial,
+                    &bootstrap_key,
+                    "node-b",
+                    &unrelated_key,
+                )
+                .is_err()
+            );
+            assert!(
+                state
+                    .get(
+                        PRIMARY_MEMBERSHIP_TRUST_NAMESPACE,
+                        PRIMARY_MEMBERSHIP_TRUST_KEY
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+
+            let keys_by_node = persist_verified_primary_membership(
+                &state,
+                &initial,
+                &bootstrap_key,
+                "node-b",
+                &local_key,
+            )
+            .unwrap();
+            assert_eq!(keys_by_node.get("node-b"), Some(&local_key));
+            assert_eq!(
+                verify_accepted_primary_membership(&state, &initial, "node-b", &local_key).unwrap(),
+                keys_by_node
+            );
+            assert!(
+                verify_accepted_primary_membership(
+                    &state,
+                    &initial,
+                    "node-b",
+                    &hex_encode(&SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes()),
+                )
+                .is_err()
+            );
+        }
+
+        let mut members = initial.members.clone();
+        members.retain(|member| member.node_id != "node-c");
+        let successor = ConsulMembershipRevision::sign(
+            initial.cluster_id.clone(),
+            initial.authority_node_id.clone(),
+            initial.revision + 1,
+            members,
+            &keys[0],
+        )
+        .unwrap();
+        let next_primary = SigningKey::from_bytes(&[4; 32]);
+        let mut rotated_members = successor.members.clone();
+        rotated_members[0].identity_public_key =
+            hex_encode(&next_primary.verifying_key().to_bytes());
+        let rotated = ConsulMembershipRevision::sign_primary_key_transition(
+            &successor,
+            rotated_members.clone(),
+            &keys[0],
+            &next_primary,
+        )
+        .unwrap();
+        let post_rotation = ConsulMembershipRevision::sign(
+            successor.cluster_id.clone(),
+            successor.authority_node_id.clone(),
+            rotated.revision + 1,
+            rotated_members,
+            &next_primary,
+        )
+        .unwrap();
+
+        {
+            let state = StateStore::open(&database).unwrap();
+            persist_verified_primary_membership(
+                &state,
+                &initial,
+                &bootstrap_key,
+                "node-b",
+                &local_key,
+            )
+            .expect("exact current revision is idempotent after restart");
+            persist_verified_primary_membership(
+                &state,
+                &successor,
+                &bootstrap_key,
+                "node-b",
+                &local_key,
+            )
+            .expect("immediate primary-signed successor advances the durable proof");
+            persist_verified_primary_membership(
+                &state,
+                &rotated,
+                &bootstrap_key,
+                "node-b",
+                &local_key,
+            )
+            .expect("cross-signed primary key rotation advances the durable proof");
+            persist_verified_primary_membership(
+                &state,
+                &post_rotation,
+                &bootstrap_key,
+                "node-b",
+                &local_key,
+            )
+            .expect("new primary key signs subsequent revisions without replacing bootstrap trust");
+            assert!(
+                persist_verified_primary_membership(
+                    &state,
+                    &initial,
+                    &bootstrap_key,
+                    "node-b",
+                    &local_key,
+                )
+                .is_err()
+            );
+
+            let alternate_bootstrap =
+                hex_encode(&SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes());
+            assert!(
+                persist_verified_primary_membership(
+                    &state,
+                    &successor,
+                    &alternate_bootstrap,
+                    "node-b",
+                    &local_key,
+                )
+                .is_err()
+            );
+
+            let mut tampered = post_rotation.clone();
+            tampered.members[1].identity_public_key =
+                hex_encode(&SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes());
+            assert!(
+                persist_verified_primary_membership(
+                    &state,
+                    &tampered,
+                    &bootstrap_key,
+                    "node-b",
+                    &local_key,
+                )
+                .is_err()
+            );
+
+            let stored: PrimaryMembershipTrustRecord = serde_json::from_str(
+                &state
+                    .get(
+                        PRIMARY_MEMBERSHIP_TRUST_NAMESPACE,
+                        PRIMARY_MEMBERSHIP_TRUST_KEY,
+                    )
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(stored.revision, post_rotation);
+            assert_eq!(
+                stored.current_primary_public_key,
+                hex_encode(&next_primary.verifying_key().to_bytes())
+            );
+        }
+
+        let _ = std::fs::remove_file(&database);
+        let _ = std::fs::remove_file(database.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(database.with_extension("sqlite-shm"));
     }
 
     #[tokio::test]
@@ -3562,6 +4042,43 @@ impl NodesPlugin {
             .transpose()
     }
 
+    fn signed_membership_for_export(&self) -> Result<ConsulMembershipRevision> {
+        let state = self.store()?;
+        if let Some(anchor) = self.cluster_anchor()? {
+            let serialized = state
+                .get(MEMBERSHIP_REVISION_NAMESPACE, MEMBERSHIP_REVISION_KEY)?
+                .ok_or_else(|| anyhow!("anchored cluster has no signed membership revision"))?;
+            let revision: ConsulMembershipRevision = serde_json::from_str(&serialized)?;
+            revision.verify(
+                &anchor.cluster_id,
+                &anchor.primary_node_id,
+                &anchor.primary_public_key,
+            )?;
+            if revision.revision != anchor.membership_revision
+                || revision.membership_digest != anchor.membership_digest
+            {
+                bail!("signed membership revision differs from the cluster high-water anchor")
+            }
+            return Ok(revision);
+        }
+        let serialized = state
+            .get(
+                PRIMARY_MEMBERSHIP_TRUST_NAMESPACE,
+                PRIMARY_MEMBERSHIP_TRUST_KEY,
+            )?
+            .ok_or_else(|| anyhow!("this node has no administrator-approved signed membership"))?;
+        let trust: PrimaryMembershipTrustRecord = serde_json::from_str(&serialized)?;
+        if trust.version != 1 {
+            bail!("stored signed membership trust version is unsupported")
+        }
+        trust.revision.verify(
+            &trust.revision.cluster_id,
+            &trust.revision.authority_node_id,
+            &trust.current_primary_public_key,
+        )?;
+        Ok(trust.revision)
+    }
+
     async fn provision_cluster_anchor(&self, cluster_id: &str) -> Result<NodeClusterAnchor> {
         validate_node_id(cluster_id)?;
         let configuration = self
@@ -3620,6 +4137,57 @@ impl NodesPlugin {
         })?;
         validate_cluster_anchor(&anchor)?;
         Ok(anchor)
+    }
+
+    async fn trust_primary_membership(
+        &self,
+        input: TrustPrimaryMembershipInput,
+    ) -> Result<serde_json::Value> {
+        let configuration = self
+            .configuration()?
+            .context("configure nodes.core before trusting signed membership")?;
+        let expected_primary = match configuration.mode {
+            NodeMode::MasterSlave => configuration
+                .master_node_id
+                .as_deref()
+                .context("primary-secondary configuration has no primary identity")?,
+            NodeMode::Mesh => {
+                bail!("signed primary membership is available only in primary-secondary mode")
+            }
+        };
+        let revision = input.revision;
+        if revision.authority_node_id != expected_primary {
+            bail!("signed membership belongs to another configured primary")
+        }
+        if let Some(anchor) = self.cluster_anchor()?
+            && (revision.cluster_id != anchor.cluster_id
+                || revision.authority_node_id != anchor.primary_node_id
+                || !input
+                    .bootstrap_primary_public_key
+                    .eq_ignore_ascii_case(&anchor.primary_public_key))
+        {
+            bail!("signed membership does not match this node's existing cluster trust anchor")
+        }
+        let identity_key = self.identity_signing_key().await?;
+        let local_identity_public_key = hex_encode(&identity_key.verifying_key().to_bytes());
+        let keys = persist_verified_primary_membership(
+            &self.store()?,
+            &revision,
+            &input.bootstrap_primary_public_key,
+            &configuration.local_node_id,
+            &local_identity_public_key,
+        )?;
+        Ok(serde_json::json!({
+            "trusted": true,
+            "cluster_id": revision.cluster_id,
+            "authority_node_id": revision.authority_node_id,
+            "revision": revision.revision,
+            "membership_digest": revision.membership_digest,
+            "member_count": keys.len(),
+            "local_node_id": configuration.local_node_id,
+            "local_identity_verified": true,
+            "bootstrap_key_rotation_required": false
+        }))
     }
 
     /// Rotate the anchored primary identity only for an isolated single-member cluster. A
@@ -8175,6 +8743,36 @@ impl Plugin for NodesPlugin {
                 input_example: serde_json::json!({"cluster_id":"home-cluster"}),
             },
             PluginOperation {
+                id: "get_membership_revision".into(),
+                title: "Export signed membership revision".into(),
+                description: "Return this node's verified primary-signed membership document so an administrator can import the same proof on other nodes. This does not distribute it or enable failover.".into(),
+                kind: OperationKind::Query,
+                capability: "nodes.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "trust_primary_membership".into(),
+                title: "Trust signed cluster membership".into(),
+                description: "Import a primary-signed membership revision after verifying the administrator-approved primary key out of band. This node checks that its own identity key is present, persists the signed revision and monotonic successor state, and does not enable quorum, transfer, or failover.".into(),
+                kind: OperationKind::Command,
+                capability: "nodes.manage".into(),
+                input_example: serde_json::json!({
+                    "bootstrap_primary_public_key":"<64 hex chars, approved out of band>",
+                    "revision":{
+                        "version":1,
+                        "cluster_id":"home-cluster",
+                        "authority_node_id":"home-a",
+                        "revision":1,
+                        "members":[
+                            {"node_id":"home-a","identity_public_key":"<64 hex chars>"},
+                            {"node_id":"home-b","identity_public_key":"<64 hex chars>"}
+                        ],
+                        "membership_digest":"<sha256>",
+                        "signature":"<128 hex chars>"
+                    }
+                }),
+            },
+            PluginOperation {
                 id: "rotate_isolated_primary_identity".into(),
                 title: "Rotate isolated primary identity".into(),
                 description: "Rotate the anchored primary signing key using a cross-signed membership successor. This is allowed only when no peer is active and no external quorum, fencing, activation, or observer provider is configured; multi-node key rotation still requires a unanimous distributed protocol.".into(),
@@ -8469,6 +9067,16 @@ impl Plugin for NodesPlugin {
             | "configure"
             | "create_enrollment_request"
             | "probe" => Ok("plugin:nodes.core".into()),
+            "trust_primary_membership" => {
+                let _: TrustPrimaryMembershipInput = serde_json::from_value(input.clone())?;
+                Ok("plugin:nodes.core".into())
+            }
+            "get_membership_revision" => {
+                if *input != serde_json::json!({}) {
+                    bail!("get_membership_revision accepts no input")
+                }
+                Ok("plugin:nodes.core".into())
+            }
             "provision_cluster_anchor" => {
                 let cluster_id = input
                     .get("cluster_id")
@@ -8805,6 +9413,12 @@ impl Plugin for NodesPlugin {
                 }
                 Ok(serde_json::to_value(self.primary_recovery_status()?)?)
             }
+            "get_membership_revision" => {
+                if input != serde_json::json!({}) {
+                    bail!("get_membership_revision accepts no input")
+                }
+                Ok(serde_json::to_value(self.signed_membership_for_export()?)?)
+            }
             "list_remote_user_mappings" => {
                 if input != serde_json::json!({}) {
                     bail!("list_remote_user_mappings accepts no input")
@@ -8822,6 +9436,12 @@ impl Plugin for NodesPlugin {
                 let anchor = self.provision_cluster_anchor(cluster_id).await?;
                 self.publish_nodes_changed();
                 Ok(serde_json::to_value(anchor)?)
+            }
+            "trust_primary_membership" => {
+                let trust: TrustPrimaryMembershipInput = serde_json::from_value(input)?;
+                let result = self.trust_primary_membership(trust).await?;
+                self.publish_nodes_changed();
+                Ok(result)
             }
             "rotate_isolated_primary_identity" => {
                 if input != serde_json::json!({}) {
@@ -11541,6 +12161,27 @@ mod tests {
             member.node_id == "home-c"
                 && member.identity_public_key == hex_encode(&joining_key.verifying_key().to_bytes())
         }));
+        let exported_revision = plugin
+            .invoke("get_membership_revision", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            exported_revision,
+            serde_json::to_value(&accepted_revision).unwrap()
+        );
+        let trust_result = plugin
+            .invoke(
+                "trust_primary_membership",
+                serde_json::json!({
+                    "bootstrap_primary_public_key": primary_public_key,
+                    "revision": exported_revision,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trust_result["trusted"], true);
+        assert_eq!(trust_result["local_identity_verified"], true);
+        assert_eq!(trust_result["revision"], 5);
 
         let accepted_anchor: NodeClusterAnchor = serde_json::from_str(
             &state

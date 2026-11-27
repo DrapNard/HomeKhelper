@@ -84,6 +84,19 @@ and SecretStore promotion, the next identity use completes the promotion from th
 does not rotate a multi-member cluster: those peers need a unanimous distributed rotation protocol
 before they can safely trust a replacement primary key. It also does not enable crash failover.
 
+The primary exports the current signed member/key snapshot through `nodes.core`'s
+`get_membership_revision` query. Each node imports that document through
+`trust_primary_membership`. On first import, the administrator must provide the primary
+public key from a separately trusted channel. The node verifies the revision signature and digest,
+checks that its configured primary and its own local identity key appear in the snapshot, and
+stores the signed revision plus its signer high-water in SQLite. Later imports must be the immediate
+signed successor; key rollover requires the existing cross-signature. Activation proposals derive
+acknowledgement-verification keys from this stored signed revision, so callers can no longer pair
+member IDs with an unrelated key map. This is an explicit per-node trust/import step today: there is
+no runtime distribution protocol that proves every cluster member has accepted the same revision.
+The SQLite copy is rollbackable, and this membership proof does not provide a quorum lease,
+external fencing, or failover authority.
+
 Application endpoint failover is a separate mechanism: an unreachable advertised app endpoint can
 be withdrawn and another authorized route selected, but this does not transfer primary authority.
 If the primary is permanently lost, the cluster remains fail-closed for policy administration.
