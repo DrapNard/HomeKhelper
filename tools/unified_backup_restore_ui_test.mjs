@@ -66,7 +66,10 @@ let failedRestoreProvider = null;
 let failInventoryRendering = false;
 let removableMountAvailable = true;
 let promptResponse = null;
+const selectedViews = [];
 const context = vm.createContext({
+  fileBrowserPath: '',
+  selectView: (...args) => selectedViews.push(args),
   document: { createElement: (name) => new Element(name), createTextNode: (value) => value },
   visiblePluginIds: new Set(pluginIds),
   window: {
@@ -290,6 +293,22 @@ for (const [index, provider] of pluginIds.entries()) {
     assert.equal(restoreCall.input.destination.includes('/'), false);
   }
 }
+const localRestoreForm = restoreForms[pluginIds.indexOf('backup.core')];
+const openLocalRestore = descendants(localRestoreForm).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Open in Files',
+);
+assert.equal(openLocalRestore.hidden, false, 'successful Files restore offers direct navigation');
+descendants(localRestoreForm).find((element) => element.tagName === 'input').value =
+  'files/another-folder';
+openLocalRestore.onclick();
+assert.equal(context.fileBrowserPath, 'restored/photos');
+assert.deepEqual(selectedViews.at(-1), ['files', 'Files']);
+const s3RestoreForm = restoreForms[pluginIds.indexOf('backup.s3')];
+assert.equal(
+  descendants(s3RestoreForm).find((element) => element.textContent === 'Open in Files').hidden,
+  true,
+  'data-root S3 restores do not link to the separate Files root',
+);
 
 const recoveryRoot = new Element('main');
 await context.renderBackupRecoveryWorkspace(recoveryRoot, { id: 'local-docs', name: 'Local docs' });

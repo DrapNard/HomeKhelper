@@ -17637,11 +17637,22 @@ async function renderUnifiedBackupRestoreWorkspace(
             restoreStatus.className = 'hint backup-restore-feedback';
             restoreStatus.setAttribute('role', 'status');
             restoreStatus.setAttribute('aria-live', 'polite');
+            let restoredFilesPath = null;
+            const openRestoredFolder = ui.button('Open in Files', {
+              variant: 'ghost',
+              icon: 'folder',
+            });
+            openRestoredFolder.hidden = true;
+            openRestoredFolder.onclick = () => {
+              if (!restoredFilesPath) return;
+              fileBrowserPath = restoredFilesPath;
+              selectView('files', 'Files');
+            };
             const restore = ui.button('Restore to new folder', {
               variant: 'primary',
               type: 'submit',
             });
-            restoreForm.append(destinationLabel, restoreStatus, restore);
+            restoreForm.append(destinationLabel, restoreStatus, openRestoredFolder, restore);
             restoreForm.onsubmit = async (event) => {
               event.preventDefault();
               const target = destination.value.trim();
@@ -17671,7 +17682,13 @@ async function renderUnifiedBackupRestoreWorkspace(
                   destination: target,
                 });
                 restoreStatus.textContent = `Restored ${restored.files_restored ?? restored.files ?? 0} file(s) into ${target}.`;
+                restoredFilesPath = target.startsWith('files/')
+                  ? target.slice('files/'.length)
+                  : null;
+                openRestoredFolder.hidden = !restoredFilesPath;
               } catch (error) {
+                restoredFilesPath = null;
+                openRestoredFolder.hidden = true;
                 restoreStatus.textContent = errorMessage(
                   error,
                   `${provider.label} restore failed.`,
