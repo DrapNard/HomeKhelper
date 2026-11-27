@@ -341,6 +341,10 @@ case "$platform" in
         if [[ -e $migration_marker || -L $migration_marker ]]; then
             fail 'an interrupted container-root migration exists; run sudo /usr/lib/homekhelper/recover-debian-install.sh --recover'
         fi
+        activation_journal="${diagnostics_root%/}/var/lib/homekhelper-generations/activation-recovery.json"
+        if [[ -e $activation_journal || -L $activation_journal ]]; then
+            fail 'a generation activation journal is pending; systemd recovery runs before daemon startup; if the service remains down, inspect its journal and run sudo systemctl restart homekhelperd'
+        fi
         verify_linux_install_inventory "$diagnostics_root"
         verify_linux_generation_selection "$diagnostics_root"
         command -v systemctl >/dev/null 2>&1 || fail 'systemctl is unavailable'

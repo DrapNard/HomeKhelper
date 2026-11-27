@@ -164,6 +164,22 @@ TEST_COREC_VERIFY_FAILURE=false HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root"
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation.out"
 grep -Fxq "generation: $generation_id (signature, payloads and selection verified)" \
     "$temporary_directory/generation.out"
+
+# A durable activation journal means a daemon restart may still need to restore the previous
+# pointers and managed-state snapshot. Diagnostics must call out that recovery boundary directly
+# instead of reporting only a generic service or health failure.
+activation_journal="$generation_root/activation-recovery.json"
+printf '%s\n' '{"format_version":1}' > "$activation_journal"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" \
+    > "$temporary_directory/activation-pending.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted a pending generation activation journal' >&2
+    exit 1
+fi
+grep -Fq 'a generation activation journal is pending; systemd recovery runs before daemon startup' \
+    "$temporary_directory/activation-pending.out"
+rm -f -- "$activation_journal"
+
 if TEST_GENERATION_UNSAFE_PATH="$generation_directory" \
     TEST_GENERATION_UNSAFE_METADATA=1000:755 \
     HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \

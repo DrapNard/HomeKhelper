@@ -6194,6 +6194,15 @@ async fn plugin_invoke(
             .get("x-homekhelper-host-access-token")
             .and_then(|value| value.to_str().ok())
         else {
+            if plugin_id == "files.host" {
+                let _ = record_operation_outcome(
+                    &state,
+                    &subject,
+                    &resource,
+                    &operation.capability,
+                    false,
+                );
+            }
             return ApiErrorResponse::new(
                 StatusCode::FORBIDDEN,
                 "administrator elevation token required for protected operation",
@@ -6207,6 +6216,15 @@ async fn plugin_invoke(
         {
             Ok(elevated) if elevated.roles.contains("administrator") => elevated,
             _ => {
+                if plugin_id == "files.host" {
+                    let _ = record_operation_outcome(
+                        &state,
+                        &subject,
+                        &resource,
+                        &operation.capability,
+                        false,
+                    );
+                }
                 return ApiErrorResponse::new(
                     StatusCode::FORBIDDEN,
                     "valid administrator elevation required for protected operation",
@@ -6215,6 +6233,15 @@ async fn plugin_invoke(
             }
         };
         if elevated.id != subject.id {
+            if plugin_id == "files.host" {
+                let _ = record_operation_outcome(
+                    &state,
+                    &subject,
+                    &resource,
+                    &operation.capability,
+                    false,
+                );
+            }
             return ApiErrorResponse::new(
                 StatusCode::FORBIDDEN,
                 "administrator elevation belongs to a different session",
@@ -6297,7 +6324,11 @@ async fn plugin_invoke(
             .into_response();
         }
     };
-    let audit_plugin_operation = matches!(operation.kind, OperationKind::Command);
+    // Host filesystem reads are privileged data access too: listing /root or a protected
+    // configuration directory must leave an audit trail just like a write. Other read-only
+    // plugin queries stay unaudited to avoid turning ordinary dashboard refreshes into noise.
+    let audit_plugin_operation =
+        should_audit_plugin_operation(&plugin_id, &operation_id, &operation.kind);
     if audit_plugin_operation {
         let checks: std::collections::BTreeSet<_> = context
             .authorized_decisions()
@@ -6332,7 +6363,8 @@ async fn plugin_invoke(
         .await
     {
         Ok(value) if audit_plugin_operation => {
-            match record_operation_outcome(&state, &subject, &resource, "plugin.operation", true) {
+            let audit_action = plugin_operation_audit_action(&plugin_id, &operation.capability);
+            match record_operation_outcome(&state, &subject, &resource, audit_action, true) {
                 Ok(()) => Json(value).into_response(),
                 Err(error) => error.into_response(),
             }
@@ -6340,13 +6372,8 @@ async fn plugin_invoke(
         Ok(value) => Json(value).into_response(),
         Err(error) => {
             if audit_plugin_operation {
-                let _ = record_operation_outcome(
-                    &state,
-                    &subject,
-                    &resource,
-                    "plugin.operation",
-                    false,
-                );
+                let audit_action = plugin_operation_audit_action(&plugin_id, &operation.capability);
+                let _ = record_operation_outcome(&state, &subject, &resource, audit_action, false);
             }
             (
                 StatusCode::BAD_REQUEST,
@@ -6356,6 +6383,22 @@ async fn plugin_invoke(
             )
                 .into_response()
         }
+    }
+}
+
+fn should_audit_plugin_operation(
+    plugin_id: &str,
+    operation_id: &str,
+    kind: &OperationKind,
+) -> bool {
+    matches!(kind, OperationKind::Command) || (plugin_id == "files.host" && operation_id == "list")
+}
+
+fn plugin_operation_audit_action<'a>(plugin_id: &str, capability: &'a str) -> &'a str {
+    if plugin_id == "files.host" {
+        capability
+    } else {
+        "plugin.operation"
     }
 }
 
@@ -8465,6 +8508,121 @@ mod tests {
     };
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct HostFilesAuditTestPlugin;
+
+    #[async_trait::async_trait]
+    impl Plugin for HostFilesAuditTestPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "files.host".into(),
+                name: "Host files test".into(),
+                version: "0.1.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec!["linux".into()],
+            }
+        }
+
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "list".into(),
+                title: "List host directory".into(),
+                description: "Test host filesystem listing audit.".into(),
+                kind: OperationKind::Query,
+                capability: "filesystem.host.read".into(),
+                input_example: serde_json::json!({"path":"/"}),
+            }]
+        }
+
+        fn operation_resource(
+            &self,
+            operation: &str,
+            _input: &serde_json::Value,
+        ) -> anyhow::Result<String> {
+            anyhow::ensure!(operation == "list", "unknown test operation");
+            Ok("host-file:/".into())
+        }
+
+        async fn invoke(
+            &self,
+            operation: &str,
+            _input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            anyhow::ensure!(operation == "list", "unknown test operation");
+            Ok(serde_json::json!({"entries":[]}))
+        }
+    }
+
+    #[tokio::test]
+    async fn host_files_listing_requires_session_elevation_and_is_audited() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        let administrator = core
+            .auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let elevation = core
+            .auth
+            .issue_host_access_token(administrator.id, &session.token)
+            .unwrap();
+        core.policy
+            .upsert_rule(&AclRule {
+                id: "host-files-audit-allow-read".into(),
+                priority: 100,
+                subject: homekhelper_core::AclSubject::User("admin".into()),
+                resource: "host-file:*".into(),
+                action: "filesystem.host.read".into(),
+                effect: homekhelper_core::AclEffect::Allow,
+            })
+            .unwrap();
+        core.plugins
+            .register(Arc::new(HostFilesAuditTestPlugin))
+            .await
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+        );
+        headers.insert(
+            "x-csrf-token",
+            HeaderValue::from_str(&session.csrf_token).unwrap(),
+        );
+        let invoke = |headers| {
+            plugin_invoke(
+                State(ApiState::new(Arc::clone(&core), false, true)),
+                headers,
+                Path(("files.host".into(), "list".into())),
+                Json(serde_json::json!({"path":"/"})),
+            )
+        };
+
+        let locked = invoke(headers.clone()).await;
+        assert_eq!(locked.status(), StatusCode::FORBIDDEN);
+        assert!(core.audit.list(100).unwrap().iter().any(|record| {
+            record.resource == "host-file:/"
+                && record.action == "filesystem.host.read"
+                && !record.allowed
+        }));
+
+        headers.insert(
+            "x-homekhelper-host-access-token",
+            HeaderValue::from_str(&elevation.token).unwrap(),
+        );
+        let response = invoke(headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(core.audit.list(100).unwrap().iter().any(|record| {
+            record.resource == "host-file:/"
+                && record.action == "filesystem.host.read"
+                && record.allowed
+                && record.reason == "completed"
+        }));
+    }
 
     #[tokio::test]
     async fn own_password_change_requires_csrf_and_current_password_then_revokes_credentials() {
