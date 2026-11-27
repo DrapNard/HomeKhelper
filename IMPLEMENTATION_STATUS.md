@@ -50,6 +50,12 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   same filesystem by UUID, and then completes backup/verify/restore, no-overwrite, retention and
   tamper checks. The test runner synchronizes QMP on the host side and exposes QMP only for this
   explicitly attached guest device.
+- Managed-volume retirement passed in a Debian VM with a separate Btrfs QCOW mounted and registered
+  through the official `storage.mount` flow. Two live Docker workloads used distinct subvolumes;
+  after the selected volume was retired with fresh elevation, its sibling marker and the second
+  running workload remained intact. A proxy then dropped the completed response, and replay of the
+  identical request ID and catalog snapshot returned `complete` without a second deletion. All test
+  subvolumes were removed through the approved API and the Btrfs mount was unregistered/unmounted.
 - All CPU-bound commands were limited to one logical core. No physical host disk, external host
   network, or macOS test was used. These focused source/browser tests are not a new signed candidate
   covering every change in this subsection.
