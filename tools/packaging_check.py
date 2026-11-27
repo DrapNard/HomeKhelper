@@ -680,7 +680,7 @@ def check_debian_installer() -> None:
         "install --directory --owner root --group root --mode 0755 \"$generation_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0700 \"$state_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0750 \"$share_directory\"",
-        "install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d /etc/exports.d",
+        "install --directory --owner root --group root --mode 0755 /etc/samba/homekhelper.d /etc/exports.d",
         "systemctl restart homekhelper-privileged.service",
         "systemctl restart homekhelperd.service",
         'recovery_helper="$template_directory/recover-debian-install.sh"',

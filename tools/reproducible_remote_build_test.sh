@@ -69,6 +69,13 @@ case "${1:-}" in
         [[ ${FAKE_FETCH_FAILURE:-0} != 1 ]] || exit 17
         ;;
     build)
+        for override in CARGO_BUILD_TARGET CARGO_ENCODED_RUSTFLAGS \
+            CARGO_PROFILE_RELEASE_OPT_LEVEL RUSTC_BOOTSTRAP RUSTC_WRAPPER; do
+            if [[ -v $override ]]; then
+                printf 'build inherited unsafe reproducibility override: %s\n' "$override" >&2
+                exit 19
+            fi
+        done
         : >"$FAKE_BUILD_MARKER"
         [[ ${FAKE_BUILD_FAILURE:-0} != 1 ]] || exit 18
         mkdir -p -- "$CARGO_TARGET_DIR/release"
@@ -108,6 +115,11 @@ prepare_remote_root() {
 
 run_remote_builder() {
     env PATH="$fake_bin:$PATH" \
+        CARGO_BUILD_TARGET=aarch64-unknown-linux-gnu \
+        CARGO_ENCODED_RUSTFLAGS='--cfg remote_override' \
+        CARGO_PROFILE_RELEASE_OPT_LEVEL=0 \
+        RUSTC_BOOTSTRAP=1 \
+        RUSTC_WRAPPER=/tmp/untrusted-rustc-wrapper \
         FAKE_BUILD_MARKER="$temporary_root/build-ran" \
         bash "$source_root/tools/reproducible_remote_build.sh" \
             "$remote_root" "$archive_sha256" "$rustc_b64" "$cargo_b64" \

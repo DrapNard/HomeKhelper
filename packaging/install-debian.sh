@@ -348,7 +348,7 @@ install --directory --owner root --group "$service_group" --mode 0750 /etc/homek
 install --directory --owner root --group root --mode 0755 /usr/lib/homekhelper
 # These typed provider include directories must exist before the privileged helper starts: its
 # systemd sandbox permits only these paths and rejects missing ReadWritePaths at namespace setup.
-install --directory --owner root --group root --mode 0755 /etc/samba/smb.conf.d /etc/exports.d
+install --directory --owner root --group root --mode 0755 /etc/samba/homekhelper.d /etc/exports.d
 install_targets=()
 declare -A target_sources=()
 for binary in "${managed_binaries[@]}"; do

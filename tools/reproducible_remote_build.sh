@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Do not let the service account's caller environment silently change Cargo's target, profile,
+# compiler, or rustflags after the client verified the pinned toolchain and source archive.
+while IFS= read -r variable; do
+    case "$variable" in
+        CARGO_BUILD_TARGET | CARGO_ENCODED_RUSTFLAGS | CARGO_INCREMENTAL | CARGO_PROFILE_* | \
+            CARGO_TARGET_* | RUSTC | RUSTC_BOOTSTRAP | RUSTC_WRAPPER | \
+            RUSTC_WORKSPACE_WRAPPER | RUSTFLAGS)
+            unset "$variable"
+            ;;
+    esac
+done < <(compgen -e)
+
 if [[ $# != 7 ]]; then
     printf '%s\n' \
         'usage: reproducible_remote_build.sh TEMP_ROOT ARCHIVE_SHA256 RUSTC_B64 CARGO_B64 RUSTC_IDENTITY_B64 CARGO_IDENTITY_B64 HOST_TRIPLE' >&2

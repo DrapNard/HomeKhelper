@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Cargo accepts several environment overrides that silently outrank the command-line or
+# RUSTFLAGS values supplied below. They can make two path-independent builds use different
+# targets, compiler wrappers, profile settings, or rustflags. Keep those knobs out of both local
+# builds and the remote builder's later build command.
+while IFS= read -r variable; do
+    case "$variable" in
+        CARGO_BUILD_TARGET | CARGO_ENCODED_RUSTFLAGS | CARGO_INCREMENTAL | CARGO_PROFILE_* | \
+            CARGO_TARGET_* | RUSTC | RUSTC_BOOTSTRAP | RUSTC_WRAPPER | \
+            RUSTC_WORKSPACE_WRAPPER | RUSTFLAGS)
+            unset "$variable"
+            ;;
+    esac
+done < <(compgen -e)
+
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly temporary_root=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-reproducible-build.XXXXXXXX")
 readonly remote_target=${HOMEKHELPER_REPRODUCIBLE_SSH_TARGET:-}

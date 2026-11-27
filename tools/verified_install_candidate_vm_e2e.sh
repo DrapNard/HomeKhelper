@@ -19,10 +19,20 @@ readonly vm_root=$(cd -- "$HOMEKHELPER_VM_ROOT" && pwd -P)
 readonly ssh_key="${HOMEKHELPER_VM_SSH_KEY:-$vm_root/id_ed25519}"
 readonly known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
 readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
+command -v taskset >/dev/null 2>&1 || {
+    printf '%s\n' 'taskset is required to pin release builds to one CPU' >&2
+    exit 2
+}
+readonly allowed_cpus=$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status)
+readonly verify_cpu=${allowed_cpus%%[-,]*}
+[[ $verify_cpu =~ ^[0-9]+$ ]] || {
+    printf 'cannot select one allowed CPU from Cpus_allowed_list: %s\n' "$allowed_cpus" >&2
+    exit 2
+}
 mkdir -m 0700 -- "$temporary_directory"
 export TMPDIR="$temporary_directory"
 
-cpu2() { nice -n 19 taskset -c 2 "$@"; }
+cpu() { nice -n 19 taskset -c "$verify_cpu" "$@"; }
 printf 'Current source commit: %s\n' "$(git -C "$root_directory" rev-parse HEAD)"
 git -C "$root_directory" status --porcelain=v1 --untracked-files=all \
     > "$record_directory/worktree.txt"
@@ -47,18 +57,18 @@ df -h "$target_directory" "$record_directory"
 
 # This creates only an ephemeral acceptance signing key. The candidate builder deletes its private
 # key on exit; the public key and signature remain alongside the temporary evidence for review.
-cpu2 env CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$target_directory" \
+cpu env CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$target_directory" \
     "$root_directory/tools/candidate_artifact.sh" create "$record_directory" 2>&1 \
-    | cpu2 tee "$record_directory/candidate-create.log"
-cpu2 env CARGO_TARGET_DIR="$target_directory" \
+    | cpu tee "$record_directory/candidate-create.log"
+cpu env CARGO_TARGET_DIR="$target_directory" \
     "$root_directory/tools/candidate_artifact.sh" verify "$record_directory"
 
-cpu2 env CARGO_TARGET_DIR="$target_directory" \
+cpu env CARGO_TARGET_DIR="$target_directory" \
     HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E=1 \
     HOMEKHELPER_SIGNED_CANDIDATE_DIR="$record_directory" \
     "$root_directory/tools/verified_install_vm_e2e.sh" 2>&1 \
-    | cpu2 tee "$record_directory/verified-install-vm-e2e.log"
+    | cpu tee "$record_directory/verified-install-vm-e2e.log"
 
-cpu2 env CARGO_TARGET_DIR="$target_directory" \
+cpu env CARGO_TARGET_DIR="$target_directory" \
     "$root_directory/tools/candidate_artifact.sh" verify "$record_directory"
 printf 'Fresh signed candidate and installer recovery evidence: %s\n' "$record_directory"

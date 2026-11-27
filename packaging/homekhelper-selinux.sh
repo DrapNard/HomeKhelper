@@ -68,10 +68,13 @@ restore_policy_contexts() {
     restorecon -F /usr/bin/homekhelperd /usr/bin/homekhelper-generation-resolver /usr/bin/corec \
         /usr/bin/homekhelper-privileged \
         || return
+    if [[ -x /usr/bin/testparm ]]; then
+        restorecon -F /usr/bin/testparm || return
+    fi
     local path
     for path in /var/lib/homekhelper /var/lib/homekhelper-generations \
         /var/lib/homekhelper-privileged /run/homekhelper \
-        /run/homekhelper-wasm-auth; do
+        /run/homekhelper-wasm-auth /etc/samba/homekhelper.d; do
         [[ -e $path || -L $path ]] || continue
         restorecon -RF "$path" || return
     done

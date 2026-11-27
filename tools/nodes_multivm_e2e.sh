@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prove the Nodes HTTPS control plane between two disposable Debian VMs. The VMs communicate
 # only through a QEMU socket LAN (192.168.250.0/24); the host receives no route or listener
-# other than each VM's loopback-only SSH forward. This test intentionally creates temporary
+# other than each VM's loopback-only SSH forward. VM roots may live in /tmp or /dev/shm so the
+# bounded overlays can avoid host /tmp tmpfs quotas. This test intentionally creates temporary
 # certificates and API credentials, and deletes both VM roots when it exits.
 set -euo pipefail
 
@@ -25,12 +26,12 @@ command -v realpath >/dev/null || {
 }
 readonly vm_a_root=$(realpath --canonicalize-missing -- "$vm_a_root_requested")
 readonly vm_b_root=$(realpath --canonicalize-missing -- "$vm_b_root_requested")
-[[ $vm_a_root =~ ^/tmp/homekhelper-nodes-a-[A-Za-z0-9._-]+$ ]] || {
-    printf '%s\n' 'VM A root must be a direct, disposable /tmp/homekhelper-nodes-a-* directory' >&2
+[[ $vm_a_root =~ ^(/tmp|/dev/shm)/homekhelper-nodes-a-[A-Za-z0-9._-]+$ ]] || {
+    printf '%s\n' 'VM A root must be a direct disposable child of /tmp or /dev/shm' >&2
     exit 2
 }
-[[ $vm_b_root =~ ^/tmp/homekhelper-nodes-b-[A-Za-z0-9._-]+$ ]] || {
-    printf '%s\n' 'VM B root must be a direct, disposable /tmp/homekhelper-nodes-b-* directory' >&2
+[[ $vm_b_root =~ ^(/tmp|/dev/shm)/homekhelper-nodes-b-[A-Za-z0-9._-]+$ ]] || {
+    printf '%s\n' 'VM B root must be a direct disposable child of /tmp or /dev/shm' >&2
     exit 2
 }
 readonly vm_a_port="${HOMEKHELPER_NODES_MULTIVM_VM_A_SSH_PORT:-2241}"
@@ -40,7 +41,7 @@ readonly administrator_password=$(openssl rand -base64 24 | tr -d '\n')
 readonly certificate_directory=$(mktemp -d "${TMPDIR:-/tmp}/homekhelper-nodes-certificates.XXXXXX")
 
 cleanup_vm() {
-    local vm_root=$1 ssh_port=$2
+    local vm_root=$1 ssh_port=$2 status=$3
     if [[ -f $vm_root/id_ed25519 && -f $vm_root/known_hosts ]]; then
         ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$vm_root/known_hosts" -i "$vm_root/id_ed25519" -p "$ssh_port" \
@@ -52,14 +53,22 @@ cleanup_vm() {
     if [[ -s $vm_root/swtpm.pid ]] && kill -0 "$(<"$vm_root/swtpm.pid")" 2>/dev/null; then
         kill "$(<"$vm_root/swtpm.pid")" 2>/dev/null || true
     fi
-    rm -rf -- "$vm_root"
+    if [[ $status == 0 ]]; then
+        rm -rf -- "$vm_root"
+    else
+        printf 'preserving disposable Nodes VM evidence after failure: %s\n' "$vm_root" >&2
+    fi
 }
 cleanup() {
-    cleanup_vm "$vm_b_root" "$vm_b_port"
-    cleanup_vm "$vm_a_root" "$vm_a_port"
+    local status=$?
+    cleanup_vm "$vm_b_root" "$vm_b_port" "$status"
+    cleanup_vm "$vm_a_root" "$vm_a_port" "$status"
     rm -rf -- "$certificate_directory"
+    return "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 [[ ! -e $vm_a_root && ! -e $vm_b_root ]] || {
     printf '%s\n' 'refusing to reuse a Nodes test VM root; choose new roots or remove old disposable VMs' >&2
@@ -81,6 +90,58 @@ copy_to_vm() {
         "$source" "root@127.0.0.1:$destination"
 }
 
+restrict_guest_egress() {
+    local vm_root=$1 ssh_port=$2
+    ssh_vm "$vm_root" "$ssh_port" bash -s <<'REMOTE'
+set -euo pipefail
+for command in iptables ip6tables; do
+    command -v "$command" >/dev/null || {
+        printf 'required guest firewall command is missing: %s\n' "$command" >&2
+        exit 1
+    }
+done
+# The QEMU user-mode NIC provides the only external route. Restrict that interface to DNS,
+# HTTPS, and replies to the loopback-forwarded host SSH session. The private Nodes socket LAN
+# is a separate interface and remains available for inter-node HTTPS and API traffic.
+iptables -I OUTPUT 1 -o ens3 -p tcp -s 10.0.2.15 --sport 22 -d 10.0.2.2 -j ACCEPT
+iptables -I OUTPUT 2 -o ens3 -p udp -d 10.0.2.3 --dport 53 -j ACCEPT
+iptables -I OUTPUT 3 -o ens3 -p tcp -d 10.0.2.3 --dport 53 -j ACCEPT
+iptables -I OUTPUT 4 -o ens3 -p tcp --dport 443 -j ACCEPT
+iptables -I OUTPUT 5 -o ens3 -j REJECT
+ip6tables -I OUTPUT 1 -o ens3 -p udp --dport 53 -j ACCEPT
+ip6tables -I OUTPUT 2 -o ens3 -p tcp --dport 53 -j ACCEPT
+ip6tables -I OUTPUT 3 -o ens3 -p tcp --dport 443 -j ACCEPT
+ip6tables -I OUTPUT 4 -o ens3 -j REJECT
+REMOTE
+}
+
+ensure_debian_apt_https() {
+    local vm_root=$1 ssh_port=$2
+    ssh_vm "$vm_root" "$ssh_port" bash -s <<'REMOTE'
+set -euo pipefail
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+apt = Path('/etc/apt')
+sources = [apt / 'sources.list', *sorted((apt / 'sources.list.d').glob('*.list')),
+           *sorted((apt / 'sources.list.d').glob('*.sources'))]
+for path in sources:
+    if not path.is_file() or path.is_symlink():
+        continue
+    text = path.read_text(encoding='utf-8')
+    text = re.sub(
+        r'(?i)http://(?=(?:deb|security)\.debian\.org(?:/|\b))',
+        'https://',
+        text,
+    )
+    if re.search(r'(?i)http://', text):
+        raise SystemExit(f'refusing non-HTTPS APT source in {path}')
+    path.write_text(text, encoding='utf-8')
+PY
+REMOTE
+}
+
 provision() {
     local vm_root=$1 vm_name=$2 ssh_port=$3 mode=$4 address=$5 mac=$6
     HOMEKHELPER_PROVISION_VM=1 HOMEKHELPER_VM_ROOT="$vm_root" HOMEKHELPER_VM_NAME="$vm_name" \
@@ -92,8 +153,21 @@ provision() {
 
 install_vm() {
     local vm_root=$1 ssh_port=$2
-    HOMEKHELPER_VM_ROOT="$vm_root" HOMEKHELPER_VM_SSH_PORT="$ssh_port" \
-        "$root_directory/tools/install_vm_e2e.sh"
+    if HOMEKHELPER_VM_ROOT="$vm_root" HOMEKHELPER_VM_SSH_PORT="$ssh_port" \
+        "$root_directory/tools/install_vm_e2e.sh"; then
+        return 0
+    else
+        local status=$?
+        printf '\n--- installer failure evidence from %s ---\n' "$vm_root" >&2
+        ssh_vm "$vm_root" "$ssh_port" bash -s <<'REMOTE' >&2 || true
+set +e
+systemctl status --no-pager homekhelper-privileged.service homekhelperd.service
+journalctl -b --no-pager -n 160 -u homekhelper-privileged.service -u homekhelperd.service
+journalctl -k -b --no-pager -n 80
+df -hT /
+REMOTE
+        return "$status"
+    fi
 }
 
 generate_certificates() {
@@ -126,6 +200,7 @@ configure_vm() {
         copy_to_vm "$vm_root" "$ssh_port" "$root_directory/tools/nodes_e2e_power_mock.py" \
             /usr/local/libexec/homekhelper-nodes-e2e-power-mock.py
     fi
+    ensure_debian_apt_https "$vm_root" "$ssh_port"
     ssh_vm "$vm_root" "$ssh_port" "ADDRESS=$(printf '%q' "$address") PASSWORD=$(printf '%q' "$administrator_password") POWER_MOCK=$(printf '%q' "$power_mock") bash -s" <<'REMOTE'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -214,7 +289,8 @@ post_vm() {
     ssh_vm "$vm_root" "$ssh_port" "OPERATION=$(printf '%q' "$operation") PAYLOAD_B64=$(printf '%q' "$encoded") PASSWORD=$(printf '%q' "$administrator_password") bash -s" <<'REMOTE'
 set -euo pipefail
 jar=$(mktemp)
-trap 'rm -f -- "$jar"' EXIT
+response=$(mktemp)
+trap 'rm -f -- "$jar" "$response"' EXIT
 login=$(curl --fail --silent --show-error --cookie-jar "$jar" --header 'content-type: application/json' \
   --data "$(python3 - "$PASSWORD" <<'PY'
 import json, sys
@@ -222,9 +298,20 @@ print(json.dumps({'username': 'nodes-admin', 'password': sys.argv[1]}))
 PY
 )" http://127.0.0.1:9080/api/v1/auth/login)
 csrf=$(printf '%s' "$login" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrf_token"])')
-printf '%s' "$PAYLOAD_B64" | base64 -d | curl --fail --silent --show-error --cookie "$jar" \
+if ! status=$(printf '%s' "$PAYLOAD_B64" | base64 -d | curl --silent --show-error \
+  --output "$response" --write-out '%{http_code}' --cookie "$jar" \
   --header "x-csrf-token: $csrf" --header 'content-type: application/json' --data-binary @- \
-  "http://127.0.0.1:9080/api/v1/plugins/nodes.core/operations/$OPERATION"
+  "http://127.0.0.1:9080/api/v1/plugins/nodes.core/operations/$OPERATION"); then
+  printf 'Nodes operation %s transport failed; response body: ' "$OPERATION" >&2
+  cat "$response" >&2
+  exit 1
+fi
+if [[ ! $status =~ ^2[0-9][0-9]$ ]]; then
+  printf 'Nodes operation %s returned HTTP %s; response body: ' "$OPERATION" "$status" >&2
+  cat "$response" >&2
+  exit 1
+fi
+cat "$response"
 REMOTE
 }
 
@@ -331,6 +418,10 @@ put_transport_token() {
 printf '%s\n' 'Provisioning isolated Nodes control-plane VMs...'
 provision "$vm_a_root" homekhelper-nodes-a "$vm_a_port" listen 192.168.250.1/24 52:54:00:25:00:01
 provision "$vm_b_root" homekhelper-nodes-b "$vm_b_port" connect 192.168.250.2/24 52:54:00:25:00:02
+restrict_guest_egress "$vm_a_root" "$vm_a_port"
+restrict_guest_egress "$vm_b_root" "$vm_b_port"
+ensure_debian_apt_https "$vm_a_root" "$vm_a_port"
+ensure_debian_apt_https "$vm_b_root" "$vm_b_port"
 install_vm "$vm_a_root" "$vm_a_port"
 install_vm "$vm_b_root" "$vm_b_port"
 generate_certificates

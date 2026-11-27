@@ -4,6 +4,9 @@ require {
     type init_t;
     type var_lib_t;
     type var_run_t;
+    type systemd_systemctl_exec_t;
+    type samba_unit_file_t;
+    type smbd_t;
     attribute port_type;
     class tcp_socket { name_bind create listen accept getattr setopt read write shutdown };
     class unix_stream_socket { create bind listen accept getattr read write shutdown connectto };
@@ -13,6 +16,7 @@ require {
     class file { append create getattr ioctl lock open read rename setattr unlink write map execute execute_no_trans entrypoint };
     class process { getattr signal getcap setrlimit };
     class process2 nnp_transition;
+    class service reload;
     class capability { dac_override dac_read_search net_bind_service };
 }
 
@@ -68,6 +72,12 @@ files_type(homekhelper_privileged_legacy_t)
 
 type homekhelper_privileged_runtime_t;
 files_type(homekhelper_privileged_runtime_t)
+
+type homekhelper_samba_config_t;
+files_type(homekhelper_samba_config_t)
+
+type homekhelper_testparm_exec_t;
+files_type(homekhelper_testparm_exec_t)
 
 type homekhelper_privileged_socket_t;
 files_type(homekhelper_privileged_socket_t)
@@ -145,6 +155,14 @@ allow homekhelper_privileged_t homekhelper_privileged_state_t:file { append crea
 allow homekhelper_privileged_t homekhelper_privileged_legacy_t:dir { getattr open read search };
 allow homekhelper_privileged_t homekhelper_privileged_legacy_t:file { getattr ioctl open read unlink };
 allow homekhelper_privileged_t homekhelperd_state_t:dir { getattr open read search };
+allow homekhelper_privileged_t homekhelper_samba_config_t:dir { add_name getattr open remove_name search write };
+allow homekhelper_privileged_t homekhelper_samba_config_t:file { create getattr open read rename unlink write };
+type_transition homekhelper_privileged_t homekhelper_samba_config_t:file homekhelper_samba_config_t;
+allow homekhelper_privileged_t homekhelper_testparm_exec_t:file { execute execute_no_trans getattr ioctl map open read };
+allow homekhelper_privileged_t systemd_systemctl_exec_t:file { execute execute_no_trans map open read };
+allow homekhelper_privileged_t samba_unit_file_t:service reload;
+allow smbd_t homekhelper_samba_config_t:dir search;
+allow smbd_t homekhelper_samba_config_t:file { getattr open read };
 files_search_var_lib(homekhelper_privileged_t)
 
 # Basic process startup and dynamic runtime access. These interfaces do not grant execution of

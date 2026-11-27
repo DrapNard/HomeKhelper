@@ -39,6 +39,9 @@ COMPOSE_STARTUP_RECOVERY_GATE = (
 COMPOSE_STARTUP_RECOVERY_GUEST = (
     Path(__file__).parent / "compose_startup_recovery_vm_e2e.py"
 ).read_text()
+PODMAN_COMPOSE_MIGRATION_UI_GATE = (
+    Path(__file__).parent / "podman_compose_migration_ui_vm_e2e.sh"
+).read_text()
 SNAPSHOT_QUIESCENCE_VM_GATE = (
     Path(__file__).parent / "snapshot_quiescence_vm_e2e.sh"
 ).read_text()
@@ -285,6 +288,16 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("snapshot-quiescence-vm-e2e:", makefile)
         docs = (Path(__file__).parents[1] / "docs/operations/linux-v0-acceptance.md").read_text()
         self.assertIn("Snapshot-helper SIGKILL recovery", docs)
+
+    def test_podman_compose_migration_gate_binds_candidate_to_exact_worktree(self):
+        gate = PODMAN_COMPOSE_MIGRATION_UI_GATE
+        self.assertIn('candidate_artifact.sh" verify "$candidate_directory"', gate)
+        self.assertIn("verify_candidate_worktree() {", gate)
+        self.assertIn('candidate_directory/worktree.txt', gate)
+        self.assertIn("signed candidate worktree inventory does not exactly match this checkout", gate)
+        self.assertEqual(gate.count("verify_candidate_worktree\n"), 2)
+        self.assertIn('git_bytes("status", "--porcelain=v1", "-z", "--untracked-files=all")', gate)
+        self.assertIn('hashlib.sha256(path.read_bytes()).hexdigest()', gate)
 
     def _create_signed_archive_only_candidate(self, candidate: Path) -> bytes:
         payloads = {
@@ -1425,7 +1438,8 @@ class AcceptanceHarnessTests(unittest.TestCase):
             CANDIDATE_GATE,
         )
         self.assertIn("CARGO_BUILD_JOBS=1", CANDIDATE_GATE)
-        self.assertIn("taskset -c 2", CANDIDATE_GATE)
+        self.assertIn("readonly verify_cpu=${allowed_cpus%%[-,]*}", CANDIDATE_GATE)
+        self.assertIn('cpu() { nice -n 19 taskset -c "$verify_cpu" "$@"; }', CANDIDATE_GATE)
         self.assertIn('candidate_artifact.sh" create', CANDIDATE_GATE)
         self.assertIn('verified_install_vm_e2e.sh"', CANDIDATE_GATE)
         self.assertIn("command -v setfacl", CANDIDATE_GATE)

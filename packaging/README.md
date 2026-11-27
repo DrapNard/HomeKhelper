@@ -59,10 +59,12 @@ Current Fedora 45 validation found no AVCs with the stock targeted policy becaus
 these services as `unconfined_service_t`. That verifies startup under enforcing mode only; it is
 not evidence of an application-specific SELinux confinement policy, so enforcing installs remain
 blocked until a reviewed policy is shipped.
-An unshipped policy prototype in `selinux/` compiles on Fedora 45 and has only passed daemon-start,
-health, and read-only-helper checks in a disposable guest. Its installer activation guard remains
-hard-disabled, and it is not included in signed packages. It does not change Fedora enforcing-mode
-support or the fail-closed installer behavior.
+The source policy in `packaging/selinux/` now has a disposable Fedora 45 Enforcing check for the
+SMB share path: one managed share was created, updated, removed, and a failed apply restored the
+empty definition and fragment. This does not validate the other privileged providers, package
+upgrade/recovery, or all helper operations. The installer activation guard remains hard-disabled,
+and the policy is not included in signed packages; Fedora Enforcing installation therefore still
+fails closed.
 `--allow-unsupported-filesystem` is available only to explicitly exercise installs on disposable
 development/test guests without Btrfs; it disables the managed-state filesystem guarantee and
 must not be used for production installations. The installer also requires `python3` for
@@ -320,8 +322,13 @@ For Samba, an administrator must add the following explicit include to the `[glo
 the reviewed `/etc/samba/smb.conf` before enabling HomeKhelper share application:
 
 ```text
-include = /etc/samba/smb.conf.d/homekhelper.conf
+include = /etc/samba/homekhelper.d/shares.conf
 ```
+
+The Linux installer creates `/etc/samba/homekhelper.d` as a root-owned `0755` directory. If
+Samba is installed later, the directory is already ready for the fragment. HomeKhelper writes
+only its `shares.conf` fragment and validates it with `testparm`; the main Samba configuration
+remains administrator-managed.
 
 The helper refuses to edit the administrator-owned main Samba configuration or apply SMB shares
 until this include is present.

@@ -21,6 +21,56 @@ readonly token=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 readonly remote_root="/var/tmp/homekhelper-podman-compose-migration-$token"
 readonly remote_override_snapshot="/var/tmp/homekhelper-podman-override-$token"
 
+verify_candidate_worktree() {
+    python3 - "$project_root" "$candidate_directory/worktree.txt" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+inventory_path = Path(sys.argv[2])
+
+def git_bytes(*args):
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, stdout=subprocess.PIPE
+    ).stdout
+
+status = git_bytes("status", "--porcelain=v1", "-z", "--untracked-files=all")
+changed = set(git_bytes("diff", "--no-renames", "--name-only", "-z", "HEAD").split(b"\0"))
+untracked = set(git_bytes("ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
+changed.discard(b"")
+untracked.discard(b"")
+records = ["format homekhelper-worktree-inventory-v1\n"]
+records.append(f"commit {git_bytes('rev-parse', 'HEAD').decode('ascii').strip()}\n")
+records.append(f"status-sha256 {hashlib.sha256(status).hexdigest()}\n")
+for raw_path in sorted(changed | untracked):
+    path = root / os.fsdecode(raw_path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        records.append(f"deleted {raw_path.hex()} - -\n")
+        continue
+    mode = format(stat.S_IMODE(info.st_mode), "04o")
+    if stat.S_ISREG(info.st_mode):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        kind = "file"
+    elif stat.S_ISLNK(info.st_mode):
+        digest = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        kind = "symlink"
+    else:
+        raise SystemExit(f"cannot bind a special worktree path into the candidate: {path}")
+    records.append(f"{kind} {raw_path.hex()} {mode} {digest}\n")
+
+if inventory_path.is_symlink() or not inventory_path.is_file():
+    raise SystemExit("signed candidate worktree inventory is missing or unsafe")
+if inventory_path.read_text(encoding="ascii") != "".join(records):
+    raise SystemExit("signed candidate worktree inventory does not exactly match this checkout")
+PY
+}
+
 [[ ${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1} == 127.0.0.1 && $ssh_target == root@127.0.0.1 ]] || {
     printf '%s\n' 'This acceptance runner permits only a loopback SSH forward to the disposable VM.' >&2
     exit 2
@@ -265,6 +315,7 @@ scp_vm() {
 }
 
 nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+verify_candidate_worktree
 ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13'
 ssh_vm 'command -v podman >/dev/null && command -v chromium >/dev/null && command -v mkfs.btrfs >/dev/null && systemctl is-active --quiet homekhelperd.service && systemctl is-active --quiet homekhelper-privileged.service'
 
@@ -412,4 +463,5 @@ printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
         "bash -c 'IFS= read -r -d \"\" HOMEKHELPER_UI_PASSWORD; export HOMEKHELPER_UI_PASSWORD HOMEKHELPER_RUN_PODMAN_COMPOSE_MIGRATION_UI_VM_E2E=1; exec python3 \"$remote_root/podman_compose_migration_ui_browser_e2e.py\"'"
 remote_completed=true
 nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
+verify_candidate_worktree
 printf 'Podman multi-service Compose migration passed on signed candidate %s.\n' "$candidate_commit"

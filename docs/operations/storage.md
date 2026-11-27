@@ -93,6 +93,56 @@ unit; an inactive legacy record cannot be auto-recovered because its original bl
 not saved. Unmount and remount that filesystem through `storage.core` to write a record with the
 separate block identity before relying on boot-time recovery.
 
+### Btrfs outage triage and rescue
+
+This procedure is for preserving data and collecting evidence when a managed Btrfs root is missing,
+does not mount, or no longer matches its HomeKhelper record. It is deliberately not an automatic
+repair workflow. Keep the affected applications stopped while the root's identity or health is
+uncertain. Do not replace its registration with a newly discovered device just because the path
+looks similar: the filesystem UUID, device membership, filesystem type, and exact mount target all
+need to match the saved record.
+
+Start with read-only identity and mount checks, and save their output with the incident record:
+
+```sh
+lsblk -o NAME,TYPE,FSTYPE,UUID,MAJ:MIN,MOUNTPOINTS
+findmnt --mountpoint /mnt/homekhelper/storage/ID -o TARGET,SOURCE,FSTYPE,OPTIONS
+```
+
+If the recorded mount is live, collect Btrfs status without changing it:
+
+```sh
+btrfs filesystem show /mnt/homekhelper/storage/ID
+btrfs filesystem usage -T /mnt/homekhelper/storage/ID
+btrfs device stats /mnt/homekhelper/storage/ID
+btrfs subvolume list -t /mnt/homekhelper/storage/ID
+```
+
+Compare the results with `storage.mount/list` and the registered storage-root ID. A registered
+mount whose transient systemd unit is safely inactive may be restored using the typed
+`storage.mount/recover` operation, after confirming the intended ID and obtaining fresh
+administrator authorization. That operation takes the source, filesystem, target, and options from
+the root-owned record and revalidates the live device identity. If the device UUID, major:minor,
+filesystem, mount target, Btrfs member set, or subvolume layout is unexpected, stop there: preserve
+the original devices and registration, do not start workloads, and escalate with the collected
+output. Do not unregister/re-register, reformat, delete snapshots, or try another device path to
+make the UI show the volume.
+
+For rescue-media inspection, first ensure the filesystem is not mounted by the running system and
+all expected member devices are present. Prefer a block-level copy or snapshot of every member and
+inspect that copy. If an experienced responder must inspect the originals, use a separate rescue
+mount point with both `ro` and `nologreplay`; Btrfs may replay its tree log even on an ordinary
+read-only mount. Do not use degraded mounts or write-capable rescue options as an exploratory step.
+An offline structural check, if requested by a filesystem specialist, must use `btrfs check
+--readonly` on an unmounted filesystem. Never run `btrfs check --repair` as a routine recovery
+measure; the Btrfs documentation warns that it cannot repair every corruption case and recommends
+using it only with expert guidance. See the upstream [Btrfs administration guide](https://btrfs.readthedocs.io/en/stable/Administration.html)
+and [`btrfs check` reference](https://btrfs.readthedocs.io/en/stable/btrfs-check.html).
+
+This runbook improves incident handling but does not count as production-host or rescue-media
+qualification. Keep that validation item open until a separately approved, isolated recovery drill
+has exercised the exact release artifact and documented restoration of the original mount state.
+
 ## Managed container workload roots on Linux
 
 When the privileged helper is configured, `storage.core` also exposes
