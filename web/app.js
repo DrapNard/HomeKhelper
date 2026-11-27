@@ -8598,7 +8598,18 @@ function buildInstalledStackComposeDocument(stack, catalog) {
     for (const secret of deployment.secret_environment || []) {
       secrets[secret.environment] = secret.secret_ref;
     }
-    if (Object.keys(secrets).length) service['x-homekhelper'] = { secret_environment: secrets };
+    const serviceOptions = {};
+    if (typeof entry.description === 'string') {
+      serviceOptions.description = entry.description;
+    }
+    if (Object.keys(secrets).length) serviceOptions.secret_environment = secrets;
+    if (deployment.devices?.length) {
+      serviceOptions.devices = deployment.devices.map((device) => ({
+        host_path: device.host_path,
+        read_only: device.read_only !== false,
+      }));
+    }
+    if (Object.keys(serviceOptions).length) service['x-homekhelper'] = serviceOptions;
     services[serviceName] = service;
   }
   if (!Object.keys(services).length)
@@ -14874,6 +14885,11 @@ function installedStackComposeChangeSummary(item) {
   const previous = item.previous?.package?.deployment || {};
   const next = item.next?.package?.deployment || {};
   const changes = [];
+  if (item.previous?.description !== item.next?.description) {
+    changes.push(
+      `Description: ${item.previous?.description || 'none'} → ${item.next?.description || 'none'}`,
+    );
+  }
   if (item.previous?.package?.image !== item.next?.package?.image) {
     changes.push(
       `Image: ${item.previous?.package?.image || 'none'} → ${item.next?.package?.image || 'none'}`,
@@ -14922,6 +14938,11 @@ function installedStackComposeChangeSummary(item) {
     JSON.stringify(next.secret_environment || [])
   ) {
     changes.push('SecretStore environment references changed');
+  }
+  if (JSON.stringify(previous.devices || []) !== JSON.stringify(next.devices || [])) {
+    changes.push(
+      `Requested host devices: ${JSON.stringify(previous.devices || [])} → ${JSON.stringify(next.devices || [])}`,
+    );
   }
   if (item.proxyPlan?.length) {
     for (const route of item.proxyPlan) {

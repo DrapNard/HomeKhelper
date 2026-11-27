@@ -221,6 +221,16 @@ const documentStart = source.indexOf('function buildInstalledStackComposeDocumen
 const documentEnd = source.indexOf('\n// Stack metadata is intentionally separate', documentStart);
 assert.ok(documentStart >= 0 && documentEnd > documentStart, 'installed Compose serializer exists');
 vm.runInContext(source.slice(documentStart, documentEnd), context);
+const changeSummaryStart = source.indexOf('function installedStackComposeChangeSummary(');
+const changeSummaryEnd = source.indexOf(
+  '\nasync function renderInstalledStackComposeEditor(',
+  changeSummaryStart,
+);
+assert.ok(
+  changeSummaryStart >= 0 && changeSummaryEnd > changeSummaryStart,
+  'installed Compose change summary exists',
+);
+vm.runInContext(source.slice(changeSummaryStart, changeSummaryEnd), context);
 const orderingStart = source.indexOf('function orderComposeItemsByDependencies(');
 const orderingEnd = source.indexOf('\n// Stack metadata is intentionally separate', orderingStart);
 assert.ok(orderingStart >= 0 && orderingEnd > orderingStart, 'dependency ordering helper exists');
@@ -236,6 +246,7 @@ const stack = {
 const catalog = [
   {
     id: 'media-web',
+    description: 'Family media server',
     runtime: 'docker',
     package: {
       image: `example.invalid/web@sha256:${'a'.repeat(64)}`,
@@ -254,6 +265,10 @@ const catalog = [
           },
         ],
         secret_environment: [{ environment: 'API_KEY', secret_ref: 'secret:media-api' }],
+        devices: [
+          { host_path: '/dev/dri/renderD128', read_only: true },
+          { host_path: '/dev/video0', read_only: false },
+        ],
       },
     },
   },
@@ -298,6 +313,31 @@ assert.equal(
   generated.services.web['x-homekhelper'].secret_environment.API_KEY,
   'secret:media-api',
 );
+assert.equal(generated.services.web['x-homekhelper'].description, 'Family media server');
+assert.deepEqual(
+  JSON.parse(JSON.stringify(generated.services.web['x-homekhelper'].devices)),
+  [
+    { host_path: '/dev/dri/renderD128', read_only: true },
+    { host_path: '/dev/video0', read_only: false },
+  ],
+  'Compose export preserves exact per-device access instead of silently dropping it',
+);
+const deviceAndDescriptionChanges = context.installedStackComposeChangeSummary({
+  previous: {
+    description: 'Old description',
+    package: {
+      deployment: { devices: [{ host_path: '/dev/dri/renderD128', read_only: true }] },
+    },
+  },
+  next: {
+    description: 'New description',
+    package: {
+      deployment: { devices: [{ host_path: '/dev/video0', read_only: false }] },
+    },
+  },
+});
+assert.ok(deviceAndDescriptionChanges.some((change) => change.includes('Description:')));
+assert.ok(deviceAndDescriptionChanges.some((change) => change.includes('Requested host devices:')));
 const isolatedNetworkDocument = JSON.parse(
   context.buildInstalledStackComposeDocument(
     { ...stack, networks: ['media-back', 'media-front'] },
