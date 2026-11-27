@@ -2,6 +2,24 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Debian single-node release-candidate gate — 2026-11-27
+
+- The exact clean source commit `32352b373afeb7e19a6035dfb7b94f3dc7c0457e` was built as signed
+  candidate artifact SHA-256
+  `e4ba95ad23afc336f3ba3b030cea4e9606a869b6bfbca168663f8fed5ba38196` and passed
+  `tools/verified_install_candidate_vm_e2e.sh` in a disposable Debian 13 VM with one vCPU.
+- Install, same-payload upgrade, diagnostics, tampered-artifact rejection, failed-upgrade rollback,
+  and recovery of an interrupted update all passed; the service health endpoint recovered after
+  each transaction. The VM used ext4, so this verifies installer/update recovery only and does not
+  qualify SnapshotFS or Btrfs.
+- The VM was shut down cleanly. `qemu-img check` passed for the overlay and the Debian base image
+  retained SHA-256 `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`. No host disk
+  was accessed. Full evidence is retained at
+  `/var/tmp/homekhelper-verified-candidate.gcORhWeq/verified-install-vm-e2e.log`.
+
+The active release focus is Debian single-node. Fedora SELinux qualification and SFTP recovery
+remain historical follow-up evidence, but are deferred and are not current Debian V1 blockers.
+
 ## Fresh signed Debian installer candidate — 2026-11-27
 
 - Exact source commit `159e961b101884a6815f77fdd8af87239e16d792` was built into a fresh signed
