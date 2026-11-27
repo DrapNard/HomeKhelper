@@ -165,6 +165,10 @@ let fileFavorites = JSON.parse(localStorage.getItem('homekhelper.file-favorites'
 let hostFileBrowserPath = '/';
 let appsUnavailable = false;
 let visiblePluginIds = null;
+let resolvePluginVisibilityReady;
+let pluginVisibilityReady = new Promise((resolve) => {
+  resolvePluginVisibilityReady = resolve;
+});
 let currentSubject = null;
 let latestDashboard = null;
 const key = 'homekhelper.bootstrap.layout';
@@ -481,11 +485,21 @@ function setCurrentSubject(subject) {
     .toUpperCase();
   account.querySelector('span:last-child').textContent = subject?.username || 'Account';
 }
+function resetPluginVisibilityReady() {
+  pluginVisibilityReady = new Promise((resolve) => {
+    resolvePluginVisibilityReady = resolve;
+  });
+}
+function finishPluginVisibilityReady() {
+  resolvePluginVisibilityReady?.();
+  resolvePluginVisibilityReady = null;
+}
 function resetWorkspaceForSession() {
   stopRemovableBackupEventStream();
   pluginUi = [];
   installedApps = [];
   visiblePluginIds = null;
+  if (resolvePluginVisibilityReady === null) resetPluginVisibilityReady();
   latestDashboard = null;
   fileTabStates.clear();
   activeView = 'home';
@@ -834,6 +848,7 @@ async function refresh() {
     openVsCodeReadiness = editorStatus;
     pluginUi = ui;
     visiblePluginIds = new Set(plugins.map((plugin) => plugin.id));
+    finishPluginVisibilityReady();
     installedApps = apps.filter((app) => app.enabled);
     latestDashboard = { health, plugins, performance };
     document.querySelector('#server-status').textContent = 'Server online';
@@ -843,6 +858,7 @@ async function refresh() {
     renderWidgets(health, plugins, performance);
     renderPluginTools();
   } catch (e) {
+    if (visiblePluginIds === null) finishPluginVisibilityReady();
     document.querySelector('#server-status').textContent = 'Daemon unavailable';
     document.querySelector('#server-meta').textContent = e.message;
     const message = document.createElement('div');
@@ -4573,6 +4589,26 @@ function selectView(id, label, tabId = id) {
   const dashboard = document.querySelector('#dashboard-content');
   const page = document.querySelector('#plugin-page');
   page.classList.remove('file-workspace-page');
+  if (id === 'apps' && visiblePluginIds === null) {
+    dashboard.hidden = true;
+    page.hidden = false;
+    const loading = document.createElement('p');
+    loading.className = 'workspace-intro';
+    loading.textContent = 'Loading available application tools…';
+    page.replaceChildren(loading);
+    pluginVisibilityReady.then(() => {
+      if (activeView !== tabId) return;
+      if (visiblePluginIds === null) {
+        renderPluginError(
+          page,
+          new Error('Application access could not be loaded. Refresh and try again.'),
+        );
+        return;
+      }
+      renderAppsManager(page).catch((error) => renderPluginError(page, error));
+    });
+    return;
+  }
   if (id === 'files') {
     dashboard.hidden = true;
     page.hidden = false;

@@ -273,6 +273,7 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
 }
 
 const discovery = body('renderDockerHubDiscovery');
+const selectView = body('selectView');
 const runtimeOptionsSource = body('dockerHubRuntimeOptions');
 const deployment = body('renderCatalogDeploymentEditor');
 const workloadPreflight = body('preflightCatalogWorkload');
@@ -302,6 +303,11 @@ assert.deepEqual(
   'the catalog flow exposes only installed Docker and Podman adapters',
 );
 assert.ok(apps.includes("visiblePluginIds?.has('docker-hub.store')"));
+assert.ok(
+  selectView.includes("id === 'apps' && visiblePluginIds === null") &&
+    selectView.includes('pluginVisibilityReady.then'),
+  'opening Apps waits for the installed-plugin inventory before rendering conditional tools',
+);
 assert.ok(discovery.includes("pluginOperation('docker-hub.store', 'search'"));
 assert.ok(discovery.includes('media server, postgres, nginx…'));
 assert.ok(discovery.includes('query.maxLength = 100'));
@@ -455,4 +461,53 @@ assert.deepEqual(
   ['preflight_workload'],
   'workload ACL denial must prevent image pull, create, launcher mutation, and start',
 );
+
+let resolveReadiness;
+const readiness = new Promise((resolve) => {
+  resolveReadiness = resolve;
+});
+const appsRenderCalls = [];
+const page = new ElementStub('section');
+page.classList.remove = () => {};
+page.replaceChildren = (...children) => {
+  page.children = children;
+};
+const dashboard = { hidden: false };
+const title = {};
+const kicker = {};
+const main = { classList: { toggle() {} } };
+const context = vm.createContext({
+  activeView: 'home',
+  fileTabStates: new Map(),
+  visiblePluginIds: null,
+  pluginVisibilityReady: readiness,
+  document: {
+    createElement: (tagName) => new ElementStub(tagName),
+    querySelector(selector) {
+      return {
+        '#page-title': title,
+        '#page-kicker': kicker,
+        '#main-content': main,
+        '#dashboard-content': dashboard,
+        '#plugin-page': page,
+      }[selector];
+    },
+  },
+  stopRemovableBackupEventStream() {},
+  openWorkspaceTab() {},
+  renderNav() {},
+  renderAppsManager: async (root) => appsRenderCalls.push(root),
+  renderPluginError() {
+    assert.fail('Apps workspace should not error while plugin visibility finishes loading');
+  },
+});
+vm.runInContext(`${selectView}\nthis.selectWorkspace = selectView;`, context);
+context.selectWorkspace('apps', 'Apps');
+assert.equal(dashboard.hidden, true);
+assert.equal(page.hidden, false);
+assert.equal(appsRenderCalls.length, 0, 'Apps waits for the plugin inventory');
+context.visiblePluginIds = new Set(['apps.core', 'docker-hub.store', 'containers.podman']);
+resolveReadiness();
+await new Promise((resolve) => setImmediate(resolve));
+assert.deepEqual(appsRenderCalls, [page], 'Apps renders as soon as plugin visibility is ready');
 console.log('Docker Hub store UI/API contract checks passed');
