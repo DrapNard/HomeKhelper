@@ -12520,11 +12520,17 @@ function renderComposeProxyFields(item) {
   providerLabel.textContent = 'Provider';
   providerLabel.append(provider);
   const exposure = document.createElement('select');
-  for (const [value, label] of [
+  const externalExposureAvailable = visiblePluginIds?.has('network.external-exposure');
+  const exposureOptions = [
     ['vpn', 'Internal / VPN only'],
-    ['external', 'External HTTPS'],
-    ['both', 'Internal and external'],
-  ]) {
+    ...(externalExposureAvailable
+      ? [
+          ['external', 'External HTTPS'],
+          ['both', 'Internal and external'],
+        ]
+      : []),
+  ];
+  for (const [value, label] of exposureOptions) {
     const option = document.createElement('option');
     option.value = value;
     option.textContent = label;
@@ -12534,6 +12540,13 @@ function renderComposeProxyFields(item) {
   exposureLabel.className = 'ui-field';
   exposureLabel.textContent = 'Exposure';
   exposureLabel.append(exposure);
+  if (!externalExposureAvailable) {
+    const exposureHint = document.createElement('p');
+    exposureHint.className = 'hint';
+    exposureHint.textContent =
+      'External HTTPS options appear after the external exposure provider is installed and available.';
+    exposureLabel.append(exposureHint);
+  }
   const hostname = managerTextField('Hostname', 'proxy-hostname', '', {
     placeholder: 'app.example.home',
   });
@@ -17876,6 +17889,17 @@ function backupEditor(root, existing = null) {
     event.preventDefault();
     const fields = new FormData(form);
     const retention = String(fields.get('keep_versions') || '').trim();
+    const nextRetention = retention ? Number(retention) : null;
+    const previousRetention = existing?.keep_versions ?? null;
+    if (
+      nextRetention !== null &&
+      (previousRetention === null || nextRetention < previousRetention) &&
+      !window.confirm(
+        `Keep only the newest ${nextRetention} local versions? Older verified versions may be permanently deleted after the next successful backup. No versions are deleted now.`,
+      )
+    ) {
+      return;
+    }
     save.disabled = true;
     feedback.hidden = true;
     try {
@@ -17885,7 +17909,7 @@ function backupEditor(root, existing = null) {
         source: String(fields.get('source')).trim(),
         destination: String(fields.get('destination')).trim(),
         enabled: fields.get('enabled') === 'on',
-        keep_versions: retention ? Number(retention) : null,
+        keep_versions: nextRetention,
       });
       toast('Backup job saved');
       await renderBackupsManager(root);

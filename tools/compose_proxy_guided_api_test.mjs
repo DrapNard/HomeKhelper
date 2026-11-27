@@ -273,6 +273,22 @@ for (const providerId of providers) {
   }
 }
 
+const vpnOnlyEditor = context.renderComposeProxyFields({
+  id: 'compose-without-exposure-provider',
+  next: {
+    package: {
+      deployment: {
+        ports: [{ host_port: 18080, container_port: 8080, protocol: 'tcp' }],
+      },
+    },
+  },
+});
+assert.deepEqual(
+  [...vpnOnlyEditor.fieldset.querySelectorAll('select')[2].children].map((option) => option.value),
+  ['vpn'],
+  'external choices are hidden until the external exposure provider is available',
+);
+
 const invalidPortItem = {
   id: 'compose-invalid-port',
   next: {
