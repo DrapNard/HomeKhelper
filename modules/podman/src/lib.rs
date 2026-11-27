@@ -500,7 +500,21 @@ fn validate_container_environment(
 }
 
 fn runtime_is_available_at(path: &Path) -> bool {
-    path.is_file()
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn container_id(input: &serde_json::Value) -> Result<&str> {
@@ -1812,6 +1826,27 @@ mod tests {
         assert!(!runtime_is_available_at(Path::new(
             "/not-a-homekhelper-runtime/podman"
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_runtime_file_is_not_considered_installed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "homekhelper-podman-runtime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"fixture").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!runtime_is_available_at(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(runtime_is_available_at(&path));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
