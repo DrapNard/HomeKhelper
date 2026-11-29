@@ -5410,6 +5410,10 @@ function uploadManagedFiles(root, files) {
     item.file ? item : { file: item, path: item.webkitRelativePath || item.name },
   );
   if (!selected.length) return;
+  // Keep the destination bound to the directory where the user started the upload. The
+  // transfer awaits a FileReader and one API call per file; navigating elsewhere mid-transfer
+  // must not redirect the remaining files into the newly selected directory.
+  const destinationDirectory = fileBrowserPath;
   const oversized = selected.find(({ file }) => file.size > 12 * 1024 * 1024);
   if (oversized) {
     toast(`${oversized.file.name} exceeds the current 12 MiB upload limit.`);
@@ -5418,7 +5422,7 @@ function uploadManagedFiles(root, files) {
   const upload = async () => {
     for (let index = 0; index < selected.length; index += 1) {
       const { file, path: relative } = selected[index];
-      const path = filePath(fileBrowserPath, relative);
+      const path = filePath(destinationDirectory, relative);
       const encoded = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onerror = () => reject(reader.error || new Error('Could not read upload.'));
