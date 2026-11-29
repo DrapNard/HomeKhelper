@@ -25,6 +25,13 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   job submission, signed generation verification, installation by the UUID-scoped systemd worker,
   durable completion and idempotent replay. The VM was shut down cleanly and both attached QCOW2
   images passed `qemu-img check` afterward.
+- The same candidate passed a fresh production install with `/var/lib` mounted as Btrfs on a
+  dedicated 4 GiB guest-only QCOW2. The installer ran without the unsupported-filesystem override,
+  created `/var/lib/homekhelper` as a real subvolume, and reported healthy service state with
+  `snapshot_fs=btrfs` after installation and transactional upgrade. The guest rebooted with `/var/lib`
+  still mounted from the Btrfs test device and retained its package database. The official Debian
+  image checksum was verified; all VM images passed `qemu-img check`. Evidence is retained at
+  `/var/tmp/homekhelper-btrfs-install-32352b3/`.
 
 The active release focus is Debian single-node. Fedora SELinux qualification and SFTP recovery
 remain historical follow-up evidence, but are deferred and are not current Debian V1 blockers.
