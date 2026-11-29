@@ -21,10 +21,12 @@ def _openssl(*arguments: str) -> None:
 def main() -> None:
     if os.name != "posix" or os.geteuid() != 0:
         raise SystemExit("the builder service integration fixture runs as root in an isolated Linux test environment")
-    daemon = ROOT / "target/debug/homekhelperd"
+    # corec only accepts a regular production release daemon, and the debug build is larger than
+    # the builder's bounded generation artifact limit. Keep the fixture aligned with that contract.
+    daemon = ROOT / "target/release/homekhelperd"
     corec = ROOT / "target/debug/corec"
     if not daemon.is_file() or not corec.is_file():
-        raise SystemExit("build homekhelperd and corec before running this fixture")
+        raise SystemExit("build the release daemon and corec before running this fixture")
     with tempfile.TemporaryDirectory(prefix="homekhelper-builder-service-e2e-") as temporary:
         root = Path(temporary)
         ca_key = root / "ca.key"
