@@ -2,6 +2,33 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Debian single-node follow-up — 2026-11-29
+
+- Compose migration cleanup now has a durable, backward-readable retry checkpoint. Its focused Rust
+  test and browser/UI recovery test pass. The browser upload regression test also passes when
+  navigation changes during an in-flight upload. The installer UI retains job IDs after transient
+  server/network failures; its targeted recovery cases pass.
+- Plugin-install jobs now have a regression assertion that they request generation activation. The
+  buildd activation path is implemented, but the current browser fixture still uses a fake helper;
+  it does not prove the complete plugin request → real worker → activation chain in one E2E.
+- Docker and Podman browser scenarios passed on the installed signed `66a9aaf` candidate. Each
+  retained both managed volumes by default, then purged only the selected volume while verifying
+  the sibling volume and marker stayed intact. The test-only Podman 5.4.2 installation has no
+  enabled runtime service. The daemon was restored, test containers/networks/volumes were removed,
+  and `/api/v1/health` returned 200. This runtime result is for `66a9aaf`, not the current source
+  HEAD.
+- The current source Btrfs diagnostics pass 8 plugin tests and 106 privileged-helper tests; the
+  Shares module passes 26 tests. Rust formatting, targeted JavaScript checks, Python syntax checks,
+  and `git diff --check` pass.
+- OpenVSCode remains unverified: the browser receives WebSocket `101` and the upstream HTML returns
+  `200`, but the upstream closes its WebSocket shortly afterward. Some assets also return `404`;
+  the cause is not established and no functional fix is claimed.
+- The LUKS browser scenario reached the recovery form with a single loop device exposed by a
+  temporary device-specific systemd grant, but stopped before changing any key because the admin
+  elevation dialog did not appear. The loop image, keys, SecretStore entries, and drop-in were
+  removed; the service returned healthy with its original device sandbox. This flow remains
+  unverified.
+
 ## Debian single-node release-candidate gate — 2026-11-27
 
 - Signed candidate `98ba616` (archive SHA-256
