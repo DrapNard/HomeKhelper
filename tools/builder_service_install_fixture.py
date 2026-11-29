@@ -358,7 +358,7 @@ def run_builder_service_install_e2e(
         )
         if status != 200 or not isinstance(job, dict) or job.get("state") != "installing":
             builder_responses = proxy_server.responses  # type: ignore[attr-defined]
-            builder_response = builder_responses[-1].decode(errors="replace") if builder_responses else "<none>"
+            builder_response = builder_responses[-1][:2000].decode(errors="replace") if builder_responses else "<none>"
             _stop(service_process)
             builder_stdout, builder_stderr = service_process.communicate() if service_process else (b"", b"")
             raise RuntimeError(
@@ -372,7 +372,7 @@ def run_builder_service_install_e2e(
             raise RuntimeError(f"expected one real corec build request, observed {len(captured)}")
         build_request = captured[0]
         if (
-            build_request.get("format_version") != 2
+            build_request.get("format_version") != 3
             or build_request.get("request_id") != job_id
             or build_request.get("plugin_id") != "builder.install"
             or build_request.get("version_requirement") != "^1.0.0"

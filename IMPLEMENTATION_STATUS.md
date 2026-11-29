@@ -4,6 +4,13 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Debian single-node release-candidate gate — 2026-11-27
 
+- A later signed candidate from commit `e4d6854` (archive SHA-256
+  `de25710a2fa66db1815fc76fee9b4a53a68d04eeab9db5a0f423d78991b80f9c`) passed the
+  real plugin builder integration in the Debian Btrfs guest. The API submitted an install to
+  `corec` through loopback HTTPS, retrieved a signed registry package, verified and staged the
+  signed generation, handed it to the fixture's privileged worker boundary, and replayed the
+  request idempotently. This caught and corrected a protocol version dispatch mismatch. The
+  fixture used the candidate's production daemon and builder; it did not activate the plugin.
 - The exact clean source commit `32352b373afeb7e19a6035dfb7b94f3dc7c0457e` was built as signed
   candidate artifact SHA-256
   `e4ba95ad23afc336f3ba3b030cea4e9606a869b6bfbca168663f8fed5ba38196` and passed
