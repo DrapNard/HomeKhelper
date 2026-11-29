@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import copy
 import os
 from pathlib import Path
 import secrets
@@ -17,6 +18,8 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import storage_migration_ui_browser_e2e as migration  # noqa: E402
@@ -119,6 +122,45 @@ def runtime_inventory(api: migration.Api) -> dict[str, dict]:
     return found
 
 
+def podman_runtime_status(api: migration.Api) -> dict:
+    status = api.operation("system.core", "podman.status", {})
+    if not isinstance(status, dict) or not isinstance(status.get("enabled"), bool):
+        raise RuntimeError(f"system.core returned an invalid Podman runtime status: {status!r}")
+    return status
+
+
+def wait_for_podman_runtime(api: migration.Api, enabled: bool) -> None:
+    deadline = time.monotonic() + 90
+    last_error = "HomeKhelper API has not restarted yet"
+    while time.monotonic() < deadline:
+        try:
+            subprocess.run(
+                ["curl", "--fail", "--silent", "--show-error", "--max-time", "2",
+                 f"{BASE_URL}/api/v1/health"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=3,
+            )
+            status = podman_runtime_status(api)
+            if status.get("enabled") != enabled:
+                last_error = f"Podman runtime status did not converge: {status!r}"
+            elif enabled:
+                plugins = api.request("GET", "/api/v1/plugins", csrf=False)
+                ids = {item.get("id") for item in plugins if isinstance(item, dict)} if isinstance(plugins, list) else set()
+                if "containers.podman" in ids:
+                    api.operation("containers.podman", "list", {})
+                    return
+                last_error = "Podman is enabled but containers.podman is not registered"
+            else:
+                return
+        except Exception as error:
+            last_error = str(error)
+        time.sleep(1)
+    raise RuntimeError(f"Podman runtime activation/restoration did not converge: {last_error}")
+
+
 def identity(row: dict) -> str:
     return str(row.get("ID") or row.get("Id") or row.get("id") or "")
 
@@ -130,6 +172,110 @@ def running(row: dict) -> bool:
 def catalog_entries(api: migration.Api) -> dict[str, dict]:
     entries = api.operation("apps.core", "list_catalog", {})
     return {entry["id"]: entry for entry in entries if entry.get("id") in APP_IDS}
+
+
+def retire_catalog_volume(api: migration.Api, app_id: str, volume_name: str) -> None:
+    entries = api.operation("apps.core", "list_catalog", {})
+    entry = next((item for item in entries if item.get("id") == app_id), None)
+    if entry is None:
+        return
+    deployment = (entry.get("package") or {}).get("deployment") or {}
+    volumes = deployment.get("volumes") or []
+    if not any(volume.get("name") == volume_name for volume in volumes):
+        return
+    api.request(
+        "POST",
+        f"/api/v1/apps/catalog/{app_id}/volumes/{volume_name}/retire",
+        {
+            "request_id": str(uuid.uuid4()),
+            "expected_entry": entry,
+            "confirmation": f"RETIRE MANAGED VOLUME {app_id}/{volume_name}",
+        },
+    )
+
+
+def cleanup_managed_volume(
+    api: migration.Api, app_id: str, volume_name: str, volume_index: int
+) -> None:
+    """Purge the non-declared test copy, then retire the declared test volume.
+
+    The purge operation intentionally accepts only a volume present in the installed
+    workload declaration. After a migration, that declaration points to the destination,
+    so purging the source directly is rejected. Temporarily declare the exact source copy,
+    purge it through the runtime API, restore the original declaration, then use the
+    receipt-aware retirement endpoint to remove the declared copy and its metadata.
+    """
+    entries = api.operation("apps.core", "list_catalog", {})
+    entry = next((item for item in entries if item.get("id") == app_id), None)
+    if entry is None:
+        return
+
+    deployment = (entry.get("package") or {}).get("deployment") or {}
+    volumes = deployment.get("volumes") or []
+    matches = [volume for volume in volumes if volume.get("name") == volume_name]
+    if len(matches) != 1:
+        raise RuntimeError(f"catalog must declare exactly one {volume_name} volume for {app_id}")
+
+    original_volume = matches[0]
+    declared_root = original_volume.get("storage_root")
+    expected_mount = CONTAINER_PATHS[volume_index]
+    if (
+        declared_root not in ROOT_IDS
+        or original_volume.get("mount_path") != expected_mount
+        or original_volume.get("btrfs_compression") != "zstd"
+    ):
+        raise RuntimeError(f"refusing to clean an unexpected managed volume declaration for {app_id}")
+
+    # A successful migration can leave the old source copy beside the catalog's current
+    # destination. Purge only that other, explicitly named test root using a declaration
+    # that matches the exact volume being removed.
+    other_root = next(root_id for root_id in ROOT_IDS if root_id != declared_root)
+    temporary_entry = copy.deepcopy(entry)
+    temporary_volumes = temporary_entry["package"]["deployment"]["volumes"]
+    temporary_volume = next(volume for volume in temporary_volumes if volume.get("name") == volume_name)
+    temporary_volume["storage_root"] = other_root
+
+    errors = []
+    try:
+        api.operation("apps.core", "upsert_catalog", temporary_entry)
+        verified = next(
+            (item for item in catalog_entries(api).values() if item.get("id") == app_id), None
+        )
+        verified_volumes = ((verified or {}).get("package") or {}).get("deployment", {}).get("volumes", [])
+        if not any(
+            volume.get("name") == volume_name and volume.get("storage_root") == other_root
+            for volume in verified_volumes
+        ):
+            raise RuntimeError(f"catalog did not switch to the exact cleanup root for {app_id}")
+        api.operation("containers.podman", "purge_managed_volumes", {
+            "id": app_id,
+            "volumes": [temporary_volume],
+            "confirmation": f"PURGE MANAGED VOLUMES {app_id}",
+        })
+    except Exception as error:
+        errors.append(f"purge non-declared root {other_root}: {error}")
+    finally:
+        try:
+            api.operation("apps.core", "upsert_catalog", entry)
+            restored = next(
+                (item for item in catalog_entries(api).values() if item.get("id") == app_id), None
+            )
+            restored_volumes = ((restored or {}).get("package") or {}).get("deployment", {}).get("volumes", [])
+            if not any(
+                volume.get("name") == volume_name and volume.get("storage_root") == declared_root
+                for volume in restored_volumes
+            ):
+                raise RuntimeError(f"catalog declaration was not restored for {app_id}")
+        except Exception as error:
+            errors.append(f"restore catalog declaration: {error}")
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+    retire_catalog_volume(api, app_id, volume_name)
+    remaining = next((item for item in catalog_entries(api).values() if item.get("id") == app_id), None)
+    remaining_volumes = ((remaining or {}).get("package") or {}).get("deployment", {}).get("volumes", [])
+    if any(volume.get("name") == volume_name for volume in remaining_volumes):
+        raise RuntimeError(f"retirement left managed-volume metadata for {app_id}/{volume_name}")
 
 
 def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_failure: bool) -> dict:
@@ -162,18 +308,21 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
           const nav=[...document.querySelectorAll('#nav button')].find(b=>b.getAttribute('aria-label')==='Apps');
           if(!nav) throw Error('Apps workspace is unavailable'); nav.click();
           let cards=[],card=null,edit=null;
-          for(let i=0;i<80;i++){{
+          // Apps waits for several authorized plugin inventories before replacing the initial
+          // workspace shell. On a one-vCPU Debian guest the full render can exceed the old
+          // eight-second window even though the API and workload are healthy.
+          for(let i=0;i<300;i++){{
             await delay(100);
             cards=[...document.querySelectorAll('#plugin-page .app-manager-card')].filter(c=>c.textContent.includes({json.dumps(STACK_NAME)}));
             card=cards.find(c=>[...c.querySelectorAll('button')].some(b=>b.textContent.trim()==='Edit Compose'));
             edit=[...(card?.querySelectorAll('button')||[])].find(b=>b.textContent.trim()==='Edit Compose');
             if(edit) break;
           }}
-          if(!edit) throw Error(`installed Podman stack editor is not visible after waiting 8 seconds; matching cards: ${{cards.length}}; page: ${{document.querySelector('#plugin-page')?.innerText.slice(0,1200)||'missing'}}`);
+          if(!edit) throw Error(`installed Podman stack editor is not visible after waiting 30 seconds; matching cards: ${{cards.length}}; page: ${{document.querySelector('#plugin-page')?.innerText.slice(0,1200)||'missing'}}; pending APIs: ${{performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/v1/')).slice(-12).map(x=>new URL(x.name).pathname+':'+Math.round(x.duration)+'ms').join(', ')}}`);
           if(edit.disabled) throw Error(`installed Podman stack editor is disabled: ${{edit.title||'runtime capability unavailable'}}`);
           edit.click();
           let form=null,textarea=null,editorError='';
-          for(let i=0;i<80;i++){{
+          for(let i=0;i<300;i++){{
             await delay(100);
             form=document.querySelector('#plugin-page .manager-editor form.manager-form');
             textarea=form?.querySelector('textarea[name="compose-document"]');
@@ -181,7 +330,7 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
             editorError=document.querySelector('#plugin-page .ui-alert--danger:not([hidden])')?.textContent||'';
             if(editorError)break;
           }}
-          if(!textarea) throw Error(editorError?`Compose editor failed: ${{editorError}}`:'installed Compose document editor did not render after waiting 8 seconds');
+          if(!textarea) throw Error(editorError?`Compose editor failed: ${{editorError}}`:'installed Compose document editor did not render after waiting 30 seconds');
           const composeDocument=JSON.parse(textarea.value);
           for(const volume of Object.values(composeDocument.volumes||{{}})) volume['x-homekhelper'].storage_root={json.dumps(target_root)};
           textarea.value=JSON.stringify(composeDocument,null,2); textarea.dispatchEvent(new Event('input',{{bubbles:true}}));
@@ -437,31 +586,19 @@ def main() -> None:
             except Exception as error: errors.append(f"remove stack: {error}")
             for app_id in APP_IDS:
                 try:
-                    index = APP_IDS.index(app_id)
-                    for root_id in ROOT_IDS:
-                        entry = {
-                            "manifest_version": 1,
-                            "id": app_id,
-                            "name": APP_NAMES[index],
-                            "runtime": "podman",
-                            "description": "Disposable two-service Podman Compose migration acceptance fixture",
-                            "package": {"format_version": 1, "image": image_ref, "deployment": {
-                                "volumes": [{"name": VOLUMES[index], "mount_path": CONTAINER_PATHS[index],
-                                             "storage_root": root_id, "btrfs_compression": "zstd"}],
-                                "networks": [{"name": f"{STACK_ID}-default", "exposure": "internal"}],
-                            }},
-                        }
-                        api.operation("apps.core", "upsert_catalog", entry)
-                        api.operation("containers.podman", "purge_managed_volumes", {
-                            "id": app_id,
-                            "volumes": entry["package"]["deployment"]["volumes"],
-                            "confirmation": f"PURGE MANAGED VOLUMES {app_id}",
-                        })
-                except Exception as error: errors.append(f"remove app metadata {app_id}: {error}")
-                try:
                     api.operation("apps.core", "remove", {"id": app_id})
-                    api.operation("apps.core", "remove_catalog", {"id": app_id})
-                except Exception as error: errors.append(f"remove app metadata {app_id}: {error}")
+                except Exception as error: errors.append(f"remove app launcher {app_id}: {error}")
+                index = APP_IDS.index(app_id)
+                try:
+                    cleanup_managed_volume(api, app_id, VOLUMES[index], index)
+                except Exception as error:
+                    errors.append(f"cleanup managed volume {app_id}/{VOLUMES[index]}: {error}")
+                    continue
+                try:
+                    if any(item.get("id") == app_id for item in api.operation("apps.core", "list_catalog", {})):
+                        api.operation("apps.core", "remove_catalog", {"id": app_id})
+                except Exception as error:
+                    errors.append(f"remove app metadata {app_id}: {error}")
             try:
                 api.operation("containers.podman", "remove_network", {"id": f"{STACK_ID}-default"})
             except Exception as error:
