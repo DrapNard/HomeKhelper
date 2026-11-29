@@ -382,6 +382,18 @@ def run_builder_service_install_e2e(
             raise RuntimeError(f"builder request was not bound to the API install job: {build_request}")
         if len(helper.jobs) != 1 or helper.jobs[0] != job_id:
             raise RuntimeError("verified builder bundle was not handed to the privileged worker boundary")
+        daemon_job_path = daemon_state / "build-inbox" / f"{job_id}.json"
+        daemon_job = json.loads(daemon_job_path.read_text())
+        if (
+            daemon_job.get("activate") is not True
+            or daemon_job.get("plugin_operation") != "install"
+            or daemon_job.get("plugin_id") != "builder.install"
+            or daemon_job.get("state") != "installing"
+        ):
+            raise RuntimeError(
+                "plugin install did not enqueue the verified generation for activation: "
+                f"{daemon_job}"
+            )
         staged = daemon_state / "build-inbox" / job_id / "generation"
         verified = _run(str(corec), "verify", str(staged), "--trusted-public-key", str(generation_public))
         staged_manifest = json.loads((staged / "generation.json").read_text())
