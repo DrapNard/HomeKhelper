@@ -147,6 +147,7 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
         | PrivilegedResponse::StorageUnmounted { .. }
         | PrivilegedResponse::StorageMountRecovered { .. }
         | PrivilegedResponse::StorageMounts { .. }
+        | PrivilegedResponse::BtrfsMountDiagnostics { .. }
         | PrivilegedResponse::MdRaidCreated { .. }
         | PrivilegedResponse::MdRaidAssembled { .. }
         | PrivilegedResponse::LuksFormatted { .. }
