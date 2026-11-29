@@ -2143,6 +2143,56 @@ async function sftpWorkspaceShowsLoadingState() {
   assert.equal(grid.children[0].title, 'No SFTP destinations configured');
 }
 
+async function directoryPermissionFailuresClearStaleRows() {
+  const usersRoot = new ElementStub();
+  const groupsRoot = new ElementStub();
+  usersRoot.append(new ElementStub('button'));
+  groupsRoot.append(new ElementStub('button'));
+  const context = vm.createContext({
+    document: {
+      createElement: (tag) => new ElementStub(tag),
+      querySelector(selector) {
+        return {
+          '#server-users': usersRoot,
+          '#server-groups': groupsRoot,
+        }[selector];
+      },
+    },
+    serverDirectoryAccess: { users: true, groups: true },
+    serverUsers: [{ username: 'stale-user' }],
+    serverGroups: [{ name: 'stale-group' }],
+    json: async () => {
+      const error = new Error('Access denied by policy.');
+      error.status = 403;
+      throw error;
+    },
+    renderServerUsers() {
+      assert.fail('unauthorized user data must not render');
+    },
+    renderServerGroups() {
+      assert.fail('unauthorized group data must not render');
+    },
+    errorMessage: (error, fallback) => error?.message || fallback,
+  });
+  vm.runInContext(
+    `${functionSource('renderSettingsSectionFailure')}\n${asyncFunctionSource('refreshServerDirectory')}` +
+      '\nthis.refresh = refreshServerDirectory;',
+    context,
+  );
+
+  const result = await context.refresh();
+  assert.equal(result.usersAccess, false);
+  assert.equal(result.groupsAccess, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.serverUsers)), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.serverGroups)), []);
+  for (const root of [usersRoot, groupsRoot]) {
+    assert.equal(root.children.length, 1, 'the old row is replaced by the access notice');
+    assert.equal(root.children[0].tagName, 'p');
+    assert.equal(root.querySelectorAll('button').length, 0, 'stale actions are removed');
+    assert.match(root.children[0].textContent, /do not have permission/);
+  }
+}
+
 async function podmanRuntimeToggleConfirmsThePostRestartState() {
   const runScenario = async ({ initial, apply, expectedEnabled, expectedMessage }) => {
     const requests = [];
@@ -2223,6 +2273,7 @@ await aclGrantResponseLossIsVerifiedFromServer();
 await adminUserGroupAppFileAclJourney();
 await singleSessionRoleGroupAppFilePermissionJourney();
 await aclTrustedSubjectFlow();
+await directoryPermissionFailuresClearStaleRows();
 await aclRuleEditFlow();
 await filePermissionRulesHaveIndependentIds();
 await openVsCodeLaunchUsesAuthenticatedApiAndIsolatedOriginLink();
