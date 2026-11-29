@@ -714,18 +714,31 @@ class TestElement {
 }
 
 const pluginBuilderRequests = [];
+const pluginBuilderPosts = [];
+const pluginBuilderEffects = { pending: [], toasts: [], refreshes: [] };
 const pluginBuilderRoot = new TestElement();
 const pluginBuilderContext = vm.createContext({
   document: { createElement: (tagName) => new TestElement(tagName) },
   ui: { card: () => new TestElement('article') },
-  json: async (path) => {
+  json: async (path, options = {}) => {
     pluginBuilderRequests.push(path);
     if (path.endsWith('/plugin-builder')) return { configured: true };
     if (path.endsWith('/plugins/external')) {
       return [{ id: 'example.notify', name: 'Notifications', version: '1.0.0' }];
     }
+    if (path.endsWith('/generations/plugins/install')) {
+      pluginBuilderPosts.push(JSON.parse(options.body || '{}'));
+      return { state: 'queued', generation_id: 'generation-42' };
+    }
     throw new Error(`unexpected request: ${path}`);
   },
+  crypto: { randomUUID: () => 'install-job-42' },
+  rememberPendingPluginInstall: (request) => pluginBuilderEffects.pending.push(request),
+  refreshGenerationJobsAfterSubmission: async (root, message) => {
+    pluginBuilderEffects.refreshes.push({ root, message });
+    return true;
+  },
+  toast: (message) => pluginBuilderEffects.toasts.push(message),
   settingsLaunchButton: (label) => {
     const button = new TestElement('button');
     button.textContent = label;
@@ -761,6 +774,41 @@ pluginUpdateSelect.value = 'example.notify';
 pluginUpdateSelect.listeners.get('change')();
 assert.equal(pluginIdInput.value, 'example.notify');
 assert.equal(pluginBuildButton.textContent, 'Build plugin update');
+const pluginInstallForm = pluginBuilderElements.find((element) => element.tagName === 'FORM');
+const pluginVersionInput = pluginBuilderElements.find(
+  (element) => element.tagName === 'INPUT' && element.value === '*',
+);
+assert.ok(pluginInstallForm && pluginVersionInput, 'plugin install form exposes version input');
+pluginInstallForm.reportValidity = () => true;
+pluginVersionInput.value = '^1.2.0';
+let pluginSubmitPrevented = false;
+await pluginInstallForm.listeners.get('submit')({
+  preventDefault() {
+    pluginSubmitPrevented = true;
+  },
+});
+assert.equal(pluginSubmitPrevented, true, 'plugin install stays within the settings UI');
+assert.deepEqual(pluginBuilderPosts, [
+  {
+    job_id: 'install-job-42',
+    plugin_id: 'example.notify',
+    version_requirement: '^1.2.0',
+  },
+]);
+assert.deepEqual(pluginBuilderRequests, [
+  '/api/v1/generations/plugin-builder',
+  '/api/v1/plugins/external',
+  '/api/v1/generations/plugins/install',
+]);
+assert.deepEqual(JSON.parse(JSON.stringify(pluginBuilderEffects.pending)), [
+  { id: 'install-job-42', plugin_id: 'example.notify', version_requirement: '^1.2.0' },
+]);
+assert.equal(
+  pluginBuilderEffects.refreshes.length,
+  1,
+  'accepted plugin job refreshes visible status',
+);
+assert.match(pluginBuilderEffects.toasts[0], /Plugin update queued: generation-42/);
 
 const failedPluginInventoryRoot = new TestElement();
 const failedPluginInventoryContext = vm.createContext({
