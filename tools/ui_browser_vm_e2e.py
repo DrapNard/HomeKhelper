@@ -4186,36 +4186,98 @@ def main() -> None:
                         const revisedPublishedPort = 28482;
                         const runtime = {json.dumps(CONTAINER_RUNTIME)};
                         const runtimePlugin = runtime === 'apple_container' ? 'containers.apple' : `containers.${{runtime}}`;
+                        const ensureOk = async (response, action) => {{
+                          if (response.ok) return response;
+                          throw new Error(`${{action}} failed (${{response.status}}): ${{(await response.text()).slice(0, 500)}}`);
+                        }};
+                        const ensureElevation = async () => {{
+                          const response = await ensureOk(await request('/api/v1/auth/host-access-token/challenge', {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}},
+                            body: JSON.stringify({{password: {json.dumps(password)}}})
+                          }}), 'Administrator elevation');
+                          const result = await response.json();
+                          if (!result.token || result.requires_passkey) throw new Error('Volume fixture cleanup requires password-only administrator elevation');
+                          return result.token;
+                        }};
+                        const retireFixtureVolumes = async (entry, token) => {{
+                          let current = entry;
+                          for (const volume of current?.package?.deployment?.volumes || []) {{
+                            const name = volume?.name;
+                            if (typeof name !== 'string' || !name) throw new Error(`Invalid managed volume in stale catalog entry ${{entry.id}}`);
+                            const response = await request(`/api/v1/apps/catalog/${{encodeURIComponent(entry.id)}}/volumes/${{encodeURIComponent(name)}}/retire`, {{
+                              method: 'POST',
+                              headers: {{
+                                'content-type': 'application/json',
+                                'x-homekhelper-host-access-token': token
+                              }},
+                              body: JSON.stringify({{
+                                request_id: crypto.randomUUID(),
+                                expected_entry: current,
+                                confirmation: `RETIRE MANAGED VOLUME ${{entry.id}}/${{name}}`
+                              }})
+                            }});
+                            const retirementResult = await (await ensureOk(
+                              response,
+                              `Retire stale volume ${{entry.id}}/${{name}}`,
+                            )).json();
+                            current = retirementResult.entry;
+                          }}
+                          return current;
+                        }};
                         const previousConfirm = window.confirm;
                         const confirmations = [];
                         window.confirm = message => {{ confirmations.push(String(message)); return true; }};
                         console.log('HK_UI_E2E: container flow started', runtime);
                         // Clean fixtures left by an interrupted prior browser run before creating
                         // them again. These are unique test IDs inside the disposable guest.
-                        await request('/api/v1/plugins/apps.core/operations/remove_stack', {{
+                        await ensureOk(await request('/api/v1/plugins/apps.core/operations/remove_stack', {{
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: 'browser-ui-container-stack-e2e'}})
-                        }});
-                        await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove`, {{
-                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})
-                        }});
-                        if (runtime !== 'apple_container') {{
-                          await request(`/api/v1/plugins/${{runtimePlugin}}/operations/purge_managed_volumes`, {{
-                            method: 'POST', headers: {{'content-type': 'application/json'}},
-                            body: JSON.stringify({{id: appId, confirmation: `PURGE MANAGED VOLUMES ${{appId}}`}})
+                        }}), 'Remove stale stack metadata');
+                        let runtimeInventory = await ensureOk(await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list`, {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                        }}), 'Inspect stale runtime workloads');
+                        let runtimeOutput = String((await runtimeInventory.json()).output || '');
+                        for (const id of [appId]) {{
+                          const found = runtimeOutput.split('\\n').filter(Boolean).some(line => {{
+                            try {{ const row = JSON.parse(line); return String(row.Names || row.names || row.Name || row.name || '').includes(id); }} catch {{ return false; }}
                           }});
+                          if (!found) continue;
+                          await ensureOk(await request(`/api/v1/plugins/${{runtimePlugin}}/operations/stop`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id}})
+                          }}), `Stop stale workload ${{id}}`);
+                          await ensureOk(await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id}})
+                          }}), `Remove stale workload ${{id}}`);
                         }}
-                        await request('/api/v1/plugins/apps.core/operations/remove', {{
+                        await ensureOk(await request('/api/v1/plugins/apps.core/operations/remove', {{
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})
-                        }});
-                        await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{
-                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})
-                        }});
-                        await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{
-                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: network}})
-                        }});
-                        await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{
-                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: editedNetwork}})
-                        }});
+                        }}), `Remove stale launcher ${{appId}}`);
+                        const existingCatalogResponse = await ensureOk(await request('/api/v1/plugins/apps.core/operations/list_catalog', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                        }}), 'Inspect stale app catalog');
+                        const existingCatalog = await existingCatalogResponse.json();
+                        const staleEntries = [appId]
+                          .map(id => existingCatalog.find(entry => entry.id === id)).filter(Boolean);
+                        const elevationToken = staleEntries.some(entry => entry.package?.deployment?.volumes?.length)
+                          ? await ensureElevation() : null;
+                        for (const entry of staleEntries) {{
+                          const updatedEntry = await retireFixtureVolumes(entry, elevationToken);
+                          if (updatedEntry) await ensureOk(await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: entry.id}})
+                          }}), `Remove stale catalog entry ${{entry.id}}`);
+                        }}
+                        const networkInventory = await ensureOk(await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list_networks`, {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                        }}), 'Inspect stale runtime networks');
+                        const networkOutput = String((await networkInventory.json()).output || '');
+                        for (const id of [network, editedNetwork]) {{
+                          const found = networkOutput.split('\\n').filter(Boolean).some(line => {{
+                            try {{ const row = JSON.parse(line); return (row.Name || row.name) === id; }} catch {{ return false; }}
+                          }});
+                          if (found) await ensureOk(await request(`/api/v1/plugins/${{runtimePlugin}}/operations/remove_network`, {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id}})
+                          }}), `Remove stale network ${{id}}`);
+                        }}
                         console.log('HK_UI_E2E: stale runtime fixtures removed');
                         const catalog = {{
                           manifest_version: 1, id: appId, name: 'Browser UI container E2E', runtime,
@@ -4228,7 +4290,7 @@ def main() -> None:
                         const saved = await request('/api/v1/plugins/apps.core/operations/upsert_catalog', {{
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify(catalog)
                         }});
-                        if (saved.status !== 200) throw new Error('Could not save Docker UI catalog fixture');
+                        if (saved.status !== 200) throw new Error(`Could not save Docker UI catalog fixture (${{saved.status}}): ${{(await saved.text()).slice(0, 500)}}`);
                         console.log('HK_UI_E2E: catalog fixture saved');
                         const appsNavigation = [...document.querySelectorAll('#nav button')]
                           .find(button => button.getAttribute('aria-label') === 'Apps');
@@ -4864,7 +4926,49 @@ def main() -> None:
                           await delay(250);
                         }}
                         const cleanup = [];
-                        cleanup.push((await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})}})).status);
+                        const catalogAfterDecommission = await request('/api/v1/plugins/apps.core/operations/list_catalog', {{
+                          method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
+                        }});
+                        if (!catalogAfterDecommission.ok) throw new Error('Could not inspect the decommissioned app catalog entry');
+                        let decommissionedEntry = (await catalogAfterDecommission.json()).find(entry => entry.id === appId);
+                        const retainedVolumes = decommissionedEntry?.package?.deployment?.volumes || [];
+                        if (retainedVolumes.length) {{
+                          const elevation = await request('/api/v1/auth/host-access-token/challenge', {{
+                            method: 'POST', headers: {{'content-type': 'application/json'}},
+                            body: JSON.stringify({{password: {json.dumps(password)}}})
+                          }});
+                          if (!elevation.ok) throw new Error(`Could not elevate to retire test volume declarations (${{elevation.status}})`);
+                          const elevationResult = await elevation.json();
+                          if (!elevationResult.token || elevationResult.requires_passkey) {{
+                            throw new Error('The browser fixture cannot complete administrator volume-retirement elevation');
+                          }}
+                          for (const volume of retainedVolumes) {{
+                            const volumeName = volume?.name;
+                            if (typeof volumeName !== 'string' || !volumeName) throw new Error('Decommissioned catalog contains an invalid managed volume name');
+                            const retirement = await request(`/api/v1/apps/catalog/${{encodeURIComponent(appId)}}/volumes/${{encodeURIComponent(volumeName)}}/retire`, {{
+                              method: 'POST',
+                              headers: {{
+                                'content-type': 'application/json',
+                                'x-homekhelper-host-access-token': elevationResult.token
+                              }},
+                              body: JSON.stringify({{
+                                request_id: crypto.randomUUID(),
+                                expected_entry: decommissionedEntry,
+                                confirmation: `RETIRE MANAGED VOLUME ${{appId}}/${{volumeName}}`
+                              }})
+                            }});
+                            if (!retirement.ok) {{
+                              throw new Error(`Could not retire test volume ${{appId}}/${{volumeName}} (${{retirement.status}}): ${{(await retirement.text()).slice(0, 500)}}`);
+                            }}
+                            decommissionedEntry = (await retirement.json()).entry;
+                          }}
+                        }}
+                        const removeCatalog = decommissionedEntry
+                          ? await request('/api/v1/plugins/apps.core/operations/remove_catalog', {{
+                              method: 'POST', headers: {{'content-type': 'application/json'}}, body: JSON.stringify({{id: appId}})
+                            }})
+                          : null;
+                        cleanup.push(removeCatalog?.status ?? 200);
                         const networksAfterDecommission = await request(`/api/v1/plugins/${{runtimePlugin}}/operations/list_networks`, {{
                           method: 'POST', headers: {{'content-type': 'application/json'}}, body: '{{}}'
                         }});
