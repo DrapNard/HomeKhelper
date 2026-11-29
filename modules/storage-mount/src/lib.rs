@@ -9,8 +9,8 @@ use homekhelper_plugin_api::{
     PluginTier, UiContribution,
 };
 use homekhelper_privileged::{
-    ManagedStorageMount, PrivilegedRequest, PrivilegedResponse, StorageMountCommand,
-    StorageMountRecoveryCommand, StorageUnmountCommand,
+    BtrfsMountDiagnostics, ManagedStorageMount, PrivilegedRequest, PrivilegedResponse,
+    StorageMountCommand, StorageMountRecoveryCommand, StorageUnmountCommand,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +23,9 @@ pub trait StorageMountManager: Send + Sync {
     async fn unmount(&self, command: StorageUnmountCommand) -> Result<bool>;
     async fn recover(&self, command: StorageMountRecoveryCommand) -> Result<(PathBuf, bool)>;
     async fn list(&self) -> Result<Vec<ManagedStorageMount>>;
+    async fn inspect_btrfs(&self, _: String) -> Result<BtrfsMountDiagnostics> {
+        bail!("Btrfs diagnostics are unavailable")
+    }
 }
 
 pub struct UnixSocketStorageMountManager {
@@ -109,6 +112,16 @@ impl StorageMountManager for UnixSocketStorageMountManager {
         match self.request(PrivilegedRequest::ListStorageMounts).await? {
             PrivilegedResponse::StorageMounts { mounts } => Ok(mounts),
             _ => bail!("privileged helper returned an unexpected storage inventory response"),
+        }
+    }
+
+    async fn inspect_btrfs(&self, id: String) -> Result<BtrfsMountDiagnostics> {
+        match self
+            .request(PrivilegedRequest::InspectBtrfsMount { id })
+            .await?
+        {
+            PrivilegedResponse::BtrfsMountDiagnostics { diagnostics } => Ok(diagnostics),
+            _ => bail!("privileged helper returned an unexpected Btrfs diagnostics response"),
         }
     }
 }
@@ -252,6 +265,14 @@ impl Plugin for StorageMountPlugin {
                 capability: "storage.manage".into(),
                 input_example: serde_json::json!({"id":"media-disk"}),
             },
+            PluginOperation {
+                id: "inspect_btrfs".into(),
+                title: "Inspect Btrfs volume".into(),
+                description: "Collect read-only usage, device error counters, and subvolume inventory for a mounted, registered Btrfs volume. This reports evidence only and never repairs or mounts a filesystem.".into(),
+                kind: OperationKind::Query,
+                capability: "storage.view".into(),
+                input_example: serde_json::json!({"id":"media-disk"}),
+            },
         ]
     }
 
@@ -267,6 +288,7 @@ impl Plugin for StorageMountPlugin {
             "mount" => Self::mount_command(input)?.id,
             "unmount" => Self::unmount_command(input)?.id,
             "recover" => Self::recovery_command(input)?.id,
+            "inspect_btrfs" => storage_mount_id(input)?,
             _ => bail!("unknown storage mount operation"),
         };
         Ok(format!("storage:volume:{id}"))
@@ -334,9 +356,28 @@ impl Plugin for StorageMountPlugin {
                     "already_mounted": already_mounted
                 }))
             }
+            "inspect_btrfs" => {
+                let id = storage_mount_id(&input)?;
+                Ok(serde_json::to_value(self.manager.inspect_btrfs(id).await?)?)
+            }
             _ => bail!("unknown storage mount operation"),
         }
     }
+}
+
+fn storage_mount_id(input: &serde_json::Value) -> Result<String> {
+    if !input.is_object()
+        || input
+            .as_object()
+            .is_some_and(|object| object.len() != 1 || !object.contains_key("id"))
+    {
+        bail!("operation requires only id")
+    }
+    let id = input["id"]
+        .as_str()
+        .context("storage mount id must be a string")?;
+    homekhelper_privileged::validate_storage_mount_id(id)?;
+    Ok(id.to_owned())
 }
 
 async fn filter_visible_mounts(
@@ -392,6 +433,18 @@ mod tests {
         async fn list(&self) -> Result<Vec<ManagedStorageMount>> {
             Ok(Vec::new())
         }
+
+        async fn inspect_btrfs(&self, id: String) -> Result<BtrfsMountDiagnostics> {
+            self.0.lock().unwrap().push(format!("inspect:{id}"));
+            Ok(BtrfsMountDiagnostics {
+                id,
+                filesystem_uuid: "test-uuid".into(),
+                mount_path: PathBuf::from("/mnt/homekhelper/storage/test"),
+                filesystem_usage: "usage".into(),
+                device_stats: "stats".into(),
+                subvolumes: "subvolumes".into(),
+            })
+        }
     }
 
     #[tokio::test]
@@ -417,6 +470,20 @@ mod tests {
                 .operation_resource("recover", &serde_json::json!({"id":"media-disk"}))
                 .unwrap(),
             "storage:volume:media-disk"
+        );
+        assert_eq!(
+            plugin
+                .operation_resource("inspect_btrfs", &serde_json::json!({"id":"media-disk"}))
+                .unwrap(),
+            "storage:volume:media-disk"
+        );
+        assert!(
+            plugin
+                .operation_resource(
+                    "inspect_btrfs",
+                    &serde_json::json!({"id":"media-disk","path":"/"})
+                )
+                .is_err()
         );
         assert_eq!(
             plugin
@@ -448,6 +515,22 @@ mod tests {
                     &serde_json::json!({"id":"media-disk","path":"/"})
                 )
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn btrfs_inspection_returns_only_helper_diagnostics_for_the_selected_volume() {
+        let manager = Arc::new(MockManager(Mutex::new(Vec::new())));
+        let plugin = StorageMountPlugin::new(manager.clone());
+        let result = plugin
+            .invoke("inspect_btrfs", serde_json::json!({"id":"media-disk"}))
+            .await
+            .unwrap();
+        assert_eq!(result["id"], "media-disk");
+        assert_eq!(result["filesystem_usage"], "usage");
+        assert_eq!(
+            manager.0.lock().unwrap().as_slice(),
+            &["inspect:media-disk"]
         );
     }
 

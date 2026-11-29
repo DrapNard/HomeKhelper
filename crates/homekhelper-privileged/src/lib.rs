@@ -1288,6 +1288,19 @@ pub struct ManagedStorageMount {
     pub mounted: bool,
 }
 
+/// Bounded, read-only evidence collected for a verified registered Btrfs mount. The output is
+/// intentionally raw command text: it is diagnostic evidence, not a health verdict or repair plan.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BtrfsMountDiagnostics {
+    pub id: String,
+    pub filesystem_uuid: String,
+    pub mount_path: PathBuf,
+    pub filesystem_usage: String,
+    pub device_stats: String,
+    pub subvolumes: String,
+}
+
 /// Secret material supplied transiently by the daemon from SecretStore. The helper serializes
 /// this only over its local typed request channel and passes it to cryptsetup via stdin.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -2034,6 +2047,10 @@ pub enum PrivilegedRequest {
     },
     /// Return persisted managed mount intents with live state checked against PID 1 mountinfo.
     ListStorageMounts,
+    /// Collect bounded read-only diagnostics for one registered and currently verified Btrfs mount.
+    InspectBtrfsMount {
+        id: String,
+    },
     /// Copy a stopped workload's Btrfs subvolume to another registered Btrfs root. The source is
     /// retained, and the helper independently validates the exact confirmation phrase.
     CopyManagedVolume {
@@ -2358,6 +2375,9 @@ pub enum PrivilegedResponse {
     },
     StorageMounts {
         mounts: Vec<ManagedStorageMount>,
+    },
+    BtrfsMountDiagnostics {
+        diagnostics: BtrfsMountDiagnostics,
     },
     LuksFormatted {
         device: PathBuf,
@@ -2872,6 +2892,9 @@ pub trait SystemActions {
     }
     fn list_storage_mounts(&self) -> Result<Vec<ManagedStorageMount>> {
         bail!("managed storage mount inventory is unavailable")
+    }
+    fn inspect_btrfs_mount(&self, _: &str) -> Result<BtrfsMountDiagnostics> {
+        bail!("Btrfs diagnostics are unavailable")
     }
     fn format_luks(&self, _: &LuksFormatCommand) -> Result<()> {
         bail!("LUKS storage is unavailable")
@@ -4001,6 +4024,14 @@ pub fn handle_request(
         },
         PrivilegedRequest::ListStorageMounts => match actions.list_storage_mounts() {
             Ok(mounts) => PrivilegedResponse::StorageMounts { mounts },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
+        PrivilegedRequest::InspectBtrfsMount { id } => match validate_storage_mount_id(&id)
+            .and_then(|()| actions.inspect_btrfs_mount(&id))
+        {
+            Ok(diagnostics) => PrivilegedResponse::BtrfsMountDiagnostics { diagnostics },
             Err(error) => PrivilegedResponse::Rejected {
                 message: bounded_response_message(error.to_string()),
             },
@@ -8258,6 +8289,24 @@ mod tests {
             }
         );
         assert_eq!(actions.power_requests.get(), 1);
+    }
+
+    #[test]
+    fn btrfs_inspection_protocol_accepts_only_an_opaque_registered_id() {
+        let actions = TestActions::stable();
+        let rejected = handle_request(
+            &PrivilegedRequest::InspectBtrfsMount {
+                id: "../root".into(),
+            },
+            &HelperPaths::default(),
+            &actions,
+        );
+        assert!(matches!(rejected, PrivilegedResponse::Rejected { .. }));
+
+        let malformed = serde_json::from_value::<PrivilegedRequest>(serde_json::json!({
+            "inspect_btrfs_mount": {"id":"volume-one", "path":"/"}
+        }));
+        assert!(malformed.is_err());
     }
 
     #[test]

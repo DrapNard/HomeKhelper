@@ -118,6 +118,11 @@ btrfs device stats /mnt/homekhelper/storage/ID
 btrfs subvolume list -t /mnt/homekhelper/storage/ID
 ```
 
+For a currently mounted volume in the web UI, the optional `storage.mount/inspect_btrfs` query
+collects bounded `filesystem usage`, `device stats`, and subvolume-list output for that registered
+ID. It only works when the helper verifies the active mount and live device identity. It does not
+attempt to inspect an unavailable device, remount it, or perform repair.
+
 Compare the results with `storage.mount/list` and the registered storage-root ID. A registered
 mount whose transient systemd unit is safely inactive may be restored using the typed
 `storage.mount/recover` operation, after confirming the intended ID and obtaining fresh

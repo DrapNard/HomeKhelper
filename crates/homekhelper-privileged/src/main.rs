@@ -11,14 +11,15 @@ use clap::{Parser, Subcommand};
 #[cfg(target_os = "linux")]
 use ed25519_dalek::{Signature, VerifyingKey};
 use homekhelper_privileged::{
-    ContainerAction, ContainerCommand, ContainerRuntime, ContainerRuntimeState, ContainerVolume,
-    ContainerVolumeBtrfsCompression, ExternalFirewallBinding, HelperPaths,
-    HostFilesystemArchiveRequest, HostFilesystemEntry, LibvirtAuthorityCheckCommand,
-    LibvirtFenceCommand, LibvirtFenceReceipt, LuksBootUnlockProvisionCommand,
-    LuksBootUnlockRevokeCommand, LuksCloseCommand, LuksEnrollRecoveryKeyCommand, LuksFormatCommand,
-    LuksKeyMaterial, LuksOpenAndMountCommand, LuksOpenCommand, LuksRemoveRecoveryKeyCommand,
-    LuksRotateKeyCommand, LuksRotateRecoveryKeyCommand, LuksStatusCommand,
-    ManagedBackupSnapshotCleanup, ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
+    BtrfsMountDiagnostics, ContainerAction, ContainerCommand, ContainerRuntime,
+    ContainerRuntimeState, ContainerVolume, ContainerVolumeBtrfsCompression,
+    ExternalFirewallBinding, HelperPaths, HostFilesystemArchiveRequest, HostFilesystemEntry,
+    LibvirtAuthorityCheckCommand, LibvirtFenceCommand, LibvirtFenceReceipt,
+    LuksBootUnlockProvisionCommand, LuksBootUnlockRevokeCommand, LuksCloseCommand,
+    LuksEnrollRecoveryKeyCommand, LuksFormatCommand, LuksKeyMaterial, LuksOpenAndMountCommand,
+    LuksOpenCommand, LuksRemoveRecoveryKeyCommand, LuksRotateKeyCommand,
+    LuksRotateRecoveryKeyCommand, LuksStatusCommand, ManagedBackupSnapshotCleanup,
+    ManagedBackupSnapshotLease, ManagedBackupSnapshotLeaseSummary,
     ManagedBackupSnapshotOrphanSummary, ManagedBackupVolumeRestore,
     ManagedBackupVolumeRestoreConsumer, ManagedBackupVolumeRestoreLease,
     ManagedBackupVolumeRestoreSummary, ManagedBackupVolumeSource, ManagedStorageFilesystem,
@@ -4422,6 +4423,10 @@ impl SystemActions for LinuxActions {
         list_managed_storage_mounts()
     }
 
+    fn inspect_btrfs_mount(&self, id: &str) -> Result<BtrfsMountDiagnostics> {
+        inspect_registered_btrfs_mount(id)
+    }
+
     fn format_luks(&self, command: &LuksFormatCommand) -> Result<()> {
         verify_luks_device_identity(&command.device, &command.device_identity)?;
         ensure_storage_device_is_unmounted(&command.device)?;
@@ -7900,6 +7905,90 @@ fn list_managed_storage_mounts() -> Result<Vec<ManagedStorageMount>> {
             })
             .collect()
     })
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_registered_btrfs_mount(id: &str) -> Result<BtrfsMountDiagnostics> {
+    homekhelper_privileged::validate_storage_mount_id(id)?;
+    with_storage_mount_registry_lock(|| {
+        let mounts = read_storage_mount_registry()?;
+        let record = mounts
+            .get(id)
+            .ok_or_else(|| anyhow!("storage volume is not registered with HomeKhelper"))?;
+        validate_storage_mount_record(id, record, Path::new(STORAGE_MOUNT_ROOT))?;
+        if record.filesystem != ManagedStorageFilesystem::Btrfs {
+            bail!("read-only Btrfs diagnostics require a registered Btrfs volume")
+        }
+        if !verify_homekhelper_storage_mount(record)? {
+            bail!("Btrfs diagnostics require the verified HomeKhelper mount to be active")
+        }
+
+        let filesystem_usage = run_btrfs_diagnostic(
+            &["filesystem", "usage", "--raw"],
+            &record.mount_path,
+            "filesystem usage",
+        )?;
+        let device_stats = run_btrfs_diagnostic(
+            &["device", "stats"],
+            &record.mount_path,
+            "device statistics",
+        )?;
+        let subvolumes = run_btrfs_diagnostic(
+            &["subvolume", "list"],
+            &record.mount_path,
+            "subvolume inventory",
+        )?;
+        Ok(BtrfsMountDiagnostics {
+            id: record.id.clone(),
+            filesystem_uuid: record.filesystem_uuid.clone(),
+            mount_path: record.mount_path.clone(),
+            filesystem_usage,
+            device_stats,
+            subvolumes,
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run_btrfs_diagnostic(arguments: &[&str], mount_path: &Path, operation: &str) -> Result<String> {
+    const OUTPUT_LIMIT: usize = 32 * 1024;
+    const STDERR_LIMIT: usize = 1024;
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    let mut child = system_command("/usr/bin/btrfs")
+        .args(arguments)
+        .arg(mount_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start read-only Btrfs {operation}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Btrfs stdout was not captured")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("Btrfs stderr was not captured")?;
+    let stdout_capture = std::thread::spawn(move || drain_bounded(stdout, OUTPUT_LIMIT));
+    let stderr_capture = std::thread::spawn(move || drain_bounded(stderr, STDERR_LIMIT));
+    let status_result = wait_for_child_with_timeout(&mut child, TIMEOUT, operation);
+    let stdout = join_capture(stdout_capture, "Btrfs diagnostic stdout")?;
+    let stderr = join_capture(stderr_capture, "Btrfs diagnostic stderr")?;
+    if stdout.exceeded {
+        bail!("Btrfs {operation} output exceeded its {OUTPUT_LIMIT}-byte limit")
+    }
+    let status = status_result?;
+    if !status.success() && !stderr.exceeded {
+        let detail = String::from_utf8_lossy(&stderr.bytes);
+        if !detail.trim().is_empty() {
+            bail!("Btrfs {operation} failed: {}", detail.trim())
+        }
+    }
+    if !status.success() {
+        bail!("Btrfs {operation} failed with {status}")
+    }
+    String::from_utf8(stdout.bytes).context("Btrfs diagnostic output is not UTF-8")
 }
 
 /// Temporarily remove only HomeKhelper-generated mount Wants before PID 1 mounts a filesystem.
@@ -17247,6 +17336,7 @@ fn main() -> Result<()> {
                 | PrivilegedResponse::StorageUnmounted { .. }
                 | PrivilegedResponse::StorageMountRecovered { .. }
                 | PrivilegedResponse::StorageMounts { .. }
+                | PrivilegedResponse::BtrfsMountDiagnostics { .. }
                 | PrivilegedResponse::MdRaidCreated { .. }
                 | PrivilegedResponse::MdRaidAssembled { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
