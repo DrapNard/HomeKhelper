@@ -423,47 +423,74 @@ fn validate_service_name(_: &str) -> Result<()> {
 fn activate_generation(cli: &Cli, generation_id: Uuid) -> Result<()> {
     run_corec(
         cli,
-        [
-            OsStr::new("activate-systemd"),
-            OsStr::new("--id"),
-            OsStr::new(&generation_id.to_string()),
-            OsStr::new("--root"),
-            cli.generation_root.as_os_str(),
-            OsStr::new("--state-subvolume"),
-            cli.state_subvolume.as_os_str(),
-            OsStr::new("--managed-parent"),
-            cli.managed_parent.as_os_str(),
-            OsStr::new("--snapshot-dir"),
-            OsStr::new(&cli.snapshot_dir),
-            OsStr::new("--unit"),
-            OsStr::new(&cli.unit),
-            OsStr::new("--health-url"),
-            OsStr::new(&cli.health_url),
-        ],
+        activation_args(cli, generation_id, ActivationManager::Systemd),
     )
 }
 
 #[cfg(target_os = "macos")]
 fn activate_generation(cli: &Cli, generation_id: Uuid) -> Result<()> {
-    let state_db = cli.state_subvolume.join("homekhelper.db");
     run_corec(
         cli,
-        [
-            OsStr::new("activate-launchd"),
-            OsStr::new("--id"),
-            OsStr::new(&generation_id.to_string()),
-            OsStr::new("--root"),
-            cli.generation_root.as_os_str(),
-            OsStr::new("--state-db"),
-            state_db.as_os_str(),
-            OsStr::new("--state-directory"),
-            cli.state_subvolume.as_os_str(),
-            OsStr::new("--label"),
-            OsStr::new(&cli.unit),
-            OsStr::new("--health-url"),
-            OsStr::new(&cli.health_url),
-        ],
+        activation_args(cli, generation_id, ActivationManager::Launchd),
     )
+}
+
+#[derive(Clone, Copy)]
+enum ActivationManager {
+    #[cfg(any(target_os = "linux", test))]
+    Systemd,
+    #[cfg(any(target_os = "macos", test))]
+    Launchd,
+}
+
+/// Build the fixed corec CLI invocation. Generation IDs are positional arguments in both
+/// activation subcommands; keeping command construction shared makes Linux and macOS agree.
+fn activation_args(
+    cli: &Cli,
+    generation_id: Uuid,
+    manager: ActivationManager,
+) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        match manager {
+            #[cfg(any(target_os = "linux", test))]
+            ActivationManager::Systemd => "activate-systemd",
+            #[cfg(any(target_os = "macos", test))]
+            ActivationManager::Launchd => "activate-launchd",
+        }
+        .into(),
+        generation_id.to_string().into(),
+        "--root".into(),
+        cli.generation_root.as_os_str().to_owned(),
+    ];
+
+    match manager {
+        #[cfg(any(target_os = "linux", test))]
+        ActivationManager::Systemd => args.extend([
+            "--state-subvolume".into(),
+            cli.state_subvolume.as_os_str().to_owned(),
+            "--managed-parent".into(),
+            cli.managed_parent.as_os_str().to_owned(),
+            "--snapshot-dir".into(),
+            cli.snapshot_dir.clone().into(),
+            "--unit".into(),
+            cli.unit.clone().into(),
+            "--health-url".into(),
+            cli.health_url.clone().into(),
+        ]),
+        #[cfg(any(target_os = "macos", test))]
+        ActivationManager::Launchd => args.extend([
+            "--state-db".into(),
+            cli.state_subvolume.join("homekhelper.db").into_os_string(),
+            "--state-directory".into(),
+            cli.state_subvolume.as_os_str().to_owned(),
+            "--label".into(),
+            cli.unit.clone().into(),
+            "--health-url".into(),
+            cli.health_url.clone().into(),
+        ]),
+    }
+
+    args
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -629,6 +656,69 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("homekhelper-buildd-{label}-{nonce}"))
+    }
+
+    #[test]
+    fn corec_activation_arguments_use_positional_generation_id_on_linux_and_macos() {
+        let id = Uuid::parse_str("8b9f9671-8a92-4b39-b3e2-76a2e8206c30").unwrap();
+        let cli = Cli::try_parse_from([
+            "homekhelper-buildd",
+            "00000000-0000-4000-8000-000000000000",
+            "--generation-root",
+            "/opt/homekhelper/generations",
+            "--state-subvolume",
+            "/var/lib/homekhelper",
+            "--managed-parent",
+            "/var/lib",
+            "--snapshot-dir",
+            "homekhelper-snapshots",
+            "--unit",
+            "homekhelperd.service",
+            "--health-url",
+            "http://127.0.0.1:9080/api/v1/health",
+        ])
+        .unwrap();
+        let strings = |manager| {
+            activation_args(&cli, id, manager)
+                .into_iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let linux = strings(ActivationManager::Systemd);
+        assert_eq!(linux[0], "activate-systemd");
+        assert_eq!(linux[1], id.to_string());
+        assert!(!linux.contains(&"--id".to_owned()));
+        assert!(
+            linux
+                .windows(2)
+                .any(|pair| pair == ["--state-subvolume", "/var/lib/homekhelper"])
+        );
+        assert!(
+            linux
+                .windows(2)
+                .any(|pair| pair == ["--managed-parent", "/var/lib"])
+        );
+
+        let macos = strings(ActivationManager::Launchd);
+        assert_eq!(macos[0], "activate-launchd");
+        assert_eq!(macos[1], id.to_string());
+        assert!(!macos.contains(&"--id".to_owned()));
+        assert!(
+            macos
+                .windows(2)
+                .any(|pair| pair == ["--state-db", "/var/lib/homekhelper/homekhelper.db"])
+        );
+        assert!(
+            macos
+                .windows(2)
+                .any(|pair| pair == ["--state-directory", "/var/lib/homekhelper"])
+        );
+        assert!(
+            macos
+                .windows(2)
+                .any(|pair| pair == ["--label", "homekhelperd.service"])
+        );
     }
 
     #[cfg(unix)]
