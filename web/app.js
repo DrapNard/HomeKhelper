@@ -6986,7 +6986,31 @@ async function renderFileBrowser(root) {
   searchInput.setAttribute('aria-label', 'Filter files in this folder');
   searchInput.oninput = () => {
     fileBrowserQuery = searchInput.value;
-    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    fileTabStates.set(activeView, {
+      path: fileBrowserPath,
+      query: fileBrowserQuery,
+      view: fileBrowserView,
+    });
+    const query = fileBrowserQuery.trim().toLocaleLowerCase();
+    const rows = [...list.querySelectorAll('.file-row')];
+    let visibleRows = 0;
+    for (const row of rows) {
+      row.hidden = query !== '' && !row.dataset.fileName?.toLocaleLowerCase().includes(query);
+      if (!row.hidden) visibleRows += 1;
+    }
+    const existingEmpty = list.querySelector('.ui-empty-state:not(.file-search-empty)');
+    if (existingEmpty) existingEmpty.hidden = query !== '';
+    let noMatches = list.querySelector('.file-search-empty');
+    if (!noMatches) {
+      noMatches = ui.emptyState(
+        'No files match this filter',
+        'Try another search, or clear the filter to show every item.',
+        { icon: 'search' },
+      );
+      noMatches.classList.add('file-search-empty');
+      list.append(noMatches);
+    }
+    noMatches.hidden = query === '' || visibleRows > 0;
   };
   search.append(searchInput);
   const viewControls = document.createElement('details');
@@ -7048,12 +7072,11 @@ async function renderFileBrowser(root) {
   };
   const entries = await fileOperation('list', { path: fileBrowserPath });
   const query = fileBrowserQuery.trim().toLocaleLowerCase();
-  const filteredEntries = entries.filter(
-    (entry) =>
-      (fileShowHidden || !entry.name.startsWith('.')) &&
-      (!query || entry.name.toLocaleLowerCase().includes(query)),
+  const visibleEntries = entries.filter((entry) => fileShowHidden || !entry.name.startsWith('.'));
+  const matchingEntries = visibleEntries.filter(
+    (entry) => !query || entry.name.toLocaleLowerCase().includes(query),
   );
-  filteredEntries.sort((left, right) => {
+  visibleEntries.sort((left, right) => {
     if (left.directory !== right.directory) return left.directory ? -1 : 1;
     const direction = fileSort.ascending ? 1 : -1;
     if (fileSort.field === 'date')
@@ -7085,21 +7108,29 @@ async function renderFileBrowser(root) {
     }
     list.append(columns);
   }
-  if (!filteredEntries.length) {
+  if (!visibleEntries.length) {
     const empty = ui.emptyState(
-      query ? 'No files match this filter' : 'This folder is empty',
-      query
-        ? 'Try another search, or clear the filter to show every item.'
-        : 'Create a file or folder, upload items, or drop them here.',
-      { icon: query ? 'search' : 'folder' },
+      'This folder is empty',
+      'Create a file or folder, upload items, or drop them here.',
+      { icon: 'folder' },
     );
     list.append(empty);
+  } else if (!matchingEntries.length && query) {
+    const empty = ui.emptyState(
+      'No files match this filter',
+      'Try another search, or clear the filter to show every item.',
+      { icon: 'search' },
+    );
+    empty.classList.add('file-search-empty');
+    list.append(empty);
   }
-  for (const entry of filteredEntries) {
+  for (const entry of visibleEntries) {
     const path = filePath(fileBrowserPath, entry.name);
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'file-row';
+    row.dataset.fileName = entry.name;
+    row.hidden = query !== '' && !entry.name.toLocaleLowerCase().includes(query);
     row.setAttribute('aria-haspopup', 'menu');
     row.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');
     row.title = `Open ${entry.name}; press Shift+F10 for actions`;

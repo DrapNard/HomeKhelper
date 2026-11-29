@@ -2077,6 +2077,10 @@ main.file-mode .workspace-tabs {
   min-height: 180px;
   margin: 12px;
 }
+.file-list > .ui-empty-state[hidden],
+.file-list > .file-row[hidden] {
+  display: none !important;
+}
 .file-editor-dialog {
   width: min(900px, calc(100vw - 32px));
   min-width: min(420px, calc(100vw - 32px));
