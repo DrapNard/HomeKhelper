@@ -2398,6 +2398,22 @@ impl AppsPlugin {
             let apps = read_transaction_namespace::<App>(transaction, APPS_NAMESPACE)?;
             let catalog =
                 read_transaction_namespace::<AppCatalogEntry>(transaction, CATALOG_NAMESPACE)?;
+            let stacks = read_transaction_namespace::<AppStack>(transaction, STACKS_NAMESPACE)?;
+            if let Some((app_id, owning_stack)) = stacks
+                .iter()
+                .filter(|existing| existing.id != stack.id)
+                .find_map(|existing| {
+                    stack
+                        .app_ids
+                        .iter()
+                        .find(|app_id| existing.app_ids.contains(app_id))
+                        .map(|app_id| (app_id, &existing.id))
+                })
+            {
+                bail!(
+                    "application {app_id} is already managed by stack {owning_stack}; a workload can belong to only one stack"
+                )
+            }
             Self::validate_stack_members(stack, &apps, &catalog)?;
             transaction.execute(
                 "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
@@ -5251,6 +5267,48 @@ mod tests {
         let mut invalid_network = stack;
         invalid_network.networks[0] = "../host".into();
         assert!(AppsPlugin::validate_stack(&invalid_network).is_err());
+    }
+
+    #[test]
+    fn workload_cannot_be_assigned_to_multiple_stacks() {
+        let store = StateStore::open(":memory:").unwrap();
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(store.clone())),
+        };
+        let launcher = app("https://media.example");
+        let catalog = catalog_entry_with_volumes(Vec::new());
+        store
+            .put(
+                APPS_NAMESPACE,
+                &launcher.id,
+                &serde_json::to_string(&launcher).unwrap(),
+            )
+            .unwrap();
+        store
+            .put(
+                CATALOG_NAMESPACE,
+                &catalog.id,
+                &serde_json::to_string(&catalog).unwrap(),
+            )
+            .unwrap();
+
+        let stack = |id: &str| AppStack {
+            manifest_version: APP_STACK_MANIFEST_VERSION,
+            id: id.into(),
+            name: id.into(),
+            runtime: AppStackRuntime::Docker,
+            app_ids: vec!["jellyfin".into()],
+            networks: vec![format!("{id}-private")],
+            enabled: true,
+        };
+        let first = stack("media");
+        ready(plugin.invoke("upsert_stack", serde_json::to_value(&first).unwrap())).unwrap();
+
+        let duplicate = stack("media-copy");
+        let error = ready(plugin.invoke("upsert_stack", serde_json::to_value(&duplicate).unwrap()))
+            .unwrap_err();
+        assert!(error.to_string().contains("already managed by stack media"));
+        assert_eq!(plugin.stacks().unwrap(), vec![first]);
     }
 
     #[test]
