@@ -180,6 +180,24 @@ struct RemoveResponse<'a> {
     attestation_sha256: &'a str,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuilderRequestOperation {
+    Install,
+    Remove,
+}
+
+fn builder_request_operation(format_version: u64) -> Result<BuilderRequestOperation> {
+    match format_version {
+        version if version == u64::from(INSTALL_PROTOCOL_VERSION) => {
+            Ok(BuilderRequestOperation::Install)
+        }
+        version if version == u64::from(REMOVE_PROTOCOL_VERSION) => {
+            Ok(BuilderRequestOperation::Remove)
+        }
+        _ => bail!("unsupported plugin builder protocol version"),
+    }
+}
+
 #[derive(Serialize)]
 struct EncodedFile {
     path: String,
@@ -1218,25 +1236,25 @@ async fn handle_request_inner(state: &BuilderState, body: &[u8]) -> Result<Vec<u
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
         .context("builder request has no format version")?;
-    let (operation, request_id, request_hash, response) = match format_version {
-        2 => {
-            let request: InstallRequest = serde_json::from_value(value)?;
-            validate_install_request(&request)?;
-            let canonical = serde_json::to_vec(&request)?;
-            let hash = hex(&Sha256::digest(&canonical));
-            let response = cached_or_build_install(state, &request, &hash).await?;
-            ("install", request.request_id, hash, response)
-        }
-        3 => {
-            let request: RemoveRequest = serde_json::from_value(value)?;
-            validate_remove_request(&request)?;
-            let canonical = serde_json::to_vec(&request)?;
-            let hash = hex(&Sha256::digest(&canonical));
-            let response = cached_or_build_remove(state, &request, &hash).await?;
-            ("remove_plugin", request.request_id, hash, response)
-        }
-        _ => bail!("unsupported plugin builder protocol version"),
-    };
+    let (operation, request_id, request_hash, response) =
+        match builder_request_operation(format_version)? {
+            BuilderRequestOperation::Install => {
+                let request: InstallRequest = serde_json::from_value(value)?;
+                validate_install_request(&request)?;
+                let canonical = serde_json::to_vec(&request)?;
+                let hash = hex(&Sha256::digest(&canonical));
+                let response = cached_or_build_install(state, &request, &hash).await?;
+                ("install", request.request_id, hash, response)
+            }
+            BuilderRequestOperation::Remove => {
+                let request: RemoveRequest = serde_json::from_value(value)?;
+                validate_remove_request(&request)?;
+                let canonical = serde_json::to_vec(&request)?;
+                let hash = hex(&Sha256::digest(&canonical));
+                let response = cached_or_build_remove(state, &request, &hash).await?;
+                ("remove_plugin", request.request_id, hash, response)
+            }
+        };
     let response = persist_idempotent_response(
         &state.config.state_directory,
         operation,
@@ -2404,6 +2422,21 @@ mod tests {
         assert!(serde_json::from_str::<InstallRequest>(
             r#"{"format_version":1,"request_id":"00000000-0000-0000-0000-000000000001","plugin_id":"example.notify","version_requirement":"*","base_generation_id":null,"target_os":"linux","target_arch":"x86_64","command":"bad"}"#
         ).is_err());
+    }
+
+    #[test]
+    fn builder_protocol_versions_dispatch_to_their_declared_operations() {
+        assert_eq!(INSTALL_PROTOCOL_VERSION, 3);
+        assert_eq!(REMOVE_PROTOCOL_VERSION, 4);
+        assert_eq!(
+            builder_request_operation(u64::from(INSTALL_PROTOCOL_VERSION)).unwrap(),
+            BuilderRequestOperation::Install
+        );
+        assert_eq!(
+            builder_request_operation(u64::from(REMOVE_PROTOCOL_VERSION)).unwrap(),
+            BuilderRequestOperation::Remove
+        );
+        assert!(builder_request_operation(2).is_err());
     }
 
     #[test]
