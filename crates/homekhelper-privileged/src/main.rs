@@ -16067,6 +16067,10 @@ fn managed_backup_snapshot_root(root_id: &str, root: &Path) -> Result<PathBuf> {
     }
 }
 
+fn backup_snapshot_parent_needs_privileged_state_traversal(parent: &Path) -> bool {
+    parent == Path::new(DEFAULT_CONTAINER_VOLUME_ROOT)
+}
+
 #[cfg(test)]
 #[test]
 fn backup_snapshot_root_stays_on_the_btrfs_volume() {
@@ -16081,6 +16085,17 @@ fn backup_snapshot_root_stays_on_the_btrfs_volume() {
         managed_backup_snapshot_root("archive", registered_root).unwrap(),
         Path::new("/mnt/archive/.homekhelper/backup-snapshots")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn backup_snapshot_traversal_is_limited_to_the_default_container_root() {
+    assert!(backup_snapshot_parent_needs_privileged_state_traversal(
+        Path::new(DEFAULT_CONTAINER_VOLUME_ROOT)
+    ));
+    assert!(!backup_snapshot_parent_needs_privileged_state_traversal(
+        Path::new("/mnt/archive/.homekhelper/containers")
+    ));
 }
 
 #[cfg(test)]
@@ -16149,16 +16164,24 @@ fn ensure_backup_snapshot_root(path: &Path) -> Result<()> {
         bail!("backup snapshot parent is not a real directory")
     }
     match fs::symlink_metadata(path) {
-        Ok(_) => validate_backup_snapshot_root(path),
+        Ok(_) => validate_backup_snapshot_root(path)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
             builder.create(path)?;
-            grant_backup_snapshot_parent_traverse(parent)?;
-            grant_backup_snapshot_directory_access(path)
         }
-        Err(error) => Err(error).context("inspect backup snapshot root"),
+        Err(error) => return Err(error).context("inspect backup snapshot root"),
     }
+    // The default volume root is nested below the private privileged-state directory. Grant
+    // only execute permission on that ancestor so the daemon can reach a leased snapshot without
+    // listing or reading helper state. Registered storage roots use their own provider ACLs.
+    if backup_snapshot_parent_needs_privileged_state_traversal(parent) {
+        grant_daemon_traversal_to_privileged_state()?;
+    }
+    // Reconcile these ACLs on existing roots too: upgrades may encounter a snapshot root created
+    // by an older helper that granted access only during initial creation.
+    grant_backup_snapshot_parent_traverse(parent)?;
+    grant_backup_snapshot_directory_access(path)
 }
 
 fn validate_backup_snapshot_root(path: &Path) -> Result<()> {
