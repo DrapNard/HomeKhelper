@@ -24,6 +24,15 @@ EOF
 
 fail() { printf '%s: %s\n' "$script_name" "$1" >&2; exit 2; }
 
+qemu_process_alive() {
+    local pid_file=${1:?QEMU PID file path is required}
+    local pid
+    [[ -f $pid_file && ! -L $pid_file && -s $pid_file ]] || return 1
+    IFS= read -r pid < "$pid_file" || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
 while (($#)); do
     case $1 in
     --iso)
@@ -271,10 +280,14 @@ nice -n 19 taskset -c "$cpu" qemu-system-x86_64 \
     -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$ssh_port-:22" \
     -display none -serial "file:$serial_log" -monitor none \
     -pidfile "$qemu_pid_file" -daemonize
+qemu_process_alive "$qemu_pid_file" \
+    || fail "QEMU exited or did not leave a live PID file; inspect $serial_log"
 
 printf 'Waiting up to 45 minutes for Debian Installer and first boot. Installer log: %s\n' "$serial_log"
 deadline=$((SECONDS + 2700))
 while ((SECONDS < deadline)); do
+    qemu_process_alive "$qemu_pid_file" \
+        || fail "QEMU exited or its PID file disappeared before Btrfs-root SSH became ready; inspect $serial_log"
     if ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile="$known_hosts" -o GlobalKnownHostsFile=/dev/null \
         -i "$ssh_key" -p "$ssh_port" "$guest_user@127.0.0.1" \
@@ -286,9 +299,6 @@ while ((SECONDS < deadline)); do
             "$ssh_key" "$ssh_port"
         printf 'VM artifacts: %s\n' "$vm_root"
         exit 0
-    fi
-    if [[ -f $qemu_pid_file ]] && ! kill -0 "$(<"$qemu_pid_file")" 2>/dev/null; then
-        fail "QEMU exited before Btrfs-root SSH became ready; inspect $serial_log"
     fi
     sleep 5
 done

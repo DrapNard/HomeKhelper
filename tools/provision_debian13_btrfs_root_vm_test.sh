@@ -68,11 +68,37 @@ grep -Fq -- 'file=$disk_image,format=qcow2,if=virtio,cache=none' "$helper"
 
 python3 - "$helper" "$scratch" <<'PY'
 from pathlib import Path
+import os
+import subprocess
 import sys
 import stat
 
 helper = Path(sys.argv[1]).read_text(encoding="utf-8")
 scratch = Path(sys.argv[2])
+qemu_guard = helper.split("qemu_process_alive() {", 1)[1].split("\n}", 1)[0]
+qemu_guard_script = "qemu_process_alive() {" + qemu_guard + "\n}"
+
+def qemu_pid_is_alive(path: Path) -> bool:
+    result = subprocess.run(
+        ["bash", "-c", qemu_guard_script + '\nqemu_process_alive "$1"', "pid-test", str(path)],
+        check=False,
+    )
+    return result.returncode == 0
+
+live_pid = scratch / "qemu-live.pid"
+live_pid.write_text(f"{os.getpid()}\n", encoding="ascii")
+assert qemu_pid_is_alive(live_pid)
+assert not qemu_pid_is_alive(scratch / "missing-qemu.pid")
+invalid_pid = scratch / "invalid-qemu.pid"
+invalid_pid.write_text("not-a-pid\n", encoding="ascii")
+assert not qemu_pid_is_alive(invalid_pid)
+dead_pid = scratch / "dead-qemu.pid"
+dead_pid.write_text("999999999\n", encoding="ascii")
+assert not qemu_pid_is_alive(dead_pid)
+symlink_pid = scratch / "symlink-qemu.pid"
+symlink_pid.symlink_to(live_pid)
+assert not qemu_pid_is_alive(symlink_pid)
+assert helper.count('qemu_process_alive "$qemu_pid_file" \\') >= 2
 preseed_body = helper.split('python3 - "$preseed" "$public_key" "$root_hash" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
 boot_body = helper.split('python3 - "$iso_tree" <<\'PY\'\n', 1)[1].split("\nPY\n", 1)[0]
 fixture_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKey unit@test"
