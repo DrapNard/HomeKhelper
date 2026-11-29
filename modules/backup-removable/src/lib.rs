@@ -8,9 +8,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use homekhelper_backup_source::{AppVolumeSnapshotManager, BackupOperationGate, BackupSource};
-#[cfg(target_os = "linux")]
-use homekhelper_events::Event;
 use homekhelper_events::EventBus;
+#[cfg(target_os = "linux")]
+use homekhelper_events::{Event, STORAGE_MOUNT_CHANGED_TOPIC};
 use homekhelper_plugin_api::{
     InvocationContext, OperationKind, Plugin, PluginContext, PluginMetadata, PluginOperation,
     PluginTier,
@@ -362,6 +362,8 @@ pub struct BackupRemovablePlugin {
     #[cfg(target_os = "linux")]
     hotplug_task: Mutex<Option<JoinHandle<()>>>,
     #[cfg(target_os = "linux")]
+    mount_change_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "linux")]
     hotplug_listener_available: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -416,6 +418,24 @@ async fn removable_media_hotplug_events(
 }
 
 #[cfg(target_os = "linux")]
+async fn removable_storage_mount_events(events: EventBus) {
+    let mut receiver = events.subscribe();
+    loop {
+        match receiver.recv().await {
+            Ok(event) => {
+                let _ = publish_storage_mount_refresh(&event, &events);
+            }
+            // A full bounded event ring means some invalidations were dropped. Publish one
+            // generic refresh so removable-media clients re-query the current mount inventory.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                publish_media_refresh(&events);
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn uevent_retry_delay(attempt: u32) -> Duration {
     let shift = attempt.min(6);
     UEVENT_RETRY_BASE
@@ -437,6 +457,17 @@ fn publish_block_uevent_refresh(message: &[u8], events: &EventBus) -> bool {
     if !is_block_uevent(message) {
         return false;
     }
+    publish_media_refresh(events);
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn publish_storage_mount_refresh(event: &Event, events: &EventBus) -> bool {
+    if event.topic != STORAGE_MOUNT_CHANGED_TOPIC {
+        return false;
+    }
+    // The mount provider intentionally emits path-free invalidations. Publish a fresh fixed
+    // payload instead of forwarding provider data across the plugin boundary.
     publish_media_refresh(events);
     true
 }
@@ -557,6 +588,8 @@ impl BackupRemovablePlugin {
             events: RwLock::new(None),
             #[cfg(target_os = "linux")]
             hotplug_task: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            mount_change_task: Mutex::new(None),
             #[cfg(target_os = "linux")]
             hotplug_listener_available: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -2149,9 +2182,16 @@ impl Plugin for BackupRemovablePlugin {
             .map_err(|_| anyhow!("removable-media hotplug task lock is poisoned"))?;
         if task.is_none() {
             *task = Some(tokio::spawn(removable_media_hotplug_events(
-                events,
+                events.clone(),
                 self.hotplug_listener_available.clone(),
             )));
+        }
+        let mut mount_change_task = self
+            .mount_change_task
+            .lock()
+            .map_err(|_| anyhow!("removable-media mount-change task lock is poisoned"))?;
+        if mount_change_task.is_none() {
+            *mount_change_task = Some(tokio::spawn(removable_storage_mount_events(events)));
         }
         Ok(())
     }
@@ -2164,6 +2204,15 @@ impl Plugin for BackupRemovablePlugin {
             .map_err(|_| anyhow!("removable-media hotplug task lock is poisoned"))?
             .take();
         if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        let mount_change_task = self
+            .mount_change_task
+            .lock()
+            .map_err(|_| anyhow!("removable-media mount-change task lock is poisoned"))?
+            .take();
+        if let Some(task) = mount_change_task {
             task.abort();
             let _ = task.await;
         }
@@ -2697,6 +2746,45 @@ mod tests {
         assert_eq!(uevent_retry_delay(5), Duration::from_secs(32));
         assert_eq!(uevent_retry_delay(6), Duration::from_secs(60));
         assert_eq!(uevent_retry_delay(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn managed_mount_changes_forward_a_path_free_removable_refresh() {
+        let events = EventBus::new(8);
+        let mut observer = events.subscribe();
+        let task = tokio::spawn(removable_storage_mount_events(events.clone()));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.subscriber_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("mount-change listener should subscribe without hardware access");
+
+        events.publish(Event::new(
+            STORAGE_MOUNT_CHANGED_TOPIC,
+            "storage.mount",
+            serde_json::json!({"state":"changed", "mount_path":"/host/private"}),
+        ));
+
+        let mut refresh = None;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while refresh.is_none() {
+                let event = observer.recv().await.unwrap();
+                if event.topic == "backup.removable.media.changed" {
+                    refresh = Some(event);
+                }
+            }
+        })
+        .await
+        .expect("mount change should produce a removable-media refresh");
+
+        let refresh = refresh.unwrap();
+        assert_eq!(refresh.source, "backup.removable");
+        assert_eq!(refresh.payload, serde_json::json!({"state":"changed"}));
+        assert!(!refresh.payload.to_string().contains("/host/private"));
+        task.abort();
     }
 
     #[cfg(target_os = "linux")]
