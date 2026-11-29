@@ -398,10 +398,16 @@ def main() -> None:
                 last_evaluation_error = str(error)
             time.sleep(1)
         if editor_attach_error:
+            relevant_network_events = [
+                event
+                for event in devtools.navigation_events
+                if event.get("host") in {expected_host, urlparse(expected_origin).hostname}
+            ][-40:]
             raise RuntimeError(
                 f"{editor_attach_error}; "
                 f"attached_target_types={sorted(devtools.attached_target_types)}; "
                 f"websocket_lifecycle={json.dumps(sanitized_websocket_connections(devtools.websocket_connections, expected_host), sort_keys=True)}; "
+                f"sanitized_network_events={json.dumps(relevant_network_events, sort_keys=True)}; "
                 f"page_open_websocket_count={editor.get('openWebSockets')}; "
                 f"sanitized_websocket_closures={json.dumps(editor.get('websocketClosures', []), sort_keys=True)}"
             )
