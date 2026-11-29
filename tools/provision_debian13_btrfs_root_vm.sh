@@ -158,7 +158,7 @@ tasksel tasksel/first multiselect standard
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/bootdev string /dev/vda
 d-i finish-install/reboot_in_progress note
-d-i preseed/late_command string in-target install -d -m 0700 /root/.ssh; in-target sh -c 'printf "%s\\n" "{public_key}" > /root/.ssh/authorized_keys'; in-target chmod 0600 /root/.ssh/authorized_keys; in-target sh -c 'printf "PermitRootLogin prohibit-password\\nPasswordAuthentication no\\n" > /etc/ssh/sshd_config.d/99-homekhelper-e2e.conf'; in-target systemctl enable ssh; eject /cdrom
+d-i preseed/late_command string in-target install -d -m 0700 /root/.ssh; in-target sh -c 'printf "%s\\n" "{public_key}" > /root/.ssh/authorized_keys'; in-target chmod 0600 /root/.ssh/authorized_keys; in-target sh -c 'printf "PermitRootLogin prohibit-password\\nPasswordAuthentication no\\n" > /etc/ssh/sshd_config.d/99-homekhelper-e2e.conf'; in-target systemctl enable ssh
 '''
 Path(destination).write_text(preseed, encoding="ascii")
 PY
@@ -167,10 +167,18 @@ chmod 0600 -- "$preseed"
 xorriso -osirrox on -indev "$iso" -extract / "$iso_tree" >/dev/null 2>&1
 python3 - "$iso_tree" <<'PY'
 from pathlib import Path
+import stat
 import sys
 
 root = Path(sys.argv[1])
 boot_args = "auto=true priority=critical DEBIAN_FRONTEND=text preseed/file=/cdrom/preseed.cfg console=ttyS0,115200n8"
+
+def editable_regular_file(relative: str) -> Path:
+    path = root / relative
+    if not path.is_file() or path.is_symlink():
+        raise SystemExit(f"Debian installer ISO is missing regular {relative}")
+    path.chmod(path.stat().st_mode | stat.S_IWUSR)
+    return path
 
 def append_arguments(line: str) -> str:
     if "---" in line:
@@ -180,9 +188,7 @@ def append_arguments(line: str) -> str:
 
 def update_grub() -> None:
     relative = "boot/grub/grub.cfg"
-    path = root / relative
-    if not path.is_file() or path.is_symlink():
-        raise SystemExit(f"Debian installer ISO is missing regular {relative}")
+    path = editable_regular_file(relative)
     lines = path.read_text(encoding="utf-8").splitlines()
     selected_install = False
     changed = False
@@ -204,9 +210,7 @@ def update_grub() -> None:
 
 def update_isolinux() -> None:
     relative = "isolinux/txt.cfg"
-    path = root / relative
-    if not path.is_file() or path.is_symlink():
-        raise SystemExit(f"Debian installer ISO is missing regular {relative}")
+    path = editable_regular_file(relative)
     lines = path.read_text(encoding="utf-8").splitlines()
     in_install = False
     found_install = False
@@ -226,9 +230,7 @@ def update_isolinux() -> None:
 
 def update_isolinux_menu() -> None:
     relative = "isolinux/isolinux.cfg"
-    path = root / relative
-    if not path.is_file() or path.is_symlink():
-        raise SystemExit(f"Debian installer ISO is missing regular {relative}")
+    path = editable_regular_file(relative)
     lines = path.read_text(encoding="utf-8").splitlines()
     saw_default = saw_timeout = False
     output = []

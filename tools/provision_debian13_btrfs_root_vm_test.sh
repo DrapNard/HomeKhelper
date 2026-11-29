@@ -69,6 +69,7 @@ grep -Fq -- 'file=$disk_image,format=qcow2,if=virtio,cache=none' "$helper"
 python3 - "$helper" "$scratch" <<'PY'
 from pathlib import Path
 import sys
+import stat
 
 helper = Path(sys.argv[1]).read_text(encoding="utf-8")
 scratch = Path(sys.argv[2])
@@ -101,6 +102,8 @@ iso_tree = scratch / "iso-tree"
 (iso_tree / "isolinux/isolinux.cfg").write_text(
     "default vesamenu.c32\ntimeout 0\n", encoding="utf-8"
 )
+for relative in ("boot/grub/grub.cfg", "isolinux/txt.cfg", "isolinux/isolinux.cfg"):
+    (iso_tree / relative).chmod(0o444)
 sys.argv = ["boot-config-test", str(iso_tree)]
 exec(compile(boot_body, "<installer ISO boot config test>", "exec"), {})
 grub = (iso_tree / "boot/grub/grub.cfg").read_text(encoding="utf-8")
@@ -111,6 +114,9 @@ isolinux = (iso_tree / "isolinux/txt.cfg").read_text(encoding="utf-8")
 assert "label install" in isolinux and "preseed/file=/cdrom/preseed.cfg" in isolinux
 menu = (iso_tree / "isolinux/isolinux.cfg").read_text(encoding="utf-8")
 assert "default install" in menu and "timeout 1" in menu
+for relative in ("boot/grub/grub.cfg", "isolinux/txt.cfg", "isolinux/isolinux.cfg"):
+    config = iso_tree / relative
+    assert stat.S_IMODE(config.stat().st_mode) & stat.S_IWUSR, relative
 PY
 
 printf '%s\n' 'Debian Btrfs-root VM helper CLI, checksum, path-preservation, and QEMU-isolation tests passed.'
