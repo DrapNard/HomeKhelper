@@ -59,6 +59,27 @@ validate_root_0700_directory() {
     fail "privileged state directory must be root:root mode 0700 (or exact daemon-traverse ACL): $directory"
 }
 
+ensure_root_managed_directory() {
+    local directory=$1 owner mode parent_owner parent_mode
+    [[ -d /var/lib && ! -L /var/lib ]] || fail '/var/lib must be a real directory'
+    parent_owner=$(stat --format '%u' /var/lib)
+    parent_mode=$(stat --format '%a' /var/lib)
+    [[ $parent_owner == 0 ]] || fail '/var/lib must be root-owned'
+    (( (8#$parent_mode & 0022) == 0 )) \
+        || fail '/var/lib must not be group/world writable'
+    [[ ! -L $directory ]] || fail "managed system directory must not be a symbolic link: $directory"
+    if [[ ! -e $directory ]]; then
+        install --directory --owner root --group root --mode 0700 "$directory"
+    fi
+    [[ -d $directory && ! -L $directory ]] \
+        || fail "managed system path is not a real directory: $directory"
+    owner=$(stat --format '%u' "$directory")
+    mode=$(stat --format '%a' "$directory")
+    [[ $owner == 0 ]] || fail "managed system directory must be root-owned: $directory"
+    (( (8#$mode & 0022) == 0 )) \
+        || fail "managed system directory must not be group/world writable: $directory"
+}
+
 migrate_legacy_container_directory() {
     local destination="$privileged_state_directory/containers" owner mode marker="$privileged_state_directory/container-root-migration-v1.pending"
     if [[ -L $legacy_container_directory ]]; then
@@ -166,6 +187,7 @@ fi
 "$recovery_helper" --recover --lock-held
 [[ -n $artifacts && -d $artifacts && ! -L $artifacts ]] || fail '--artifacts must be a non-symbolic-link directory'
 [[ ! -L /var/lib/homekhelper-build-results ]] || fail 'generation result directory must not be a symbolic link'
+[[ -d /var/lib && ! -L /var/lib ]] || fail '/var/lib must be a real directory'
 for directory in /mnt /mnt/homekhelper "$storage_mount_directory"; do
     [[ ! -L $directory ]] || fail "storage mount path must not contain symbolic links: $directory"
     [[ ! -e $directory || -d $directory ]] || fail "storage mount path component is not a directory: $directory"
@@ -341,6 +363,9 @@ fi
 # Root worker receipts live outside daemon-writable state and immutable generations. The
 # daemon can read this root-owned directory but cannot modify it.
 install --directory --owner root --group root --mode 0755 /var/lib/homekhelper-build-results
+# Btrfs activation creates snapshots here. The buildd unit's ReadWritePaths must exist before
+# systemd verifies and starts it, and this path must remain root-owned and non-writable by others.
+ensure_root_managed_directory /var/lib/homekhelper-snapshots
 # The container root is created or migrated only after both services are stopped below.
 install --directory --owner root --group root --mode 0755 "$generation_directory"
 install --directory --owner "$service_user" --group "$service_group" --mode 0750 "$share_directory"

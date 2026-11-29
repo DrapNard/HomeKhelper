@@ -76,6 +76,11 @@ def check_systemd() -> None:
     for key, value in expected_buildd.items():
         if buildd.get(key) != value:
             raise RuntimeError(f"buildd unit must set {key}={value}")
+    buildd_write_paths = set(buildd.get("ReadWritePaths", "").split())
+    if buildd.get("ProtectSystem") != "strict" or buildd_write_paths != {"/var/lib"}:
+        raise RuntimeError(
+            "buildd must retain strict system protection and allow /var/lib as a whole for atomic Btrfs rollback"
+        )
     buildd_unit = (ROOT / "packaging/systemd/homekhelper-buildd@.service").read_text()
     if "[Install]" in buildd_unit or "WantedBy=" in buildd_unit:
         raise RuntimeError("buildd must remain a per-job unit, not a boot-enabled service")
@@ -678,6 +683,7 @@ def check_debian_installer() -> None:
         "homekhelper-container-root-migration-v1",
         "both legacy and new container roots exist; preserve both",
         "install --directory --owner root --group root --mode 0755 \"$generation_directory\"",
+        "ensure_root_managed_directory /var/lib/homekhelper-snapshots",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0700 \"$state_directory\"",
         "install --directory --owner \"$service_user\" --group \"$service_group\" --mode 0750 \"$share_directory\"",
         "install --directory --owner root --group root --mode 0755 /etc/samba/homekhelper.d /etc/exports.d",
@@ -707,6 +713,21 @@ def check_debian_installer() -> None:
     for expected in required:
         if expected not in installer:
             raise RuntimeError(f"Debian installer is missing required safety invariant: {expected}")
+    snapshots_prepare = installer.index("ensure_root_managed_directory /var/lib/homekhelper-snapshots")
+    unit_verify = installer.index('systemd-analyze verify "$unit_directory/homekhelperd.service"')
+    if snapshots_prepare > unit_verify:
+        raise RuntimeError("installer must prepare the root-owned Btrfs snapshot directory before systemd verification")
+    managed_directory_validator = installer.split("ensure_root_managed_directory() {", 1)[1].split("\n}", 1)[0]
+    for invariant in (
+        "[[ -d /var/lib && ! -L /var/lib ]]",
+        "stat --format '%u' /var/lib",
+        "install --directory --owner root --group root --mode 0700 \"$directory\"",
+        "! -L $directory",
+        "stat --format '%u' \"$directory\"",
+        "(8#$mode & 0022) == 0",
+    ):
+        if invariant not in managed_directory_validator:
+            raise RuntimeError(f"managed snapshot directory validation is missing {invariant}")
     health_start = installer.index("wait_for_daemon_health() {")
     health_end = installer.index("\n}", health_start)
     health_check = installer[health_start:health_end]

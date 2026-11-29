@@ -43,5 +43,9 @@ SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/homekhelper/build-inbox /var/lib/homekhelper-generations /var/lib/homekhelper-build-results
+# A failed activation restores the state subvolume by renaming it to a sibling under /var/lib.
+# Allowing only child paths creates bind-mount boundaries and prevents that atomic parent swap.
+# This root worker accepts only UUID jobs and fixed corec operations; /var/lib is its sole writable
+# parent so Btrfs snapshots, state migrations, generation publication, and receipts can complete.
+ReadWritePaths=/var/lib
 SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
