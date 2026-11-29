@@ -74,6 +74,7 @@ readonly cookie_jar=$(mktemp)
 readonly restricted_cookie_jar=$(mktemp)
 csrf=''
 api_token=''
+host_access_token=''
 workload_storage_root_registered=false
 workload_storage_root_register_attempted=false
 workload_storage_root_state_verified=false
@@ -161,6 +162,12 @@ cleanup() {
   if [ -n "$api_token" ]; then
     curl --silent --output /dev/null --request DELETE --header "authorization: Bearer $api_token" \
       http://127.0.0.1:9080/api/v1/auth/tokens/current || true
+  fi
+  if [ -n "$host_access_token" ] && [ -n "$csrf" ]; then
+    curl --silent --output /dev/null --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" \
+      --header "x-homekhelper-host-access-token: $host_access_token" \
+      --request DELETE http://127.0.0.1:9080/api/v1/auth/host-access-token || true
   fi
   if [ "$shared_backup_job_created" = true ] && [ -n "$csrf" ]; then
     for rule in "$restricted_restore_rule" "$allowed_storage_rule" "$denied_storage_rule"; do
@@ -343,6 +350,55 @@ invoke_apps() {
   printf '%s' "$response"
 }
 
+ensure_host_access_token() {
+  if [ -z "$host_access_token" ]; then
+    local response
+    response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+      --data "$login_payload" \
+      http://127.0.0.1:9080/api/v1/auth/host-access-token/challenge)
+    host_access_token=$(printf '%s' "$response" | python3 -c \
+      'import json,sys; print(json.load(sys.stdin)["token"])')
+    test -n "$host_access_token"
+  fi
+}
+
+retire_catalog_volume() {
+  local app_id=$1
+  local volume_name=$2
+  local expected_entry request_payload response
+  ensure_host_access_token
+  expected_entry=$(invoke_apps list_catalog '{}' | python3 -c \
+    'import json,sys; app_id=sys.argv[1]; matches=[entry for entry in json.load(sys.stdin) if entry.get("id") == app_id]; assert len(matches) == 1; print(json.dumps(matches[0], separators=(",", ":")))' \
+    "$app_id")
+  request_payload=$(HOMEKHELPER_E2E_APP_ID="$app_id" \
+    HOMEKHELPER_E2E_VOLUME_NAME="$volume_name" \
+    HOMEKHELPER_E2E_EXPECTED_ENTRY="$expected_entry" python3 - <<'PY'
+import json
+import os
+import uuid
+
+app_id = os.environ['HOMEKHELPER_E2E_APP_ID']
+volume_name = os.environ['HOMEKHELPER_E2E_VOLUME_NAME']
+print(json.dumps({
+    'request_id': str(uuid.uuid4()),
+    'expected_entry': json.loads(os.environ['HOMEKHELPER_E2E_EXPECTED_ENTRY']),
+    'confirmation': f'RETIRE MANAGED VOLUME {app_id}/{volume_name}',
+}))
+PY
+  )
+  response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" \
+    --header "x-csrf-token: $csrf" \
+    --header "x-homekhelper-host-access-token: $host_access_token" \
+    --header 'content-type: application/json' --data "$request_payload" \
+    "http://127.0.0.1:9080/api/v1/apps/catalog/$app_id/volumes/$volume_name/retire") || {
+      printf 'Catalog volume retirement failed: %s/%s: %s\n' \
+        "$app_id" "$volume_name" "$response" >&2
+      return 1
+    }
+  printf '%s' "$response" | grep --fixed-strings --quiet '"phase":"complete"'
+}
+
 invoke_storage() {
   local response
   if ! response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" \
@@ -428,6 +484,7 @@ catalog=$(invoke_apps list_catalog '{}')
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'e2e-web'
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'app-data'
 printf '%s' "$catalog" | grep --fixed-strings --quiet 'e2e-default'
+retire_catalog_volume 'e2e-web' 'app-data'
 invoke_apps remove_catalog '{"id":"e2e-web"}' >/dev/null
 apple_compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
 import json
@@ -648,6 +705,8 @@ invoke purge_managed_volumes "{\"id\":\"$volume_container_name\",\"volumes\":[{\
 ! test -e "$volume_path"
 btrfs subvolume show "$retained_volume_path" >/dev/null
 test "$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')" = "$retained_volume_sha256"
+retire_catalog_volume "$volume_container_name" 'app-data'
+retire_catalog_volume "$volume_container_name" 'retained-data'
 invoke_apps remove_catalog "{\"id\":\"$volume_container_name\"}" >/dev/null
 
 # The runtime create itself can still fail after the helper has created a bind-mount source.
