@@ -83,6 +83,7 @@ exec(compile(preseed_body, "<generated preseed test>", "exec"), {})
 preseed = preseed_path.read_text(encoding="ascii")
 assert "filesystem{ ext4 }" in preseed and "mountpoint{ /boot }" in preseed
 assert "filesystem{ btrfs }" in preseed and "mountpoint{ / }" in preseed
+assert "d-i partman-basicfilesystems/no_swap boolean false" in preseed
 assert fixture_key in preseed and fixture_hash in preseed
 
 iso_tree = scratch / "iso-tree"
