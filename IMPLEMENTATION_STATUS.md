@@ -4,6 +4,19 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Debian single-node release-candidate gate — 2026-11-27
 
+- Signed candidate `98ba616` (archive SHA-256
+  `3d46913f6c1d7f72d1580eba417b246e8dd7b8f1f02adf6d2a885141c9341bda`) passed
+  Debian 13 installation and its installed systemd buildd activation test on Btrfs. The worker
+  activated a signed generation and, after an injected service-start failure, restored the real
+  `/var/lib/homekhelper` subvolume and the prior generation, including rollback of the test
+  migration. The fixture restored the pre-test state and the daemon returned healthy.
+- The same installed candidate passed the Chromium Podman Compose migration scenario: two live
+  services and Btrfs volumes survived a lost second-copy response and rollback, then migrated
+  successfully with data, xattrs, compression, network and replacement containers verified.
+  The test cleaned up its workloads and volumes and restored the runtime setting. This does not
+  cover Docker live or the Caddy browser route on this candidate. Evidence is retained in
+  `/var/tmp/homekhelper-buildd-activation-98ba616.log` and
+  `/var/tmp/homekhelper-podman-98ba616-pass.log`.
 - A later signed candidate from commit `e4d6854` (archive SHA-256
   `de25710a2fa66db1815fc76fee9b4a53a68d04eeab9db5a0f423d78991b80f9c`) passed the
   real plugin builder integration in the Debian Btrfs guest. The API submitted an install to
