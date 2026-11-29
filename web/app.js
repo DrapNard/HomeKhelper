@@ -2102,6 +2102,25 @@ async function refreshGenerationJobsAfterSubmission(root, acceptedMessage) {
   }
 }
 
+async function handlePluginSubmissionFailure(root, jobId, error, fallbackMessage) {
+  try {
+    const jobs = await json('/api/v1/generations/jobs');
+    const serverJobExists = jobs.some((job) => job.id === jobId);
+    const definitiveRejectionStatuses = new Set([400, 401, 403, 404, 409, 422]);
+    if (!serverJobExists && definitiveRejectionStatuses.has(error?.status)) {
+      // A proxy can return 5xx while the daemon continues processing the request. Only clear
+      // an optimistic entry after a definitive client-error response and a successful status
+      // lookup confirms that the daemon did not persist the job.
+      forgetPendingPluginInstall(jobId);
+    }
+    renderGenerationJobs(root, jobs);
+  } catch {
+    // If status reconciliation also fails, preserve the ID. The original request may have
+    // succeeded and only its response may have been lost.
+  }
+  toast(errorMessage(error, fallbackMessage));
+}
+
 function renderGenerationJobs(root, jobs) {
   root.replaceChildren();
   const heading = document.createElement('div');
@@ -2375,12 +2394,7 @@ function renderPluginBuilderInstall(root) {
             'The plugin request was accepted, but its status could not be refreshed.',
           );
         } catch (error) {
-          toast(errorMessage(error, 'Plugin installation failed.'));
-          try {
-            renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
-          } catch {
-            // Preserve the install error if the status refresh is unavailable.
-          }
+          await handlePluginSubmissionFailure(root, jobId, error, 'Plugin installation failed.');
         } finally {
           install.disabled = false;
         }
@@ -2471,12 +2485,7 @@ function renderPluginBuilderInstall(root) {
               'The plugin removal was accepted, but its status could not be refreshed.',
             );
           } catch (error) {
-            toast(errorMessage(error, 'Plugin removal failed.'));
-            try {
-              renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
-            } catch {
-              // Preserve the removal error if the status refresh is unavailable.
-            }
+            await handlePluginSubmissionFailure(root, jobId, error, 'Plugin removal failed.');
           } finally {
             removeButton.disabled = !removePlugin.value;
           }

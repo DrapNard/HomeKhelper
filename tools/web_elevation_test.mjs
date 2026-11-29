@@ -527,6 +527,100 @@ assert.equal(
 assert.equal(generationSubmissionRefreshEffects.rendered, false);
 assert.match(generationSubmissionRefreshEffects.toasts[0], /deployment was accepted/);
 assert.match(generationSubmissionRefreshEffects.toasts[0], /job list unavailable/);
+assert(
+  pluginBuilderUi.includes('handlePluginSubmissionFailure(root, jobId, error'),
+  'plugin install and removal errors reconcile the durable server job before changing pending browser state',
+);
+const rejectedPluginSubmission = {
+  forgotten: [],
+  rendered: [],
+  toasts: [],
+};
+const rejectedPluginSubmissionContext = vm.createContext({
+  json: async () => [],
+  forgetPendingPluginInstall: (id) => rejectedPluginSubmission.forgotten.push(id),
+  renderGenerationJobs: (_root, jobs) => rejectedPluginSubmission.rendered.push(jobs),
+  toast: (message) => rejectedPluginSubmission.toasts.push(message),
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(generationSubmissionRefreshUi, rejectedPluginSubmissionContext);
+await rejectedPluginSubmissionContext.handlePluginSubmissionFailure(
+  {},
+  'rejected-job',
+  Object.assign(new Error('request is invalid'), { status: 422 }),
+  'install failed',
+);
+assert.deepEqual(rejectedPluginSubmission.forgotten, ['rejected-job']);
+assert.deepEqual(rejectedPluginSubmission.rendered, [[]]);
+assert.match(rejectedPluginSubmission.toasts[0], /request is invalid/);
+
+const recoveredPluginSubmission = { forgotten: [], rendered: [], toasts: [] };
+const recoveredPluginSubmissionContext = vm.createContext({
+  json: async () => [{ id: 'accepted-despite-lost-response', state: 'installing' }],
+  forgetPendingPluginInstall: (id) => recoveredPluginSubmission.forgotten.push(id),
+  renderGenerationJobs: (_root, jobs) => recoveredPluginSubmission.rendered.push(jobs),
+  toast: (message) => recoveredPluginSubmission.toasts.push(message),
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(generationSubmissionRefreshUi, recoveredPluginSubmissionContext);
+await recoveredPluginSubmissionContext.handlePluginSubmissionFailure(
+  {},
+  'accepted-despite-lost-response',
+  new Error('connection reset'),
+  'install failed',
+);
+assert.deepEqual(
+  recoveredPluginSubmission.forgotten,
+  [],
+  'a lost response must preserve a job already recorded by the daemon',
+);
+assert.equal(recoveredPluginSubmission.rendered[0][0].state, 'installing');
+
+const delayedPluginSubmission = { forgotten: [], rendered: [], toasts: [] };
+const delayedPluginSubmissionContext = vm.createContext({
+  json: async () => [],
+  forgetPendingPluginInstall: (id) => delayedPluginSubmission.forgotten.push(id),
+  renderGenerationJobs: (_root, jobs) => delayedPluginSubmission.rendered.push(jobs),
+  toast: (message) => delayedPluginSubmission.toasts.push(message),
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(generationSubmissionRefreshUi, delayedPluginSubmissionContext);
+await delayedPluginSubmissionContext.handlePluginSubmissionFailure(
+  {},
+  'possibly-still-processing',
+  Object.assign(new Error('upstream timeout'), { status: 502 }),
+  'install failed',
+);
+assert.deepEqual(
+  delayedPluginSubmission.forgotten,
+  [],
+  'a proxy 5xx may arrive while the daemon is still processing the request',
+);
+assert.deepEqual(delayedPluginSubmission.rendered, [[]]);
+
+const unreconciledPluginSubmission = { forgotten: [], rendered: [], toasts: [] };
+const unreconciledPluginSubmissionContext = vm.createContext({
+  json: async () => {
+    throw new Error('status endpoint unavailable');
+  },
+  forgetPendingPluginInstall: (id) => unreconciledPluginSubmission.forgotten.push(id),
+  renderGenerationJobs: (_root, jobs) => unreconciledPluginSubmission.rendered.push(jobs),
+  toast: (message) => unreconciledPluginSubmission.toasts.push(message),
+  errorMessage: (error, fallback) => error?.message || fallback,
+});
+vm.runInContext(generationSubmissionRefreshUi, unreconciledPluginSubmissionContext);
+await unreconciledPluginSubmissionContext.handlePluginSubmissionFailure(
+  {},
+  'unknown-outcome',
+  Object.assign(new Error('builder returned an error'), { status: 502 }),
+  'install failed',
+);
+assert.deepEqual(
+  unreconciledPluginSubmission.forgotten,
+  [],
+  'keep a rejected job ID if the daemon job list cannot be reconciled',
+);
+assert.deepEqual(unreconciledPluginSubmission.rendered, []);
 assert.equal(generationJobContext.isTerminalGenerationJob({ state: 'completed' }), true);
 assert.equal(generationJobContext.isTerminalGenerationJob({ state: 'failed' }), true);
 assert.equal(generationJobContext.isTerminalGenerationJob({ state: 'building' }), false);
