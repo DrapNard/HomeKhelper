@@ -464,11 +464,21 @@ def main() -> None:
     metadata_saved = False
     created_ids: list[str] = []
     image_ref = ""
+    podman_enabled_before: bool | None = None
     try:
         if command(["systemd-detect-virt", "--vm"]).strip() not in {"qemu", "kvm"}:
             raise RuntimeError("refusing outside the disposable QEMU/KVM guest")
         if command(["podman", "--version"]).strip() == "":
             raise RuntimeError("Podman is unavailable in the test guest")
+        runtime_status = podman_runtime_status(api)
+        podman_enabled_before = runtime_status["enabled"]
+        if not podman_enabled_before:
+            configured = api.operation("system.core", "podman.configure", {"enabled": True})
+            if not isinstance(configured, dict) or configured.get("enabled") is not True:
+                raise RuntimeError(f"HomeKhelper did not confirm Podman activation: {configured!r}")
+            wait_for_podman_runtime(api, True)
+        else:
+            wait_for_podman_runtime(api, True)
         if not command(["podman", "image", "inspect", "--format", "{{.Digest}}", IMAGE_TAG]).strip():
             raise RuntimeError(f"pinned Podman image is not already present: {IMAGE_TAG}; this harness does not pull")
         inspected = json.loads(command(["podman", "image", "inspect", "--format", "{{json .RepoDigests}}", IMAGE_TAG]))
@@ -616,6 +626,18 @@ def main() -> None:
             if state_backup is not None:
                 restore_state(state_backup)
         except Exception as error: errors.append(f"restore HomeKhelper storage metadata: {error}")
+        if podman_enabled_before is not None:
+            try:
+                runtime_status = podman_runtime_status(api)
+                if runtime_status["enabled"] != podman_enabled_before:
+                    configured = api.operation(
+                        "system.core", "podman.configure", {"enabled": podman_enabled_before}
+                    )
+                    if not isinstance(configured, dict) or configured.get("enabled") is not podman_enabled_before:
+                        raise RuntimeError(f"HomeKhelper did not confirm Podman restoration: {configured!r}")
+                    wait_for_podman_runtime(api, podman_enabled_before)
+            except Exception as error:
+                errors.append(f"restore Podman runtime enabled state: {error}")
         if errors:
             raise RuntimeError("cleanup incomplete; preserve guest evidence at " + str(TEST_STAGE) + ": " + "; ".join(errors))
         import shutil
