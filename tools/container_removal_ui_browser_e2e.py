@@ -18,7 +18,7 @@ import socket
 import stat
 import subprocess
 import sys
-import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ui_browser_vm_e2e as browser  # noqa: E402
@@ -32,6 +32,7 @@ IMAGE = os.environ["HOMEKHELPER_UI_CONTAINER_IMAGE"]
 GATE = os.environ.get("HOMEKHELPER_RUN_CONTAINER_REMOVAL_UI_VM_E2E")
 TOKEN = secrets.token_hex(6)
 VOLUME = "remove-e2e-data"
+RETAINED_VOLUME = "remove-e2e-sibling"
 MOUNT_PATH = "/homekhelper-e2e-data"
 MANAGED_ROOT = Path("/var/lib/homekhelper-privileged/containers")
 CASES = (
@@ -67,12 +68,6 @@ class Api:
         self.csrf = str(login.get("csrf_token", ""))
         if not self.csrf:
             raise RuntimeError("could not establish a CSRF-bound administrator session")
-        challenge = self.request(
-            "POST", "/api/v1/auth/host-access-token/challenge", {"password": PASSWORD}
-        )
-        self.elevation = str(challenge.get("token", ""))
-        if not self.elevation:
-            raise RuntimeError("could not obtain the short-lived host access token")
 
     def request(self, method: str, path: str, payload: dict | None = None) -> dict | list:
         import urllib.error
@@ -100,6 +95,41 @@ class Api:
             "POST", f"/api/v1/plugins/{plugin}/operations/{operation}", payload
         )
 
+    def retire_catalog_volume(self, identifier: str, volume_name: str) -> None:
+        import urllib.parse
+
+        challenge = self.request(
+            "POST", "/api/v1/auth/host-access-token/challenge", {"password": PASSWORD}
+        )
+        self.elevation = str(challenge.get("token", ""))
+        if not self.elevation:
+            raise RuntimeError("could not refresh the short-lived host access token")
+        catalog = self.operation("apps.core", "list_catalog", {})
+        entry = next((item for item in catalog if item.get("id") == identifier), None)
+        if entry is None:
+            raise RuntimeError(
+                f"catalog entry disappeared before retiring {identifier}/{volume_name}"
+            )
+        result = self.request(
+            "POST",
+            "/api/v1/apps/catalog/"
+            f"{urllib.parse.quote(identifier, safe='')}/volumes/"
+            f"{urllib.parse.quote(volume_name, safe='')}/retire",
+            {
+                "request_id": str(uuid.uuid4()),
+                "expected_entry": entry,
+                "confirmation": f"RETIRE MANAGED VOLUME {identifier}/{volume_name}",
+            },
+        )
+        if result.get("phase") != "complete":
+            raise RuntimeError(f"managed-volume retirement did not complete: {result}")
+
+    def logout(self) -> None:
+        if self.csrf:
+            self.request("POST", "/api/v1/auth/logout", {})
+            self.csrf = ""
+            self.elevation = ""
+
 
 def runtime_plugin() -> str:
     return f"containers.{RUNTIME}"
@@ -123,7 +153,13 @@ def app_entry(case: str) -> dict:
             "image": IMAGE,
             "deployment": {
                 "ports": [],
-                "volumes": [{"name": VOLUME, "mount_path": MOUNT_PATH}],
+                "volumes": [
+                    {"name": VOLUME, "mount_path": MOUNT_PATH},
+                    {
+                        "name": RETAINED_VOLUME,
+                        "mount_path": f"{MOUNT_PATH}-sibling",
+                    },
+                ],
                 "networks": [{"name": network, "exposure": "internal"}],
                 "secret_environment": [],
                 "requested_capabilities": [],
@@ -147,13 +183,15 @@ def fixture_stack(case: str) -> dict:
     }
 
 
-def create_fixture(api: Api, case: str) -> Path:
+def create_fixture(api: Api, case: str) -> dict[str, Path]:
     entry = app_entry(case)
     stack = fixture_stack(case)
     identifier = entry["id"]
     managed_path = MANAGED_ROOT / identifier / VOLUME
-    if managed_path.exists() or managed_path.is_symlink():
-        raise RuntimeError(f"refusing to reuse pre-existing managed path {managed_path}")
+    retained_path = MANAGED_ROOT / identifier / RETAINED_VOLUME
+    for path in (managed_path, retained_path):
+        if path.exists() or path.is_symlink():
+            raise RuntimeError(f"refusing to reuse pre-existing managed path {path}")
     api.operation("apps.core", "upsert_catalog", entry)
     api.operation(
         "apps.core",
@@ -187,7 +225,9 @@ def create_fixture(api: Api, case: str) -> Path:
         raise RuntimeError(f"runtime did not create the expected managed volume {managed_path}")
     marker = managed_path / "removal-e2e-marker.txt"
     marker.write_text(f"HomeKhelper {case} {TOKEN}\n", encoding="utf-8")
-    return marker
+    retained_marker = retained_path / "removal-e2e-marker.txt"
+    retained_marker.write_text(f"Retained sibling {case} {TOKEN}\n", encoding="utf-8")
+    return {"selected": marker, "sibling": retained_marker}
 
 
 def assert_fixture_absent(api: Api, case: str) -> None:
@@ -294,7 +334,7 @@ def click_remove_from_ui(case: str, purge: bool) -> dict:
             const currentStack = currentStacks.find(item => item.id === {json.dumps(fixture_stack(case)['id'])});
             const pluginResponse = await request('/api/v1/plugins');
             const visiblePlugins = pluginResponse.ok ? await pluginResponse.json() : [];
-            const runtimeVisible = visiblePlugins.some(item => item.id === 'containers.docker');
+            const runtimeVisible = visiblePlugins.some(item => item.id === {json.dumps(runtime_plugin())});
             const controls = [...(workloadCard?.querySelectorAll('button') || [])]
               .map(button => `${{button.textContent.trim()}}=${{button.disabled}}`);
             throw new Error(`individual workload removal action unavailable (title=${{removeApp?.title}}, stackRuntime=${{currentStack?.runtime}}, runtimeVisible=${{runtimeVisible}}, operations=${{JSON.stringify(operationIds)}}, controls=${{JSON.stringify(controls)}}): ${{workloadCard?.textContent || 'workload card not rendered'}}`);
@@ -313,10 +353,12 @@ def click_remove_from_ui(case: str, purge: bool) -> dict:
           acknowledgement.dispatchEvent(new Event('change', {{bubbles:true}}));
           removeConfirmation.value = `REMOVE APPLICATION ${{{json.dumps(identifier)}}}`;
           removeConfirmation.dispatchEvent(new Event('input', {{bubbles:true}}));
-          const volumeCheckbox = [...document.querySelectorAll('#plugin-page input[name="purge-volume"]')]
-            .find(input => input.value === {json.dumps(VOLUME)});
-          if (!volumeCheckbox || volumeCheckbox.checked)
-            throw new Error('managed volume was not visible and retained by default');
+          const volumeCheckboxes = [...document.querySelectorAll('#plugin-page input[name="purge-volume"]')];
+          const volumeCheckbox = volumeCheckboxes.find(input => input.value === {json.dumps(VOLUME)});
+          const siblingCheckbox = volumeCheckboxes.find(input => input.value === {json.dumps(RETAINED_VOLUME)});
+          if (!volumeCheckbox || !siblingCheckbox || volumeCheckboxes.length !== 2
+              || volumeCheckbox.checked || siblingCheckbox.checked)
+            throw new Error('both managed volumes must be visible and retained by default');
           if ({str(purge).lower()}) {{
             if (purgeCheckbox.disabled) throw new Error('declared managed-volume purge was disabled');
             purgeCheckbox.checked = true;
@@ -325,6 +367,8 @@ def click_remove_from_ui(case: str, purge: bool) -> dict:
               .find(section => section.textContent.includes('Choose data to permanently delete'));
             if (!volumeSelection || volumeSelection.hidden)
               throw new Error('purge target list did not appear after opting in');
+            if (siblingCheckbox.checked)
+              throw new Error('purge unexpectedly selected the sibling volume');
             volumeCheckbox.checked = true;
             volumeCheckbox.dispatchEvent(new Event('change', {{bubbles:true}}));
             const selectedVolumes = [...document.querySelectorAll('#plugin-page input[name="purge-volume"]')]
@@ -339,8 +383,7 @@ def click_remove_from_ui(case: str, purge: bool) -> dict:
             purgeConfirmation.dispatchEvent(new Event('input', {{bubbles:true}}));
           }} else if (purgeCheckbox.checked) {{
             throw new Error('managed-volume purge was selected by default');
-          }} else if ([...document.querySelectorAll('#plugin-page input[name="purge-volume"]')]
-            .some(input => input.checked)) {{
+          }} else if (volumeCheckboxes.some(input => input.checked)) {{
             throw new Error('a managed volume was selected for deletion by default');
           }}
           const action = [...document.querySelectorAll('#plugin-page button')]
@@ -442,22 +485,17 @@ def cleanup_fixture(api: Api, case: str) -> None:
         api.operation("apps.core", "retire_workload", {"id": identifier})
     except Exception as error:
         errors.append(f"apps.core/retire_workload: {error}")
-    if (MANAGED_ROOT / identifier / VOLUME).exists():
-        try:
-            api.operation(
-                runtime_plugin(),
-                "purge_managed_volumes",
-                {
-                    "id": identifier,
-                    "volumes": [{"name": VOLUME, "mount_path": MOUNT_PATH}],
-                    "confirmation": f"PURGE MANAGED VOLUMES {identifier}",
-                },
-            )
-        except Exception as error:
-            errors.append(f"{runtime_plugin()}/purge_managed_volumes: {error}")
     try:
         catalog = api.operation("apps.core", "list_catalog", {})
-        if any(item.get("id") == identifier for item in catalog):
+        entry = next((item for item in catalog if item.get("id") == identifier), None)
+        if entry is not None:
+            volumes = (
+                entry.get("package", {})
+                .get("deployment", {})
+                .get("volumes", [])
+            )
+            for volume in volumes:
+                api.retire_catalog_volume(identifier, volume["name"])
             api.operation("apps.core", "remove_catalog", {"id": identifier})
     except Exception as error:
         errors.append(f"apps.core/remove_catalog: {error}")
@@ -488,24 +526,58 @@ def run() -> None:
     validate_environment()
     api = Api()
     observations = []
-    for case, purge in CASES:
-        marker = None
-        fixture_owned = False
-        try:
-            assert_fixture_absent(api, case)
-            fixture_owned = True
-            marker = create_fixture(api, case)
-            result = click_remove_from_ui(case, purge)
-            if purge:
-                if marker.exists() or marker.is_symlink():
-                    raise RuntimeError(f"purge left managed application data behind: {marker}")
-            elif not marker.is_file() or marker.read_text(encoding="utf-8") != f"HomeKhelper {case} {TOKEN}\n":
-                raise RuntimeError(f"default removal did not retain the exact managed data marker: {marker}")
-            observations.append(result)
-            print(f"individual {case} removal passed for {app_id(case)}")
-        finally:
-            if fixture_owned:
-                cleanup_fixture(api, case)
+    try:
+        # Fail before creating app/catalog fixtures when the selected runtime plugin is disabled.
+        api.operation(runtime_plugin(), "list", {})
+        for case, purge in CASES:
+            fixture_owned = False
+            try:
+                assert_fixture_absent(api, case)
+                fixture_owned = True
+                markers = create_fixture(api, case)
+                result = click_remove_from_ui(case, purge)
+                if purge:
+                    selected_marker = markers["selected"]
+                    selected_volume = selected_marker.parent
+                    if selected_volume.exists() or selected_volume.is_symlink():
+                        raise RuntimeError(
+                            f"purge left selected managed volume behind: {selected_volume}"
+                        )
+                    sibling_marker = markers["sibling"]
+                    if (
+                        sibling_marker.parent.is_symlink()
+                        or not sibling_marker.parent.is_dir()
+                        or sibling_marker.is_symlink()
+                        or not sibling_marker.is_file()
+                        or sibling_marker.read_text(encoding="utf-8")
+                        != f"Retained sibling {case} {TOKEN}\n"
+                    ):
+                        raise RuntimeError(
+                            f"purge changed the unselected sibling volume: {sibling_marker}"
+                        )
+                else:
+                    expected_markers = {
+                        "selected": f"HomeKhelper {case} {TOKEN}\n",
+                        "sibling": f"Retained sibling {case} {TOKEN}\n",
+                    }
+                    for name, marker in markers.items():
+                        if (
+                            marker.parent.is_symlink()
+                            or not marker.parent.is_dir()
+                            or marker.is_symlink()
+                            or not marker.is_file()
+                            or marker.read_text(encoding="utf-8") != expected_markers[name]
+                        ):
+                            raise RuntimeError(
+                                f"default removal did not retain exact managed data: {marker}"
+                            )
+                observations.append(result)
+                print(f"individual {case} removal passed for {app_id(case)}")
+            finally:
+                if fixture_owned:
+                    cleanup_fixture(api, case)
+    finally:
+        api.logout()
     print(json.dumps({"runtime": RUNTIME, "cases": observations}, indent=2))
 
 
