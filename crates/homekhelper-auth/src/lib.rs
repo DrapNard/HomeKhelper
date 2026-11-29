@@ -553,7 +553,45 @@ impl AuthService {
         if self.has_users()? {
             bail!("initial administrator has already been created")
         }
-        self.create_user(username, display_name, password, true)
+        let username = normalize_username(username)?;
+        let display_name = normalize_display_name(display_name)?;
+        validate_password(password)?;
+        let password_hash = hash_password(password)?;
+        let mut roles = BTreeSet::new();
+        roles.insert("administrator".into());
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            username: username.clone(),
+            display_name,
+            enabled: true,
+            groups: BTreeSet::new(),
+            roles,
+            capabilities: CapabilitySet::default(),
+        };
+        let stored = serde_json::to_string(&StoredUser {
+            user: user.clone(),
+            password_hash,
+        })?;
+
+        // Keep the empty-database check and first administrator insert in one transaction.
+        // Separate has_users/create_user calls let simultaneous bootstrap requests create
+        // multiple initial administrators with different usernames.
+        self.state.transaction(|transaction| {
+            let has_users: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE namespace=?1)",
+                [USERS_NAMESPACE],
+                |row| row.get(0),
+            )?;
+            if has_users {
+                bail!("initial administrator has already been created")
+            }
+            transaction.execute(
+                "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                (USERS_NAMESPACE, &username, &stored),
+            )?;
+            Ok(())
+        })?;
+        Ok(user)
     }
 
     pub fn update_user(&self, username: &str, update: UserUpdate) -> Result<UserRecord> {
@@ -1982,6 +2020,30 @@ mod tests {
                 .iter()
                 .any(|(_, value)| value.contains(&session.token))
         );
+    }
+
+    #[test]
+    fn concurrent_bootstrap_requests_create_only_one_initial_administrator() {
+        let state = StateStore::open(":memory:").unwrap();
+        let auth = AuthService::new(state);
+        let barrier = Arc::new(Barrier::new(3));
+        let workers = ["first-admin", "second-admin"].map(|username| {
+            let auth = auth.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                auth.bootstrap_administrator(
+                    username,
+                    "Initial Administrator",
+                    "a sufficiently long bootstrap password",
+                )
+            })
+        });
+
+        barrier.wait();
+        let results = workers.map(|worker| worker.join().unwrap());
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(auth.list_users().unwrap().len(), 1);
     }
 
     #[test]
