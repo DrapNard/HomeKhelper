@@ -44,6 +44,7 @@ linux-ci-local:
 
 packaging-check:
 	python3 tools/packaging_check.py
+	bash tools/provision_debian13_btrfs_root_vm_test.sh
 	bash tools/reproducible_archive_test.sh
 	bash tools/installer_buildd_upgrade_test.sh
 	bash tools/installer_recovery_test.sh
