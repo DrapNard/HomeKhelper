@@ -7704,6 +7704,59 @@ async function recoverComposeMigrationJournal(journal) {
   return result;
 }
 
+async function retryComposeMigrationBackupCleanup(journal) {
+  if (journal.phase !== 'applying' || journal.version < 3) {
+    throw new Error('Only a verified migration with pending backup cleanup can be resumed.');
+  }
+  await confirmAdministratorElevation();
+  const confirmation = `REMOVE COMPOSE ROLLBACK WORKLOADS ${journal.stack_id}`;
+  const supplied = window.prompt(
+    `The updated stack is already active. This permanently removes only stopped rollback containers; managed volume data is retained. Type exactly: ${confirmation}`,
+  );
+  if (supplied !== confirmation) {
+    throw new Error('Rollback cleanup was cancelled or the confirmation did not match.');
+  }
+
+  const runtimePlugin = runtimePluginId(journal.runtime);
+  const recovery = structuredClone(journal.recovery || {});
+  recovery.private_backups ||= [];
+  for (const backup of recovery.private_backups) {
+    if (!backup.renamed) continue;
+    const inventory = await pluginOperation(runtimePlugin, 'list', {});
+    const names = parseRuntimeContainerNames(inventory);
+    if (names.includes(backup.backup_id)) {
+      const identity = runtimeContainerIdentityForWorkload(inventory, backup.backup_id);
+      if (identity?.expected_runtime_id !== backup.runtime_id) {
+        throw new Error(
+          `${backup.backup_id}: rollback container identity changed; left untouched.`,
+        );
+      }
+      if (parseRuntimeContainerState(inventory, backup.backup_id) !== 'stopped') {
+        throw new Error(`${backup.backup_id}: rollback container is not stopped; left untouched.`);
+      }
+      await pluginOperation(runtimePlugin, 'remove', {
+        id: backup.backup_id,
+        expected_runtime_id: backup.runtime_id,
+        expected_runtime_state: 'stopped',
+      });
+    }
+    backup.renamed = false;
+    journal = await pluginOperation('apps.core', 'checkpoint_compose_migration', {
+      id: journal.id,
+      expected_revision: journal.revision,
+      phase: 'applying',
+      cleanup_pending: true,
+      recovery,
+    });
+  }
+  return pluginOperation('apps.core', 'checkpoint_compose_migration', {
+    id: journal.id,
+    expected_revision: journal.revision,
+    phase: 'committed',
+    recovery,
+  });
+}
+
 async function closeUnreplayableComposeReview(journal) {
   if (journal.phase !== 'applying') {
     throw new Error('Only an applying migration can be closed after manual review.');
@@ -7825,6 +7878,32 @@ async function renderComposeMigrationRecovery(shell) {
         }
       };
       row.append(review);
+    } else if (journal.phase === 'applying' && journal.version >= 3) {
+      const detail = document.createElement('p');
+      detail.className = 'workspace-intro';
+      detail.textContent =
+        'The updated stack is active and verified. Cleanup of one or more stopped rollback containers was interrupted; managed volume data remains in place.';
+      row.append(detail);
+      appendComposeMigrationJournalDetails(row, journal);
+      const cleanup = document.createElement('button');
+      cleanup.type = 'button';
+      cleanup.className = 'ui-button ui-button--secondary';
+      cleanup.textContent = 'Finish rollback cleanup';
+      cleanup.onclick = async () => {
+        cleanup.disabled = true;
+        try {
+          await retryComposeMigrationBackupCleanup(journal);
+          toast('Stopped rollback containers were cleaned up. Managed data was retained.');
+          await renderAppsManager(shell);
+        } catch (error) {
+          cleanup.disabled = false;
+          const failure = document.createElement('p');
+          failure.className = 'ui-alert ui-alert--warning';
+          failure.textContent = errorMessage(error, 'Rollback cleanup could not be completed.');
+          row.append(failure);
+        }
+      };
+      row.append(cleanup);
     } else if (journal.phase === 'reviewed') {
       const detail = document.createElement('p');
       detail.className = 'workspace-intro';
@@ -14059,7 +14138,8 @@ async function reconcileComposeWorkloads(
     !stackMatches(plan.previousStack, nextStack) ||
     hasProxyConfigurations;
   let durableJournal = null;
-  const checkpointMigration = async (phase = 'staging') => {
+  let applicationVerified = false;
+  const checkpointMigration = async (phase = 'staging', cleanupPending = false) => {
     if (!durableJournal) return;
     const recovery = {
       private_backups: [...privateVolumeTransaction.backups].map(([id, backup]) => ({
@@ -14067,6 +14147,8 @@ async function reconcileComposeWorkloads(
         backup_id: backup.backupId,
         runtime_id: backup.runtimeId,
         was_running: backup.wasRunning,
+        stopped: Boolean(backup.stopped),
+        renamed: Boolean(backup.renamed),
       })),
       private_copy_attempts: privateVolumeTransaction.copyAttempted.map((copy) => ({
         runtime: copy.runtime,
@@ -14093,6 +14175,7 @@ async function reconcileComposeWorkloads(
         id: durableJournal.id,
         expected_revision: expectedRevision,
         phase,
+        ...(cleanupPending ? { cleanup_pending: true } : {}),
         recovery,
       });
     } catch (error) {
@@ -14362,8 +14445,14 @@ async function reconcileComposeWorkloads(
       if (backup) backup.replacementStarted = true;
     }
     await verifyComposeReconciliationApplied(plan, pluginOperation, selectedRemovals);
+    applicationVerified = true;
     // The stack, catalog, launchers, and replacement workloads are now verified as one
-    // committed state. Old runtime identities are disposable cleanup; source subvolumes remain.
+    // committed state. Persist this boundary before deleting rollback workloads so an interrupted
+    // cleanup can be retried without replaying or undoing the active stack.
+    if (privateVolumeTransaction.backups.size) {
+      await checkpointMigration('applying', true);
+    }
+    const cleanupPending = [];
     for (const [id, backup] of privateVolumeTransaction.backups) {
       try {
         await pluginOperation(runtimePlugin, 'remove', {
@@ -14372,17 +14461,20 @@ async function reconcileComposeWorkloads(
           expected_runtime_state: 'stopped',
         });
         backup.renamed = false;
+        await checkpointMigration('applying', true);
       } catch (cleanupError) {
+        cleanupPending.push(backup.backupId);
         onMigrationProgress(
           `The stack is active, but stopped rollback workload ${backup.backupId} needs cleanup: ${errorMessage(cleanupError, 'runtime cleanup failed')}.`,
         );
       }
     }
-    await checkpointMigration('committed');
+    if (!cleanupPending.length) await checkpointMigration('committed');
     return {
       created: plan.actions.filter((item) => item.action === 'create').length,
       updated: plan.actions.filter((item) => item.action === 'update').length,
       unchanged: plan.actions.filter((item) => item.action === 'unchanged').length,
+      cleanupPending,
       preservedVolumes: plan.actions.reduce((count, item) => {
         if (!item.previous?.package) return count;
         const previous = item.previous.package.deployment?.volumes || [];
@@ -14393,6 +14485,11 @@ async function reconcileComposeWorkloads(
       }, 0),
     };
   } catch (error) {
+    if (applicationVerified) {
+      throw new Error(
+        `Compose changes are active and verified, but rollback cleanup could not be checkpointed: ${errorMessage(error, 'journal update failed')}. Review the migration journal before retrying.`,
+      );
+    }
     const rollbackErrors = [];
     for (const [id, expectedRuntimeId] of stoppedSharedConsumers) {
       const item = plan.actions.find((candidate) => candidate.id === id);
@@ -15631,7 +15728,7 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
       const proxyConfigurations = new Map(
         [...pendingProxyConfigurations].map(([id, proxyEditor]) => [id, proxyEditor.read()]),
       );
-      await reconcileComposeWorkloads(
+      const result = await reconcileComposeWorkloads(
         reconciliationPlan,
         launcherUrls,
         selectedRemovals,
@@ -15644,7 +15741,11 @@ async function renderInstalledStackComposeEditor(root, stack, initialCatalog, ru
         },
         composeInput.value,
       );
-      toast(`Compose stack ${stack.name} updated and verified.`);
+      toast(
+        result.cleanupPending?.length
+          ? `Compose stack ${stack.name} is active; cleanup for ${result.cleanupPending.length} stopped rollback container(s) can be finished from Applications.`
+          : `Compose stack ${stack.name} updated and verified.`,
+      );
       await renderAppsManager(root);
       await refresh();
     } catch (error) {
@@ -15937,7 +16038,9 @@ function renderComposeImportEditor(root, runtimeOperations) {
             await file.text(),
           );
           toast(
-            `Compose reconciled: ${result.created} created, ${result.updated} updated, ${result.unchanged} unchanged.`,
+            result.cleanupPending?.length
+              ? `Compose is active; cleanup for ${result.cleanupPending.length} stopped rollback container(s) can be finished from Applications.`
+              : `Compose reconciled: ${result.created} created, ${result.updated} updated, ${result.unchanged} unchanged.`,
           );
           await renderAppsManager(root);
         } catch (error) {

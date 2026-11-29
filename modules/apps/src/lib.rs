@@ -19,6 +19,7 @@ const STACKS_NAMESPACE: &str = "apps.stacks";
 const COMPOSE_MIGRATIONS_NAMESPACE: &str = "apps.compose_migrations";
 const VOLUME_RETIREMENTS_NAMESPACE: &str = "apps.volume_retirements";
 const COMPOSE_MIGRATION_VERSION: u32 = 2;
+const COMPOSE_MIGRATION_CLEANUP_VERSION: u32 = 3;
 const MAX_COMPOSE_MIGRATION_RECORD_BYTES: usize = 512 * 1024;
 pub const APP_MANIFEST_VERSION: u32 = 1;
 pub const APP_PACKAGE_FORMAT_VERSION: u32 = 1;
@@ -316,6 +317,7 @@ fn validate_append_only_compose_items<T: PartialEq>(
 fn validate_monotone_compose_recovery(
     previous: &ComposeMigrationRecovery,
     next: &ComposeMigrationRecovery,
+    cleanup_pending: bool,
 ) -> Result<()> {
     let backup_by_id: BTreeMap<_, _> = next
         .private_backups
@@ -330,7 +332,8 @@ fn validate_monotone_compose_recovery(
             || old.runtime_id != new.runtime_id
             || old.was_running != new.was_running
             || (old.stopped && !new.stopped)
-            || (old.renamed && !new.renamed)
+            || (!old.renamed && new.renamed && cleanup_pending)
+            || (old.renamed && !new.renamed && !cleanup_pending)
         {
             bail!("Compose migration checkpoint cannot change a saved runtime identity")
         }
@@ -1730,6 +1733,10 @@ impl AppsPlugin {
             expected_revision: u64,
             phase: ComposeMigrationPhase,
             recovery: ComposeMigrationRecovery,
+            /// A transient checkpoint intent. Persisted journals keep the existing `applying`
+            /// phase and schema; version 3 identifies the retryable post-verification cleanup.
+            #[serde(default)]
+            cleanup_pending: bool,
         }
         let request: Request = serde_json::from_value(input)?;
         validate_compose_migration_recovery(&request.recovery)?;
@@ -1754,8 +1761,29 @@ impl AppsPlugin {
             if journal.phase.is_terminal() || !compose_migration_transition_allowed(journal.phase, request.phase) {
                 bail!("Compose migration journal phase transition is invalid")
             }
-            validate_monotone_compose_recovery(&journal.recovery, &request.recovery)?;
+            if request.cleanup_pending
+                && (journal.phase != ComposeMigrationPhase::Applying
+                    || request.phase != ComposeMigrationPhase::Applying
+                    || request.recovery.private_backups.is_empty()
+                    || request
+                        .recovery
+                        .private_backups
+                        .iter()
+                        .any(|backup| !backup.stopped))
+            {
+                bail!("Compose cleanup checkpoint requires an applying transaction with stopped rollback workloads")
+            }
+            validate_monotone_compose_recovery(
+                &journal.recovery,
+                &request.recovery,
+                request.cleanup_pending,
+            )?;
             journal.phase = request.phase;
+            if request.cleanup_pending {
+                // Keep the phase and JSON shape readable by older generations. A downgrade sees
+                // a known `applying` journal and can safely request operator review.
+                journal.version = journal.version.max(COMPOSE_MIGRATION_CLEANUP_VERSION);
+            }
             journal.revision = journal
                 .revision
                 .checked_add(1)
@@ -3631,7 +3659,7 @@ mod tests {
             .unwrap();
         let id = begun["id"].as_str().unwrap();
         let recovery = serde_json::json!({
-            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","was_running":true}],
+            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","was_running":true,"stopped":true,"renamed":true}],
             "private_copy_attempts":[{"runtime":"podman","container":"media-web","volume":"config","source_root":"default","target_root":"fast","confirmation":"COPY MANAGED VOLUME media-web/config FROM default TO fast"}],
             "private_copy_receipts":[],
             "shared_copy_attempts":[],
@@ -3688,8 +3716,141 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(applying["phase"], "applying");
+
+        let mut cleanup_recovery = recovery.clone();
+        cleanup_recovery["private_backups"][0]["renamed"] = serde_json::json!(false);
+        let cleanup_pending = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":2,"phase":"applying","cleanup_pending":true,"recovery":cleanup_recovery
+            }))
+            .unwrap();
+        assert_eq!(cleanup_pending["phase"], "applying");
+        assert_eq!(
+            cleanup_pending["version"],
+            COMPOSE_MIGRATION_CLEANUP_VERSION
+        );
+        assert_eq!(
+            cleanup_pending["recovery"]["private_backups"][0]["renamed"],
+            false
+        );
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum PreviousPhase {
+            Preparing,
+            Staging,
+            Applying,
+            Recovering,
+            Committed,
+            RolledBack,
+            NeedsAttention,
+            Superseded,
+            Reviewed,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PreviousBackup {
+            id: String,
+            backup_id: String,
+            runtime_id: String,
+            was_running: bool,
+            #[serde(default)]
+            stopped: bool,
+            #[serde(default)]
+            renamed: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PreviousRecovery {
+            #[serde(default)]
+            private_backups: Vec<PreviousBackup>,
+            #[serde(default)]
+            private_copy_attempts: Vec<serde_json::Value>,
+            #[serde(default)]
+            private_copy_receipts: Vec<serde_json::Value>,
+            #[serde(default)]
+            shared_copy_attempts: Vec<serde_json::Value>,
+            #[serde(default)]
+            shared_copy_receipts: Vec<serde_json::Value>,
+            #[serde(default)]
+            stopped_consumers: Vec<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PreviousJournalSchema {
+            version: u32,
+            id: uuid::Uuid,
+            stack_id: String,
+            runtime: String,
+            phase: PreviousPhase,
+            revision: u64,
+            created_at: u64,
+            updated_at: u64,
+            #[serde(default)]
+            initiated_by: Option<uuid::Uuid>,
+            recovery: PreviousRecovery,
+            #[serde(default)]
+            parent_id: Option<uuid::Uuid>,
+            #[serde(default)]
+            resume: Option<serde_json::Value>,
+            #[serde(default)]
+            review_state: Option<serde_json::Value>,
+            #[serde(default)]
+            resolution: Option<serde_json::Value>,
+        }
+        let previous_reader: PreviousJournalSchema =
+            serde_json::from_value(cleanup_pending.clone()).unwrap();
+        assert_eq!(previous_reader.version, COMPOSE_MIGRATION_CLEANUP_VERSION);
+        assert!(matches!(previous_reader.phase, PreviousPhase::Applying));
+        assert_eq!(previous_reader.recovery.private_backups[0].renamed, false);
+        let _known_old_fields = (
+            previous_reader.id,
+            previous_reader.stack_id,
+            previous_reader.runtime,
+            previous_reader.revision,
+            previous_reader.created_at,
+            previous_reader.updated_at,
+            previous_reader.initiated_by,
+            previous_reader.parent_id,
+            previous_reader.resume,
+            previous_reader.review_state,
+            previous_reader.resolution,
+            previous_reader.recovery.private_backups[0].id.clone(),
+            previous_reader.recovery.private_backups[0]
+                .backup_id
+                .clone(),
+            previous_reader.recovery.private_backups[0]
+                .runtime_id
+                .clone(),
+            previous_reader.recovery.private_backups[0].was_running,
+            previous_reader.recovery.private_backups[0].stopped,
+            previous_reader.recovery.private_copy_attempts.len(),
+            previous_reader.recovery.private_copy_receipts.len(),
+            previous_reader.recovery.shared_copy_attempts.len(),
+            previous_reader.recovery.shared_copy_receipts.len(),
+            previous_reader.recovery.stopped_consumers.len(),
+        );
+
+        let reintroduced_backup = plugin.checkpoint_compose_migration(serde_json::json!({
+            "id":id,"expected_revision":3,"phase":"applying","cleanup_pending":true,"recovery":recovery
+        }));
+        assert!(
+            reintroduced_backup
+                .unwrap_err()
+                .to_string()
+                .contains("identity")
+        );
+
+        let committed = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,"expected_revision":3,"phase":"committed","recovery":cleanup_pending["recovery"]
+            }))
+            .unwrap();
+        assert_eq!(committed["phase"], "committed");
+
         let regression = plugin.checkpoint_compose_migration(serde_json::json!({
-            "id":id,"expected_revision":2,"phase":"staging","recovery":recovery
+            "id":id,"expected_revision":4,"phase":"staging","recovery":recovery
         }));
         assert!(
             regression
