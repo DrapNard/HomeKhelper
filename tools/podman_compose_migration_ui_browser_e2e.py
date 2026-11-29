@@ -305,8 +305,24 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
           const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
           const csrf=sessionStorage.getItem('homekhelper.csrf');
           const request=(url,options={{}})=>fetch(url,{{...options,credentials:'same-origin',headers:{{'x-csrf-token':csrf,...(options.headers||{{}})}}}});
+          const apiTrace=()=>performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/v1/')).slice(-16).map(x=>new URL(x.name).pathname+':'+Math.round(x.duration)+'ms').join(', ');
+          let initialized=false;
+          for(let i=0;i<600;i++){{
+            await delay(100);
+            const signedIn=document.querySelector('#logout span:last-child')?.textContent.trim()=== {json.dumps(migration.USERNAME)};
+            const serverReady=document.querySelector('#server-status')?.textContent.trim()==='Server online';
+            const appsNav=[...document.querySelectorAll('#nav button')].find(b=>b.getAttribute('aria-label')==='Apps');
+            if(signedIn&&serverReady&&appsNav){{initialized=true;break;}}
+          }}
+          if(!initialized) throw Error(`HomeKhelper workspace did not finish session initialization before navigation; account: ${{document.querySelector('#logout span:last-child')?.textContent||'missing'}}; status: ${{document.querySelector('#server-status')?.textContent||'missing'}}; APIs: ${{apiTrace()}}`);
           const nav=[...document.querySelectorAll('#nav button')].find(b=>b.getAttribute('aria-label')==='Apps');
           if(!nav) throw Error('Apps workspace is unavailable'); nav.click();
+          let appsWorkspace=false;
+          for(let i=0;i<100;i++){{
+            await delay(100);
+            if(document.querySelector('#page-title')?.textContent.trim()==='Apps'&&document.querySelector('#plugin-page')&&!document.querySelector('#plugin-page').hidden){{appsWorkspace=true;break;}}
+          }}
+          if(!appsWorkspace) throw Error(`Apps navigation did not activate after workspace initialization; title: ${{document.querySelector('#page-title')?.textContent||'missing'}}; APIs: ${{apiTrace()}}`);
           let cards=[],card=null,edit=null;
           // Apps waits for several authorized plugin inventories before replacing the initial
           // workspace shell. On a one-vCPU Debian guest the full render can exceed the old
@@ -318,7 +334,7 @@ def browser_migrate(api: migration.Api, target_root: str, inject_second_copy_fai
             edit=[...(card?.querySelectorAll('button')||[])].find(b=>b.textContent.trim()==='Edit Compose');
             if(edit) break;
           }}
-          if(!edit) throw Error(`installed Podman stack editor is not visible after waiting 30 seconds; matching cards: ${{cards.length}}; page: ${{document.querySelector('#plugin-page')?.innerText.slice(0,1200)||'missing'}}; pending APIs: ${{performance.getEntriesByType('resource').filter(x=>x.name.includes('/api/v1/')).slice(-12).map(x=>new URL(x.name).pathname+':'+Math.round(x.duration)+'ms').join(', ')}}`);
+          if(!edit) throw Error(`installed Podman stack editor is not visible after waiting 30 seconds; matching cards: ${{cards.length}}; page: ${{document.querySelector('#plugin-page')?.innerText.slice(0,1200)||'missing'}}; APIs: ${{apiTrace()}}`);
           if(edit.disabled) throw Error(`installed Podman stack editor is disabled: ${{edit.title||'runtime capability unavailable'}}`);
           edit.click();
           let form=null,textarea=null,editorError='';
