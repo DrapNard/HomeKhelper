@@ -23,9 +23,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   single-node runtime gates. The public Docker Hub catalog now installs a digest-pinned app with
   Podman under the tested ACL flow, and Btrfs generation rollback passed on the signed candidate.
   Compose now coordinates private and shared volume migrations across a whole stack in source and
-  targeted rollback fixtures. The next single-node priority is to validate that new path in a fresh
-  signed Podman/Btrfs guest, then close remaining release-qualification gaps. OpenVSCode and
-  distributed-node work are outside this focus.
+  targeted rollback fixtures. The latest signed Debian 13 Btrfs candidate also passed the two-service
+  Podman migration browser gate, including injected copy failure, rollback and a successful retry,
+  plus the authenticated candidate UI suite. Remaining work is release-wide qualification and a
+  production update trust root/channel. OpenVSCode and distributed-node work are outside this focus.
 
 ## Phase 1 — identity, policy and secrets
 

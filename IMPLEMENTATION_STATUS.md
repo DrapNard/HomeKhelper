@@ -2,6 +2,32 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Debian single-node signed-candidate verification — 2026-11-30
+
+- Signed candidate `b66837fc70e7801748dfa05c4d4975c461af5f15` (archive SHA-256
+  `c1aa286ef84b6da6cfb200d1772144c19703f9153dd926816e77a219e700a0e9`) passed the disposable
+  Debian 13 Btrfs-root installer path. The installed daemon, running executable and served `web/app.js`
+  matched the signed artifact; both systemd services were active, health was `ok`, and the helper
+  rejected root invocation. This is an ephemeral acceptance signature, not the production update
+  trust root.
+- The same signed candidate passed `podman_compose_migration_ui_vm_e2e.sh`: two live Podman services
+  used real managed Btrfs volumes; a lost response after the second committed copy restored the
+  original running stack, catalog roots and storage state; a second attempt completed the migration
+  with replacement containers, preserved markers/xattrs, `zstd` compression and the stack network.
+  The harness removed its containers, networks, mounts and temporary files. No host block device was
+  opened or formatted.
+- `make ui-candidate-vm-e2e` passed against the same candidate. The focused Apps suite passed 59
+  tests, buildd passed 14 tests, and strict targeted Clippy passed for both packages on one CPU.
+  The installed Compose recovery UI fixture, `node --check web/app.js`, and Prettier also passed.
+- This candidate includes the November 30 hardening: buildd refuses public job inboxes and unsafe job
+  ownership/modes (`0b25832`); verified Compose rollback can close its journal, and interrupted
+  recovery checkpoints only the runtime identity/state observed after restoration (`a41dcdb`,
+  `b66837f`); shared-volume staging recovery supplies the helper's required scope (`4db6000`); and
+  changing the current administrator's password clears stale browser session/elevation state
+  (`e42304c`).
+- Full release sign-off is still open: the acceptance signer is temporary, no production update
+  signing key/channel is configured, and release-wide qualification remains outstanding.
+
 ## Debian single-node follow-up — 2026-11-29
 
 - Compose migration cleanup now has a durable, backward-readable retry checkpoint. Its focused Rust
