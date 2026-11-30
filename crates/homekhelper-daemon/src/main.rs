@@ -49,6 +49,8 @@ use homekhelper_module_dns_filter::DnsFilterPlugin;
 use homekhelper_module_dns_unbound::{UnboundPlugin, UnixSocketUnboundApplier, unbound_available};
 use homekhelper_module_docker::DockerPlugin;
 use homekhelper_module_docker_hub::DockerHubStorePlugin;
+#[cfg(feature = "docker-hub-test-endpoints")]
+use homekhelper_module_docker_hub::HttpDockerHubApi;
 use homekhelper_module_external_exposure::{
     ExternalExposurePlugin, FIREWALL_PROVIDER_KEY, FIREWALL_PROVIDER_NAMESPACE, FirewallProvider,
     FirewallProviderSelection, NatProvider, ReadOnlyFirewallProvider, ReadOnlyNatProvider,
@@ -2213,6 +2215,28 @@ fn docker_hub_store_should_register(
     docker_runtime_available || podman_runtime_available
 }
 
+fn docker_hub_store_from_environment() -> Result<DockerHubStorePlugin> {
+    #[cfg(feature = "docker-hub-test-endpoints")]
+    if let Some(base) = std::env::var_os("HOMEKHELPER_DOCKER_HUB_TEST_BASE_URL") {
+        let base = base
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Docker Hub test endpoint is not valid UTF-8"))?;
+        let base = url::Url::parse(&base).context("parse Docker Hub test endpoint")?;
+        return Ok(DockerHubStorePlugin::new(
+            HttpDockerHubApi::with_loopback_test_base(base)?,
+        ));
+    }
+
+    #[cfg(not(feature = "docker-hub-test-endpoints"))]
+    if std::env::var_os("HOMEKHELPER_DOCKER_HUB_TEST_BASE_URL").is_some() {
+        anyhow::bail!(
+            "HOMEKHELPER_DOCKER_HUB_TEST_BASE_URL requires a daemon built with docker-hub-test-endpoints"
+        );
+    }
+
+    Ok(DockerHubStorePlugin::default())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -2841,7 +2865,7 @@ async fn main() -> Result<()> {
     }
     if docker_hub_store_should_register(docker_runtime_available, podman_runtime_available) {
         core.plugins
-            .register(Arc::new(DockerHubStorePlugin::default()))
+            .register(Arc::new(docker_hub_store_from_environment()?))
             .await?;
     }
     #[cfg(target_os = "macos")]

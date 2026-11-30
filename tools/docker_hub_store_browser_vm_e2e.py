@@ -112,6 +112,7 @@ def run() -> None:
     driver.set_page_load_timeout(30)
     driver.set_script_timeout(30)
     pinned_image = ""
+    pinned_image_preexisting = False
     try:
         driver.get(BASE_URL)
         login = driver.execute_async_script(
@@ -165,6 +166,16 @@ def run() -> None:
         pinned_image = pinned.text.split("Pinned image:", 1)[1].strip()
         if not re.fullmatch(r"docker\.io/library/nginx@sha256:[a-fA-F0-9]{64}", pinned_image):
             raise RuntimeError(f"Docker Hub did not produce the expected immutable nginx pin: {pinned_image}")
+        pinned_image_preexisting = (
+            subprocess.run(
+                ["podman", "image", "exists", pinned_image],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).returncode
+            == 0
+        )
 
         driver.execute_script("window.confirm = () => true;")
         selected_form.find_element(By.XPATH, './/button[normalize-space()="Add to catalog"]').click()
@@ -234,13 +245,14 @@ def run() -> None:
                 text=True,
                 timeout=30,
             )
-            subprocess.run(
-                ["podman", "image", "rm", "--force", pinned_image],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            if not pinned_image_preexisting:
+                subprocess.run(
+                    ["podman", "image", "rm", "--force", pinned_image],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
             remaining = subprocess.run(
                 ["podman", "inspect", "library-nginx"],
                 check=False,
@@ -257,8 +269,10 @@ def run() -> None:
                 text=True,
                 timeout=30,
             )
-            if remaining_image.returncode == 0:
-                raise RuntimeError("Test image remained after cleanup.")
+            image_remains = remaining_image.returncode == 0
+            if image_remains != pinned_image_preexisting:
+                expected = "remain" if pinned_image_preexisting else "be removed"
+                raise RuntimeError(f"Test image did not {expected} after cleanup.")
 
 
 if __name__ == "__main__":

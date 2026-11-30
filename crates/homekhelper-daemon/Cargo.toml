@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+docker-hub-test-endpoints = ["homekhelper-module-docker-hub/test-endpoints"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

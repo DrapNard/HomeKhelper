@@ -77,13 +77,53 @@ impl HttpDockerHubApi {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "test-endpoints")))]
     fn with_endpoints(endpoints: DockerHubEndpoints) -> Result<Self> {
         let client = docker_hub_client_builder()
             .https_only(false)
             .build()
             .context("build loopback Docker Hub test client")?;
         Ok(Self { client, endpoints })
+    }
+
+    /// Builds a local-only discovery client for disposable end-to-end fixtures.
+    ///
+    /// This constructor is absent from production builds unless the explicit test-endpoints
+    /// feature is enabled. Requiring a loopback HTTP base keeps the fixture from becoming an
+    /// SSRF or insecure production endpoint configuration path.
+    #[cfg(feature = "test-endpoints")]
+    pub fn with_loopback_test_base(base: Url) -> Result<Self> {
+        use std::net::IpAddr;
+
+        let host = base
+            .host_str()
+            .ok_or_else(|| anyhow!("Docker Hub test endpoint must have a loopback IP host"))?;
+        let is_loopback = host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+        if base.scheme() != "http"
+            || !is_loopback
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
+            bail!("Docker Hub test endpoint must be plain HTTP on a loopback IP address")
+        }
+
+        let root = base.join("/")?;
+        Ok(Self {
+            client: docker_hub_client_builder()
+                .https_only(false)
+                .build()
+                .context("build local Docker Hub test client")?,
+            endpoints: DockerHubEndpoints {
+                search: root.join("v2/search/repositories/")?,
+                tags: root.join("v2/repositories/")?,
+                registry: root.clone(),
+                auth: root.join("token")?,
+            },
+        })
     }
 
     async fn bounded_json(&self, response: reqwest::Response) -> Result<Value> {
@@ -602,6 +642,7 @@ mod tests {
         thread,
     };
 
+    #[cfg(not(feature = "test-endpoints"))]
     fn loopback_endpoints(base: &str) -> DockerHubEndpoints {
         DockerHubEndpoints {
             search: Url::parse(&format!("{base}/v2/search/repositories/")).unwrap(),
@@ -767,9 +808,11 @@ mod tests {
             requests
         });
 
-        let plugin = DockerHubStorePlugin::new(
-            HttpDockerHubApi::with_endpoints(loopback_endpoints(&base)).unwrap(),
-        );
+        #[cfg(feature = "test-endpoints")]
+        let api = HttpDockerHubApi::with_loopback_test_base(Url::parse(&base).unwrap()).unwrap();
+        #[cfg(not(feature = "test-endpoints"))]
+        let api = HttpDockerHubApi::with_endpoints(loopback_endpoints(&base)).unwrap();
+        let plugin = DockerHubStorePlugin::new(api);
         let search = plugin
             .invoke("search", serde_json::json!({"query":"nginx"}))
             .await
@@ -805,6 +848,25 @@ mod tests {
             requests[3]
                 .to_ascii_lowercase()
                 .contains("authorization: bearer loopback-test-token\r\n")
+        );
+    }
+
+    #[cfg(feature = "test-endpoints")]
+    #[test]
+    fn test_endpoint_constructor_accepts_only_loopback_http() {
+        assert!(
+            HttpDockerHubApi::with_loopback_test_base(
+                Url::parse("http://127.0.0.1:18087/").unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            HttpDockerHubApi::with_loopback_test_base(Url::parse("http://example.test/").unwrap())
+                .is_err()
+        );
+        assert!(
+            HttpDockerHubApi::with_loopback_test_base(Url::parse("https://127.0.0.1/").unwrap())
+                .is_err()
         );
     }
 
