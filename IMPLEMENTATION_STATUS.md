@@ -2,6 +2,22 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Latest pushed-head signed installer and browser verification — `0ef6392` — 2026-11-30
+
+- An ephemeral acceptance-signed artifact from the exact pushed HEAD passed the Debian 13 VM
+  installer gate: install, same-payload upgrade, diagnostics, tamper rejection, failed-upgrade
+  rollback, and interrupted-update recovery. The artifact SHA-256 is
+  `9d8b35437fb6cb610b551b16eae60b9559de975710a53dfc80cf4184256c02e2`; the daemon SHA-256 is
+  `e01fc62747d87ae69b20c05fb605a781900f20c22f040ec133ffacbb15099d3f`.
+- The exact installed candidate passed the Chromium admin/user/group/ACL browser integration
+  test. Caddy was adjusted only inside the disposable overlay and validated before restart.
+- QEMU stopped, port 2298 closed, and both system and Btrfs data overlays were deleted. The base
+  system and data images passed `qemu-img check` and retained their recorded hashes. The VM used
+  one vCPU, restricted guest networking, and loopback SSH; no host block device was opened or
+  formatted. Artifact and gate evidence are under `/var/tmp/homekhelper-acceptance-0ef6392/`.
+- The signing key was ephemeral and used only for acceptance. Production release trust and an
+  update channel still require operator provisioning.
+
 ## Debian single-node closeout — signed candidate `44aa6a7` — 2026-11-30
 
 - `make release-preflight` passed on one pinned CPU after the fixes below. This includes strict
@@ -61,7 +77,7 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - No host disk was opened, formatted, or used as a test target. Cargo cache cleanup removed 78.2 GiB
   of generated workspace build artifacts after the first full-gate attempt ran out of disk space.
 
-## Current-head signed installer verification — `f48fec9` — 2026-11-30
+## Earlier signed candidate verification — `f48fec9` — 2026-11-30
 
 - A fresh ephemeral signed candidate built from current HEAD `f48fec9d31b198a5180fb40b08a1102652fbf639`
   passed the Debian 13 VM installer gate: install, same-payload upgrade, diagnostics, tamper
