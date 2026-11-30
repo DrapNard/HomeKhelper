@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 const SNAPSHOT_NAMESPACE: &str = "network.external-exposures.dns-snapshots";
 const PROXY_PLUGIN: &str = "vpn.reverse-proxy";
+#[cfg(test)]
 const CADDY_PLUGIN: &str = "vpn.reverse-proxy.caddy";
+#[cfg(test)]
 const TRAEFIK_PLUGIN: &str = "vpn.reverse-proxy.traefik";
 const DNS_PLUGIN: &str = "dns.core";
 const PUBLIC_DNS_CAPABILITY: &str = "dns.public.publish";
@@ -231,13 +233,31 @@ impl CoreExternalExposureIntegration {
         })
     }
 
-    fn proxy_provider(publication: &Publication) -> Result<&'static str> {
-        match publication.provider_id.as_deref() {
-            Some("vpn.reverse-proxy.caddy") => Ok(CADDY_PLUGIN),
-            Some("vpn.reverse-proxy.traefik") => Ok(TRAEFIK_PLUGIN),
-            Some(_) => bail!("external exposure references an unsupported reverse-proxy provider"),
-            None => bail!("external exposure publication has no configured reverse-proxy provider"),
+    fn proxy_provider(publication: &Publication) -> Result<&str> {
+        let provider = publication.provider_id.as_deref().ok_or_else(|| {
+            anyhow!("external exposure publication has no configured reverse-proxy provider")
+        })?;
+        if !provider.starts_with("vpn.reverse-proxy.")
+            || provider.len() > 96
+            || !provider
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            bail!("external exposure references an invalid reverse-proxy provider")
         }
+        Ok(provider)
+    }
+
+    fn validate_proxy_provider_contract(&self, provider_id: &str) -> Result<()> {
+        for operation_id in ["preflight_apply", "apply"] {
+            let (_, capability) = self.plugin_operation(provider_id, operation_id)?;
+            if capability != "proxy.apply" {
+                bail!(
+                    "reverse-proxy provider `{provider_id}` must authorize `{operation_id}` with proxy.apply"
+                )
+            }
+        }
+        Ok(())
     }
 
     fn rollback_error(primary: anyhow::Error, failures: Vec<String>) -> anyhow::Error {
@@ -423,6 +443,8 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             ),
             (proxy_provider, "apply", json!({})),
         ];
+        self.preflight_proxy_provider(proxy_provider, context.clone())
+            .await?;
         self.preflight(&operations, &context).await?;
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
@@ -474,6 +496,8 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             operations.push((DNS_PLUGIN, "remove", json!({"id":dns_id})));
         }
         operations.push((public_dns_provider, "apply", json!({})));
+        self.preflight_proxy_provider(proxy_provider, context.clone())
+            .await?;
         self.preflight(&operations, &context).await?;
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
@@ -487,9 +511,7 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         provider_id: &str,
         context: InvocationContext,
     ) -> Result<()> {
-        if !matches!(provider_id, CADDY_PLUGIN | TRAEFIK_PLUGIN) {
-            bail!("unsupported reverse-proxy provider {provider_id}")
-        }
+        self.validate_proxy_provider_contract(provider_id)?;
         self.invoke(provider_id, "apply", json!({}), &context)
             .await?;
         Ok(())
@@ -500,11 +522,10 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
         provider_id: &str,
         context: InvocationContext,
     ) -> Result<()> {
-        if !matches!(provider_id, CADDY_PLUGIN | TRAEFIK_PLUGIN) {
-            bail!("unsupported reverse-proxy provider {provider_id}")
-        }
-        self.preflight(&[(provider_id, "preflight_apply", json!({}))], &context)
-            .await
+        self.validate_proxy_provider_contract(provider_id)?;
+        self.invoke(provider_id, "preflight_apply", json!({}), &context)
+            .await?;
+        Ok(())
     }
 
     async fn apply(
@@ -557,6 +578,8 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             ),
             (proxy_provider, "apply", json!({})),
         ];
+        self.preflight_proxy_provider(proxy_provider, context.clone())
+            .await?;
         self.preflight(&operations, &context).await?;
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
@@ -714,6 +737,8 @@ impl ExternalExposureIntegration for CoreExternalExposureIntegration {
             operations.push((DNS_PLUGIN, "remove", json!({"id":dns_id})));
         }
         operations.push((public_dns_provider, "apply", json!({})));
+        self.preflight_proxy_provider(proxy_provider, context.clone())
+            .await?;
         self.preflight(&operations, &context).await?;
         if self.nat_enabled {
             self.nat.prepare(&desired_forwards)?;
@@ -842,6 +867,8 @@ mod tests {
     };
 
     const FIXTURE_PUBLIC_DNS_PLUGIN: &str = "dns.test-public";
+    const CUSTOM_PROXY_PLUGIN: &str = "vpn.reverse-proxy.test-adapter";
+    const BAD_CAPABILITY_PROXY_PLUGIN: &str = "vpn.reverse-proxy.bad-adapter";
 
     #[test]
     fn pending_exposure_journal_rejects_unexpected_dns_values() {
@@ -891,6 +918,7 @@ mod tests {
         dns: Mutex<Vec<DnsRecord>>,
         fail_dns_upsert_once: AtomicBool,
         fail_dns_once: AtomicBool,
+        proxy_preflights: Mutex<usize>,
         proxy_applies: Mutex<usize>,
         events: Mutex<Vec<&'static str>>,
         fail_proxy_once: AtomicBool,
@@ -1002,7 +1030,13 @@ mod tests {
         fn operations(&self) -> Vec<PluginOperation> {
             let entries: &[(&str, &str)] = match self.id {
                 PROXY_PLUGIN => &[("list", "proxy.view"), ("upsert", "proxy.manage")],
-                CADDY_PLUGIN | TRAEFIK_PLUGIN => &[("apply", "proxy.apply")],
+                CADDY_PLUGIN | TRAEFIK_PLUGIN | CUSTOM_PROXY_PLUGIN => {
+                    &[("preflight_apply", "proxy.apply"), ("apply", "proxy.apply")]
+                }
+                BAD_CAPABILITY_PROXY_PLUGIN => &[
+                    ("preflight_apply", "system.power"),
+                    ("apply", "system.power"),
+                ],
                 DNS_PLUGIN => &[
                     ("list", "dns.view"),
                     ("upsert", "dns.manage"),
@@ -1065,7 +1099,11 @@ mod tests {
                     }
                     Ok(json!({"applied":true}))
                 }
-                (CADDY_PLUGIN | TRAEFIK_PLUGIN, "apply") => {
+                (CADDY_PLUGIN | TRAEFIK_PLUGIN | CUSTOM_PROXY_PLUGIN, "preflight_apply") => {
+                    *self.fixture.proxy_preflights.lock().unwrap() += 1;
+                    Ok(json!({"ready":true}))
+                }
+                (CADDY_PLUGIN | TRAEFIK_PLUGIN | CUSTOM_PROXY_PLUGIN, "apply") => {
                     self.fixture.events.lock().unwrap().push("proxy-apply");
                     *self.fixture.proxy_applies.lock().unwrap() += 1;
                     if self.fixture.fail_proxy_once.swap(false, Ordering::SeqCst)
@@ -1231,6 +1269,76 @@ mod tests {
         assert_eq!(record.value, "2606:4700::20");
     }
 
+    #[tokio::test]
+    async fn exposure_preflight_and_apply_accept_installed_proxy_adapters() {
+        let (integration, fixture, context) = setup(true, false).await;
+        let publication = Publication {
+            provider_id: Some(CUSTOM_PROXY_PLUGIN.into()),
+            ..fixture_publication()
+        };
+        *fixture.publication.lock().unwrap() = Some(publication.clone());
+        let exposure = fixture_exposure("8.8.8.8");
+
+        ExternalExposureIntegration::preflight(
+            &integration,
+            &exposure,
+            &publication,
+            Vec::new(),
+            vec![fixture_firewall_binding()],
+            context.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            *fixture.proxy_preflights.lock().unwrap() > 0,
+            "external exposure preflight must run the selected proxy adapter's validation"
+        );
+
+        integration
+            .apply(
+                &exposure,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![fixture_firewall_binding()],
+                context,
+            )
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| **event == "proxy-apply")
+                .count()
+                >= 1
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_adapter_must_bind_apply_operations_to_proxy_capability() {
+        let (integration, fixture, context) = setup(true, false).await;
+        integration
+            .core
+            .plugins
+            .register(Arc::new(FixturePlugin {
+                id: BAD_CAPABILITY_PROXY_PLUGIN,
+                fixture: fixture.clone(),
+            }))
+            .await
+            .unwrap();
+
+        let error = integration
+            .apply_proxy_provider(BAD_CAPABILITY_PROXY_PLUGIN, context)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must authorize `preflight_apply` with proxy.apply"));
+        assert!(!fixture.events.lock().unwrap().contains(&"proxy-apply"));
+    }
+
     async fn setup(
         with_public_dns: bool,
         nat_enabled: bool,
@@ -1242,7 +1350,7 @@ mod tests {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
         let fixture = Arc::new(Fixture::default());
         *fixture.publication.lock().unwrap() = Some(fixture_publication());
-        for id in [PROXY_PLUGIN, CADDY_PLUGIN, DNS_PLUGIN] {
+        for id in [PROXY_PLUGIN, CADDY_PLUGIN, CUSTOM_PROXY_PLUGIN, DNS_PLUGIN] {
             core.plugins
                 .register(Arc::new(FixturePlugin {
                     id,
