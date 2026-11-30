@@ -2030,8 +2030,9 @@ fn validate_input_property_schema(
                     "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64"
                 )
             );
+        let supported_number_format = kind == Some("number") && format == Some("float32");
         let supported_string_format = kind == Some("string") && format == Some("char");
-        if !supported_integer_format && !supported_string_format {
+        if !supported_integer_format && !supported_number_format && !supported_string_format {
             return Err(anyhow!("plugin input format is unsupported"));
         }
     }
@@ -2224,7 +2225,14 @@ fn validate_input_value(
         }
         Some("boolean") if input.is_boolean() => Ok(()),
         Some("integer") if integer_input_matches_format(input, object) => Ok(()),
-        Some("number") if input.as_f64().is_some() => Ok(()),
+        Some("number")
+            if input.as_f64().is_some_and(|value| {
+                object.get("format").and_then(serde_json::Value::as_str) != Some("float32")
+                    || value.abs() <= f32::MAX as f64
+            }) =>
+        {
+            Ok(())
+        }
         Some("array") => {
             let values = input
                 .as_array()
@@ -3484,6 +3492,29 @@ mod tests {
             "properties": {"name": {"type": "string", "format": "int32"}}
         });
         assert!(validate_operation_input_schema(&invalid_format).is_err());
+    }
+
+    #[test]
+    fn declared_float32_format_rejects_values_outside_the_wit_range() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "value": {"type": "number", "format": "float32"}
+            }
+        });
+        validate_operation_input_schema(&schema).unwrap();
+        validate_operation_input(&schema, &serde_json::json!({"value": f32::MAX})).unwrap();
+        validate_operation_input(&schema, &serde_json::json!({"value": -f32::MAX})).unwrap();
+        assert!(validate_operation_input(&schema, &serde_json::json!({"value": 3.5e38})).is_err());
+        assert!(
+            validate_operation_input_schema(&serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"value": {"type": "number", "format": "float16"}}
+            }))
+            .is_err()
+        );
     }
 
     #[test]

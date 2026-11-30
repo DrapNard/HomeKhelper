@@ -146,6 +146,8 @@ imports or let the guest issue new authorization checks. A WASM plugin still nee
 
 The source-level WIT contract is in
 [`crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit`](../../crates/homekhelper-wasm-sdk/wit/homekhelper-guest.wit).
+Generated operation records preserve WIT `f32`/`f64` as Rust `f32`/`f64`; the core API validates
+`f32` inputs against the representable range before dispatch. Integer widths are preserved too.
 The Wasmi adapter accepts **core WebAssembly modules** using the flattened import mapping above.
 Those core imports intentionally use the hand-written pointer/length ABI in the SDK: WIT
 component-model generation produces canonical-ABI bindings and would change this established core

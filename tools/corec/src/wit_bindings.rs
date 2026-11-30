@@ -457,6 +457,7 @@ enum ValueType {
     Boolean,
     Integer(IntegerWidth),
     Number,
+    Float32,
     Enum(Vec<String>),
     Record(String),
     Array(Box<ValueType>),
@@ -497,7 +498,7 @@ impl ValueType {
             Self::Character => "string",
             Self::Boolean => "boolean",
             Self::Integer(_) => "integer",
-            Self::Number => "number",
+            Self::Number | Self::Float32 => "number",
             Self::Enum(_) => "string",
             Self::Record(_) => "object",
             Self::Array(_) => "array",
@@ -523,6 +524,7 @@ fn value_type_schema(
             "type": "integer",
             "format": width.schema_format(),
         })),
+        ValueType::Float32 => Ok(json!({"type": "number", "format": "float32"})),
         ValueType::Record(name) => record_schema(name, records, visiting, depth + 1),
         ValueType::Character => Ok(json!({"type": "string", "format": "char"})),
         primitive => Ok(json!({"type": primitive.json_schema_name()})),
@@ -550,6 +552,7 @@ fn parse_field_type(
         "u16" => Some(ValueType::Integer(IntegerWidth::Unsigned16)),
         "u32" => Some(ValueType::Integer(IntegerWidth::Unsigned32)),
         "u64" => Some(ValueType::Integer(IntegerWidth::Unsigned64)),
+        "f32" => Some(ValueType::Float32),
         "f64" => Some(ValueType::Number),
         _ => None,
     };
@@ -957,6 +960,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn generates_exact_wit_float32_guest_bindings_and_ui_schema() {
+        let wit = "package x:y; interface i { record input { weight: f32, weights: list<f32>, precise: f64, } }";
+        let (rust, schema) = generate_record(wit, "input").unwrap();
+        assert!(rust.contains("pub weight: f32"), "{rust}");
+        assert!(rust.contains("pub weights: Vec<f32>"), "{rust}");
+        assert!(rust.contains("pub precise: f64"), "{rust}");
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(schema["properties"]["weight"]["format"], "float32");
+        assert_eq!(
+            schema["properties"]["weights"]["items"]["format"],
+            "float32"
+        );
+        validate_ui_input_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
     }
 
     #[test]

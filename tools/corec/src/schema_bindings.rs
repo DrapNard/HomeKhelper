@@ -238,7 +238,11 @@ fn schema_rust_type(
             Some("uint64") => Ok("u64".into()),
             Some(format) => bail!("unsupported integer format {format:?}"),
         },
-        Some("number") => Ok("f64".into()),
+        Some("number") => match object.get("format").and_then(Value::as_str) {
+            None => Ok("f64".into()),
+            Some("float32") => Ok("f32".into()),
+            Some(format) => bail!("unsupported number format {format:?}"),
+        },
         Some("array") => {
             let item = object
                 .get("items")
