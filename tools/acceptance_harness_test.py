@@ -109,6 +109,11 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('StrictHostKeyChecking=yes', wrapper)
         self.assertIn('python3 luks_recovery_browser_vm_e2e.py', wrapper)
         self.assertIn('rm -rf -- \'$remote_dir\'', wrapper)
+        self.assertLess(
+            wrapper.index("temporary_remote_dir=true"),
+            wrapper.index("mkdir --mode 0700 -- '$remote_dir'"),
+        )
+        self.assertIn("$remote_dir/.owner", wrapper)
 
     def test_container_removal_gate_matches_exact_signed_debug_or_release_daemon(self):
         verification = CONTAINER_REMOVAL_UI_GATE.index(

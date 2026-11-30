@@ -22,6 +22,7 @@ readonly known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
 readonly password_file="${HOMEKHELPER_UI_PASSWORD_FILE:-$vm_root/.integration-admin-password}"
 readonly source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly remote_dir="/var/tmp/homekhelper-luks-browser-e2e-$(id -u)-$$"
+readonly ownership_token="$(date +%s)-$(id -u)-$$-$RANDOM"
 
 [[ $ssh_port =~ ^[0-9]+$ ]] && (( ssh_port > 0 && ssh_port <= 65535 )) || {
   printf '%s\n' 'HOMEKHELPER_VM_SSH_PORT must be a valid TCP port.' >&2
@@ -60,7 +61,7 @@ cleanup() {
   local exit_code=$?
   if [[ $temporary_remote_dir == true ]]; then
     if ! ssh "${ssh_args[@]}" -p "$ssh_port" "$ssh_target" \
-      "case '$remote_dir' in /var/tmp/homekhelper-luks-browser-e2e-[0-9]*-[0-9]*) rm -rf -- '$remote_dir' ;; *) exit 1 ;; esac"; then
+      "if [ -d '$remote_dir' ] && [ -f '$remote_dir/.owner' ] && [ \"\$(cat -- '$remote_dir/.owner')\" = '$ownership_token' ]; then rm -rf -- '$remote_dir'; fi"; then
       printf 'Warning: could not remove temporary LUKS browser files from guest path %s.\n' \
         "$remote_dir" >&2
       (( exit_code == 0 )) && exit_code=1
@@ -70,9 +71,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ssh "${ssh_args[@]}" -p "$ssh_port" "$ssh_target" \
-  "install --directory --owner root --group root --mode 0700 '$remote_dir/tools'"
+# Arm cleanup first. The ownership marker prevents a collision from deleting a pre-existing path
+# if the guest rejects mkdir because this supposedly unique name is already present.
 temporary_remote_dir=true
+ssh "${ssh_args[@]}" -p "$ssh_port" "$ssh_target" \
+  "mkdir --mode 0700 -- '$remote_dir' && printf '%s\\n' '$ownership_token' > '$remote_dir/.owner' && chmod 0600 '$remote_dir/.owner' && mkdir --mode 0700 -- '$remote_dir/tools'"
 scp "${ssh_args[@]}" -P "$ssh_port" \
   "$source_root/tools/luks_recovery_browser_vm_e2e.py" \
   "$source_root/tools/ui_browser_vm_e2e.py" \
@@ -90,7 +93,7 @@ guest_os=\$(systemd-detect-virt --vm)
 test "\$guest_os" = qemu || test "\$guest_os" = kvm
 . /etc/os-release
 test "\$ID" = debian && test "\$VERSION_ID" = 13
-install --directory --owner root --group root --mode 0700 "\$remote_dir/tools"
+test -d "\$remote_dir/tools"
 chmod 0600 "\$remote_dir/tools/"*.py "\$remote_dir/admin-password"
 cd "\$remote_dir/tools"
 export HOMEKHELPER_EXPECTED_DAEMON_SHA256="\$expected_daemon_sha256"
