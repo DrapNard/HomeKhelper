@@ -29,6 +29,7 @@ chromium_failure_details = browser_harness.chromium_failure_details
 
 
 SOURCE = (Path(__file__).parent / "linux_v0_acceptance.sh").read_text()
+MAKEFILE = (Path(__file__).parents[1] / "Makefile").read_text()
 VERIFIED_INSTALL_VM = (Path(__file__).parent / "verified_install_vm_e2e.sh").read_text()
 CANDIDATE_GATE = (Path(__file__).parent / "verified_install_candidate_vm_e2e.sh").read_text()
 CANDIDATE_ARTIFACT_TEST = (Path(__file__).parent / "candidate_artifact_test.sh").read_text()
@@ -91,6 +92,15 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_luks_recovery_browser_gate_is_exposed_with_required_credentials(self):
+        target = MAKEFILE.split("luks-recovery-browser-vm-e2e:", 1)[1].split(
+            "\ngeneration-vm-e2e:", 1
+        )[0]
+        self.assertIn("luks-recovery-browser-vm-e2e", MAKEFILE.splitlines()[0])
+        self.assertIn('"$$HOMEKHELPER_EXPECTED_DAEMON_SHA256"', target)
+        self.assertIn('"$$HOMEKHELPER_UI_PASSWORD"', target)
+        self.assertIn("python3 tools/luks_recovery_browser_vm_e2e.py", target)
+
     def test_container_removal_gate_matches_exact_signed_debug_or_release_daemon(self):
         verification = CONTAINER_REMOVAL_UI_GATE.index(
             'candidate_artifact.sh" verify "$candidate_directory"'
