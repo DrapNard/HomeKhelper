@@ -31,8 +31,11 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Production release signing/update distribution still needs a production trust key and release
   channel. No independent second builder host is configured. These are not replaced by the temporary
   acceptance signer. Cross-host failover and macOS qualification remain out of this Debian single-node
-  closeout; OpenVSCode remains lower-priority and unverified. Fedora and SFTP qualification are
-  deferred.
+  closeout. OpenVSCode remains lower-priority and unverified: its disposable-VM run reached healthy
+  HTTPS but login returned 401 before an editor session started, so no real edit/save was exercised.
+  The test fixture now uses a loopback Caddy probe/import that avoids the Debian Nginx port-80
+  conflict and restores the prior Caddy files, permissions and service state. Fedora and SFTP
+  qualification are deferred.
 
 ## Debian single-node candidate verification — 2026-11-30
 
