@@ -2,7 +2,7 @@
 """Crash the real privileged helper during an app-consistent Btrfs snapshot.
 
 Run only inside the disposable Debian 13 QCOW2 guest started by the shell gate. The guest must
-already contain the pinned BusyBox image and a dedicated Btrfs volume mounted at the default
+already contain a pinned BusyBox or Nginx image and a dedicated Btrfs volume mounted at the default
 managed container root. No registry or image downloads are performed.
 """
 
@@ -28,7 +28,10 @@ HELPER_JOURNAL = Path(
 )
 VOLUME_ROOT = Path("/var/lib/homekhelper-privileged/containers")
 CONTAINER_PARENT = VOLUME_ROOT
-IMAGE = "docker.io/library/busybox:1.36.1"
+IMAGE_CANDIDATES = (
+    "docker.io/library/busybox:1.36.1",
+    "docker.io/library/nginx:1.27.2-alpine",
+)
 UNIT_DIRECTORY = Path("/etc/systemd/system/homekhelper-privileged.service.d")
 REAL_BTRFS = Path("/usr/local/libexec/homekhelper-snapshot-e2e-btrfs-real")
 REAL_HELPER = Path("/usr/local/libexec/homekhelper-snapshot-e2e-privileged")
@@ -150,7 +153,7 @@ def wait_until(description: str, predicate, *, timeout: int = 45) -> None:
     raise RuntimeError(f"timed out waiting for {description}: {last_error or 'condition false'}")
 
 
-def assert_guest(token: str, expected_helper_digest: str) -> None:
+def assert_guest(token: str, expected_helper_digest: str) -> str:
     if os.geteuid() != 0:
         raise RuntimeError("run this acceptance case as root inside its disposable guest")
     if not TOKEN_PATTERN.fullmatch(token):
@@ -170,13 +173,27 @@ def assert_guest(token: str, expected_helper_digest: str) -> None:
     if not source.startswith("/dev/vdb"):
         raise RuntimeError(f"managed container root is not backed by the dedicated guest /dev/vdb: {source}")
     command(["systemctl", "is-active", "--quiet", HELPER_SERVICE])
-    command(["podman", "image", "inspect", IMAGE])
+    image = None
+    for candidate in IMAGE_CANDIDATES:
+        result = subprocess.run(
+            ["podman", "image", "exists", candidate],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        if result.returncode == 0:
+            image = candidate
+            break
+    if image is None:
+        raise RuntimeError("neither pinned BusyBox nor Nginx test image is already cached")
     if HELPER_JOURNAL.exists() or HELPER_JOURNAL.is_symlink():
         raise RuntimeError("a prior quiescence journal exists; refusing to overwrite it")
     if not Path("/usr/bin/btrfs").is_file() or Path("/usr/bin/btrfs").is_symlink():
         raise RuntimeError("the guest btrfs executable is missing or unsafe")
     if REAL_BTRFS.exists() or REAL_BTRFS.is_symlink() or REAL_HELPER.exists() or REAL_HELPER.is_symlink():
         raise RuntimeError("a prior snapshot acceptance helper or btrfs copy exists")
+    return image
 
 
 def install_candidate_helper(token: str, guest_stage: Path, digest: str) -> Path:
@@ -258,7 +275,7 @@ def main() -> int:
     success = False
 
     try:
-        assert_guest(token, digest)
+        image = assert_guest(token, digest)
         owner = (guest_stage / ".owner").read_text(encoding="ascii").strip()
         if owner != token or guest_stage.is_symlink():
             raise RuntimeError("guest staging owner marker is invalid")
@@ -284,7 +301,7 @@ def main() -> int:
                 "none",
                 "--mount",
                 f"type=bind,src={volume_root},dst=/data",
-                IMAGE,
+                image,
                 "sh",
                 "-c",
                 "child=; stop() { [ -z \"$child\" ] || kill \"$child\" 2>/dev/null || true; "
