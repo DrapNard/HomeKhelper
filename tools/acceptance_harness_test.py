@@ -146,7 +146,13 @@ class AcceptanceHarnessTests(unittest.TestCase):
             device_branch,
         )
         self.assertIn(
-            'mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"',
+            'readonly managed_volume_subvolume_path="/var/lib/$managed_volume_subvolume_name"',
+            DOCKER_VM_GATE,
+        )
+        self.assertIn('btrfs subvolume create "$managed_volume_subvolume_path"', device_branch)
+        self.assertIn('managed_volume_subvolume_owned=true', device_branch)
+        self.assertIn(
+            'mount -t btrfs -o "subvol=$managed_volume_subvolume_name,nosuid,nodev"',
             device_branch,
         )
         self.assertNotIn("mkfs.btrfs", device_branch)

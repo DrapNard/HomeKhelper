@@ -1136,26 +1136,24 @@ fn open_source_directory(path: &Path) -> Result<fs::File> {
     }
     // SAFETY: `open` returned a new descriptor with no other owner.
     let mut directory = unsafe { fs::File::from_raw_fd(fd) };
+    let mut components = Vec::new();
     for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
-            if matches!(
-                component,
-                std::path::Component::RootDir | std::path::Component::CurDir
-            ) {
-                continue;
-            }
-            bail!("backup source directory contains a traversal component")
-        };
+        match component {
+            std::path::Component::Normal(name) => components.push(name),
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            _ => bail!("backup source directory contains a traversal component"),
+        }
+    }
+    for (index, name) in components.iter().enumerate() {
         let name = CString::new(name.as_bytes()).context("backup directory name contains NUL")?;
+        let is_final_component = index + 1 == components.len();
+        let flags = backup_source_directory_open_flags(is_final_component);
         // SAFETY: `directory` is a pinned live directory descriptor and `name` is NUL terminated.
         // O_NOFOLLOW prevents a source-path component from redirecting traversal through a link.
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
+        // On Linux, O_PATH on ancestors requires search permission without requiring permission
+        // to enumerate a private managed-volume directory. The final directory is opened for
+        // reading because fdopendir needs a readable descriptor.
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error())
                 .context("open backup source component without following symlinks");
@@ -1165,6 +1163,31 @@ fn open_source_directory(path: &Path) -> Result<fs::File> {
         directory = unsafe { fs::File::from_raw_fd(fd) };
     }
     Ok(directory)
+}
+
+#[cfg(target_os = "linux")]
+fn backup_source_directory_open_flags(is_final_component: bool) -> libc::c_int {
+    let access = if is_final_component {
+        libc::O_RDONLY
+    } else {
+        libc::O_PATH
+    };
+    access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+}
+
+#[cfg(target_os = "macos")]
+fn backup_source_directory_open_flags(is_final_component: bool) -> libc::c_int {
+    let access = if is_final_component {
+        libc::O_RDONLY
+    } else {
+        libc::O_SEARCH
+    };
+    access | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn backup_source_directory_open_flags(_: bool) -> libc::c_int {
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
 }
 
 #[cfg(unix)]
@@ -4405,6 +4428,45 @@ mod tests {
         assert!(!destination.join("secret.txt").exists());
 
         fs::remove_file(&source).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn backup_tree_can_traverse_search_only_snapshot_ancestors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-search-only-{nonce}"));
+        let restricted_parent = root.join("containers");
+        let source = restricted_parent.join(".homekhelper-backup-snapshots/lease");
+        let destination = root.join("staging");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("marker.txt"), b"snapshot payload").unwrap();
+        fs::set_permissions(&restricted_parent, fs::Permissions::from_mode(0o111)).unwrap();
+
+        let mut manifest = Vec::new();
+        let result = copy_tree_with_limits(
+            &source,
+            &destination,
+            Path::new(""),
+            &mut manifest,
+            false,
+            &mut 0,
+            0,
+            MAX_BACKUP_TREE_DIRECTORIES,
+            MAX_BACKUP_TREE_DEPTH,
+        );
+
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(
+            fs::read(destination.join("marker.txt")).unwrap(),
+            b"snapshot payload"
+        );
+        fs::set_permissions(&restricted_parent, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -66,6 +66,9 @@ readonly workload_storage_root_directory="$workload_storage_root_mount/.homekhel
 readonly workload_storage_marker="$workload_storage_root_directory/storage-root-e2e-marker"
 readonly workload_storage_root_image='/var/lib/homekhelper/docker-e2e-workload-root.img'
 readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
+readonly managed_volume_subvolume_name=".homekhelper-docker-e2e-root-$$"
+readonly managed_volume_subvolume_path="/var/lib/$managed_volume_subvolume_name"
+readonly var_lib_mode_before=$(stat -c '%a' /var/lib)
 readonly btrfs_image='/var/lib/homekhelper/docker-e2e-btrfs.img'
 readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
 readonly btrfs_vm_device=$(printf '%s' "${HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64:-}" | base64 --decode)
@@ -80,13 +83,15 @@ workload_storage_root_register_attempted=false
 workload_storage_root_state_verified=false
 workload_storage_mount_owned=false
 managed_volume_mount_owned=false
+managed_volume_subvolume_owned=false
 managed_volume_image_owned=false
 managed_volume_mount_temporarily_removed=false
 shared_backup_job_created=false
 
 cleanup() {
   if [ "$managed_volume_mount_temporarily_removed" = true ]; then
-    mount -t btrfs -o nosuid,nodev "$btrfs_vm_device" "$managed_volume_root" || true
+    mount -t btrfs -o "subvol=$managed_volume_subvolume_name,nosuid,nodev" \
+      "$btrfs_vm_device" "$managed_volume_root" || true
     if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
       managed_volume_mount_temporarily_removed=false
     fi
@@ -191,6 +196,16 @@ cleanup() {
       && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
     umount "$managed_volume_root" || true
   fi
+  if [ "$managed_volume_subvolume_owned" = true ] \
+      && ! findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
+    btrfs subvolume delete "$managed_volume_subvolume_path" >/dev/null 2>&1 || true
+  fi
+  if [ "$(stat -c '%a' /var/lib)" != "$var_lib_mode_before" ]; then
+    printf 'Docker VM E2E changed /var/lib mode from %s; restoring it.\n' \
+      "$var_lib_mode_before" >&2
+    chmod "$var_lib_mode_before" /var/lib || true
+  fi
+  test "$(stat -c '%a' /var/lib)" = "$var_lib_mode_before"
   if [ "$managed_volume_image_owned" = true ]; then
     rm -f -- "$btrfs_image"
   fi
@@ -222,12 +237,19 @@ if [ -n "$btrfs_vm_device" ]; then
   test "$btrfs_vm_device" = /dev/vdb
   test -b "$btrfs_vm_device"
   test "$(findmnt --target / --noheadings --output SOURCE)" != "$btrfs_vm_device"
+  test "$(findmnt --target /var/lib --noheadings --output FSTYPE)" = btrfs
+  varlib_source=$(findmnt --target /var/lib --noheadings --output SOURCE)
+  test "${varlib_source%%\[*}" = "$btrfs_vm_device"
   test "$(blkid --match-tag TYPE --output value "$btrfs_vm_device")" = btrfs
   ! findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1
   test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
   test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
   managed_volume_mount_owned=true
-  mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+  test ! -e "$managed_volume_subvolume_path" && test ! -L "$managed_volume_subvolume_path"
+  btrfs subvolume create "$managed_volume_subvolume_path" >/dev/null
+  managed_volume_subvolume_owned=true
+  mount -t btrfs -o "subvol=$managed_volume_subvolume_name,nosuid,nodev" \
+    "$btrfs_vm_device" "$managed_volume_root"
 elif findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
 else
@@ -240,6 +262,7 @@ else
 fi
 chown root:root "$managed_volume_root"
 chmod 0700 "$managed_volume_root"
+test "$(stat -c '%a' /var/lib)" = "$var_lib_mode_before"
 
 # This image and container live only in the disposable test VM. Network access is disabled for
 # the workload itself; Docker pulls the explicitly versioned test image before it is created.
@@ -659,7 +682,8 @@ if [ -n "$btrfs_vm_device" ]; then
   test "$(docker inspect --format '{{.State.Running}}' "$volume_container_name")" = false
   assert_supervised_container_state "$volume_container_name" inactive
   test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
-  mount -t btrfs -o nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+  mount -t btrfs -o "subvol=$managed_volume_subvolume_name,nosuid,nodev" \
+    "$btrfs_vm_device" "$managed_volume_root"
   managed_volume_mount_temporarily_removed=false
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
   btrfs subvolume show "$volume_path" >/dev/null

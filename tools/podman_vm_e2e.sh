@@ -83,12 +83,23 @@ readonly backup_data_root='/var/lib/homekhelper/data'
 readonly image=$(printf '%s' "${HOMEKHELPER_E2E_TEST_IMAGE_BASE64:?missing test image}" | base64 --decode)
 readonly pull_test_image=$(printf '%s' "${HOMEKHELPER_E2E_PULL_TEST_IMAGE_BASE64:-}" | base64 --decode)
 readonly btrfs_vm_device=$(printf '%s' "${HOMEKHELPER_E2E_BTRFS_DEVICE_BASE64:-}" | base64 --decode)
+if [[ "$image" == docker.io/library/nginx:* ]]; then
+  # Nginx's image entrypoint expects nginx argv; BusyBox has no custom entrypoint and uses a
+  # signal-aware shell loop. Keeping this fixture portable lets offline VMs reuse a cached image.
+  readonly container_command_json='["nginx","-g","daemon off;"]'
+else
+  readonly container_command_json='["sh","-c","exec sleep 600"]'
+fi
 readonly skip_apt_update="${HOMEKHELPER_VM_SKIP_APT_UPDATE:-0}"
 readonly skip_btrfs_phase="${HOMEKHELPER_PODMAN_SKIP_BTRFS:-0}"
 readonly skip_image_pull="${HOMEKHELPER_PODMAN_SKIP_PULL:-0}"
 readonly managed_volume_root='/var/lib/homekhelper-privileged/containers'
+readonly managed_volume_subvolume_name=".homekhelper-podman-e2e-root-$$"
+readonly managed_volume_subvolume_path="/var/lib/$managed_volume_subvolume_name"
+readonly var_lib_mode_before=$(stat -c '%a' /var/lib)
 readonly btrfs_image='/var/lib/homekhelper/podman-e2e-btrfs.img'
 managed_volume_mount_owned=false
+managed_volume_subvolume_owned=false
 managed_volume_mount_temporarily_removed=false
 btrfs_image_owned=false
 backup_job_created=false
@@ -98,7 +109,8 @@ readonly password_base64="${HOMEKHELPER_E2E_PASSWORD_BASE64:?missing test passwo
 
 cleanup() {
   if [ "$managed_volume_mount_temporarily_removed" = true ]; then
-    mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root" || true
+    mount -t btrfs -o "subvol=$managed_volume_subvolume_name,nosuid,nodev" \
+      "$btrfs_vm_device" "$managed_volume_root" || true
     if findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
       managed_volume_mount_temporarily_removed=false
     fi
@@ -155,6 +167,16 @@ cleanup() {
       && findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
     umount "$managed_volume_root" || true
   fi
+  if [ "$managed_volume_subvolume_owned" = true ] \
+      && ! findmnt --mountpoint "$managed_volume_root" >/dev/null 2>&1; then
+    btrfs subvolume delete "$managed_volume_subvolume_path" >/dev/null 2>&1 || true
+  fi
+  if [ "$(stat -c '%a' /var/lib)" != "$var_lib_mode_before" ]; then
+    printf 'Podman VM E2E changed /var/lib mode from %s; restoring it.\n' \
+      "$var_lib_mode_before" >&2
+    chmod "$var_lib_mode_before" /var/lib || true
+  fi
+  test "$(stat -c '%a' /var/lib)" = "$var_lib_mode_before"
   if [ "$btrfs_image_owned" = true ]; then
     rm -f -- "$btrfs_image"
   fi
@@ -199,7 +221,11 @@ if [ "$skip_btrfs_phase" != 1 ]; then
     test ! -e "$btrfs_image" && test ! -L "$btrfs_image"
     test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
     managed_volume_mount_owned=true
-    mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+    test ! -e "$managed_volume_subvolume_path" && test ! -L "$managed_volume_subvolume_path"
+    btrfs subvolume create "$managed_volume_subvolume_path" >/dev/null
+    managed_volume_subvolume_owned=true
+    mount -t btrfs -o "subvol=$managed_volume_subvolume_name,nosuid,nodev" \
+      "$btrfs_vm_device" "$managed_volume_root"
   else
     if findmnt --mountpoint "$managed_volume_root" --noheadings >/dev/null 2>&1; then
       test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
@@ -214,6 +240,7 @@ if [ "$skip_btrfs_phase" != 1 ]; then
   fi
   chown root:root "$managed_volume_root"
   chmod 0700 "$managed_volume_root"
+  test "$(stat -c '%a' /var/lib)" = "$var_lib_mode_before"
 fi
 podman image inspect "$image" >/dev/null 2>&1 || podman pull --quiet "$image"
 
@@ -492,7 +519,7 @@ PY
 )
 invoke_apps upsert_catalog "$volume_catalog_payload" >/dev/null
 step 'create container with managed Btrfs subvolumes'
-invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"command\":[\"sh\",\"-c\",\"trap 'exit 0' TERM; while true; do sleep 1; done\"],\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
+invoke create "{\"id\":\"$volume_container_name\",\"image\":\"$image_digest\",\"command\":$container_command_json,\"volumes\":[{\"name\":\"app-data\",\"mount_path\":\"/var/lib/app\",\"btrfs_compression\":\"zstd\"},{\"name\":\"retained-data\",\"mount_path\":\"/var/lib/retained\"}]}" >/dev/null
 volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/app-data"
 retained_volume_path="/var/lib/homekhelper-privileged/containers/$volume_container_name/retained-data"
 step 'verify managed subvolumes and requested compression'
@@ -631,7 +658,7 @@ PY
   test ! -e "$shared_volume_path" && test ! -L "$shared_volume_path"
   shared_volume_spec="[{\"name\":\"$shared_volume_name\",\"mount_path\":\"/var/lib/shared\",\"shared_scope\":\"$shared_volume_scope\"}]"
   for shared_consumer in "$shared_volume_consumer_one" "$shared_volume_consumer_two"; do
-    invoke create "{\"id\":\"$shared_consumer\",\"image\":\"$image_digest\",\"command\":[\"sh\",\"-c\",\"trap 'exit 0' TERM; while true; do sleep 1; done\"],\"volumes\":$shared_volume_spec}" >/dev/null
+    invoke create "{\"id\":\"$shared_consumer\",\"image\":\"$image_digest\",\"command\":$container_command_json,\"volumes\":$shared_volume_spec}" >/dev/null
   done
   btrfs subvolume show "$shared_volume_path" >/dev/null
   invoke start "{\"id\":\"$shared_volume_consumer_one\"}" >/dev/null
@@ -722,7 +749,8 @@ PY
   fi
   test "$(podman inspect --format '{{.State.Running}}' "$volume_container_name")" = false
   test -z "$(find "$managed_volume_root" -mindepth 1 -maxdepth 1 -print -quit)"
-  mount -t btrfs -o subvolid=5,nosuid,nodev "$btrfs_vm_device" "$managed_volume_root"
+  mount -t btrfs -o "subvol=$managed_volume_subvolume_name,nosuid,nodev" \
+    "$btrfs_vm_device" "$managed_volume_root"
   managed_volume_mount_temporarily_removed=false
   test "$(findmnt --mountpoint "$managed_volume_root" --noheadings --output FSTYPE)" = btrfs
   btrfs subvolume show "$volume_path" >/dev/null
