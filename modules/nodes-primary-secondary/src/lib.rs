@@ -276,7 +276,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            5
+            4
         );
         assert_eq!(
             status["leadership"]["transfer_state"],
@@ -428,12 +428,12 @@ mod tests {
         assert!(blockers.iter().any(|blocker| {
             blocker
                 .as_str()
-                .is_some_and(|text| text.contains("rollback-resistant expiry"))
+                .is_some_and(|text| text.contains("rollback-resistant trusted clock"))
         }));
         assert!(blockers.iter().any(|blocker| {
             blocker
                 .as_str()
-                .is_some_and(|text| text.contains("privileged persistent fence"))
+                .is_some_and(|text| text.contains("root-owned persistent fence"))
         }));
         assert!(
             provider
