@@ -141,6 +141,7 @@ cleanup() {
   fi
   smbpasswd -x "\$smb_user" >/dev/null 2>&1 || true
   userdel "\$smb_user" >/dev/null 2>&1 || true
+  runuser -u homekhelper -- /usr/bin/homectl secret delete shares.samba "\$smb_secret_key" --state-path /var/lib/homekhelper/homekhelper.db --i-understand-this-deletes-the-secret >/dev/null 2>&1 || true
   runuser -u homekhelper -- /usr/bin/homectl secret delete shares.samba "\$smb_rotated_secret_key" --state-path /var/lib/homekhelper/homekhelper.db --i-understand-this-deletes-the-secret >/dev/null 2>&1 || true
   if [ "\$samba_include_added" = true ]; then
     sed -i "\\|^\$samba_marker\\$|d;\\|^\$samba_include\\$|d" "\$samba_main"
@@ -276,8 +277,12 @@ smb_password=\$(openssl rand -base64 24 | tr -d '\n' | tr '/+' 'AZ')
 printf '%s' "\$smb_password" | runuser -u homekhelper -- /usr/bin/homectl secret put shares.samba "\$smb_secret_key" --state-path /var/lib/homekhelper/homekhelper.db >/dev/null
 samba_plan_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"username\":\"\$smb_user\",\"password_secret_key\":\"\$smb_secret_key\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert_samba_account)
 if [ "\$samba_plan_status" != 200 ]; then
-  cat "\$smb_response_file" >&2
-  printf 'Samba account plan request returned HTTP %s.\n' "\$samba_plan_status" >&2
+  samba_plan_response=\$(cat "\$smb_response_file")
+  if [ -n "\$smb_password" ]; then
+    samba_plan_response=\${samba_plan_response//"\$smb_password"/[redacted]}
+  fi
+  printf 'Samba account plan request returned HTTP %s; response: %.1000s\\n' \\
+    "\$samba_plan_status" "\$samba_plan_response" >&2
   exit 1
 fi
 account_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list_samba_accounts)
