@@ -2,6 +2,25 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Docker Hub App Store → Podman browser validation — runner `b7aee7e` — 2026-11-30
+
+- The exact signed Debian single-node candidate `4dae369` passed the live Docker Hub catalog
+  browser flow in the disposable Debian VM: search, select an image, resolve its registry digest,
+  deploy with Podman, persist the catalog entry, and create its launcher app. The selected Nginx
+  image was digest-pinned (`sha256:6a3df739…e6dde3`) and the resulting workload was checked in the
+  guest before cleanup.
+- Guest egress was restricted to DHCP, DNS, and IPv4 HTTPS with a default drop policy; SSH was
+  forwarded only on host loopback. The VM was stopped, its temporary service override and workload
+  were removed, and the base QCOW2 images and retained overlays passed `qemu-img check`. No host
+  block device or host network configuration was changed.
+- The test runner now skips APT when prerequisites already exist, refuses package installation
+  unless configured APT sources are HTTPS, writes an exact newline-free test password, and restores
+  the normal daemon service on cleanup. Its focused harness test, `bash -n`, and `git diff --check`
+  pass. These runner-only changes are pushed as `b7aee7e`; production code remains the signed
+  candidate noted above.
+- This validates the live catalog-to-Podman path; it does not provision the still-missing production
+  release signing key or update channel.
+
 ## Latest pushed-head signed installer and browser verification — `0ef6392` — 2026-11-30
 
 - An ephemeral acceptance-signed artifact from the exact pushed HEAD passed the Debian 13 VM
