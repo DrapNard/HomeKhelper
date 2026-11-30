@@ -178,31 +178,222 @@ pub fn list(path: &Path) -> Result<Vec<HostFilesystemEntry>> {
     Ok(entries)
 }
 
-fn write_at(parent: &File, name: &CStr, content: &str) -> Result<usize> {
-    // SAFETY: parent is a pinned directory; name is NUL terminated. Opening never follows
-    // symlinks and deliberately omits O_TRUNC until regular-file and hardlink checks succeed.
+fn open_write_target(parent: &File, name: &CStr) -> Result<Option<(File, std::fs::Metadata)>> {
+    // SAFETY: parent is pinned and name is NUL terminated. O_NOFOLLOW rejects a final symlink;
+    // O_NONBLOCK prevents a FIFO replacement from blocking before its type can be checked.
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
             name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    // SAFETY: openat returned a new descriptor with exactly one owner.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        bail!("host writes require a regular file with exactly one link")
+    }
+    Ok(Some((file, metadata)))
+}
+
+fn ensure_target_unchanged(parent: &File, name: &CStr, original: &std::fs::Metadata) -> Result<()> {
+    // SAFETY: parent is a pinned directory FD and name is a NUL-terminated basename. The
+    // no-follow stat checks the directory entry itself immediately before atomic replacement.
+    let mut current: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatat fills the correctly sized output struct and never follows the final link.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut current,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    use std::os::unix::fs::MetadataExt;
+    if current.st_mode & libc::S_IFMT != libc::S_IFREG
+        || current.st_nlink != 1
+        || current.st_dev as u64 != original.dev()
+        || current.st_ino as u64 != original.ino()
+        || current.st_uid != original.uid()
+        || current.st_gid != original.gid()
+        || current.st_mode as u32 != original.mode()
+        || current.st_size as u64 != original.len()
+    {
+        bail!("host write target changed or became linked during the write")
+    }
+    Ok(())
+}
+
+fn unlink_staging_if_owned(parent: &File, name: &CStr, device: u64, inode: u64) {
+    // SAFETY: `parent` pins the directory and `name` is this invocation's generated basename.
+    // Check the inode before unlinking so a concurrent replacement of the temp name is untouched.
+    let mut current: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstatat writes to valid storage and does not follow the final path component.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            &mut current,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+        && current.st_dev as u64 == device
+        && current.st_ino as u64 == inode
+    {
+        // SAFETY: the preceding no-follow stat verified the generated entry still names our
+        // staging inode; unlinkat removes only that entry within the pinned directory.
+        unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) };
+    }
+}
+
+fn write_at_with(
+    parent: &File,
+    name: &CStr,
+    content: &str,
+    write_content: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+) -> Result<usize> {
+    use std::os::unix::fs::MetadataExt;
+
+    let original = open_write_target(parent, name)?;
+    let temp_name = CString::new(format!(
+        ".homekhelper-host-write-{}.tmp",
+        uuid::Uuid::new_v4()
+    ))?;
+    // Stage in the destination directory so publication stays on one filesystem. The unique
+    // name and O_EXCL/O_NOFOLLOW avoid opening an attacker-created link at the temporary path.
+    // SAFETY: parent is pinned, temp_name is generated and NUL-terminated, and creation is
+    // exclusive; mode 0600 prevents readers from observing staged text before publication.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            temp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         )
     };
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    // SAFETY: the new descriptor has exactly one owner from here onward.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    let metadata = file.metadata()?;
-    use std::os::unix::fs::MetadataExt;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        bail!("host writes require a regular file with exactly one link")
+    // SAFETY: openat returned a new staging descriptor with exactly one owner.
+    let mut staged = unsafe { File::from_raw_fd(fd) };
+    let mut staged_identity = None;
+    let result = (|| {
+        let staged_metadata = staged.metadata()?;
+        let staged_device = staged_metadata.dev();
+        let staged_inode = staged_metadata.ino();
+        staged_identity = Some((staged_device, staged_inode));
+        if let Some((_, metadata)) = &original {
+            let staged_before = staged.metadata()?;
+            if staged_before.uid() != metadata.uid() || staged_before.gid() != metadata.gid() {
+                // SAFETY: staged is an owned writable regular-file descriptor and IDs are copied
+                // from the already verified original target.
+                if unsafe { libc::fchown(staged.as_raw_fd(), metadata.uid(), metadata.gid()) } != 0
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+        }
+        write_content(&mut staged, content.as_bytes())?;
+        if let Some((_, metadata)) = &original {
+            // Apply mode after writing because writes can clear set-ID bits. Ownership is set
+            // before writing because chown can also clear those bits.
+            // SAFETY: staged is our writable file descriptor and the mode came from a regular file.
+            if unsafe { libc::fchmod(staged.as_raw_fd(), metadata.mode() as libc::mode_t & 0o7777) }
+                != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        // Persist both staged content and the preserved ownership/mode before publishing it.
+        staged.sync_all()?;
+        let staged_now = staged.metadata()?;
+        if staged_now.dev() != staged_device || staged_now.ino() != staged_inode {
+            bail!("host write staging file changed before publication")
+        }
+        // Confirm that the generated directory entry still names our open staging inode.
+        // SAFETY: parent and temp_name are valid for a no-follow fstatat lookup.
+        let mut temp_entry: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstatat writes the entry metadata to valid storage without following links.
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                temp_name.as_ptr(),
+                &mut temp_entry,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+            || temp_entry.st_dev as u64 != staged_device
+            || temp_entry.st_ino as u64 != staged_inode
+            || temp_entry.st_mode & libc::S_IFMT != libc::S_IFREG
+            || temp_entry.st_nlink != 1
+        {
+            bail!("host write staging entry changed before publication")
+        }
+
+        if let Some((_, original_metadata)) = &original {
+            ensure_target_unchanged(parent, name, original_metadata)?;
+            // SAFETY: both names are basenames in the same pinned directory. renameat atomically
+            // swaps the fully written staging inode into place without following either name.
+            if unsafe {
+                libc::renameat(
+                    parent.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        } else {
+            // linkat is an atomic no-replace publication for a new file. If another entry
+            // appeared while staging, including a symlink or hardlink, it remains untouched.
+            // SAFETY: both names are validated/generated basenames in the same pinned directory.
+            if unsafe {
+                libc::linkat(
+                    parent.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    parent.as_raw_fd(),
+                    name.as_ptr(),
+                    0,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0) } != 0 {
+                // The new destination is our staged inode and no prior target existed. Roll back
+                // only if the path still identifies that inode; leave any concurrent replacement.
+                let error = std::io::Error::last_os_error();
+                unlink_staging_if_owned(parent, name, staged_device, staged_inode);
+                return Err(error.into());
+            }
+        }
+        parent.sync_all()?;
+        Ok(content.len())
+    })();
+    if result.is_err() {
+        if let Some((staged_device, staged_inode)) = staged_identity {
+            unlink_staging_if_owned(parent, &temp_name, staged_device, staged_inode);
+        }
     }
-    file.set_len(0)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    Ok(content.len())
+    result
+}
+
+fn write_at(parent: &File, name: &CStr, content: &str) -> Result<usize> {
+    write_at_with(parent, name, content, |file, bytes| file.write_all(bytes))
 }
 
 /// Read a single bounded UTF-8 regular file through a pinned parent directory descriptor.
@@ -703,7 +894,11 @@ pub fn create_archive(request: &HostFilesystemArchiveRequest) -> Result<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+        path::PathBuf,
+    };
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
@@ -742,6 +937,52 @@ mod tests {
             assert!(list(Path::new(path)).is_err());
             assert!(write_text(&Path::new(path).join("item"), "bad").is_err());
         }
+    }
+    #[test]
+    fn failed_partial_staging_write_preserves_existing_file_and_success_keeps_metadata() {
+        let fixture = Fixture::new();
+        let target = fixture.0.join("important.txt");
+        fs::write(&target, "original contents must survive").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+        let parent = open_directory(&fixture.0).unwrap();
+
+        let failed = write_at_with(
+            &parent,
+            c"important.txt",
+            "replacement contents",
+            |staged, bytes| {
+                staged.write_all(&bytes[..4])?;
+                Err(std::io::Error::other(
+                    "injected failure after partial staging write",
+                ))
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "original contents must survive"
+        );
+        assert_eq!(fs::metadata(&target).unwrap().ino(), before.ino());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o7777,
+            before.mode() & 0o7777
+        );
+        assert_eq!(fs::metadata(&target).unwrap().uid(), before.uid());
+        assert_eq!(fs::metadata(&target).unwrap().gid(), before.gid());
+        assert_eq!(
+            fs::read_dir(&fixture.0).unwrap().count(),
+            1,
+            "failed staging file was removed"
+        );
+
+        write_text(&target, "complete replacement").unwrap();
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "complete replacement");
+        assert_eq!(after.permissions().mode() & 0o7777, before.mode() & 0o7777);
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.nlink(), 1);
     }
     #[test]
     fn reads_only_bounded_utf8_regular_files_without_following_symlinks() {
