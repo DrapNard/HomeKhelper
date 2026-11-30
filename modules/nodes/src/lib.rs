@@ -3438,10 +3438,12 @@ mod primary_transfer_contract_tests {
         assert!(readiness.crash_failover_blockers.iter().any(|item| {
             item.contains("libvirt adapter verifies a root-owned persistent fence")
         }));
-        assert!(!readiness
-            .crash_failover_blockers
-            .iter()
-            .any(|item| item.contains("no adapter that invokes and verifies")));
+        assert!(
+            !readiness
+                .crash_failover_blockers
+                .iter()
+                .any(|item| item.contains("no adapter that invokes and verifies"))
+        );
     }
 
     #[test]
