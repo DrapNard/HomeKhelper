@@ -5193,7 +5193,7 @@ fn live_md_raid_device_facts(device: &Path) -> Result<MdRaidDeviceFacts> {
         has_children: block["children"]
             .as_array()
             .is_some_and(|children| !children.is_empty()),
-        has_mounts: storage_mounts_present(&inventory),
+        has_mounts: storage_mounts_present(&inventory)?,
         filesystem: block["fstype"].as_str().map(str::to_owned),
         partition_table: block["pttype"].as_str().map(str::to_owned),
         has_holders: block_device_has_holders(metadata.rdev())?,
@@ -5390,7 +5390,7 @@ fn create_linux_md_raid_locked(command: &MdRaidCreateCommand) -> Result<()> {
             has_children: block["children"]
                 .as_array()
                 .is_some_and(|children| !children.is_empty()),
-            has_mounts: storage_mounts_present(&inventory),
+            has_mounts: storage_mounts_present(&inventory)?,
             filesystem: block["fstype"].as_str().map(str::to_owned),
             partition_table: block["pttype"].as_str().map(str::to_owned),
             has_holders: block_device_has_holders(metadata.rdev())?,
@@ -5456,7 +5456,7 @@ fn ensure_storage_device_is_unmounted(device: &Path) -> Result<()> {
     }
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)
         .context("storage mount inspection returned invalid JSON")?;
-    if storage_mounts_present(&value) {
+    if storage_mounts_present(&value)? {
         bail!("refusing to alter mounted or active-swap storage")
     }
     ensure_storage_inventory_has_no_active_holders(&value, Path::new("/sys/dev/block"))?;
@@ -8708,21 +8708,46 @@ fn verify_luks_filesystem_matches_mount(command: &LuksOpenAndMountCommand) -> Re
     Ok(())
 }
 
-fn storage_mounts_present(value: &serde_json::Value) -> bool {
+fn storage_mounts_present(value: &serde_json::Value) -> Result<bool> {
     match value {
         serde_json::Value::Object(map) => {
-            map.get("mountpoints").is_some_and(|mounts| match mounts {
-                serde_json::Value::String(path) => !path.is_empty(),
-                serde_json::Value::Array(paths) => paths
-                    .iter()
-                    .any(|path| path.as_str().is_some_and(|path| !path.is_empty())),
-                serde_json::Value::Null => false,
-                _ => true,
-            }) || map.get("fstype").and_then(serde_json::Value::as_str) == Some("swap")
-                || map.values().any(storage_mounts_present)
+            if let Some(mountpoints) = map.get("mountpoints") {
+                match mountpoints {
+                    serde_json::Value::String(path) if !path.is_empty() => return Ok(true),
+                    serde_json::Value::String(_) | serde_json::Value::Null => {}
+                    serde_json::Value::Array(paths) => {
+                        for path in paths {
+                            match path {
+                                serde_json::Value::String(path) if !path.is_empty() => {
+                                    return Ok(true);
+                                }
+                                serde_json::Value::String(_) | serde_json::Value::Null => {}
+                                _ => bail!("lsblk returned an invalid mountpoints entry"),
+                            }
+                        }
+                    }
+                    _ => bail!("lsblk returned invalid mountpoints data"),
+                }
+            }
+            if map.get("fstype").and_then(serde_json::Value::as_str) == Some("swap") {
+                return Ok(true);
+            }
+            for value in map.values() {
+                if storage_mounts_present(value)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
-        serde_json::Value::Array(values) => values.iter().any(storage_mounts_present),
-        _ => false,
+        serde_json::Value::Array(values) => {
+            for value in values {
+                if storage_mounts_present(value)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -21471,8 +21496,23 @@ mod tests {
         let mounted_child = serde_json::json!({
             "blockdevices": [{"path":"/dev/vdb", "mountpoints":[null], "children":[{"path":"/dev/vdb1", "mountpoints":["/"]}]}]
         });
-        assert!(!storage_mounts_present(&unmounted));
-        assert!(storage_mounts_present(&mounted_child));
+        assert!(!storage_mounts_present(&unmounted).unwrap());
+        assert!(storage_mounts_present(&mounted_child).unwrap());
+    }
+
+    #[test]
+    fn storage_format_preflight_rejects_unknown_mountpoint_shapes() {
+        for mountpoints in [
+            serde_json::json!(42),
+            serde_json::json!({"path":"/"}),
+            serde_json::json!([null, false]),
+            serde_json::json!([{"path":"/"}]),
+        ] {
+            let inventory = serde_json::json!({
+                "blockdevices": [{"path":"/dev/vdb", "mountpoints": mountpoints}]
+            });
+            assert!(storage_mounts_present(&inventory).is_err());
+        }
     }
 
     #[test]
