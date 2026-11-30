@@ -373,6 +373,7 @@ fn write_at_with(
             {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: the generated staging basename is relative to the pinned parent directory.
             if unsafe { libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0) } != 0 {
                 // The new destination is our staged inode and no prior target existed. Roll back
                 // only if the path still identifies that inode; leave any concurrent replacement.
