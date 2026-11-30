@@ -107,9 +107,13 @@ impl WasmCapabilities {
     }
 
     fn contains_code(&self, code: i32) -> bool {
-        self.grants
-            .iter()
-            .any(|capability| *capability as i32 == code)
+        // `notifications` remains accepted in legacy manifests for compatibility, but no
+        // notification host operation exists yet. Do not advertise that grant to the guest.
+        code != WasmCapability::Notifications as i32
+            && self
+                .grants
+                .iter()
+                .any(|capability| *capability as i32 == code)
     }
 
     fn codes(&self) -> Vec<i32> {
@@ -2963,6 +2967,34 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn reserved_notification_grant_stays_manifest_compatible_but_is_not_advertised() {
+        let runtime = WasmRuntime::new(WasmLimits {
+            fuel: 1_000,
+            max_memory_bytes: 64 * 1024,
+            ..WasmLimits::default()
+        })
+        .unwrap();
+        let module = wasm(
+            "(module
+                (import \"homekhelper\" \"capability_granted\" (func $granted (param i32) (result i32)))
+                (func (export \"run\")
+                    i32.const 2
+                    call $granted
+                    if (loop br 0 end)))",
+        );
+
+        // Existing signed manifests containing this recognized grant still load; until the
+        // host has a real notification operation, guest discovery must fail closed.
+        runtime
+            .invoke_with_capabilities(
+                &module,
+                "run",
+                &WasmCapabilities::new([WasmCapability::Notifications]),
+            )
+            .expect("reserved notification capability is not advertised to the guest");
     }
 
     #[test]

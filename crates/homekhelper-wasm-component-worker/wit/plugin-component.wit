@@ -4,7 +4,8 @@ package homekhelper:guest@1.0.0;
 /// explicit grant discovery only; they do not perform filesystem, network, process, or secret IO.
 interface host {
     host-api-version: func() -> s32;
-    /// Stable capability codes: plugin-state=1, notifications=2, logging=3.
+    /// Stable capability codes: plugin-state=1, notifications=2, logging=3. Code 2 is reserved
+    /// for compatibility; it is not advertised because the host has no notification operation.
     /// Returns exactly 1 for a signed-manifest grant active in this invocation, otherwise 0.
     /// This is discovery only; each host service call revalidates the grant and policy.
     capability-granted: func(capability: s32) -> s32;

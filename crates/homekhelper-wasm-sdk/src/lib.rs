@@ -95,7 +95,7 @@ pub const fn unpack_result(result: i64) -> (u32, u32) {
 pub enum Capability {
     /// Bounded plugin-private key/value state. Values are UTF-8 strings.
     PluginState = 1,
-    /// Reserved for a future explicit notification host operation.
+    /// Reserved for compatibility; no notification host operation is currently available.
     Notifications = 2,
     /// Bounded diagnostic messages. The host still rejects calls unless this grant is active.
     Logging = 3,

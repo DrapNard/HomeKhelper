@@ -22,6 +22,7 @@ pub const MAX_PLUGIN_STATE_TOTAL_BYTES: usize = 32 * 1024;
 pub const MAX_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
 pub const MAX_AUTHORIZATION_ACTION_BYTES: usize = 128;
 pub const MAX_AUTHORIZATION_CALLS: usize = 64;
+const NOTIFICATIONS_CAPABILITY_CODE: i32 = 2;
 const AUTHORIZATION_SOCKET_DIRECTORY: &str = "/run/homekhelper-wasm-auth";
 /// Component-model adapters may require three core instances (guest and generated ABI adapters).
 /// Keep the count exact and small; plugins cannot choose a larger resource budget.
@@ -887,7 +888,9 @@ impl bindings::homekhelper::guest::host::Host for HostState {
     }
 
     fn capability_granted(&mut self, capability: i32) -> i32 {
-        i32::from(self.capabilities.contains(&capability))
+        i32::from(
+            capability != NOTIFICATIONS_CAPABILITY_CODE && self.capabilities.contains(&capability),
+        )
     }
 
     fn can(
@@ -998,7 +1001,9 @@ impl ui_bindings::homekhelper::guest::host::Host for HostState {
     }
 
     fn capability_granted(&mut self, capability: i32) -> i32 {
-        i32::from(self.capabilities.contains(&capability))
+        i32::from(
+            capability != NOTIFICATIONS_CAPABILITY_CODE && self.capabilities.contains(&capability),
+        )
     }
 
     fn can(
@@ -2390,6 +2395,18 @@ mod tests {
         denied_request.capabilities.clear();
         let denied = execute_component(&denied_request).unwrap();
         assert_eq!(denied, serde_json::json!({"granted": false}));
+    }
+
+    #[test]
+    fn reserved_notification_grant_is_accepted_but_not_advertised_to_legacy_components() {
+        let source = include_str!("../tests/fixtures/capability-probe.component.wat")
+            .replace("i32.const 1\n      call 0", "i32.const 2\n      call 0");
+        let fixture = wat::parse_str(source).expect("notification probe component fixture parses");
+        let mut legacy_request = request(&fixture, 100_000, 64 * 1024);
+        legacy_request.capabilities = vec![NOTIFICATIONS_CAPABILITY_CODE];
+
+        let result = execute_component(&legacy_request).unwrap();
+        assert_eq!(result, serde_json::json!({"granted": false}));
     }
 
     #[test]
