@@ -1122,9 +1122,26 @@ def sanitized_websocket_connections(
                 "close_code": connection.get("close_code"),
                 "close_direction": connection.get("close_direction"),
                 "close_reason_redacted": connection.get("close_reason_redacted"),
+                "termination": websocket_termination_kind(connection),
             }
         )
     return safe_connections
+
+
+def websocket_termination_kind(connection: dict[str, object]) -> str:
+    """Classify observed close frames separately from transport EOF/reset."""
+    if connection.get("frame_error") is True:
+        return "frame_error"
+    direction = connection.get("close_direction")
+    if connection.get("close_code") is not None:
+        if direction == "received_by_browser":
+            return "close_frame_received"
+        if direction == "sent_by_browser":
+            return "close_frame_sent_by_browser"
+        return "close_frame_observed"
+    if connection.get("closed") is True:
+        return "transport_closed_without_close_frame"
+    return "open"
 
 
 def browser_origin(url: str) -> tuple[str, str, int] | None:

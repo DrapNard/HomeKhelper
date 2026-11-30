@@ -64,11 +64,29 @@ candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifa
 }
 nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" \
     "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
-readonly candidate_daemon_digest=$(awk \
-    '$2 == "target/debug/homekhelperd" { count += 1; digest = $1 } END { if (count == 1) print digest }' \
-    "$candidate_directory/artifacts.sha256")
-[[ $candidate_daemon_digest =~ ^[0-9a-f]{64}$ ]] || {
-    printf '%s\n' 'signed candidate inventory must contain exactly one daemon digest' >&2
+ssh_vm 'pid=$(systemctl show --property MainPID --value homekhelperd.service); [[ $pid =~ ^[1-9][0-9]*$ ]] && test "$(readlink -f "/proc/$pid/exe")" = /usr/bin/homekhelperd' \
+    || { printf '%s\n' 'running guest daemon is not the installed /usr/bin/homekhelperd' >&2; exit 1; }
+readonly installed_daemon_digest=$(ssh_vm \
+    'test -f /usr/bin/homekhelperd && test ! -L /usr/bin/homekhelperd && sha256sum /usr/bin/homekhelperd | cut -d " " -f 1')
+[[ $installed_daemon_digest =~ ^[0-9a-f]{64}$ ]] || {
+    printf '%s\n' 'installed guest daemon does not have a valid SHA-256 digest' >&2
+    exit 2
+}
+candidate_daemon_path=''
+candidate_daemon_digest=''
+for artifact_path in target/release/homekhelperd target/debug/homekhelperd; do
+    artifact_digest=$(awk -v expected_path="$artifact_path" \
+        '$2 == expected_path { count += 1; digest = $1 } END { if (count == 1) print digest; else exit 1 }' \
+        "$candidate_directory/artifacts.sha256") || continue
+    if [[ $artifact_digest =~ ^[0-9a-f]{64}$ \
+        && $artifact_digest == "$installed_daemon_digest" ]]; then
+        candidate_daemon_path=$artifact_path
+        candidate_daemon_digest=$artifact_digest
+        break
+    fi
+done
+[[ -n $candidate_daemon_path && $candidate_daemon_digest == "$installed_daemon_digest" ]] || {
+    printf '%s\n' 'installed guest daemon digest does not match a signed debug or release candidate artifact' >&2
     exit 2
 }
 candidate_daemon=$(mktemp "${TMPDIR:-/var/tmp}/homekhelper-container-removal-daemon.XXXXXXXX")
@@ -77,13 +95,12 @@ cleanup_candidate_daemon() {
 }
 trap cleanup_candidate_daemon EXIT
 tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
-    -- target/debug/homekhelperd > "$candidate_daemon"
+    -- "$candidate_daemon_path" > "$candidate_daemon"
 [[ $(sha256sum -- "$candidate_daemon" | cut -d ' ' -f 1) == "$candidate_daemon_digest" ]] || {
     printf '%s\n' 'extracted candidate daemon digest differs from the signed inventory' >&2
     exit 1
 }
-ssh_vm "test -f /usr/bin/homekhelperd && test \"\$(sha256sum /usr/bin/homekhelperd | cut -d ' ' -f 1)\" = '$candidate_daemon_digest'" \
-    || { printf '%s\n' 'guest daemon does not match the signed current candidate' >&2; exit 1; }
+printf 'Installed guest daemon matches signed candidate artifact: %s\n' "$candidate_daemon_path"
 ssh_vm 'command -v chromium >/dev/null' \
     || { printf '%s\n' 'Chromium must already be installed in the disposable guest; this runner never installs packages' >&2; exit 1; }
 ssh_vm "command -v '$runtime' >/dev/null" \

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -78,6 +79,89 @@ def guest_command(argv: list[str], *, check: bool = True) -> subprocess.Complete
 
 def runtime_command(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return guest_command([RUNTIME, *args], check=check)
+
+
+_SENSITIVE_LOG_VALUE = re.compile(
+    r"(?i)([\"']?[\w.-]*(?:token|ticket|secret|password|passwd|csrf|authorization|cookie|"
+    r"api[_-]?key|private[_-]?key|ssh[_-]?key|signing[_-]?key|access[_-]?key)"
+    r"[\w.-]*[\"']?\s*[:=]\s*[\"']?)[^\s,;\"'`}]+"
+)
+_SENSITIVE_QUERY_VALUE = re.compile(
+    r"(?i)([?&][^=&#\s]*(?:token|ticket|secret|password|csrf|auth|key)[^=&#\s]*=)[^&#\s]+"
+)
+_ABSOLUTE_PATH = re.compile(
+    r"(?<![\w:])/(?:[A-Za-z0-9._@+-]+/)*[A-Za-z0-9._@+-]+"
+)
+_SESSION_UUID = re.compile(
+    r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+)
+_DIAGNOSTIC_LOG_LINE = re.compile(
+    r"(?i)(warn|error|fail|websocket|socket|proxy|health|listen|server|exception|reject|close|connection|exit=|oom=|created|started|running|exited|dead)"
+)
+
+
+def redact_openvscode_container_logs(output: str) -> str:
+    """Keep useful editor diagnostics while removing credentials and user paths."""
+    output = _SENSITIVE_QUERY_VALUE.sub(r"\1[REDACTED]", output)
+    output = re.sub(
+        r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;\"']+",
+        r"\1[REDACTED]",
+        output,
+    )
+    output = _SENSITIVE_LOG_VALUE.sub(r"\1[REDACTED]", output)
+    output = _ABSOLUTE_PATH.sub("[PATH]", output)
+    output = _SESSION_UUID.sub("[SESSION]", output)
+    relevant_lines = [
+        line[:1000]
+        for line in output.splitlines()
+        if _DIAGNOSTIC_LOG_LINE.search(line)
+    ]
+    return "\n".join(relevant_lines[-40:])[-8192:]
+
+
+def _bounded_runtime_diagnostic(*runtime_args: str) -> subprocess.CompletedProcess[str]:
+    """Run a bounded runtime query and return at most 32 KiB from the guest."""
+    command = shlex.join(
+        [
+            "timeout",
+            "--signal=TERM",
+            "--kill-after=1s",
+            "5s",
+            RUNTIME,
+            *runtime_args,
+        ]
+    )
+    pipeline = f"set -o pipefail; {command} 2>&1 | tail -c 32768"
+    return guest_command(["bash", "-o", "pipefail", "-c", pipeline], check=False)
+
+
+def capture_openvscode_container_diagnostics(session_id: str) -> str:
+    """Capture sanitized state/logs before the API removes a failed test session."""
+    try:
+        canonical_id = str(uuid.UUID(session_id))
+    except (ValueError, AttributeError):
+        return "OpenVSCode container diagnostics skipped: invalid session identifier."
+    if canonical_id != session_id.lower():
+        return "OpenVSCode container diagnostics skipped: non-canonical session identifier."
+
+    container_name = f"hk-openvscode-{canonical_id}"
+    state = _bounded_runtime_diagnostic(
+        "inspect",
+        "--format",
+        "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}",
+        container_name,
+    )
+    logs = _bounded_runtime_diagnostic(
+        "logs", "--timestamps", "--tail", "80", container_name
+    )
+    state_text = redact_openvscode_container_logs(state.stdout + state.stderr)
+    logs_text = redact_openvscode_container_logs(logs.stdout + logs.stderr)
+    return (
+        "OpenVSCode pre-cleanup container diagnostics "
+        f"inspect_exit={state.returncode} logs_exit={logs.returncode}\n"
+        f"state: {state_text or '[no diagnostic state output]'}\n"
+        f"filtered_logs:\n{logs_text or '[no relevant container log lines]'}"
+    )
 
 
 def main() -> None:
@@ -657,6 +741,21 @@ def main() -> None:
             raise RuntimeError("idle reaper removed the container but left its isolated network")
         print(f"OpenVSCode browser, API, idle shutdown, and cleanup passed ({IMAGE}).")
     finally:
+        if (
+            session_id is not None
+            and not session_expired
+            and sys.exc_info()[0] is not None
+        ):
+            try:
+                # API cleanup removes the container, so preserve its bounded,
+                # redacted state and logs before issuing DELETE below.
+                print(capture_openvscode_container_diagnostics(session_id), file=sys.stderr)
+            except Exception as diagnostic_error:
+                print(
+                    "OpenVSCode pre-cleanup diagnostics failed: "
+                    f"{type(diagnostic_error).__name__}",
+                    file=sys.stderr,
+                )
         if devtools is not None:
             if session_id is not None and not session_expired:
                 try:

@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -32,6 +33,9 @@ VERIFIED_INSTALL_VM = (Path(__file__).parent / "verified_install_vm_e2e.sh").rea
 CANDIDATE_GATE = (Path(__file__).parent / "verified_install_candidate_vm_e2e.sh").read_text()
 CANDIDATE_ARTIFACT_TEST = (Path(__file__).parent / "candidate_artifact_test.sh").read_text()
 CONTAINER_UI_GATE = (Path(__file__).parent / "container_ui_vm_e2e.sh").read_text()
+CONTAINER_REMOVAL_UI_GATE = (
+    Path(__file__).parent / "container_removal_ui_vm_e2e.sh"
+).read_text()
 DOCKER_VM_GATE = (Path(__file__).parent / "docker_vm_e2e.sh").read_text()
 COMPOSE_STARTUP_RECOVERY_GATE = (
     Path(__file__).parent / "compose_startup_recovery_vm_e2e.sh"
@@ -87,6 +91,21 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_container_removal_gate_matches_exact_signed_debug_or_release_daemon(self):
+        verification = CONTAINER_REMOVAL_UI_GATE.index(
+            'candidate_artifact.sh" verify "$candidate_directory"'
+        )
+        daemon_match = CONTAINER_REMOVAL_UI_GATE.index(
+            "for artifact_path in target/release/homekhelperd target/debug/homekhelperd"
+        )
+        self.assertLess(verification, daemon_match)
+        self.assertIn("installed_daemon_digest", CONTAINER_REMOVAL_UI_GATE)
+        self.assertIn('artifact_digest == "$installed_daemon_digest"', CONTAINER_REMOVAL_UI_GATE)
+        self.assertIn('candidate_daemon_digest == "$installed_daemon_digest"', CONTAINER_REMOVAL_UI_GATE)
+        self.assertIn('-- "$candidate_daemon_path" > "$candidate_daemon"', CONTAINER_REMOVAL_UI_GATE)
+        self.assertIn('sha256sum -- "$candidate_daemon"', CONTAINER_REMOVAL_UI_GATE)
+        self.assertIn('/proc/$pid/exe', CONTAINER_REMOVAL_UI_GATE)
+
     def test_docker_gate_reuses_only_preformatted_btrfs_device_or_guest_loop_image(self):
         setup = DOCKER_VM_GATE.split(
             "# Use the already-mounted, explicitly provisioned QCOW2 Btrfs scratch disk", 1
@@ -711,6 +730,85 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('handshake.get("host") == expected_host', OPENVSCODE_BROWSER)
         self.assertIn('"editor WebSocket closed or errored before the idle interval completed:', OPENVSCODE_BROWSER)
         self.assertIn('time.sleep(IDLE_SECONDS + 30)', OPENVSCODE_BROWSER)
+
+    def test_openvscode_precleanup_logs_are_sanitized_and_close_is_distinguished_from_eof(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"HOMEKHELPER_OPENVSCODE_E2E_PASSWORD": "diagnostic-test-password"},
+            ),
+            patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]),
+        ):
+            spec = importlib.util.spec_from_file_location(
+                "homekhelper_openvscode_diagnostic_test",
+                Path(__file__).parent / "openvscode_browser_vm_e2e.py",
+            )
+            self.assertIsNotNone(spec)
+            self.assertIsNotNone(spec.loader)
+            openvscode_harness = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(openvscode_harness)
+
+        raw_logs = (
+            '2026-11-29T21:33:56Z error websocket EOF at /var/lib/homekhelper/private.txt '
+            '?__hk_ticket=ticket-secret Authorization: Bearer bearer-secret '
+            '{"access_token":"json-secret","api_key":"api-secret",'
+            '"private_key":"private-secret","ssh_key":"ssh-secret"}\n'
+            'error request ?client_key=query-secret rejected\n'
+            'debug verbose browser assets loaded\n'
+            'warn reconnect failed session=12345678-1234-5678-1234-567812345678'
+        )
+        safe_logs = openvscode_harness.redact_openvscode_container_logs(raw_logs)
+        for secret in (
+            "ticket-secret",
+            "bearer-secret",
+            "json-secret",
+            "api-secret",
+            "private-secret",
+            "ssh-secret",
+            "query-secret",
+        ):
+            self.assertNotIn(secret, safe_logs)
+        self.assertNotIn("/var/lib/homekhelper/private.txt", safe_logs)
+        self.assertNotIn("12345678-1234-5678-1234-567812345678", safe_logs)
+        self.assertIn("[REDACTED]", safe_logs)
+        self.assertIn("[PATH]", safe_logs)
+        self.assertNotIn("debug verbose", safe_logs)
+
+        runtime_calls: list[list[str]] = []
+
+        def fake_guest_command(argv: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+            runtime_calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=raw_logs, stderr="")
+
+        with patch.object(openvscode_harness, "guest_command", side_effect=fake_guest_command):
+            diagnostics = openvscode_harness.capture_openvscode_container_diagnostics(
+                "12345678-1234-5678-1234-567812345678"
+            )
+        self.assertEqual(len(runtime_calls), 2)
+        self.assertIn("pre-cleanup container diagnostics", diagnostics)
+        self.assertIn("filtered_logs:", diagnostics)
+        self.assertNotIn("bearer-secret", diagnostics)
+        self.assertIn("tail -c 32768", runtime_calls[1][-1])
+
+        self.assertEqual(
+            browser_harness.websocket_termination_kind(
+                {"closed": True, "close_code": 1000, "close_direction": "received_by_browser"}
+            ),
+            "close_frame_received",
+        )
+        self.assertEqual(
+            browser_harness.websocket_termination_kind(
+                {"closed": True, "close_code": None, "frame_error": False}
+            ),
+            "transport_closed_without_close_frame",
+        )
+        self.assertIn('"logs", "--timestamps", "--tail", "80"', OPENVSCODE_BROWSER)
+        self.assertIn("capture_openvscode_container_diagnostics(session_id)", OPENVSCODE_BROWSER)
+        finally_body = OPENVSCODE_BROWSER[OPENVSCODE_BROWSER.index("    finally:"):]
+        self.assertLess(
+            finally_body.index("capture_openvscode_container_diagnostics(session_id)"),
+            finally_body.index("await fetch('/api/v1/openvscode/sessions/"),
+        )
 
     def test_openvscode_iframe_worker_smoke_proves_exact_live_sessions(self) -> None:
         smoke = (Path(__file__).parent / "openvscode_cdp_iframe_smoke.py").read_text()
