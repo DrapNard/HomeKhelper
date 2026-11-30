@@ -1210,8 +1210,10 @@ fn backup_directory_names(directory: &fs::File) -> Result<Vec<CString>> {
         let entry = unsafe { libc::readdir(stream.0) };
         if entry.is_null() {
             #[cfg(target_os = "linux")]
+            // SAFETY: libc exposes the current thread's errno slot for reading.
             let errno = unsafe { *libc::__errno_location() };
             #[cfg(target_os = "macos")]
+            // SAFETY: libc exposes the current thread's errno slot for reading.
             let errno = unsafe { *libc::__error() };
             if errno != 0 {
                 return Err(std::io::Error::from_raw_os_error(errno))
