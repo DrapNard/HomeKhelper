@@ -13,6 +13,19 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   commits. A new signed Debian VM candidate has not yet been rebuilt to exercise imported aliases
   end to end. Production release signing key/channel provisioning is still external and unconfigured.
 
+## Debian bootstrap and plugin-job recovery — `0b1f4bd` / `bdf6843` — 2026-12-01
+
+- `packaging/bootstrap-debian.sh` now provides a Debian-only bootstrap for an operator-supplied
+  signed archive URL, public key, and independently confirmed key fingerprint. It checks Btrfs on
+  `/var/lib`, installs only missing Debian prerequisites, pins the key, then delegates to the
+  existing signed installer. The bootstrap test, packaging check, release-package test, shell
+  syntax, and diff checks pass. No production release URL or key is configured.
+- Active plugin install/update jobs now resume polling from server job records when browser storage
+  is empty or unavailable. The focused recovery UI test passes. The web elevation harness was
+  updated to model runtime aliases and passes, along with `node --check web/app.js` and Prettier.
+- These source changes are pushed, but the latest signed Debian VM candidate has not yet been
+  rebuilt to cover the new bootstrap command and alias import together.
+
 ## Debian diagnostics and share rollback hardening — `b1c8f42` — 2026-12-01
 
 - Installed diagnostics now require `homekhelper-installer-recovery.service`; a negative test
