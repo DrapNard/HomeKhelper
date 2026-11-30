@@ -51,8 +51,12 @@ assert.ok(prepareOverride >= 0 && restoreOverride > prepareOverride && cleanup >
 const restoreRuntime = runner.slice(restoreOverride, runner.indexOf('\nscp_vm()', restoreOverride));
 assert.ok(
   restoreRuntime.includes('for attempt in 1 2 3 4 5; do') &&
-    restoreRuntime.includes('curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null && break') &&
-    restoreRuntime.includes('curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health >/dev/null'),
+    restoreRuntime.includes(
+      'curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null && break',
+    ) &&
+    restoreRuntime.includes(
+      'curl --fail --silent --show-error http://127.0.0.1:9080/api/v1/health >/dev/null',
+    ),
   'cleanup waits briefly for the daemon health endpoint after restarting the restored service',
 );
 assert.ok(
@@ -94,9 +98,9 @@ assert.ok(browserTest.includes('Btrfs compression was not applied'));
 assert.ok(browserTest.includes('rollback left an active storage receipt'));
 assert.ok(browserTest.includes('c.textContent.includes({json.dumps(STACK_NAME)})'));
 assert.ok(browserTest.includes("some(b=>b.textContent.trim()==='Edit Compose')"));
-assert.ok(browserTest.includes('for(let i=0;i<80;i++)'));
+assert.ok(browserTest.includes('for(let i=0;i<300;i++)'));
 assert.ok(
-  browserTest.includes('installed Compose document editor did not render after waiting 8 seconds'),
+  browserTest.includes('installed Compose document editor did not render after waiting 30 seconds'),
 );
 
 assert.ok(storageFixture.includes('def safe_loop(image: Path)'));

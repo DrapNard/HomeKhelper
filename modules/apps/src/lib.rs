@@ -3803,7 +3803,7 @@ mod tests {
             serde_json::from_value(cleanup_pending.clone()).unwrap();
         assert_eq!(previous_reader.version, COMPOSE_MIGRATION_CLEANUP_VERSION);
         assert!(matches!(previous_reader.phase, PreviousPhase::Applying));
-        assert_eq!(previous_reader.recovery.private_backups[0].renamed, false);
+        assert!(!previous_reader.recovery.private_backups[0].renamed);
         let _known_old_fields = (
             previous_reader.id,
             previous_reader.stack_id,
