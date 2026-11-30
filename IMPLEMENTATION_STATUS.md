@@ -2,6 +2,35 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Debian single-node hardening after candidate `b66837f` — 2026-11-30
+
+The following source changes are integrated after the last signed candidate, so the checks below
+are source-level evidence and do not yet qualify a new signed release artifact:
+
+- The URL installer caps streamed downloads even when the server omits `Content-Length` or `curl`
+  ignores its size option. Tests cover oversized chunked responses, HTTP errors, HTTPS downgrade
+  redirects, invalid signatures and temporary-file cleanup.
+- Local backup manifests record empty directories as well as files, verify the directory inventory
+  before restore, retain v1 compatibility, and bound traversal to 100,000 directories and depth
+  128. The full backup module suite passes (42 tests).
+- WASM capability discovery no longer reports `notifications` as granted when there is no host
+  notification operation. Runtime tests pass (37); the component worker passes 25 tests, with one
+  ignored, plus its process test.
+- Group membership editing is locked while an asynchronous save is in flight. Its Admin UI
+  interaction test, `node --check`, and Prettier pass.
+- Node readiness now describes the real Consul and local-libvirt fencing limits. The Nodes module
+  suite passes (107 tests); crash failover remains deliberately disabled until rollback-resistant
+  clock/state and cross-host fencing are available.
+- Linux acceptance command logs redact password, token, secret, credential and private-key values.
+  The full harness suite passes (80 tests). Installer URL tests, shell/Python syntax checks, and
+  documentation checks pass.
+- The LUKS browser harness now checks administrator identity and surfaces UI errors promptly, but
+  the earlier real-VM step-up failure still needs a successful rerun to establish the actual flow.
+
+The exact signed candidate remains `b66837f`; release qualification must be repeated on one
+candidate containing these updates. The production update key/channel and an independent remote
+builder host are not configured.
+
 ## Debian single-node signed-candidate verification — 2026-11-30
 
 - Signed candidate `b66837fc70e7801748dfa05c4d4975c461af5f15` (archive SHA-256

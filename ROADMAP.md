@@ -111,7 +111,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   now check the optional service's loopback health/capacity. A signed registry-to-builder-to-signed-
   generation install path now has focused vertical coverage. Source archives are re-created and
   checked after local and remote extraction before compilation; fixtures detect archive divergence.
-  Production remote builder deployment and cross-host hermetic reproducibility remain.
+  The installed Debian worker has a dedicated VM gate for API request → signed package build →
+  `homekhelper-buildd` systemd job → generation activation; it passed on candidate `d5cc1ff`.
+  Re-run it on the current signed candidate. Production remote builder deployment and
+  cross-host hermetic reproducibility still require a separate SSH builder host, endpoint and
+  trust configuration.
 - **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
   restores both generation and migrated state after a failed health gate.
 
@@ -198,8 +202,12 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   harness closes and reaps Chromium before profile cleanup and preserves primary failures. The
   optional LUKS UI check was skipped because `storage.luks` was not installed; Compose/Caddy was
   validated separately. Docker live parity passed on the same exact signed candidate. The later
-  two-service Podman/Btrfs stack migration path passed on candidate `d4ea9b4`; commits after that
-  candidate have focused UI/packaging coverage but still need one current signed-candidate run.
+  two-service Podman/Btrfs stack migration path passed on candidate `d4ea9b4`; the newer signed
+  candidate `b66837f` also passed the two-service Podman/Btrfs migration path and authenticated
+  candidate UI suite, including injected copy failure, rollback, retry and cleanup. The Btrfs
+  generation gate on that same candidate passed activation, health rollback and systemd recovery
+  after interrupted activation. Release-wide qualification still needs one exact artifact after
+  the subsequent implementation updates.
   An interrupted migration without a safe replay target can now be closed only through an elevated,
   stack-bound manual review that records uncertainty and explicitly states no rollback occurred;
   interrupted operations are not automatically replayed, even when a legacy journal contains a
@@ -210,9 +218,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   protection, and Apps/Network settings. The browser flow covers file ACL allow/deny changes and
   group-based visibility. It now also attempts self-promotion and self-granting an ACL as a
   restricted user and requires server-side denial. User/group creation buttons now meet the 44 px
-  touch-target minimum at 390 px and 320 px viewport widths. The combined authenticated Debian
-  browser run that exercises role changes, group/app visibility and file permissions on one artifact
-  remains; broader normal-user/mobile usability and accessibility review also remain.
+  touch-target minimum at 390 px and 320 px viewport widths. The combined authenticated browser
+  flow for role changes, group/app visibility, file permissions, deny precedence and restricted-
+  user self-grant denial passed on signed candidate `b66837f`. Broader normal-user/mobile usability
+  and accessibility review remain.
 - **Partial:** no-std guest SDK helpers produce bounded JSON component trees; the shell uses a
   fixed element whitelist and rechecks bounds. The optional Linux Wasmtime component worker now
   independently rejects malformed or excessive trees. ABI v3 returns a typed component-model WIT
@@ -275,7 +284,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   reported offline without requesting its versions; reconnect is reflected on the next explicit
   scan. Successful managed mount/unmount/recovery now publishes a path-free event, so the UI
   refreshes mounted state immediately through the ACL-filtered API without polling. Other
-  cloud-provider adapters and live restore coverage for every provider remain planned.
+  cloud-provider adapters and live restore coverage for every provider remain planned. Local
+  backup manifests now include empty directories, detect directory changes before restore, preserve
+  schema-v1 compatibility and bound traversal to 100,000 directories/depth 128; the full local
+  backup module suite passes on the updated source.
 - **Done:** Traefik is an independent opt-in adapter with typed helper apply, validation and
   rollback. Other adapters remain planned.
 - **Partial:** explicit external-exposure providers exist, but are intentionally narrow. On Linux,
