@@ -227,6 +227,9 @@ def browser_flow(device_name: str, references: dict[str, str], password: str) ->
           await waitFor(() => !document.querySelector('#login-dialog')?.open, 'admin login');
           const session = await fetch('/api/v1/auth/session').then(response => response.json());
           if (!session.csrf_token) throw new Error('login did not issue a CSRF token');
+          if (!session.subject?.roles?.includes('administrator')) {{
+            throw new Error(`LUKS UI E2E account is not an administrator; session roles=${{JSON.stringify(session.subject?.roles || [])}}`);
+          }}
           const home = [...document.querySelectorAll('#nav button')].find(button => button.getAttribute('aria-label') === 'Home');
           if (!home) throw new Error('Home navigation button is missing');
           home.click();
@@ -335,6 +338,10 @@ def browser_flow(device_name: str, references: dict[str, str], password: str) ->
             const until = Date.now() + timeout;
             while (Date.now() < until) {{
               if (predicate()) return;
+              const state = collectFailureDiagnostics(phase, operation);
+              if (state.hostAccessError.length || state.formAlerts.length || state.browserErrors.length) {{
+                throw new Error(`${{operation}} ${{phase}} was rejected before the expected state; diagnostics=${{JSON.stringify(state)}}`);
+              }}
               await new Promise(resolve => setTimeout(resolve, 50));
             }}
             throw new Error(`${{operation}} ${{phase}} did not complete; diagnostics=${{JSON.stringify(collectFailureDiagnostics(phase, operation))}}`);
