@@ -1111,11 +1111,6 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
                 service.restart.as_deref().expect("checked above")
             )
         }
-        if service.container_name.is_some() {
-            bail!(
-                "Compose container_name cannot be honored yet: Docker and Podman lifecycle, rollback, and stack recovery address the namespaced HomeKhelper workload ID. Remove container_name and use the Compose service key; HomeKhelper assigns the runtime identity."
-            )
-        }
         if !portable_identifier(&id)
             || compose_runtime_name(service.container_name.as_deref()).is_err()
         {
@@ -1404,6 +1399,17 @@ fn compose_catalog_entries(
     document: &str,
 ) -> Result<Vec<AppCatalogEntry>> {
     let imported = parse_compose_subset(document)?;
+    let mut runtime_names = BTreeSet::new();
+    for service in &imported.services {
+        let runtime_name = compose_runtime_name(service.container_name.as_deref())?;
+        if runtime == "apple_container" && runtime_name.is_some() {
+            bail!("Compose container_name is not supported by the Apple Container adapter")
+        }
+        let effective_name = runtime_name.unwrap_or_else(|| format!("{prefix}-{}", service.id));
+        if !runtime_names.insert(effective_name.clone()) {
+            bail!("Compose services resolve to duplicate runtime container name {effective_name}")
+        }
+    }
     let mut volume_owners = BTreeMap::new();
     let mut shared_volumes = BTreeSet::<String>::new();
     for service in &imported.services {
@@ -6356,11 +6362,10 @@ mod tests {
 
         let named_container = valid.replace("  web:\n", "  web:\n    container_name: custom-web\n");
         assert_eq!(
-            parse_compose_subset(&named_container)
-                .unwrap_err()
-                .to_string(),
-            "Compose container_name cannot be honored yet: Docker and Podman lifecycle, rollback, and stack recovery address the namespaced HomeKhelper workload ID. Remove container_name and use the Compose service key; HomeKhelper assigns the runtime identity.",
-            "unsupported runtime aliases fail during import with the lifecycle identity limitation and a safe workaround",
+            parse_compose_subset(&named_container).unwrap().services[0]
+                .container_name
+                .as_deref(),
+            Some("custom-web")
         );
 
         let mapped_network = format!(
@@ -6816,6 +6821,96 @@ mod tests {
             "volumes:\n  data:\n    x-homekhelper:\n      shared_scope: other-stack",
         );
         assert!(compose_catalog_entries("podman", "media", &mismatched_scope).is_err());
+    }
+
+    #[test]
+    fn compose_runtime_names_are_separate_unique_and_legacy_compatible() {
+        let image = format!("registry.example/web@sha256:{}", "a".repeat(64));
+        let document = format!(
+            "services:\n  web:\n    image: {image}\n    container_name: public-web\n  worker:\n    image: {image}\n"
+        );
+
+        for runtime in ["docker", "podman"] {
+            let entries = compose_catalog_entries(runtime, "media", &document).unwrap();
+            let web = entries
+                .iter()
+                .find(|entry| entry.id == "media-web")
+                .unwrap();
+            let worker = entries
+                .iter()
+                .find(|entry| entry.id == "media-worker")
+                .unwrap();
+            assert_eq!(
+                web.name, "web",
+                "runtime alias must not replace display name"
+            );
+            assert_eq!(
+                web.package
+                    .as_ref()
+                    .unwrap()
+                    .deployment
+                    .as_ref()
+                    .unwrap()
+                    .runtime_name
+                    .as_deref(),
+                Some("public-web")
+            );
+            assert_eq!(worker.name, "worker");
+            assert_eq!(
+                worker
+                    .package
+                    .as_ref()
+                    .unwrap()
+                    .deployment
+                    .as_ref()
+                    .unwrap()
+                    .runtime_name,
+                None
+            );
+        }
+
+        let duplicate_aliases = document.replace("public-web", "media-worker");
+        let error = compose_catalog_entries("docker", "media", &duplicate_aliases)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("duplicate runtime container name media-worker"),
+            "{error}"
+        );
+
+        let duplicate_explicit_alias = format!(
+            "services:\n  web:\n    image: {image}\n    container_name: same-name\n  worker:\n    image: {image}\n    container_name: same-name\n"
+        );
+        let error = compose_catalog_entries("podman", "media", &duplicate_explicit_alias)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("duplicate runtime container name same-name"),
+            "{error}"
+        );
+
+        let legacy = format!("services:\n  web:\n    image: {image}\n");
+        let legacy_entries = compose_catalog_entries("docker", "legacy", &legacy).unwrap();
+        assert_eq!(legacy_entries[0].name, "web");
+        assert_eq!(
+            legacy_entries[0]
+                .package
+                .as_ref()
+                .unwrap()
+                .deployment
+                .as_ref()
+                .unwrap()
+                .runtime_name,
+            None
+        );
+
+        let apple_error = compose_catalog_entries("apple_container", "media", &document)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            apple_error.contains("container_name is not supported by the Apple Container adapter")
+        );
+        assert!(compose_catalog_entries("apple_container", "legacy", &legacy).is_ok());
     }
 
     #[test]
