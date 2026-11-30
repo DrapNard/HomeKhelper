@@ -1530,6 +1530,22 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("plugin-builder-service-e2e:", makefile)
         self.assertIn("taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build", makefile)
 
+    def test_signed_plugin_buildd_activation_is_part_of_linux_v0_acceptance(self) -> None:
+        gate = "make plugin-buildd-activation-vm-e2e"
+        self.assertIn(gate, SOURCE)
+        setup_index = SOURCE.index("make builder-setup-vm-e2e")
+        plugin_index = SOURCE.index(gate)
+        admin_index = SOURCE.index("run bootstrap_acceptance_administrator", plugin_index)
+        self.assertLess(setup_index, plugin_index)
+        self.assertLess(plugin_index, admin_index)
+        invocation = SOURCE[setup_index:admin_index]
+        for expected in (
+            'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"',
+            'HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT"',
+            'HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port"',
+        ):
+            self.assertIn(expected, invocation)
+
     def test_signed_plugin_install_cannot_reuse_or_omit_generation_identity(self) -> None:
         self.assertIn(
             "response.generation_id.is_nil()\n        || response.base_generation_id == Some(response.generation_id)",
