@@ -17,13 +17,21 @@ readonly offline_mode="${HOMEKHELPER_VM_OFFLINE:-1}"
 readonly allow_external_network="${HOMEKHELPER_ALLOW_GUEST_EXTERNAL_NETWORK:-0}"
 readonly image='gitpod/openvscode-server@sha256:5e7b8750749f282940a799ed59ccd02fac698ef6744f9113ac01c0ef8e76485e'
 readonly caddyfile='/etc/caddy/Caddyfile'
+readonly caddy_include='/etc/caddy/Caddyfile.d/homekhelper.caddy'
+readonly caddy_include_directory='/etc/caddy/Caddyfile.d'
 readonly override='/etc/systemd/system/homekhelperd.service.d/openvscode-e2e.conf'
+readonly override_directory="$(dirname -- "$override")"
 readonly diagnostic_log='/var/log/homekhelper-openvscode-e2e.log'
 readonly backup_root="$(mktemp -d /tmp/homekhelper-openvscode-config.XXXXXX)"
 readonly caddy_backup="$backup_root/Caddyfile"
+readonly caddy_include_backup="$backup_root/homekhelper.caddy"
 readonly host_client_ready='/run/homekhelper/openvscode-host-client.ready'
 readonly host_client_done='/run/homekhelper/openvscode-host-client.done'
 caddy_existed=false
+caddy_include_existed=false
+caddy_include_directory_existed=false
+caddy_original_state='inactive'
+override_directory_existed=false
 
 redact_openvscode_diagnostic_output() {
   sed -E \
@@ -186,9 +194,28 @@ while True:
       rm -rf -- "/var/lib/homekhelper/files/openvscode/$session_id"
     done < <("$runtime" ps --all --format '{{.Names}}' 2>/dev/null || true)
     rm -f -- "$override"
-    cp --preserve=mode,ownership -- "$caddy_backup" "$caddyfile"
+    cp --preserve=mode,ownership,timestamps -- "$caddy_backup" "$caddyfile"
+    if [[ $caddy_include_existed == true ]]; then
+      install --directory --mode 0755 "$caddy_include_directory"
+      cp --preserve=mode,ownership,timestamps -- "$caddy_include_backup" "$caddy_include"
+    else
+      rm -f -- "$caddy_include"
+      if [[ $caddy_include_directory_existed == false ]]; then
+        rmdir -- "$caddy_include_directory" 2>/dev/null || true
+      fi
+    fi
+    if [[ $override_directory_existed == false ]]; then
+      rmdir -- "$override_directory" 2>/dev/null || true
+    fi
     systemctl daemon-reload || true
-    systemctl restart caddy.service || true
+    case "$caddy_original_state" in
+      active) systemctl restart caddy.service || true ;;
+      failed)
+        systemctl reset-failed caddy.service || true
+        systemctl start caddy.service || true
+        ;;
+      *) systemctl stop caddy.service || true ;;
+    esac
     systemctl restart homekhelperd.service || true
   fi
   rm -rf -- "$backup_root"
@@ -285,7 +312,7 @@ if "$runtime" ps --all --format '{{.Names}}' | grep --quiet '^hk-openvscode-'; t
   printf '%s\n' 'Refusing to run while an OpenVSCode container already exists in the guest.' >&2
   exit 1
 fi
-for port in "$caddy_port" 39001 39002; do
+for port in "$caddy_port" 18080 39001 39002; do
   if ss -Hltn "sport = :$port" | grep --quiet .; then
     printf 'Refusing to use occupied guest TCP port %s for the OpenVSCode E2E.\n' "$port" >&2
     exit 1
@@ -299,7 +326,26 @@ if ! "$runtime" image inspect "$image" >/dev/null 2>&1; then
   "$runtime" pull "$image"
 fi
 
-cp --preserve=mode,ownership -- "$caddyfile" "$caddy_backup"
+if [[ -L $caddyfile || ! -f $caddyfile || -L $caddy_include_directory || -L $caddy_include || -L $override ]]; then
+  printf '%s\n' 'Refusing to replace missing or symlinked Caddy test state.' >&2
+  exit 1
+fi
+if [[ -e $override ]]; then
+  printf '%s\n' 'Refusing to overwrite an existing OpenVSCode E2E systemd override.' >&2
+  exit 1
+fi
+caddy_original_state=$(systemctl is-active caddy.service 2>/dev/null || true)
+caddy_include_directory_existed=$([[ -d $caddy_include_directory ]] && printf true || printf false)
+override_directory_existed=$([[ -d $override_directory ]] && printf true || printf false)
+if [[ -e $caddy_include ]]; then
+  [[ -f $caddy_include ]] || {
+    printf '%s\n' 'Refusing to replace non-regular HomeKhelper Caddy include.' >&2
+    exit 1
+  }
+  cp --preserve=mode,ownership,timestamps -- "$caddy_include" "$caddy_include_backup"
+  caddy_include_existed=true
+fi
+cp --preserve=mode,ownership,timestamps -- "$caddyfile" "$caddy_backup"
 caddy_existed=true
 
 install --directory --mode 0755 "$(dirname -- "$override")"
@@ -321,9 +367,19 @@ else
   printf '%s\n' 'Environment=HOMEKHELPER_PODMAN_RUNTIME=true' >> "$override"
 fi
 
-cat -- "$caddy_backup" > "$caddyfile"
-cat >> "$caddyfile" <<CADDY
-# Keep this fixture compatible with Debian 13's packaged Caddy 2.6.x.
+install --directory --mode 0755 "$caddy_include_directory"
+cat > "$caddyfile" <<'CADDY'
+{
+  auto_https disable_redirects
+}
+
+127.0.0.1:18080 {
+  respond "HomeKhelper OpenVSCode E2E"
+}
+
+import /etc/caddy/Caddyfile.d/homekhelper.caddy
+CADDY
+cat > "$caddy_include" <<CADDY
 https://dashboard.homekhelper.test:$caddy_port {
   tls internal
   log {
@@ -345,6 +401,7 @@ https://*.editor.homekhelper.test:$caddy_port {
   reverse_proxy 127.0.0.1:39002
 }
 CADDY
+chmod 0644 "$caddyfile" "$caddy_include"
 
 caddy validate --config "$caddyfile" --adapter caddyfile
 systemctl daemon-reload

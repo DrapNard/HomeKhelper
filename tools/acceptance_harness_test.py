@@ -667,16 +667,20 @@ class AcceptanceHarnessTests(unittest.TestCase):
             3,
         )
 
-    def test_openvscode_guest_uses_isolated_caddy_port_and_keeps_baseline_route(self) -> None:
+    def test_openvscode_guest_uses_loopback_caddy_probe_and_imported_include(self) -> None:
         self.assertIn(
             'readonly caddy_port="${HOMEKHELPER_OPENVSCODE_E2E_CADDY_PORT:-8443}"',
             OPENVSCODE_FULL_GATE,
         )
-        self.assertIn('for port in "$caddy_port" 39001 39002; do', OPENVSCODE_FULL_GATE)
-        self.assertIn('cat -- "$caddy_backup" > "$caddyfile"', OPENVSCODE_FULL_GATE)
-        self.assertIn('cat >> "$caddyfile" <<CADDY', OPENVSCODE_FULL_GATE)
+        self.assertIn('for port in "$caddy_port" 18080 39001 39002; do', OPENVSCODE_FULL_GATE)
+        self.assertIn('127.0.0.1:18080 {', OPENVSCODE_FULL_GATE)
+        self.assertIn('import /etc/caddy/Caddyfile.d/homekhelper.caddy', OPENVSCODE_FULL_GATE)
+        self.assertIn('cat > "$caddy_include" <<CADDY', OPENVSCODE_FULL_GATE)
+        self.assertIn('chmod 0644 "$caddyfile" "$caddy_include"', OPENVSCODE_FULL_GATE)
         self.assertIn('https://dashboard.homekhelper.test:$caddy_port {', OPENVSCODE_FULL_GATE)
         self.assertIn('https://*.editor.homekhelper.test:$caddy_port {', OPENVSCODE_FULL_GATE)
+        self.assertIn('cp --preserve=mode,ownership,timestamps -- "$caddy_include_backup" "$caddy_include"', OPENVSCODE_FULL_GATE)
+        self.assertIn('systemctl reset-failed caddy.service || true', OPENVSCODE_FULL_GATE)
         self.assertIn('Local Chromium mode requires PUBLIC_PORT to match CADDY_PORT.', OPENVSCODE_FULL_GATE)
 
     def test_openvscode_browser_prerequisites_precede_guest_service_mutation(self) -> None:
@@ -684,7 +688,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             ': "${HOMEKHELPER_OPENVSCODE_E2E_PASSWORD:'
         )
         browser_check = OPENVSCODE_FULL_GATE.index('test -s /tmp/openvscode_browser_vm_e2e.py')
-        caddy_backup = OPENVSCODE_FULL_GATE.index('cp --preserve=mode,ownership -- "$caddyfile"')
+        caddy_backup = OPENVSCODE_FULL_GATE.index('cp --preserve=mode,ownership,timestamps -- "$caddyfile"')
         self.assertLess(password_check, caddy_backup)
         self.assertLess(browser_check, caddy_backup)
         self.assertIn("readonly browser_helper='/tmp/ui_browser_vm_e2e.py'", OPENVSCODE_FULL_GATE)
