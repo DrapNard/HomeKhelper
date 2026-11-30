@@ -2,6 +2,33 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Debian single-node closeout — signed candidate `44aa6a7` — 2026-11-30
+
+- `make release-preflight` passed on one pinned CPU after the fixes below. This includes strict
+  workspace Clippy, the complete Rust workspace suite, packaging/docs checks, UI and accessibility
+  fixtures, 81 acceptance-harness checks, four Nodes WebSocket diagnostics, `cargo audit`, and the
+  enforced performance budget. The daemon measured 19.75 MiB RSS, 11.38 ms median startup, and
+  204,474 compressed web-shell bytes.
+- The audit identified RUSTSEC-2026-0620 in `curve25519-dalek 4.1.3`, pulled by Ed25519 verification.
+  The workspace now uses `ed25519-dalek 3.0.0` and `curve25519-dalek 5.1.0`; `cargo audit` and
+  `cargo check --workspace` pass. The wasm worker's notification constant is now compiled only with
+  its optional worker feature. Primary-secondary readiness tests now match the four current safety
+  blockers and their actual wording.
+- Fresh ephemeral acceptance-signed candidate `44aa6a79f9187d4157d8960e6c32a001a1962952`, archive
+  SHA-256 `de0f0bff4291ba63e003b6f63e7a437ff4269408d0764d10518f9a54072992a3`, passed the full signed
+  install gate: install, same-payload upgrade, diagnostics, tamper rejection, failed-upgrade rollback,
+  and interrupted-update recovery. The exact candidate then passed the Chromium browser UI gate; the
+  installed daemon digest was `490abcac492a48b541819438cac82cbeea75a6f78e4ce2af285b2336adf73620`.
+- The UI gate ran in fresh QCOW2 overlays. Its Caddy setup was changed only in the clone because the
+  Debian default Caddy listener collided with Nginx on port 80. The gate left no test route, container,
+  network, volume, or staging directory. The VM was powered off, QEMU exited, and port 2243 closed.
+  Both backing QCOW2 SHA-256 values matched the earlier baseline; no host block device was used.
+- Production release signing/update distribution still needs a production trust key and release
+  channel. No independent second builder host is configured. These are not replaced by the temporary
+  acceptance signer. Cross-host failover and macOS qualification remain out of this Debian single-node
+  closeout; OpenVSCode remains lower-priority and unverified. Fedora and SFTP qualification are
+  deferred.
+
 ## Debian single-node candidate verification — 2026-11-30
 
 - Signed candidate `7ce97f6dd874f8749d8d4a00be02de37302943bd` (archive SHA-256
