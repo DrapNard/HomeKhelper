@@ -76,6 +76,8 @@ def check_systemd() -> None:
     for key, value in expected_buildd.items():
         if buildd.get(key) != value:
             raise RuntimeError(f"buildd unit must set {key}={value}")
+    if buildd.get("IPAddressDeny") != "any" or buildd.get("IPAddressAllow") != "localhost":
+        raise RuntimeError("buildd must deny network egress except for its loopback health gate")
     buildd_write_paths = set(buildd.get("ReadWritePaths", "").split())
     if buildd.get("ProtectSystem") != "strict" or buildd_write_paths != {"/var/lib"}:
         raise RuntimeError(

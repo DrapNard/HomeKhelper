@@ -43,6 +43,10 @@ SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The worker only needs loopback for the daemon health gate after activation. Block package,
+# plugin, and other arbitrary network egress from the root-owned job process and its children.
+IPAddressDeny=any
+IPAddressAllow=localhost
 # A failed activation restores the state subvolume by renaming it to a sibling under /var/lib.
 # Allowing only child paths creates bind-mount boundaries and prevents that atomic parent swap.
 # This root worker accepts only UUID jobs and fixed corec operations; /var/lib is its sole writable
