@@ -4546,13 +4546,26 @@ document.querySelector('#create-acl-rule-form').onsubmit = async (event) => {
     focusAdminError(error);
     return;
   }
+  const priorityInput = String(form.get('priority') ?? '').trim();
+  const priority = Number(priorityInput);
+  if (
+    !priorityInput ||
+    !Number.isInteger(priority) ||
+    priority < -2147483648 ||
+    priority > 2147483647
+  ) {
+    error.textContent = 'Priority must be a whole number between -2147483648 and 2147483647.';
+    error.hidden = false;
+    focusAdminError(error);
+    return;
+  }
   let rule = null;
   let editingId = '';
   let ruleSaveAttempted = false;
   try {
     rule = {
       id: form.get('id').trim(),
-      priority: Number(form.get('priority')),
+      priority,
       subject:
         subjectKind === 'everyone'
           ? 'everyone'

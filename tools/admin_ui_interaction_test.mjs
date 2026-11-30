@@ -1066,6 +1066,13 @@ async function aclPriorityDenyFlow() {
     `${functionSource('focusAdminError')}\n${assignmentSource("document.querySelector('#create-acl-rule-form').onsubmit", 'function selectView(')}\nthis.handler = document.querySelector('#create-acl-rule-form').onsubmit;`,
     context,
   );
+  for (const invalidPriority of ['1.5', '2147483648', '-2147483649', '']) {
+    values.priority = invalidPriority;
+    await context.handler({ currentTarget: { values }, preventDefault() {} });
+    assert.equal(requests.length, 0, `invalid ACL priority ${invalidPriority} is not sent to the API`);
+    assert.match(error.textContent, /whole number between -2147483648 and 2147483647/);
+  }
+  values.priority = '25';
   await context.handler({ currentTarget: { values }, preventDefault() {} });
   assert.equal(error.textContent, 'Policy denied this action.');
   assert.equal(error.hidden, false);

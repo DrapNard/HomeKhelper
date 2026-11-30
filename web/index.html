@@ -806,7 +806,14 @@
           >Rule ID<input name="id" pattern="[A-Za-z0-9._-]+" maxlength="128" required
         /></label>
         <label class="field-label"
-          >Priority<input name="priority" type="number" value="100" required
+          >Priority<input
+            name="priority"
+            type="number"
+            min="-2147483648"
+            max="2147483647"
+            step="1"
+            value="100"
+            required
         /></label>
         <label class="field-label"
           >Subject type<select name="subject_kind">
