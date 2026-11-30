@@ -5,6 +5,14 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 ## Debian single-node signed-candidate verification — 2026-11-30
 
 - Signed candidate `b66837fc70e7801748dfa05c4d4975c461af5f15` (archive SHA-256
+  `c1aa286ef84b6da6cfb200d1772144c19703f9153dd926816e77a219e700a0e9`) also passed the
+  Btrfs generation VM gate: two signed generations were installed, the first activated and
+  health-checked, a deliberately unhealthy activation rolled back, and a simulated interrupted
+  activation was recovered by the systemd startup path. The test used a separate blank QCOW2
+  attached only to the disposable Debian guest; no host block device was opened or formatted.
+  Postflight confirmed both services active, daemon health `ok`, and removal of the temporary
+  systemd override and mount.
+- Signed candidate `b66837fc70e7801748dfa05c4d4975c461af5f15` (archive SHA-256
   `c1aa286ef84b6da6cfb200d1772144c19703f9153dd926816e77a219e700a0e9`) passed the disposable
   Debian 13 Btrfs-root installer path. The installed daemon, running executable and served `web/app.js`
   matched the signed artifact; both systemd services were active, health was `ok`, and the helper

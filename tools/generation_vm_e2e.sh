@@ -282,8 +282,15 @@ command -v btrfs >/dev/null || {
 }
 command -v btrfs >/dev/null
 root_source=$(findmnt --noheadings --output SOURCE --target / | tr -d '[:space:]')
-root_disk=$(lsblk --noheadings --output PKNAME "$root_source" | tr -d '[:space:]')
-test "$(basename "$device")" != "$root_disk"
+# findmnt appends a Btrfs subvolume suffix (for example `/dev/vda2[/@rootfs]`). Strip that
+# annotation before asking lsblk about the backing block device, then compare the test disk
+# against the complete root-device ancestry so both partition and whole-disk roots are guarded.
+root_block_source=${root_source%%\[*}
+root_devices=$(lsblk --inverse --noheadings --raw --output PATH "$root_block_source")
+if printf '%s\n' "$root_devices" | grep --fixed-strings --line-regexp --quiet -- "$device"; then
+  printf '%s\n' 'refusing disk operations: test disk is part of the guest root device' >&2
+  exit 1
+fi
 filesystem_type=$(blkid --output value --match-tag TYPE "$device" 2>/dev/null || true)
 if [ -z "$filesystem_type" ]; then
   # The provisioner attaches an empty, standalone QCOW2 exclusively for this test. Format it

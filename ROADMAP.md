@@ -406,8 +406,10 @@ V0 needs all of the following:
 
 - Run the full release preflight and performance budget on each supported release artifact.
 - **Partial:** the Btrfs generation VM gate now transfers and verifies a source-free signed
-  release archive before proving activation and rollback. Run it for the recorded prior release
-  artifact and candidate digest as part of an actual release sign-off.
+  release archive before proving activation and rollback. It passed for the current signed Debian
+  candidate `b66837f`, including a health-check rollback and systemd recovery after interrupted
+  activation. Run it for the recorded prior release artifact and candidate digest as part of an
+  actual release sign-off.
 
 ## macOS implementation and cross-platform acceptance
 
