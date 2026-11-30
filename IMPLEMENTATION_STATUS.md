@@ -37,6 +37,20 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   conflict and restores the prior Caddy files, permissions and service state. Fedora and SFTP
   qualification are deferred.
 
+## Post-candidate security closeout — 2026-11-30
+
+- Backup source traversal now pins directory handles and opens descendants without following
+  symlinks. A regression test replaces the source root with an outside symlink after pinning and
+  verifies the backup stays inside the originally opened directory.
+- Privileged host-file writes now stage beside the target, sync before publication, preserve the
+  previous file on partial-write failure, and atomically replace only the expected regular file.
+  Symlink and hardlink targets remain rejected; ownership and mode are preserved.
+- Verification on one CPU: all 43 backup-module tests and all 164 privileged-helper tests passed;
+  strict Clippy for both packages and workspace rustfmt passed. No disk image or host block device
+  was used for these checks.
+- These source changes are integrated and pushed in `56ed501`, `72a06c3`, and `25ed127`. A fresh
+  installer/browser release-preflight has not been rerun after these source-only hardening changes.
+
 ## Debian single-node candidate verification — 2026-11-30
 
 - Signed candidate `7ce97f6dd874f8749d8d4a00be02de37302943bd` (archive SHA-256
