@@ -7916,32 +7916,6 @@ async function renderComposeMigrationRecovery(shell) {
         }
       };
       row.append(recover);
-    } else if (journal.phase === 'applying') {
-      const detail = document.createElement('p');
-      detail.className = 'workspace-intro';
-      detail.textContent =
-        'This operation cannot be replayed automatically. Inspect the live workloads, saved stack and workload snapshots, managed-volume receipts, and proxy routes. Closing this review records that you checked the live state; HomeKhelper will perform no rollback.';
-      row.append(detail);
-      appendComposeMigrationJournalDetails(row, journal);
-      const review = document.createElement('button');
-      review.type = 'button';
-      review.className = 'ui-button ui-button--secondary';
-      review.textContent = 'Acknowledge review and close';
-      review.onclick = async () => {
-        review.disabled = true;
-        try {
-          await closeUnreplayableComposeReview(journal);
-          toast('Manual review recorded. No rollback was performed.');
-          await renderAppsManager(shell);
-        } catch (error) {
-          review.disabled = false;
-          const failure = document.createElement('p');
-          failure.className = 'ui-alert ui-alert--warning';
-          failure.textContent = errorMessage(error, 'Compose review could not be recorded.');
-          row.append(failure);
-        }
-      };
-      row.append(review);
     } else if (journal.phase === 'applying' && journal.version >= 3) {
       const detail = document.createElement('p');
       detail.className = 'workspace-intro';
@@ -7968,6 +7942,32 @@ async function renderComposeMigrationRecovery(shell) {
         }
       };
       row.append(cleanup);
+    } else if (journal.phase === 'applying') {
+      const detail = document.createElement('p');
+      detail.className = 'workspace-intro';
+      detail.textContent =
+        'This operation cannot be replayed automatically. Inspect the live workloads, saved stack and workload snapshots, managed-volume receipts, and proxy routes. Closing this review records that you checked the live state; HomeKhelper will perform no rollback.';
+      row.append(detail);
+      appendComposeMigrationJournalDetails(row, journal);
+      const review = document.createElement('button');
+      review.type = 'button';
+      review.className = 'ui-button ui-button--secondary';
+      review.textContent = 'Acknowledge review and close';
+      review.onclick = async () => {
+        review.disabled = true;
+        try {
+          await closeUnreplayableComposeReview(journal);
+          toast('Manual review recorded. No rollback was performed.');
+          await renderAppsManager(shell);
+        } catch (error) {
+          review.disabled = false;
+          const failure = document.createElement('p');
+          failure.className = 'ui-alert ui-alert--warning';
+          failure.textContent = errorMessage(error, 'Compose review could not be recorded.');
+          row.append(failure);
+        }
+      };
+      row.append(review);
     } else if (journal.phase === 'reviewed') {
       const detail = document.createElement('p');
       detail.className = 'workspace-intro';
