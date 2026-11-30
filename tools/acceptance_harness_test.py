@@ -344,6 +344,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("HOMEKHELPER_SNAPSHOT_VM_DATA_IMAGE", gate)
         self.assertIn("HOMEKHELPER_SNAPSHOT_VM_KNOWN_HOSTS", gate)
         self.assertIn("HOMEKHELPER_SNAPSHOT_VM_SSH_KEY", gate)
+        self.assertIn("HOMEKHELPER_SNAPSHOT_VM_SSH_PORT", gate)
         self.assertIn("/var/tmp/homekhelper-runtime-cc6efc0-btrfs-20261126", gate)
         self.assertIn("qemu-img create --quiet -f qcow2 -F qcow2 -b", gate)
         self.assertIn("qemu-img check --", gate)

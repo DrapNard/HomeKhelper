@@ -31,8 +31,8 @@ readonly guest_script="$project_root/tools/snapshot_quiescence_vm_e2e.py"
 qemu_started=false
 success=false
 
-[[ $ssh_port == 2225 ]] || {
-    printf '%s\n' 'The fixture uses its pinned SSH host key on loopback port 2225.' >&2
+[[ $ssh_port =~ ^[0-9]+$ && $ssh_port -ge 1024 && $ssh_port -le 65535 ]] || {
+    printf '%s\n' 'HOMEKHELPER_SNAPSHOT_VM_SSH_PORT must be a high TCP port.' >&2
     exit 2
 }
 [[ -d $candidate_directory && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
