@@ -1926,11 +1926,9 @@ impl PrimaryAuthorityRegistry {
             crash_failover_blockers: vec![
                 "Each node can persist and verify an administrator-bootstrapped primary-signed membership revision, but no runtime distribution protocol ensures every member has accepted the same current revision before activation."
                     .to_owned(),
-                "No registered provider proves a majority-backed lease with rollback-resistant expiry across daemon restarts."
+                "The Consul provider can establish a quorum-backed lease with linearizable reads and CAS, but lease expiry has no rollback-resistant trusted clock across daemon restarts and a coordinated rollback of both Consul and local state is not detected."
                     .to_owned(),
-                "The Nodes runtime has no adapter that invokes and verifies the privileged persistent fence before promotion."
-                    .to_owned(),
-                "Consul KV CAS primitives are not a quorum lease provider and do not detect restored Consul history."
+                "The libvirt adapter verifies a root-owned persistent fence only for VMs on one local hypervisor; no configured cross-host fence is proven for promotion."
                     .to_owned(),
                 "Nodes persist local membership and activation high-water marks in rollbackable SQLite; neither replaces provider-owned rollback-resistant activation and member rollout."
                     .to_owned(),
@@ -2924,6 +2922,14 @@ mod primary_transfer_contract_tests {
             "blocked_fencing_provider_missing"
         );
         assert!(!quorum_only.transfer_supported);
+        assert!(
+            quorum_only.crash_failover_blockers.iter().any(|item| {
+                item.contains("Consul provider can establish a quorum-backed lease")
+            })
+        );
+        assert!(!quorum_only.crash_failover_blockers.iter().any(|item| {
+            item.contains("Consul KV CAS primitives are not a quorum lease provider")
+        }));
 
         registry
             .register_fencing_provider(Arc::new(TestFenceProvider { fenced: false }))
@@ -2934,6 +2940,9 @@ mod primary_transfer_contract_tests {
             "blocked_cluster_activation_missing"
         );
         assert!(!both_registered.transfer_supported);
+        assert!(both_registered.crash_failover_blockers.iter().any(|item| {
+            item.contains("libvirt adapter verifies a root-owned persistent fence")
+        }));
     }
 
     #[tokio::test]
