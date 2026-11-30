@@ -923,7 +923,10 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('exec > >(tee -a "$diagnostic_log") 2>&1', OPENVSCODE_FULL_GATE)
         self.assertIn("docker.service --lines=80 --output=cat", OPENVSCODE_FULL_GATE)
         self.assertIn("s/hk-openvscode-[A-Za-z0-9-]+/[CONTAINER]/g", OPENVSCODE_FULL_GATE)
-        self.assertIn("(token|ticket|secret|password|csrf|authorization)", OPENVSCODE_FULL_GATE)
+        self.assertIn(
+            "(token|ticket|secret|password|csrf|authorization|credential|key)",
+            OPENVSCODE_FULL_GATE,
+        )
         self.assertIn("[REDACTED]", OPENVSCODE_FULL_GATE)
         self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" info', OPENVSCODE_FULL_GATE)
         self.assertIn('timeout --signal=TERM --kill-after=1s 5s "$runtime" ps', OPENVSCODE_FULL_GATE)
