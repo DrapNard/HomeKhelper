@@ -367,6 +367,67 @@ invoke_apps() {
   fi
   printf '%s' "$body"
 }
+invoke_apps_expect_managed_volume_removal_blocked() {
+  local response status body
+  response=$(curl --silent --show-error --cookie "$cookie_jar" --header "x-csrf-token: $csrf" \
+    --header 'content-type: application/json' --data "{\"id\":\"$1\"}" \
+    --write-out $'\n%{http_code}' \
+    http://127.0.0.1:9080/api/v1/plugins/apps.core/operations/remove_catalog)
+  status=${response##*$'\n'}
+  body=${response%$'\n'*}
+  if [[ $status != 400 ]] || [[ $body != *'still declares managed volumes'* ]]; then
+    printf 'Removing catalog entry %s with declared volumes should be rejected (HTTP 400); got HTTP %s: %s\n' \
+      "$1" "$status" "$body" >&2
+    return 1
+  fi
+}
+ensure_host_access_token() {
+  if [[ -z ${host_access_token:-} ]]; then
+    local response
+    response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" \
+      --header "x-csrf-token: $csrf" --header 'content-type: application/json' \
+      --data "$login_payload" \
+      http://127.0.0.1:9080/api/v1/auth/host-access-token/challenge)
+    host_access_token=$(printf '%s' "$response" | python3 -c \
+      'import json,sys; print(json.load(sys.stdin)["token"])')
+    test -n "$host_access_token"
+  fi
+}
+retire_catalog_volume() {
+  local app_id=$1
+  local volume_name=$2
+  local expected_entry request_payload response
+  ensure_host_access_token
+  expected_entry=$(invoke_apps list_catalog '{}' | python3 -c \
+    'import json,sys; app_id=sys.argv[1]; matches=[entry for entry in json.load(sys.stdin) if entry.get("id") == app_id]; assert len(matches) == 1; print(json.dumps(matches[0], separators=(",", ":")))' \
+    "$app_id")
+  request_payload=$(HOMEKHELPER_E2E_APP_ID="$app_id" \
+    HOMEKHELPER_E2E_VOLUME_NAME="$volume_name" \
+    HOMEKHELPER_E2E_EXPECTED_ENTRY="$expected_entry" python3 - <<'PY'
+import json
+import os
+import uuid
+
+app_id = os.environ['HOMEKHELPER_E2E_APP_ID']
+volume_name = os.environ['HOMEKHELPER_E2E_VOLUME_NAME']
+print(json.dumps({
+    'request_id': str(uuid.uuid4()),
+    'expected_entry': json.loads(os.environ['HOMEKHELPER_E2E_EXPECTED_ENTRY']),
+    'confirmation': f'RETIRE MANAGED VOLUME {app_id}/{volume_name}',
+}))
+PY
+  )
+  response=$(curl --fail-with-body --silent --show-error --cookie "$cookie_jar" \
+    --header "x-csrf-token: $csrf" \
+    --header "x-homekhelper-host-access-token: $host_access_token" \
+    --header 'content-type: application/json' --data "$request_payload" \
+    "http://127.0.0.1:9080/api/v1/apps/catalog/$app_id/volumes/$volume_name/retire") || {
+      printf 'Catalog volume retirement failed: %s/%s: %s\n' \
+        "$app_id" "$volume_name" "$response" >&2
+      return 1
+    }
+  printf '%s' "$response" | grep --fixed-strings --quiet '"phase":"complete"'
+}
 # Compose is interpreted only as bounded catalog metadata; it never executes a Compose CLI or
 # forwards YAML fields as runtime arguments. Exercise the Podman flavor explicitly.
 compose_payload=$(HOMEKHELPER_E2E_IMAGE="$image_digest" python3 - <<'PY'
@@ -382,6 +443,8 @@ printf '%s' "$compose_import" | grep --fixed-strings --quiet 'podman-e2e-web'
 podman_catalog=$(invoke_apps list_catalog '{}')
 printf '%s' "$podman_catalog" | grep --fixed-strings --quiet 'podman-e2e-web'
 printf '%s' "$podman_catalog" | grep --fixed-strings --quiet 'podman-e2e-default'
+invoke_apps_expect_managed_volume_removal_blocked 'podman-e2e-web'
+retire_catalog_volume 'podman-e2e-web' 'app-data'
 invoke_apps remove_catalog '{"id":"podman-e2e-web"}' >/dev/null
 invoke_apps upsert_catalog "$stack_catalog_payload" >/dev/null
 invoke_apps upsert '{"id":"homekhelper-podman-port-e2e","name":"Podman stack member","url":"https://stack.example","embed_url":null,"icon":null,"enabled":true}' >/dev/null
@@ -732,6 +795,8 @@ fi
 step 'remove managed catalog entry'
 btrfs subvolume show "$retained_volume_path" >/dev/null
 test "$(sha256sum "$retained_volume_path/purge-sibling-marker" | awk '{print $1}')" = "$retained_volume_sha256"
+retire_catalog_volume "$volume_container_name" 'app-data'
+retire_catalog_volume "$volume_container_name" 'retained-data'
 invoke_apps remove_catalog "{\"id\":\"$volume_container_name\"}" >/dev/null
 
 # A runtime-side name collision must be rejected before the helper provisions any bind source.
