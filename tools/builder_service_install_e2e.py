@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from builder_service_install_fixture import run_builder_service_install_e2e
+from builder_service_install_fixture import _require_debian_13_kvm, run_builder_service_install_e2e
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +27,16 @@ def main() -> None:
     corec = ROOT / "target/debug/corec"
     if not daemon.is_file() or not corec.is_file():
         raise SystemExit("build the release daemon and corec before running this fixture")
-    with tempfile.TemporaryDirectory(prefix="homekhelper-builder-service-e2e-") as temporary:
+    systemd_activation = os.environ.get("HOMEKHELPER_RUN_PLUGIN_BUILDD_ACTIVATION_E2E") == "1"
+    if systemd_activation:
+        _require_debian_13_kvm()
+    if systemd_activation and not Path("/var/lib").is_dir():
+        raise SystemExit("the installed-buildd activation fixture must run inside the disposable Debian VM")
+    with tempfile.TemporaryDirectory(
+        prefix="homekhelper-plugin-buildd-activation-e2e-" if systemd_activation
+        else "homekhelper-builder-service-e2e-",
+        dir="/var/lib" if systemd_activation else None,
+    ) as temporary:
         root = Path(temporary)
         ca_key = root / "ca.key"
         ca_certificate = root / "ca.pem"
@@ -63,6 +72,7 @@ def main() -> None:
             ca_certificate=ca_certificate,
             server_certificate=server_certificate,
             server_key=server_key,
+            systemd_activation=systemd_activation,
         )
 
 

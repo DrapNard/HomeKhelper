@@ -13,11 +13,14 @@ import http.server
 import json
 import os
 from pathlib import Path
+import pwd
 import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -33,7 +36,7 @@ def _free_loopback_port() -> int:
         return listener.getsockname()[1]
 
 
-def _run(*command: str, cwd: Path | None = None) -> str:
+def _run(*command: str, cwd: Path | None = None, check: bool = True) -> str:
     result = subprocess.run(
         command,
         cwd=cwd,
@@ -42,7 +45,7 @@ def _run(*command: str, cwd: Path | None = None) -> str:
         stderr=subprocess.PIPE,
         text=True,
     )
-    if result.returncode != 0:
+    if check and result.returncode != 0:
         rendered_command = " ".join(command)
         stdout = result.stdout.strip() or "<empty>"
         stderr = result.stderr.strip() or "<empty>"
@@ -114,15 +117,78 @@ class _BuilderProxyHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class _SystemdBuilddSocketPeer:
+    """Test socket peer that queues the real installed buildd systemd unit."""
+
+    def __init__(self, socket_path: Path):
+        self.socket_path = socket_path
+        self.unit: str | None = None
+        self.jobs: list[str] = []
+        self.errors: list[str] = []
+        self.stop_event = threading.Event()
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(socket_path))
+        self.listener.listen(4)
+        self.listener.settimeout(0.2)
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self) -> "_SystemdBuilddSocketPeer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop_event.set()
+        self.listener.close()
+        self.thread.join(timeout=2)
+
+    def _serve(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                connection, _ = self.listener.accept()
+            except (TimeoutError, OSError):
+                continue
+            with connection:
+                raw = bytearray()
+                while True:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                    if len(raw) > 1024 * 1024:
+                        break
+                try:
+                    request = json.loads(raw)
+                    job_id = request["run_generation_job"]["job_id"]
+                    uuid.UUID(job_id)
+                    expected_unit = f"homekhelper-buildd@{job_id}.service"
+                    if self.unit != expected_unit:
+                        raise RuntimeError(f"expected worker unit {expected_unit}, configured {self.unit}")
+                    result = subprocess.run(
+                        ["/usr/bin/systemctl", "start", "--no-block", expected_unit],
+                        check=False,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    if result.returncode != 0:
+                        raise RuntimeError(result.stderr.strip() or "systemctl could not queue buildd")
+                    self.jobs.append(job_id)
+                    response = {"generation_job_started": {"job_id": job_id}}
+                except Exception as error:
+                    self.errors.append(str(error))
+                    response = {"rejected": {"message": "could not queue the real buildd worker"}}
+                connection.sendall(json.dumps(response, separators=(",", ":")).encode())
+
+
 def _wait_health(
     url: str,
-    process: subprocess.Popen[bytes],
+    process: subprocess.Popen[bytes] | None,
     expected_status: str = "ready",
     timeout: float = 20,
 ) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if process.poll() is not None:
+        if process is not None and process.poll() is not None:
             stdout, stderr = process.communicate()
             raise RuntimeError(
                 "builder or daemon exited before health: "
@@ -137,6 +203,101 @@ def _wait_health(
         except (OSError, urllib.error.URLError, ValueError):
             time.sleep(0.1)
     raise RuntimeError(f"service did not become ready: {url}")
+
+
+def _require_debian_13_kvm() -> None:
+    virtualization = _run("/usr/bin/systemd-detect-virt", "--vm")
+    if virtualization not in {"kvm", "qemu"}:
+        raise RuntimeError(
+            "the real buildd activation fixture is restricted to a Debian 13 QEMU/KVM VM"
+        )
+    release = {}
+    for line in Path("/etc/os-release").read_text().splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            release[key] = value.strip().strip('"')
+    if release.get("ID") != "debian" or release.get("VERSION_ID") != "13":
+        raise RuntimeError(
+            "the real buildd activation fixture is restricted to Debian 13; refusing this host"
+        )
+
+
+def _activation_diagnostics(
+    *,
+    temporary_root: Path,
+    install_root: Path,
+    state_root: Path,
+    generation_root: Path,
+    job_id: str,
+) -> None:
+    """Print permission and service-sandbox facts before the fixture removes its paths."""
+    current = generation_root / "current"
+    selected = None
+    try:
+        generation_id = current.read_text().strip()
+        selected = generation_root / generation_id / "bin/homekhelperd"
+    except OSError:
+        generation_id = "unavailable"
+    paths = (
+        Path("/var/lib"),
+        temporary_root,
+        install_root,
+        state_root,
+        generation_root,
+        current,
+        selected,
+        Path("/run/homekhelper"),
+        Path("/run/homekhelper/current-daemon"),
+    )
+    print("PLUGIN BUILDD E2E DIAGNOSTICS (no secret values):", file=sys.stderr)
+    print(f"  selected generation: {generation_id}", file=sys.stderr)
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            metadata = path.lstat()
+            print(
+                f"  path={path} mode={stat.filemode(metadata.st_mode)} "
+                f"uid={metadata.st_uid} gid={metadata.st_gid}",
+                file=sys.stderr,
+            )
+            if path.is_symlink():
+                print(f"    symlink-target={path.readlink()}", file=sys.stderr)
+        except OSError as error:
+            print(f"  path={path} unavailable={error.strerror}", file=sys.stderr)
+
+    if selected is not None:
+        result = subprocess.run(
+            ["/usr/bin/findmnt", "--noheadings", "--output", "TARGET,FSTYPE,OPTIONS", "--target", str(selected)],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        print(f"  selected executable mount: {result.stdout.strip() or '<unavailable>'}", file=sys.stderr)
+        access = subprocess.run(
+            ["/usr/sbin/runuser", "-u", "homekhelper", "--", "/usr/bin/namei", "-l", str(selected)],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        print(f"  homekhelper path traversal (exit {access.returncode}):\n{access.stdout[-6000:]}", file=sys.stderr)
+
+    properties = (
+        "User,ExecStart,ExecStartPre,RootDirectory,ProtectSystem,ProtectHome,ReadOnlyPaths,"
+        "ReadWritePaths,InaccessiblePaths,NoExecPaths,ExecPaths,PrivateTmp,PrivateMounts,"
+        "BindPaths,BindReadOnlyPaths,WorkingDirectory"
+    )
+    for unit in ("homekhelperd.service", f"homekhelper-buildd@{job_id}.service"):
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", unit, f"--property={properties}", "--no-pager"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        print(f"  systemd unit {unit} (exit {result.returncode}):\n{result.stdout[-6000:]}", file=sys.stderr)
 
 
 def _stop(process: subprocess.Popen[bytes] | None) -> None:
@@ -158,11 +319,16 @@ def run_builder_service_install_e2e(
     ca_certificate: Path,
     server_certificate: Path,
     server_key: Path,
+    systemd_activation: bool = False,
 ) -> None:
     """Submit one real API install through corec builder-service, then verify the staged bundle."""
 
     if os.name != "posix" or os.geteuid() != 0:
         raise RuntimeError("real corec builder-service E2E requires root inside the disposable Linux VM")
+    if systemd_activation and not Path("/usr/bin/homekhelper-buildd").is_file():
+        raise RuntimeError("activation E2E requires the installed homekhelper-buildd worker")
+    if systemd_activation:
+        _require_debian_13_kvm()
     project_root = Path(__file__).resolve().parents[1]
     service_process: subprocess.Popen[bytes] | None = None
     daemon_process: subprocess.Popen[bytes] | None = None
@@ -170,6 +336,11 @@ def run_builder_service_install_e2e(
     proxy_server: _LoopbackServer | None = None
     server_threads: list[threading.Thread] = []
     helper = None
+    activation_dropins: list[Path] = []
+    activation_state: Path | None = None
+    activation_snapshot_dir: str | None = None
+    activation_configured = False
+    activation_job_id: str | None = None
     try:
         install_root = root / "real-builder-install"
         install_root.mkdir(mode=0o700)
@@ -219,6 +390,62 @@ def run_builder_service_install_e2e(
         generation_public.write_text(generation_manifest["signing_public_key"] + "\n")
         _run(str(corec), "install", str(generation), "--root", str(generation_root),
              "--trusted-public-key", str(generation_public))
+        if systemd_activation:
+            activation_state = install_root / "daemon-state"
+            activation_snapshot_dir = f"homekhelper-snapshots/plugin-builder-activation-{uuid.uuid4().hex}"
+            # Generation loading walks each parent component. Keep private fixture material
+            # unreadable, but let the service identity traverse the two unique directory roots.
+            os.chmod(root, 0o711)
+            # The main daemon runs as homekhelper and needs to traverse to this isolated test
+            # generation. Search-only access on the unique parent keeps the fixture's private
+            # signing material unreadable while the signed generation remains accessible.
+            os.chmod(install_root, 0o711)
+            _run("/usr/bin/btrfs", "subvolume", "create", str(activation_state))
+            service_user = pwd.getpwnam("homekhelper")
+            os.chown(activation_state, service_user.pw_uid, service_user.pw_gid)
+            os.chmod(activation_state, 0o700)
+            _run("/usr/bin/install", "-d", "-o", "root", "-g", "root", "-m", "0755",
+                 "/etc/systemd/system/homekhelperd.service.d",
+                 "/etc/systemd/system/homekhelper-buildd@.service.d",
+                 "/var/lib/homekhelper-snapshots")
+            token = activation_snapshot_dir.rsplit("-", 1)[1]
+            daemon_dropin = Path(
+                f"/etc/systemd/system/homekhelperd.service.d/90-plugin-builder-e2e-{token}.conf"
+            )
+            worker_dropin = Path(
+                f"/etc/systemd/system/homekhelper-buildd@.service.d/90-plugin-builder-e2e-{token}.conf"
+            )
+            if daemon_dropin.exists() or worker_dropin.exists():
+                raise RuntimeError("refusing to overwrite a pre-existing activation E2E drop-in")
+            daemon_dropin.write_text(
+                "[Service]\n"
+                f"Environment=HOMEKHELPER_STATE_PATH={activation_state}/health.db\n"
+                "ExecStartPre=\n"
+                f"ExecStartPre=+/usr/bin/corec recover-systemd-activation --root {generation_root} "
+                f"--state-subvolume {activation_state} --managed-parent /var/lib "
+                f"--snapshot-dir {activation_snapshot_dir}\n"
+                "ExecStartPre=+/usr/bin/homekhelper-generation-resolver "
+                f"--generation-root {generation_root}\n"
+                "ExecStart=\n"
+                "ExecStart=/usr/bin/homekhelper-generation-resolver "
+                f"--generation-root {generation_root} --execute\n"
+                f"ReadWritePaths={activation_state}\n"
+            )
+            worker_dropin.write_text(
+                "[Service]\n"
+                "ExecStart=\n"
+                f"ExecStart=/usr/bin/homekhelper-buildd %i --inbox {activation_state}/build-inbox "
+                f"--generation-root {generation_root} --trusted-public-key {generation_root}/trusted-generation-public-key "
+                f"--state-subvolume {activation_state} --result-directory {install_root}/build-results "
+                f"--managed-parent /var/lib --snapshot-dir {activation_snapshot_dir}\n"
+            )
+            activation_dropins.extend((daemon_dropin, worker_dropin))
+            _run("/usr/bin/install", "-o", "root", "-g", "root", "-m", "0644",
+                 str(generation_public), str(generation_root / "trusted-generation-public-key"))
+            _run("/usr/bin/systemd-analyze", "verify", "/etc/systemd/system/homekhelperd.service",
+                 "/etc/systemd/system/homekhelper-buildd@.service")
+            _run("/usr/bin/systemctl", "daemon-reload")
+            activation_configured = True
         activation_environment = {**os.environ, "HOMEKHELPER_ALLOW_UNSAFE_POINTER_SWITCH": "1"}
         subprocess.run(
             [str(corec), "activate", str(generation_manifest["id"]), "--root", str(generation_root),
@@ -228,6 +455,9 @@ def run_builder_service_install_e2e(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
+        if systemd_activation:
+            _run("/usr/bin/systemctl", "restart", "homekhelperd.service")
+            _wait_health("http://127.0.0.1:9080/api/v1/health", None, expected_status="ok")
 
         registry = install_root / "registry"
         _run(str(corec), "registry-publish", "--plugin", str(manifest_path),
@@ -298,11 +528,17 @@ def run_builder_service_install_e2e(
         from plugin_removal_builder_fixture import _FakePrivilegedHelper, _api_request
 
         daemon_state = install_root / "daemon-state"
-        daemon_state.mkdir(mode=0o700)
+        if not systemd_activation:
+            daemon_state.mkdir(mode=0o700)
         helper_results = install_root / "build-results"
         helper_results.mkdir(mode=0o755)
+        if systemd_activation:
+            os.chmod(helper_results, 0o755)
         helper_socket = install_root / "privileged.sock"
-        helper = _FakePrivilegedHelper(helper_socket, helper_results)
+        if systemd_activation:
+            helper = _SystemdBuilddSocketPeer(helper_socket)
+        else:
+            helper = _FakePrivilegedHelper(helper_socket, helper_results)
         helper.__enter__()
         daemon_port = _free_loopback_port()
         pin = install_root / "builder-response.pub"
@@ -347,6 +583,9 @@ def run_builder_service_install_e2e(
             raise RuntimeError(f"builder install E2E login failed: HTTP {status}")
 
         job_id = str(uuid.uuid4())
+        activation_job_id = job_id if systemd_activation else None
+        if systemd_activation:
+            helper.unit = f"homekhelper-buildd@{job_id}.service"
         request = {
             "job_id": job_id,
             "plugin_id": "builder.install",
@@ -381,7 +620,10 @@ def run_builder_service_install_e2e(
         ):
             raise RuntimeError(f"builder request was not bound to the API install job: {build_request}")
         if len(helper.jobs) != 1 or helper.jobs[0] != job_id:
-            raise RuntimeError("verified builder bundle was not handed to the privileged worker boundary")
+            raise RuntimeError(
+                "verified builder bundle was not handed to the privileged worker boundary: "
+                f"jobs={helper.jobs}, errors={getattr(helper, 'errors', [])}"
+            )
         daemon_job_path = daemon_state / "build-inbox" / f"{job_id}.json"
         daemon_job = json.loads(daemon_job_path.read_text())
         if (
@@ -419,6 +661,41 @@ def run_builder_service_install_e2e(
             raise RuntimeError("corec builder-service did not return the identical cached response on replay")
         if staged_manifest["id"] != job["generation_id"]:
             raise RuntimeError("verified generation ID differs from the install job receipt")
+        if systemd_activation:
+            deadline = time.monotonic() + 180
+            completed: object = None
+            while time.monotonic() < deadline:
+                status, all_jobs = _api_request(
+                    opener, api_url, "/api/v1/generations/jobs", headers={
+                        "x-csrf-token": session["csrf_token"],
+                    }, timeout=5,
+                )
+                if status == 200 and isinstance(all_jobs, list):
+                    completed = next((entry for entry in all_jobs if entry.get("id") == job_id), None)
+                    if isinstance(completed, dict) and completed.get("state") in {"completed", "failed"}:
+                        break
+                time.sleep(0.5)
+            if (
+                not isinstance(completed, dict)
+                or completed.get("state") != "completed"
+                or completed.get("generation_id") != job["generation_id"]
+            ):
+                _activation_diagnostics(
+                    temporary_root=root,
+                    install_root=install_root,
+                    state_root=daemon_state,
+                    generation_root=generation_root,
+                    job_id=job_id,
+                )
+                raise RuntimeError(f"systemd buildd plugin install did not complete successfully: {completed}")
+            if (generation_root / "current").read_text().strip() != str(job["generation_id"]):
+                raise RuntimeError("systemd buildd completed without activating the requested plugin generation")
+            _wait_health("http://127.0.0.1:9080/api/v1/health", None, expected_status="ok")
+            print(
+                "PASS: plugin install API request reached the installed systemd buildd, activated the "
+                "signed generation through corec, and returned a completed daemon job"
+            )
+            return
         print(
             "PASS: daemon plugin install reached real corec builder-service over loopback HTTPS, "
             "used a signed registry, verified/staged the signed bundle, and replayed idempotently"
@@ -434,3 +711,36 @@ def run_builder_service_install_e2e(
                 server.server_close()
         for thread in server_threads:
             thread.join(timeout=2)
+        if activation_configured:
+            if activation_job_id is not None:
+                _run(
+                    "/usr/bin/systemctl", "stop",
+                    f"homekhelper-buildd@{activation_job_id}.service", check=False,
+                )
+            _run("/usr/bin/systemctl", "stop", "homekhelperd.service", check=False)
+        for dropin in activation_dropins:
+            dropin.unlink(missing_ok=True)
+        if activation_dropins:
+            _run("/usr/bin/systemctl", "daemon-reload")
+            _run("/usr/bin/systemctl", "restart", "homekhelperd.service")
+            _wait_health("http://127.0.0.1:9080/api/v1/health", None, expected_status="ok")
+        if activation_snapshot_dir is not None:
+            snapshot_root = Path("/var/lib") / activation_snapshot_dir
+            if snapshot_root.is_dir() and not snapshot_root.is_symlink():
+                for snapshot in snapshot_root.iterdir():
+                    if snapshot.is_symlink() or not snapshot.is_dir():
+                        raise RuntimeError(f"refusing to clean unexpected activation snapshot entry: {snapshot}")
+                    shown = subprocess.run(
+                        ["/usr/bin/btrfs", "subvolume", "show", str(snapshot)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    if shown.returncode != 0:
+                        raise RuntimeError(f"refusing to remove non-subvolume activation entry: {snapshot}")
+                    _run("/usr/bin/btrfs", "subvolume", "delete", str(snapshot))
+                snapshot_root.rmdir()
+        if activation_state is not None and activation_state.exists():
+            _run("/usr/bin/btrfs", "subvolume", "delete", str(activation_state), check=False)
+        if systemd_activation and root.is_dir():
+            os.chmod(root, 0o700)

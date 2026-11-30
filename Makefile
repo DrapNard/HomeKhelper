@@ -167,6 +167,11 @@ buildd-vm-e2e:
 buildd-activation-vm-e2e:
 	HOMEKHELPER_RUN_BUILDD_ACTIVATION_VM_E2E=1 tools/buildd_activation_vm_e2e.sh
 
+# Join the real plugin-install API and corec builder fixture to the installed systemd buildd
+# worker, signed-generation activation, daemon health gate, and persisted completed job receipt.
+plugin-buildd-activation-vm-e2e:
+	HOMEKHELPER_RUN_PLUGIN_BUILDD_ACTIVATION_E2E=1 tools/plugin_builder_activation_vm_e2e.sh
+
 # Exercise the signed optional builder server bootstrap and activation rollback in Debian.
 builder-setup-vm-e2e:
 	HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E=1 tools/builder_setup_vm_e2e.sh

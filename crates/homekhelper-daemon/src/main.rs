@@ -1894,14 +1894,14 @@ impl GenerationJobController for UnixSocketGenerationJobController {
             let mut paths = BTreeSet::new();
             for file in files {
                 let destination = self.artifact_destination(id, &file.path)?;
-                if !paths.insert(file.path) {
+                if !paths.insert(file.path.clone()) {
                     anyhow::bail!("generation artifact contains a duplicate path")
                 }
                 let parent = destination
                     .parent()
                     .context("generation artifact has no parent")?;
                 fs::create_dir_all(parent)?;
-                fs::write(destination, file.contents)?;
+                write_staged_generation_artifact(&destination, &file.path, &file.contents)?;
             }
             let manifest = root.join("generation.json");
             if !manifest.is_file() || fs::symlink_metadata(manifest)?.file_type().is_symlink() {
@@ -1921,6 +1921,44 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         let id = uuid::Uuid::parse_str(raw_id).context("invalid generation job id")?;
         self.start_generation_job(id).await
     }
+}
+
+/// Generation signatures bind file paths and contents, not host filesystem metadata. Apply a
+/// narrow, deterministic permission policy while staging: only the fixed runtime daemon entry
+/// may be executable; every other payload is regular data. This preserves the daemon execute bit
+/// through the builder's JSON/base64 transport without allowing arbitrary plugin payloads to
+/// become host executables.
+#[cfg(unix)]
+fn write_staged_generation_artifact(
+    destination: &Path,
+    relative_path: &str,
+    contents: &[u8],
+) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mode = if relative_path == "bin/homekhelperd" {
+        0o755
+    } else {
+        0o644
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(destination)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    fs::set_permissions(destination, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_staged_generation_artifact(
+    _destination: &Path,
+    _relative_path: &str,
+    _contents: &[u8],
+) -> Result<()> {
+    anyhow::bail!("signed generation staging requires Unix file permissions")
 }
 
 async fn shutdown_signal() {
@@ -3486,14 +3524,44 @@ mod tests {
         let staged = controller
             .stage(
                 &job.id,
-                vec![GenerationArtifactFile {
-                    path: "generation.json".into(),
-                    contents: br#"{"id":"00000000-0000-0000-0000-000000000001"}"#.to_vec(),
-                }],
+                vec![
+                    GenerationArtifactFile {
+                        path: "generation.json".into(),
+                        contents: br#"{"id":"00000000-0000-0000-0000-000000000001"}"#.to_vec(),
+                    },
+                    GenerationArtifactFile {
+                        path: "bin/homekhelperd".into(),
+                        contents: b"test daemon".to_vec(),
+                    },
+                    GenerationArtifactFile {
+                        path: "plugins/example.wasm".into(),
+                        contents: b"test module".to_vec(),
+                    },
+                ],
             )
             .await
             .unwrap();
         assert_eq!(staged.state, "staged");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let generation = controller.inbox.join(&staged.id).join("generation");
+            assert_eq!(
+                fs::metadata(generation.join("bin/homekhelperd"))
+                    .unwrap()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(generation.join("plugins/example.wasm"))
+                    .unwrap()
+                    .mode()
+                    & 0o777,
+                0o644
+            );
+        }
         let job_id = staged.id.parse::<uuid::Uuid>().unwrap();
         let expected_generation_id =
             uuid::Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
