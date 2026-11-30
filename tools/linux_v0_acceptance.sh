@@ -80,13 +80,45 @@ printf 'step\tstatus\texit_code\telapsed_seconds\tcommand\n' > "$results_file"
 printf 'Acceptance records: %s\n' "$record_directory"
 step_number=0
 candidate_artifact_ready=0
+format_command_label() {
+    local argument argument_upper argument_name quoted_argument label='' redact_next=0
+    for argument in "$@"; do
+        if (( redact_next )); then
+            argument=REDACTED
+            redact_next=0
+        else
+            argument_upper=${argument^^}
+            if [[ $argument_upper == --PASSWORD || $argument_upper == -PASSWORD \
+                || $argument_upper == --TOKEN || $argument_upper == -TOKEN \
+                || $argument_upper == --SECRET || $argument_upper == -SECRET \
+                || $argument_upper == --API-KEY || $argument_upper == -API-KEY \
+                || $argument_upper == --PRIVATE-KEY || $argument_upper == -PRIVATE-KEY ]]; then
+                redact_next=1
+            elif [[ $argument == *=* ]]; then
+                argument_name=${argument%%=*}
+                argument_upper=${argument_name^^}
+                case "$argument_upper" in
+                    *PASSWORD*|*TOKEN*|*SECRET*|*_KEY|*API-KEY*|*CREDENTIAL*)
+                        argument="$argument_name=REDACTED"
+                        ;;
+                esac
+            fi
+        fi
+        printf -v quoted_argument '%q' "$argument"
+        if [[ -n $label ]]; then
+            label+=' '
+        fi
+        label+=$quoted_argument
+    done
+    printf '%s' "$label"
+}
 run() {
     local started exit_code status log_file command_label
     step_number=$((step_number + 1))
     started=$SECONDS
     log_file=$(printf '%s/%02d.log' "$record_directory" "$step_number")
-    printf -v command_label '%q ' "$@"
-    printf '\n==> %s\n' "$*"
+    command_label=$(format_command_label "$@")
+    printf '\n==> %s\n' "$command_label"
     if "$@" 2>&1 | tee "$log_file"; then
         # Every integration gate verifies the signed candidate manifest and archive digest,
         # then rechecks every runtime binary against that signed inventory. This catches both

@@ -1250,6 +1250,42 @@ class AcceptanceHarnessTests(unittest.TestCase):
             self.assertIn("failed", (root / "results.tsv").read_text())
             self.assertFalse((root / "continued").exists())
 
+    def test_acceptance_command_records_redact_secret_environment_and_flag_values(self) -> None:
+        formatter = shell_function("format_command_label", "\nrun()")
+        runner = shell_function("run", "\nrecord_candidate_evidence")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            script = (
+                "set -euo pipefail\n"
+                f"record_directory={shlex.quote(str(root))}\n"
+                f"candidate_directory={shlex.quote(str(root / 'candidate'))}\n"
+                'results_file="$record_directory/results.tsv"\n'
+                "candidate_artifact_ready=0\n"
+                "step_number=0\n"
+                f"{formatter}\n{runner}\n"
+                "formatted=$(format_command_label env HOMEKHELPER_VM_ADMIN_PASSWORD=vm-secret "
+                "HOMEKHELPER_SIGNING_KEY=signing-secret --password cli-secret "
+                "--token api-secret bash -c true)\n"
+                "printf '%s\\n' \"$formatted\"\n"
+                "run env HOMEKHELPER_VM_ADMIN_PASSWORD=vm-secret "
+                "HOMEKHELPER_API_TOKEN=api-secret HOMEKHELPER_SIGNING_KEY=signing-secret "
+                "bash -c 'test -n \"$HOMEKHELPER_VM_ADMIN_PASSWORD\"'\n"
+            )
+            result = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, cwd=root
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            results = (root / "results.tsv").read_text()
+            for output in (result.stdout, results):
+                self.assertNotIn("vm-secret", output)
+                self.assertNotIn("api-secret", output)
+                self.assertNotIn("signing-secret", output)
+                self.assertIn("HOMEKHELPER_VM_ADMIN_PASSWORD=REDACTED", output)
+                self.assertIn("HOMEKHELPER_SIGNING_KEY=REDACTED", output)
+            self.assertIn("--password REDACTED", result.stdout)
+            self.assertIn("--token REDACTED", result.stdout)
+
     def test_candidate_evidence_binds_commit_archive_and_signature_digests(self) -> None:
         recorder = shell_function(
             "record_candidate_evidence", "\n# The non-mutating candidate checks"
