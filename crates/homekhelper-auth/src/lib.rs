@@ -1428,22 +1428,75 @@ impl AuthService {
         browser_session_token: &str,
         token: &str,
     ) -> Result<Subject> {
-        let subject = self.authenticate_session(browser_session_token)?;
-        let key = token_hash(token)?;
-        let Some(value) = self.state.get(HOST_ACCESS_TOKENS_NAMESPACE, &key)? else {
-            bail!("invalid or expired host filesystem elevation token")
+        let session_key = token_hash(browser_session_token)?;
+        let elevation_key = token_hash(token)?;
+        let now = now_unix()?;
+        let subject = self.state.transaction(|transaction| {
+            Self::authenticate_host_access_token_in_transaction(
+                transaction,
+                &session_key,
+                &elevation_key,
+                now,
+            )
+        })?;
+        subject.context("invalid or expired host filesystem elevation token")
+    }
+
+    fn authenticate_host_access_token_in_transaction(
+        transaction: &Transaction<'_>,
+        session_key: &str,
+        elevation_key: &str,
+        now: u64,
+    ) -> Result<Option<Subject>> {
+        let session_value = transaction
+            .query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (SESSIONS_NAMESPACE, session_key),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(session_value) = session_value else {
+            return Ok(None);
         };
-        let stored: StoredHostAccessToken = serde_json::from_str(&value)
-            .context("stored host filesystem elevation token is invalid")?;
-        if stored.expires_at_unix <= now_unix()?
-            || stored.user_id != subject.id
-            || stored.session_token_hash != token_hash(browser_session_token)?
-            || !subject.roles.contains("administrator")
-        {
-            let _ = self.state.delete(HOST_ACCESS_TOKENS_NAMESPACE, &key);
-            bail!("invalid or expired host filesystem elevation token")
+        let session: StoredSession =
+            serde_json::from_str(&session_value).context("stored session is invalid")?;
+        if session.expires_at_unix <= now {
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (SESSIONS_NAMESPACE, session_key),
+            )?;
+            return Ok(None);
         }
-        Ok(subject)
+
+        let user = Self::load_user_by_id_in_transaction(transaction, session.user_id)?;
+        if !user.user.enabled || !user.user.roles.contains("administrator") {
+            return Ok(None);
+        }
+
+        let elevation_value = transaction
+            .query_row(
+                "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                (HOST_ACCESS_TOKENS_NAMESPACE, elevation_key),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(elevation_value) = elevation_value else {
+            return Ok(None);
+        };
+        let elevation: StoredHostAccessToken = serde_json::from_str(&elevation_value)
+            .context("stored host filesystem elevation token is invalid")?;
+        if elevation.expires_at_unix <= now {
+            transaction.execute(
+                "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                (HOST_ACCESS_TOKENS_NAMESPACE, elevation_key),
+            )?;
+            return Ok(None);
+        }
+        if elevation.user_id != session.user_id || elevation.session_token_hash != session_key {
+            return Ok(None);
+        }
+
+        Ok(Some(user.user.subject()))
     }
 
     /// Immediately revoke a host-filesystem elevation minted by this exact administrator
@@ -2714,6 +2767,90 @@ mod tests {
             auth.authenticate_host_access_token(&first.token, &elevation.token)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn host_access_authentication_checks_current_session_role_and_token_atomically() {
+        let auth = service();
+        let administrator = auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let session = auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let elevation = auth
+            .issue_host_access_token(administrator.id, &session.token)
+            .unwrap();
+        let session_key = token_hash(&session.token).unwrap();
+        let elevation_key = token_hash(&elevation.token).unwrap();
+        let now = now_unix().unwrap();
+
+        // Model logout committing after an earlier session read but before elevation lookup.
+        // The atomic authenticator must see the missing session while the token still exists.
+        auth.state
+            .transaction(|transaction| {
+                transaction.execute(
+                    "DELETE FROM kv WHERE namespace=?1 AND key=?2",
+                    (SESSIONS_NAMESPACE, &session_key),
+                )?;
+                assert!(
+                    AuthService::authenticate_host_access_token_in_transaction(
+                        transaction,
+                        &session_key,
+                        &elevation_key,
+                        now,
+                    )?
+                    .is_none()
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            auth.state
+                .get(HOST_ACCESS_TOKENS_NAMESPACE, &elevation_key)
+                .unwrap()
+                .is_some(),
+            "a mismatched session must not delete another credential as a side effect"
+        );
+
+        // Reinstall the same session row and model an account demotion in the transaction
+        // while leaving the elevation row present. Authentication must load the current role,
+        // rather than trust a Subject loaded before the demotion committed.
+        let stored_session = serde_json::to_string(&StoredSession {
+            user_id: administrator.id,
+            expires_at_unix: now + SESSION_LIFETIME.as_secs(),
+            csrf_token: "test-session-csrf-token".into(),
+        })
+        .unwrap();
+        auth.state
+            .transaction(|transaction| {
+                transaction.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                    (SESSIONS_NAMESPACE, &session_key, stored_session),
+                )?;
+                let mut stored =
+                    AuthService::load_user_by_id_in_transaction(transaction, administrator.id)?;
+                stored.user.roles.remove("administrator");
+                transaction.execute(
+                    "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                    (
+                        USERS_NAMESPACE,
+                        &stored.user.username,
+                        serde_json::to_string(&stored)?,
+                    ),
+                )?;
+                assert!(
+                    AuthService::authenticate_host_access_token_in_transaction(
+                        transaction,
+                        &session_key,
+                        &elevation_key,
+                        now,
+                    )?
+                    .is_none()
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
