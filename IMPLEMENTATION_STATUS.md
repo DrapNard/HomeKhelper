@@ -61,6 +61,24 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - No host disk was opened, formatted, or used as a test target. Cargo cache cleanup removed 78.2 GiB
   of generated workspace build artifacts after the first full-gate attempt ran out of disk space.
 
+## Current-head signed installer verification — `f48fec9` — 2026-11-30
+
+- A fresh ephemeral signed candidate built from current HEAD `f48fec9d31b198a5180fb40b08a1102652fbf639`
+  passed the Debian 13 VM installer gate: install, same-payload upgrade, diagnostics, tamper
+  rejection, failed-upgrade rollback, and interrupted-update recovery. The restored service health
+  was `ok`.
+- The guest used system and Btrfs data QCOW2 overlays, one vCPU, restricted guest networking, and
+  loopback SSH. QEMU stopped, port 2297 closed, both overlays removed, and both base images passed
+  `qemu-img check` with hashes matching their pre-test values. No host block device was opened or
+  formatted. Candidate evidence is in `/var/tmp/homekhelper-verified-candidate.9rPo4Mnc`; guest
+  logs are in `/var/tmp/homekhelper-verified-current-585307a/`.
+- The OpenVSCode host wrapper now preserves bounded/redacted logs and distinguishes tunnel from
+  browser failure (`f48fec9`). Its diagnostic contract test passes. The real OpenVSCode edit/save
+  path remains unverified; this is lower priority than the already qualified Docker/Podman paths.
+- Debian single-node source gates are now green on the current functional code. External release
+  signing key/channel and an independent remote builder host are still not configured; macOS,
+  Fedora, SFTP, and multi-host qualification remain outside the selected Debian single-node scope.
+
 ## Debian single-node candidate verification — 2026-11-30
 
 - Signed candidate `7ce97f6dd874f8749d8d4a00be02de37302943bd` (archive SHA-256
