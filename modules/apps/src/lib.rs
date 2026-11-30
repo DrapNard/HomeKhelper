@@ -4316,6 +4316,26 @@ mod tests {
         );
         assert_eq!(reviewed["resolution"]["rollback_performed"], false);
         assert_eq!(plugin.list_compose_migrations().unwrap().len(), 1);
+        let reviewed_again = plugin.resolve_compose_migration_review(
+            serde_json::json!({
+                "id":uncertain_id,
+                "expected_revision":reviewed["revision"],
+                "confirmation":confirmation,
+                "note":"Inspected the workloads, volumes, and proxy state manually."
+            }),
+            reviewed_by,
+        );
+        assert!(
+            reviewed_again
+                .unwrap_err()
+                .to_string()
+                .contains("only an applying journal"),
+            "manual review is terminal and cannot re-open or replay the migration"
+        );
+        let retained_review = plugin.list_compose_migrations().unwrap();
+        assert_eq!(retained_review.len(), 1);
+        assert_eq!(retained_review[0].phase, ComposeMigrationPhase::Reviewed);
+        assert_eq!(retained_review[0].revision, reviewed["revision"]);
         assert!(
             plugin
                 .begin_compose_migration(serde_json::json!({
