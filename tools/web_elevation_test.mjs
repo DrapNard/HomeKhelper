@@ -1520,13 +1520,34 @@ function imageUpdateFixture({
     parseRuntimeContainerNames: parserContext.parseRuntimeContainerNames,
     parseRuntimeContainerState: parserContext.parseRuntimeContainerState,
     parseRuntimeNetworkNamesStrict: parserContext.parseRuntimeNetworkNamesStrict,
-    runtimeContainerIdentityForWorkload: (result, workloadId) => {
-      const records = JSON.parse(result.output || '[]').filter((record) =>
+    runtimeNameForDeployment: (deployment) =>
+      typeof deployment?.runtime_name === 'string' && deployment.runtime_name.trim()
+        ? deployment.runtime_name.trim()
+        : null,
+    runtimeTargetInput: (workloadId, runtimeName = null) => ({
+      id: workloadId,
+      ...(runtimeName ? { runtime_name: runtimeName } : {}),
+    }),
+    runtimeTargetInputForEntry: (entry) => ({
+      id: entry?.id,
+      ...(entry?.package?.deployment?.runtime_name
+        ? { runtime_name: entry.package.deployment.runtime_name }
+        : {}),
+    }),
+    runtimeContainerIdentityForWorkload: (result, workloadId, runtimeName = null) => {
+      const targetName = runtimeName || workloadId;
+      let inventory;
+      try {
+        inventory = JSON.parse(result.output || '[]');
+      } catch {
+        throw new Error('Runtime returned malformed container inventory.');
+      }
+      const records = inventory.filter((record) =>
         (Array.isArray(record.Names) ? record.Names : [record.Names]).some(
-          (name) => String(name).replaceAll('/', '') === workloadId,
+          (name) => String(name).replaceAll('/', '') === targetName,
         ),
       );
-      if (records.length > 1) throw new Error(`duplicate runtime identity for ${workloadId}`);
+      if (records.length > 1) throw new Error(`duplicate runtime identity for ${targetName}`);
       return records.length
         ? { expected_runtime_id: records[0].ID, runtimeState: records[0].State }
         : null;
@@ -1619,8 +1640,9 @@ function imageUpdateFixture({
         };
       }
       if (operation === 'list_networks') return { output: '[{"Name":"media-private"}]' };
-      if (operation === 'start' && replaceCandidateBeforeStart && containers.has(input.id)) {
-        containers.get(input.id).runtimeId = 'c'.repeat(64);
+      const runtimeTarget = input.runtime_name || input.id;
+      if (operation === 'start' && replaceCandidateBeforeStart && containers.has(runtimeTarget)) {
+        containers.get(runtimeTarget).runtimeId = 'c'.repeat(64);
         replaceCandidateBeforeStart = false;
       }
       if (
@@ -1629,7 +1651,7 @@ function imageUpdateFixture({
         ) &&
         input.expected_runtime_id
       ) {
-        const container = containers.get(input.id);
+        const container = containers.get(runtimeTarget);
         if (!container || container.runtimeId !== input.expected_runtime_id) {
           throw new Error('runtime identity changed before mutation');
         }
@@ -1641,7 +1663,7 @@ function imageUpdateFixture({
         }
       }
       if (operation === 'stop') {
-        const container = containers.get(input.id);
+        const container = containers.get(runtimeTarget);
         if (!container) throw new Error('container missing');
         if (failStop) {
           failStop = false;
@@ -1651,25 +1673,25 @@ function imageUpdateFixture({
         return {};
       }
       if (operation === 'remove') {
-        if (!containers.has(input.id)) throw new Error('container missing');
+        if (!containers.has(runtimeTarget)) throw new Error('container missing');
         if (failRemove) {
           failRemove = false;
           throw new Error('remove response failed');
         }
-        containers.delete(input.id);
+        containers.delete(runtimeTarget);
         return {};
       }
       if (operation === 'rename') {
-        const container = containers.get(input.id);
+        const container = containers.get(runtimeTarget);
         if (!container || containers.has(input.new_id))
           throw new Error('container rename rejected');
-        containers.delete(input.id);
+        containers.delete(runtimeTarget);
         containers.set(input.new_id, container);
         return {};
       }
       if (operation === 'create') {
-        if (runtimeNameCollisionOnCreate && !containers.has(input.id)) {
-          containers.set(input.id, {
+        if (runtimeNameCollisionOnCreate && !containers.has(runtimeTarget)) {
+          containers.set(runtimeTarget, {
             runtimeId: 'c'.repeat(64),
             image: input.image,
             ports: input.ports,
@@ -1677,8 +1699,8 @@ function imageUpdateFixture({
             writableLayer: 'concurrent-workload-layer',
           });
         }
-        if (containers.has(input.id)) throw new Error('container name is already taken');
-        containers.set(input.id, {
+        if (containers.has(runtimeTarget)) throw new Error('container name is already taken');
+        containers.set(runtimeTarget, {
           runtimeId: 'b'.repeat(64),
           image: input.image,
           ports: input.ports,
@@ -1691,7 +1713,7 @@ function imageUpdateFixture({
         return { output: 'b'.repeat(64) };
       }
       if (operation === 'start') {
-        const container = containers.get(input.id);
+        const container = containers.get(runtimeTarget);
         if (!container) throw new Error('container missing');
         if (
           candidateStartFailurePending &&
@@ -1705,7 +1727,7 @@ function imageUpdateFixture({
         return {};
       }
       if (operation === 'restart') {
-        const container = containers.get(input.id);
+        const container = containers.get(runtimeTarget);
         if (!container) throw new Error('container missing');
         container.running = true;
         return {};
@@ -1935,7 +1957,7 @@ assert.ok(
   'the candidate is removed before reverting the copied data receipt',
 );
 const restoreOriginalEventIndex = failedAfterVolumeCopy.events.findIndex(
-  (event) => event.operation === 'rename' && event.input.id.startsWith('hk-rb-'),
+  (event) => event.operation === 'rename' && event.input.runtime_name?.startsWith('hk-rb-'),
 );
 const restoreOriginalStartIndex = failedAfterVolumeCopy.events.findIndex(
   (event, index) =>
@@ -1986,7 +2008,7 @@ assert.ok(
     (event) => event.operation === 'recover_managed_volume_copies',
   ) <
     failedStorageRootEdit.events.findIndex(
-      (event) => event.operation === 'rename' && event.input.id.startsWith('hk-rb-'),
+      (event) => event.operation === 'rename' && event.input.runtime_name?.startsWith('hk-rb-'),
     ),
   'interrupted-copy staging recovery runs before the old workload is restored',
 );
@@ -3038,6 +3060,7 @@ function composeExternalRouteEditFixture() {
       previous.id,
       {
         runtimeId: 'a'.repeat(64),
+        workloadId: previous.id,
         exists: true,
         running: true,
         image: previous.package.image,
@@ -3059,6 +3082,7 @@ function composeExternalRouteEditFixture() {
   let addProxyDuringPreflight = false;
   const operation = async (plugin, name, input) => {
     events.push({ plugin, operation: name, input: structuredClone(input) });
+    const runtimeTarget = input.runtime_name || input.id;
     if (plugin === 'apps.core') {
       if (name === 'list_catalog') return structuredClone(catalog);
       if (name === 'list') return structuredClone(apps);
@@ -3115,6 +3139,7 @@ function composeExternalRouteEditFixture() {
             [...containers.entries()].map(([id, container]) => ({
               ID: container.runtimeId,
               Names: [id],
+              Labels: { 'io.homekhelper.workload-id': container.workloadId },
               State: container.running ? 'running' : 'created',
             })),
           ),
@@ -3125,25 +3150,26 @@ function composeExternalRouteEditFixture() {
       }
       if (name.startsWith('preflight_')) return { authorized: true };
       if (name === 'stop' || name === 'restart' || name === 'start') {
-        const container = containers.get(input.id);
+        const container = containers.get(runtimeTarget);
         if (!container) throw new Error('container missing');
         container.running = name !== 'stop';
         return {};
       }
       if (name === 'remove') {
-        containers.delete(input.id);
+        containers.delete(runtimeTarget);
         return {};
       }
       if (name === 'rename') {
-        const container = containers.get(input.id);
+        const container = containers.get(runtimeTarget);
         if (!container || containers.has(input.new_id)) throw new Error('rename rejected');
-        containers.delete(input.id);
+        containers.delete(runtimeTarget);
         containers.set(input.new_id, container);
         return {};
       }
       if (name === 'create') {
-        containers.set(input.id, {
+        containers.set(runtimeTarget, {
           runtimeId: 'b'.repeat(64),
+          workloadId: input.id,
           exists: true,
           running: false,
           image: input.image,
@@ -3513,7 +3539,9 @@ runtimeRemovalContext.pluginOperation = async (_plugin, operation, input) => {
   if (operation === 'list') {
     return {
       output: failedRemovalState.present
-        ? JSON.stringify([{ Names: ['media-web'], State: failedRemovalState.state }])
+        ? JSON.stringify([
+            { ID: 'd'.repeat(64), Names: ['media-web'], State: failedRemovalState.state },
+          ])
         : '[]',
     };
   }
@@ -3544,7 +3572,7 @@ runtimeRemovalContext.pluginOperation = async (_plugin, operation) => {
   if (operation === 'list') {
     return {
       output: lostRemovalState.present
-        ? JSON.stringify([{ Names: ['media-web'], State: 'running' }])
+        ? JSON.stringify([{ ID: 'd'.repeat(64), Names: ['media-web'], State: 'running' }])
         : '[]',
     };
   }
@@ -3570,7 +3598,9 @@ const stoppedRemovalEvents = [];
 runtimeRemovalContext.pluginOperation = async (_plugin, operation) => {
   stoppedRemovalEvents.push(operation);
   if (operation === 'list') {
-    return { output: JSON.stringify([{ Names: ['media-web'], State: 'stopped' }]) };
+    return {
+      output: JSON.stringify([{ ID: 'd'.repeat(64), Names: ['media-web'], State: 'stopped' }]),
+    };
   }
   if (operation === 'remove') throw new Error('stopped workload removal failed');
   throw new Error(`unexpected runtime operation ${operation}`);
