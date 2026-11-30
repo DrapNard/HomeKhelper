@@ -499,6 +499,15 @@ fn activate_generation(_: &Cli, _: Uuid) -> Result<()> {
 }
 
 fn read_job(inbox: &Path, id: Uuid) -> Result<BuildJob> {
+    let inbox_metadata = fs::symlink_metadata(inbox).context("inspect build job inbox")?;
+    if !inbox_metadata.is_dir()
+        || inbox_metadata.file_type().is_symlink()
+        || inbox_metadata.mode() & 0o777 != 0o700
+        || inbox_metadata.mode() & 0o7000 != 0
+    {
+        bail!("build job inbox must be a private real directory")
+    }
+
     let path = inbox.join(format!("{id}.json"));
     let file = fs::OpenOptions::new()
         .read(true)
@@ -506,8 +515,12 @@ fn read_job(inbox: &Path, id: Uuid) -> Result<BuildJob> {
         .open(&path)
         .context("open build job without following links")?;
     let metadata = file.metadata().context("inspect opened build job")?;
-    if !metadata.is_file() {
-        bail!("build job must be a regular file")
+    if !metadata.is_file()
+        || metadata.uid() != inbox_metadata.uid()
+        || metadata.mode() & 0o777 != 0o600
+        || metadata.mode() & 0o7000 != 0
+    {
+        bail!("build job must be a private regular file owned by the inbox owner")
     }
     if metadata.len() > MAX_BUILD_JOB_BYTES {
         bail!("build job exceeds its size limit")
@@ -830,20 +843,26 @@ mod tests {
         assert_eq!(removal_job.plugin_operation.as_deref(), Some("remove"));
         let invalid_operation_inbox = temporary_directory("invalid-plugin-operation");
         fs::create_dir_all(&invalid_operation_inbox).unwrap();
+        fs::set_permissions(&invalid_operation_inbox, fs::Permissions::from_mode(0o700)).unwrap();
         let invalid_operation_id = Uuid::new_v4();
+        let invalid_operation_job =
+            invalid_operation_inbox.join(format!("{invalid_operation_id}.json"));
         fs::write(
-            invalid_operation_inbox.join(format!("{invalid_operation_id}.json")),
+            &invalid_operation_job,
             r#"{"format_version":1,"activate":true,"plugin_operation":"shell"}"#,
         )
         .unwrap();
+        fs::set_permissions(&invalid_operation_job, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_job(&invalid_operation_inbox, invalid_operation_id).is_err());
         fs::remove_dir_all(invalid_operation_inbox).unwrap();
 
         let inbox = temporary_directory("job-metadata");
         fs::create_dir_all(&inbox).unwrap();
+        fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700)).unwrap();
         let id = Uuid::new_v4();
+        let job_path = inbox.join(format!("{id}.json"));
         fs::write(
-            inbox.join(format!("{id}.json")),
+            &job_path,
             serde_json::to_vec(&serde_json::json!({
                 "format_version": 1,
                 "activate": true,
@@ -856,6 +875,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        fs::set_permissions(&job_path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             read_job(&inbox, id).unwrap().state.as_deref(),
             Some("staging")
@@ -870,10 +890,12 @@ mod tests {
 
         let inbox = temporary_directory("bounded-job");
         fs::create_dir_all(&inbox).unwrap();
+        fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700)).unwrap();
 
         let linked_id = Uuid::new_v4();
         let outside = inbox.join("outside.json");
         fs::write(&outside, r#"{"format_version":1,"activate":false}"#).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&outside, inbox.join(format!("{linked_id}.json"))).unwrap();
         assert!(read_job(&inbox, linked_id).is_err());
 
@@ -884,6 +906,29 @@ mod tests {
         )
         .unwrap();
         assert!(read_job(&inbox, oversized_id).is_err());
+        fs::remove_dir_all(inbox).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_job_reader_requires_private_inbox_and_job_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let inbox = temporary_directory("private-job");
+        fs::create_dir_all(&inbox).unwrap();
+        let id = Uuid::new_v4();
+        let job_path = inbox.join(format!("{id}.json"));
+        fs::write(&job_path, r#"{"format_version":1,"activate":false}"#).unwrap();
+        fs::set_permissions(&job_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // The daemon writes jobs beneath an exact 0700 inbox. A broader directory mode would let
+        // other local accounts inject deployment requests into the root worker's input queue.
+        assert!(read_job(&inbox, id).is_err());
+        fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_job(&inbox, id).is_ok());
+
+        fs::set_permissions(&job_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_job(&inbox, id).is_err());
         fs::remove_dir_all(inbox).unwrap();
     }
 
