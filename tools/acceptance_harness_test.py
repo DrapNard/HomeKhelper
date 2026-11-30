@@ -593,6 +593,12 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('candidate_commit == "$(git -C "$source_root" rev-parse HEAD)"', PASSKEY_VM_GATE)
         self.assertIn('artifact_path="target/debug/$binary"', PASSKEY_VM_GATE)
         self.assertIn('sha256sum --check --status', PASSKEY_VM_GATE)
+        self.assertIn('chmod 0700 "$extracted_binary"', PASSKEY_VM_GATE)
+        self.assertIn(
+            "rm -f -- /tmp/homekhelperd /tmp/homectl /tmp/ui_browser_vm_e2e.py /tmp/passkey_browser_vm_e2e.py",
+            PASSKEY_VM_GATE,
+        )
+        self.assertIn("trap cleanup EXIT", PASSKEY_VM_GATE)
         self.assertIn("Running passkey and browser-recovery flow against signed candidate", PASSKEY_VM_GATE)
 
     def test_passkey_https_proxy_preserves_nonstandard_origin_port(self) -> None:

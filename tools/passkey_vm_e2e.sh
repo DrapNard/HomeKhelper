@@ -56,12 +56,14 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
     extracted_binary="$candidate_stage/$binary"
     tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" -- "$artifact_path" \
       > "$extracted_binary"
-    chmod 0600 "$extracted_binary"
     actual_digest="$(sha256sum -- "$extracted_binary" | cut -d ' ' -f 1)"
     [[ $actual_digest == "$expected_digest" ]] || {
       printf 'signed candidate payload digest mismatch for %s\n' "$artifact_path" >&2
       exit 2
     }
+    # The enclosing staging directory is private; preserve executable mode for the exact
+    # verified payloads before SCP, which otherwise copies their non-executable extraction mode.
+    chmod 0700 "$extracted_binary"
   done
   daemon_binary="$candidate_stage/homekhelperd"
   homectl_binary="$candidate_stage/homectl"
@@ -79,6 +81,26 @@ ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHosts
 set -euo pipefail
 readonly expected_daemon_digest="$1"
 readonly expected_homectl_digest="$2"
+test_root=''
+app_root=''
+cleanup() {
+  local status=$?
+  trap - EXIT HUP INT TERM
+  if [[ -n ${test_root:-} && -f $test_root/nginx.conf ]]; then
+    nginx -c "$test_root/nginx.conf" -p "$test_root" -s quit >/dev/null 2>&1 || true
+  fi
+  if [[ -n ${app_root:-} && -f $app_root/daemon.pid ]]; then
+    kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
+  fi
+  if [[ -n ${test_root:-} ]]; then rm -rf -- "$test_root"; fi
+  if [[ -n ${app_root:-} ]]; then rm -rf -- "$app_root"; fi
+  rm -f -- /tmp/homekhelperd /tmp/homectl /tmp/ui_browser_vm_e2e.py /tmp/passkey_browser_vm_e2e.py
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 printf '%s\n' "$expected_daemon_digest  /tmp/homekhelperd" "$expected_homectl_digest  /tmp/homectl" \
   | sha256sum --check --status
 readonly test_root=$(mktemp -d /tmp/homekhelper-passkey-e2e.XXXXXX)
@@ -86,12 +108,6 @@ readonly app_root=$(mktemp -d /var/lib/homekhelper-passkey-e2e.XXXXXX)
 readonly port_offset=$(( $$ % 10000 ))
 readonly daemon_port=$(( 20000 + port_offset ))
 readonly https_port=$(( 30000 + port_offset ))
-cleanup() {
-  nginx -c "$test_root/nginx.conf" -p "$test_root" -s quit >/dev/null 2>&1 || true
-  [[ -f $app_root/daemon.pid ]] && kill "$(cat "$app_root/daemon.pid")" 2>/dev/null || true
-  rm -rf -- "$test_root" "$app_root"
-}
-trap cleanup EXIT
 export DEBIAN_FRONTEND=noninteractive
 # The browser E2E runs the daemon as the exact unprivileged service identity used by the package.
 # Provision only that account on a pristine guest, then fail closed if an existing account differs.
