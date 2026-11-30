@@ -6994,23 +6994,38 @@ fn backup_file(target: &Path, backup_directory: &Path) -> Result<Option<PathBuf>
 }
 
 fn restore_backups(backups: &[(PathBuf, Option<PathBuf>)]) -> Result<()> {
+    let mut failures = Vec::new();
     for (target, backup) in backups {
-        match backup {
-            Some(backup) => {
-                let content = fs::read(backup)?;
-                write_file_atomic(target, &content)?;
-            }
+        let result = match backup {
+            Some(backup) => fs::read(backup)
+                .with_context(|| format!("read rollback backup for {}", target.display()))
+                .and_then(|content| {
+                    write_file_atomic(target, &content)
+                        .with_context(|| format!("restore configuration {}", target.display()))
+                }),
             None => match fs::symlink_metadata(target) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    bail!("privileged configuration target must not be a symbolic link")
-                }
-                Ok(_) => fs::remove_file(target)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Ok(metadata) if metadata.file_type().is_symlink() => Err(anyhow!(
+                    "privileged configuration target must not be a symbolic link"
+                )),
+                Ok(_) => fs::remove_file(target).with_context(|| {
+                    format!("remove newly created configuration {}", target.display())
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
             },
+        };
+        if let Err(error) = result {
+            failures.push(format!("{}: {error:#}", target.display()));
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!(
+            "could not restore all configuration backups: {}",
+            failures.join("; ")
+        )
+    }
 }
 
 #[cfg(test)]
@@ -7384,6 +7399,48 @@ mod tests {
             openvscode_uid: 1000,
             openvscode_gid: 1000,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_backups_attempts_every_target_after_a_failure() {
+        use std::os::unix::fs::symlink;
+
+        let paths = paths("restore-all-config-backups");
+        let blocked_target = paths.samba_include.clone();
+        let outside_target = paths.samba_main.clone();
+        symlink(&outside_target, &blocked_target).unwrap();
+        let blocked_backup = paths.backup_directory.join("blocked.bak");
+        let later_backup = paths.backup_directory.join("later.bak");
+        fs::create_dir_all(&paths.backup_directory).unwrap();
+        fs::write(&blocked_backup, "must not follow symlink").unwrap();
+        fs::write(&later_backup, "previous NFS config").unwrap();
+        fs::write(&paths.nfs_exports, "new NFS config").unwrap();
+
+        let error = restore_backups(&[
+            (blocked_target.clone(), Some(blocked_backup)),
+            (paths.nfs_exports.clone(), Some(later_backup)),
+        ])
+        .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("could not restore all configuration backups"));
+        assert!(message.contains(&blocked_target.display().to_string()));
+        assert!(
+            fs::symlink_metadata(&blocked_target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_target).unwrap(),
+            format!("[global]\ninclude = {}\n", blocked_target.display())
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.nfs_exports).unwrap(),
+            "previous NFS config"
+        );
+        fs::remove_dir_all(blocked_target.parent().unwrap()).unwrap();
     }
 
     #[test]
