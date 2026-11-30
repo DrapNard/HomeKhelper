@@ -2789,6 +2789,76 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn plugin_start_and_stop_manage_mount_event_listener_lifecycle() {
+        let events = EventBus::new(8);
+        let mut observer = events.subscribe();
+        let plugin = BackupRemovablePlugin::new("/tmp/homekhelper-removable-source", "/tmp");
+        plugin
+            .init(PluginContext {
+                events: events.clone(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        plugin.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.subscriber_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("plugin start should subscribe to managed-mount events");
+
+        events.publish(Event::new(
+            STORAGE_MOUNT_CHANGED_TOPIC,
+            "storage.mount",
+            serde_json::json!({"mount_path":"/private/mount"}),
+        ));
+        let mut refresh = None;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while refresh.is_none() {
+                let event = observer.recv().await.unwrap();
+                if event.topic == "backup.removable.media.changed" {
+                    refresh = Some(event);
+                }
+            }
+        })
+        .await
+        .expect("plugin listener should forward a removable-media refresh");
+        let refresh = refresh.unwrap();
+        assert_eq!(refresh.payload, serde_json::json!({"state":"changed"}));
+        assert!(!refresh.payload.to_string().contains("/private/mount"));
+
+        plugin.stop().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.subscriber_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("plugin stop should release its event listener");
+
+        plugin.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.subscriber_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("plugin start should recreate its event listener after restart");
+        plugin.stop().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.subscriber_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("plugin stop should release the restarted event listener");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn lagged_mount_event_listener_requests_inventory_refresh() {
         let events = EventBus::new(4);
         let mut observer = events.subscribe();

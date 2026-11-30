@@ -84,6 +84,7 @@ readonly post_rotation_package="$temp_root/recovery-package-after-rotation"
 readonly source_credential="$temp_root/source/secrets/integration/tpm-e2e.cred"
 readonly imported_record="$temp_root/imported/secrets/integration/tpm-e2e.secret"
 readonly imported_probe="$temp_root/imported/secrets/integration/tpm-probe.secret"
+readonly imported_tpm_wrapper="$temp_root/imported/secrets/.homekhelper-recoverable-v1/host/vault/data-key.cred"
 readonly recovery_key="$(openssl rand -hex 32)"
 readonly replacement_recovery_key="$(openssl rand -hex 32)"
 readonly secret="$(openssl rand -hex 32)"
@@ -167,4 +168,25 @@ printf '%s' "$replacement_recovery_key" | python3 -c "$key_to_stdin" \
         >/dev/null 2>/dev/null
 assert_secret_not_on_disk "$secret"
 assert_secret_not_on_disk "$probe_secret"
-printf '%s\n' 'Host TPM dual-wrapper SecretStore write/read, recovery-key rotation, and rejection checks passed.'
+
+stage='host TPM in-place wrapper-loss and rebind recovery'
+mv -- "$imported_tpm_wrapper" "$temp_root/imported-tpm-wrapper.unavailable"
+if printf '%s' "$secret" | run_homectl secret verify integration tpm-e2e \
+    --state-path "$imported_state" >/dev/null 2>"$temp_root/missing-wrapper-rejection.log"; then
+    printf '%s\n' 'SecretStore unexpectedly opened while its TPM wrapper was missing.' >&2
+    exit 1
+fi
+test ! -e "$imported_tpm_wrapper"
+grep -F -- 'secret backend unavailable' "$temp_root/missing-wrapper-rejection.log" >/dev/null
+printf '%s' "$replacement_recovery_key" | python3 -c "$key_to_stdin" \
+    | run_homectl secret recovery-tpm-rebind --state-path "$imported_state" \
+        >/dev/null 2>/dev/null
+test -f "$imported_tpm_wrapper"
+test "$(stat -c '%a' "$imported_tpm_wrapper")" = 600
+printf '%s' "$secret" | run_homectl secret verify integration tpm-e2e \
+    --state-path "$imported_state" >/dev/null 2>/dev/null
+printf '%s' "$probe_secret" | run_homectl secret verify integration tpm-probe \
+    --state-path "$imported_state" >/dev/null 2>/dev/null
+assert_secret_not_on_disk "$secret"
+assert_secret_not_on_disk "$probe_secret"
+printf '%s\n' 'Host TPM SecretStore write/read, recovery-key rotation, rejection, and in-place TPM rebind checks passed.'

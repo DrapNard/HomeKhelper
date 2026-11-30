@@ -38,6 +38,7 @@ CONTAINER_REMOVAL_UI_GATE = (
     Path(__file__).parent / "container_removal_ui_vm_e2e.sh"
 ).read_text()
 DOCKER_VM_GATE = (Path(__file__).parent / "docker_vm_e2e.sh").read_text()
+TPM_HOST_GATE = (Path(__file__).parent / "tpm_host_e2e.sh").read_text()
 COMPOSE_STARTUP_RECOVERY_GATE = (
     Path(__file__).parent / "compose_startup_recovery_vm_e2e.sh"
 ).read_text()
@@ -92,6 +93,36 @@ def shell_function(name: str, next_comment: str) -> str:
 
 
 class AcceptanceHarnessTests(unittest.TestCase):
+    def test_host_tpm_e2e_rebinds_only_its_disposable_vault(self):
+        temp_guard = TPM_HOST_GATE.index('case "$temp_root" in')
+        imported_wrapper = TPM_HOST_GATE.index(
+            'readonly imported_tpm_wrapper="$temp_root/imported/secrets/'
+        )
+        wrapper_move = TPM_HOST_GATE.index(
+            'mv -- "$imported_tpm_wrapper" "$temp_root/imported-tpm-wrapper.unavailable"'
+        )
+        missing_wrapper_probe = TPM_HOST_GATE.index(
+            'run_homectl secret verify integration tpm-e2e \\\n    --state-path "$imported_state"',
+            wrapper_move,
+        )
+        rebind = TPM_HOST_GATE.index(
+            'run_homectl secret recovery-tpm-rebind --state-path "$imported_state"'
+        )
+        verify_rebound_secrets = TPM_HOST_GATE.rindex(
+            'run_homectl secret verify integration tpm-probe \\\n    --state-path "$imported_state"'
+        )
+        self.assertLess(temp_guard, imported_wrapper)
+        self.assertLess(imported_wrapper, wrapper_move)
+        self.assertLess(wrapper_move, missing_wrapper_probe)
+        self.assertLess(missing_wrapper_probe, rebind)
+        self.assertLess(rebind, verify_rebound_secrets)
+        self.assertIn("test ! -e \"$imported_tpm_wrapper\"", TPM_HOST_GATE)
+        self.assertIn("test \"$(stat -c '%a' \"$imported_tpm_wrapper\")\" = 600", TPM_HOST_GATE)
+        self.assertIn("grep -F -- 'secret backend unavailable'", TPM_HOST_GATE)
+        self.assertIn('printf \'%s\' "$replacement_recovery_key"', TPM_HOST_GATE)
+        self.assertIn('assert_secret_not_on_disk "$secret"', TPM_HOST_GATE[rebind:])
+        self.assertIn('assert_secret_not_on_disk "$probe_secret"', TPM_HOST_GATE[rebind:])
+
     def test_luks_recovery_browser_gate_is_exposed_with_required_credentials(self):
         target = MAKEFILE.split("luks-recovery-browser-vm-e2e:", 1)[1].split(
             "\ngeneration-vm-e2e:", 1
