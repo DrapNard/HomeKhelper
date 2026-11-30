@@ -72,6 +72,7 @@ smb_response_file="\$(mktemp)"
 smb_id='integration-smb-e2e'
 failed_smb_id='integration-smb-failed'
 nfs_id='integration-nfs-e2e'
+nfs_failed_id='integration-nfs-reload-failed'
 invalid_nfs_id='integration-nfs-invalid-cidr'
 testparm_failure_id='integration-smb-testparm-failure'
 unsafe_smb_user_id='integration-smb-unsafe-user'
@@ -86,10 +87,13 @@ smbd_stopped=false
 testparm_real=''
 testparm_original=''
 testparm_failure_marker='/run/homekhelper-e2e-testparm-fail'
+nfs_reload_marker='/run/homekhelper-e2e-exportfs-fail'
 pdbedit_real=''
 pdbedit_original=''
 smbpasswd_real=''
 smbpasswd_original=''
+exportfs_real=''
+exportfs_original=''
 cleanup() {
   if [ "\$run_samba_browser_e2e" = 1 ] && [ -d "\$shares/\$smb_id" ]; then
     chmod 0700 "\$shares/\$smb_id" || true
@@ -106,6 +110,7 @@ cleanup() {
     runuser -u homekhelper -- /usr/bin/homectl secret delete shares.samba "\$smb_ui_secret_key" --state-path /var/lib/homekhelper/homekhelper.db --i-understand-this-deletes-the-secret >/dev/null 2>&1 || true
   fi
   rm -f -- "\$testparm_failure_marker"
+  rm -f -- "\$nfs_reload_marker"
   if [ -n "\$testparm_original" ] && [ -e "\$testparm_original" ]; then
     mv -f -- "\$testparm_original" "\$testparm_real"
     testparm_original=''
@@ -118,13 +123,17 @@ cleanup() {
     mv -f -- "\$smbpasswd_original" "\$smbpasswd_real"
     smbpasswd_original=''
   fi
+  if [ -n "\$exportfs_original" ] && [ -e "\$exportfs_original" ]; then
+    mv -f -- "\$exportfs_original" "\$exportfs_real"
+    exportfs_original=''
+  fi
   if [ "\$smbd_stopped" = true ]; then
     systemctl start smbd 2>/dev/null || true
   fi
   umount "\$nfs_mount" 2>/dev/null || true
   rmdir "\$nfs_mount" 2>/dev/null || true
   if [ -n "\$csrf" ]; then
-    for id in "\$smb_id" "\$failed_smb_id" "\$nfs_id" "\$invalid_nfs_id" \
+    for id in "\$smb_id" "\$failed_smb_id" "\$nfs_id" "\$nfs_failed_id" "\$invalid_nfs_id" \
       "\$testparm_failure_id" "\$unsafe_smb_user_id" "\$missing_smb_user_id"; do
       curl -q --silent --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove || true
     done
@@ -141,6 +150,7 @@ cleanup() {
   rmdir "\$shares/\$smb_id" 2>/dev/null || true
   rmdir "\$shares/\$failed_smb_id" 2>/dev/null || true
   rmdir "\$shares/\$nfs_id" 2>/dev/null || true
+  rmdir "\$shares/\$nfs_failed_id" 2>/dev/null || true
   rmdir "\$shares/\$invalid_nfs_id" 2>/dev/null || true
   rmdir "\$shares/\$testparm_failure_id" 2>/dev/null || true
   rmdir "\$shares/\$unsafe_smb_user_id" 2>/dev/null || true
@@ -486,6 +496,39 @@ if [ "\$run_samba_browser_e2e" = 1 ]; then
   chmod 0700 "\$shares/\$smb_id"
 fi
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$smb_id\"}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/remove
+# Force a real one-shot `exportfs -ra` failure inside this disposable guest. The helper must
+# restore the generated exports file, reload the old state successfully, and the API must restore
+# its desired-state record. The EXIT trap restores the packaged executable even if an assertion
+# below fails.
+install --directory --owner root --group homekhelper --mode 0750 "\$shares/\$nfs_failed_id"
+exports_before_nfs_failure=\$(digest_or_absent "\$exports_file")
+exportfs_path=\$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v exportfs)
+exportfs_real=\$(readlink -f "\$exportfs_path")
+test -x "\$exportfs_real"
+exportfs_original="\$exportfs_real.homekhelper-e2e-original"
+test ! -e "\$exportfs_original"
+cp --preserve=mode,ownership,timestamps "\$exportfs_real" "\$exportfs_original"
+printf '#!/bin/sh\\nif [ -e %s ]; then\\n  rm -f -- %s\\n  exit 1\\nfi\\nexec %s "\$@"\\n' \\
+  "\$nfs_reload_marker" "\$nfs_reload_marker" "\$exportfs_original" > "\$exportfs_real"
+chmod --reference="\$exportfs_original" "\$exportfs_real"
+touch "\$nfs_reload_marker"
+nfs_reload_failure_status=\$(curl -q --silent --show-error --output "\$smb_response_file" --write-out '%{http_code}' --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_failed_id\",\"name\":\"NFS reload failure E2E\",\"path\":\"\$nfs_failed_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert)
+test "\$nfs_reload_failure_status" = 400
+python3 - "\$smb_response_file" <<'PY'
+import json, sys
+error = json.load(open(sys.argv[1], encoding='utf-8'))['error']
+assert error.startswith('share apply failed; previous definition was restored'), error
+PY
+mv -f -- "\$exportfs_original" "\$exportfs_real"
+exportfs_original=''
+test "\$exports_before_nfs_failure" = "\$(digest_or_absent "\$exports_file")"
+if exportfs -v | grep --fixed-strings --quiet "\$shares/\$nfs_failed_id"; then
+  echo 'Failed NFS export remained active after rollback.' >&2
+  exit 1
+fi
+nfs_failure_share_list=\$(curl -q --fail --silent --show-error --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data '{}' http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/list)
+! printf '%s' "\$nfs_failure_share_list" | grep --fixed-strings --quiet "\$nfs_failed_id"
+printf '%s\\n' 'NFS exportfs failure restored the previous exports file and share state.'
 unset admin_password
 curl -q --fail --silent --show-error --output /dev/null --cookie "\$jar" --header "x-csrf-token: \$csrf" --header 'content-type: application/json' --data "{\"id\":\"\$nfs_id\",\"name\":\"Integration NFS E2E\",\"path\":\"\$nfs_id\",\"protocol\":\"nfs\",\"read_only\":true,\"allowed_clients\":[\"127.0.0.1\"]}" http://127.0.0.1:9080/api/v1/plugins/shares.core/operations/upsert
 exportfs -v | grep --fixed-strings --quiet "\$shares/\$nfs_id"
