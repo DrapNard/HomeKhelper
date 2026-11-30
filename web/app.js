@@ -2022,6 +2022,57 @@ function isActiveGenerationJob(job) {
   return Boolean(job && ['building', 'installing'].includes(job.state));
 }
 
+async function retryPluginGenerationJob(root, job, retryButton) {
+  if (!job?.plugin_id || !['install', 'remove'].includes(job.plugin_operation)) return;
+
+  retryButton.disabled = true;
+  const requiresFreshJob = /stale base generation|different signed generation/i.test(
+    job.message || '',
+  );
+  const jobId = requiresFreshJob ? crypto.randomUUID() : job.id;
+  const request =
+    job.plugin_operation === 'remove'
+      ? {
+          job_id: jobId,
+          plugin_id: job.plugin_id,
+          confirmation: `REMOVE PLUGIN ${job.plugin_id}`,
+        }
+      : {
+          job_id: jobId,
+          plugin_id: job.plugin_id,
+          version_requirement: job.version_requirement || '*',
+        };
+  const endpoint =
+    job.plugin_operation === 'remove'
+      ? '/api/v1/generations/plugins/remove'
+      : '/api/v1/generations/plugins/install';
+
+  rememberPendingPluginInstall({
+    id: jobId,
+    plugin_id: job.plugin_id,
+    operation: job.plugin_operation,
+    version_requirement: job.version_requirement || '*',
+  });
+  try {
+    const retriedJob = await json(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    toast(
+      `${job.plugin_operation === 'remove' ? 'Plugin removal' : 'Plugin installation'} ${retriedJob.state || 'resumed'}.`,
+    );
+    const refreshed = await refreshGenerationJobsAfterSubmission(
+      root,
+      'The plugin request was accepted, but its status could not be refreshed.',
+    );
+    if (!refreshed) retryButton.disabled = false;
+  } catch (error) {
+    await handlePluginSubmissionFailure(root, jobId, error, 'Plugin operation retry failed.');
+    retryButton.disabled = false;
+  }
+}
+
 function watchGenerationJobStatus(root, notice, jobId) {
   const dialog = document.querySelector('#server-settings-dialog');
   let delayMs = 2000;
@@ -2270,6 +2321,19 @@ function renderGenerationJobs(root, jobs) {
       });
       resume.setAttribute('aria-label', `Resume deployment ${job.id}`);
       row.append(resume);
+    }
+    if (job.plugin_operation && job.state === 'failed') {
+      const retry = settingsLaunchButton(
+        /stale base generation|different signed generation/i.test(job.message || '')
+          ? 'Rebuild from current generation'
+          : 'Retry plugin operation',
+        () => retryPluginGenerationJob(root, job, retry),
+      );
+      retry.setAttribute('aria-label', `Retry ${job.plugin_operation} for ${job.plugin_id}`);
+      retry.title = /stale base generation|different signed generation/i.test(job.message || '')
+        ? 'Create a new job based on the current active generation.'
+        : 'Retry this persisted plugin job using the same request ID.';
+      row.append(retry);
     }
     root.append(row);
   }
