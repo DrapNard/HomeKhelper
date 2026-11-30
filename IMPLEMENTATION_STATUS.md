@@ -2,6 +2,47 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Debian single-node candidate verification — 2026-11-30
+
+- Signed candidate `7ce97f6dd874f8749d8d4a00be02de37302943bd` (archive SHA-256
+  `361bd10f6968806b004722309e0b6f3252ed908ddff291c4e71d62f9a34db6bb`) passed the signed
+  installer path in the disposable Debian 13 Btrfs-root VM: install, same-payload upgrade,
+  diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery. This
+  uses an ephemeral acceptance signer, not a production trust key.
+- The exact installed candidate passed the full plugin path: authenticated plugin-install API,
+  `corec`, real systemd buildd worker, signed generation activation and completed daemon job. This
+  exposed a real integration bug: the daemon created its inbox with permissive default mode. The
+  daemon now creates/validates an owned, nonsymlink `0700` inbox and writes job files as `0600`;
+  regression tests cover mode repair, symlink rejection and concurrent initialization (3 passed).
+- The same candidate passed the browser LUKS recovery flow using only a 256 MiB loop image inside
+  the VM: administrator login, CSRF/elevation, recovery-key enrollment, replacement and removal,
+  verified with `cryptsetup`. The loop, image, keys, temporary SecretStore entries and systemd
+  override were removed; the daemon and helper remained healthy.
+- The same candidate passed the Samba accounts browser/integration gate, including real SMB
+  authentication and SMB/NFS rollback cases. Test accounts and shares were removed afterward.
+- The same candidate passed the Podman/Btrfs migration UI gate (injected lost response, rollback,
+  retry, replacement containers, managed volumes, data, xattrs, compression and network) and the
+  Docker runtime gate (Compose import, managed Btrfs volumes, network, recovery, shared-volume
+  backup/restore and authorization failures). Both verified the running daemon and served UI
+  against the candidate hashes and cleaned their containers, networks, volumes and subvolumes.
+- `cargo test -p homekhelperd generation_job_inbox` passed (3 tests); the focused acceptance-harness
+  check, formatting, Prettier, documentation checks and `git diff --check` passed. This is targeted
+  qualification, not the full release-preflight matrix. Host disks were not tested or modified.
+- The LUKS browser gate is now exposed through a host wrapper that pins SSH to the loopback Debian
+  guest and stages its password in a mode-restricted temporary guest directory. The guest-only
+  outbound HTTPS used to fetch the digest-pinned Docker test image did not change host networking.
+- The broader UI candidate matrix was not rerun: its disposable VM had Caddy already failed, and
+  the harness does not restore that provider's prior service/config state. I left that VM state
+  untouched rather than running a gate that could make untracked changes. The gate now checks
+  Caddy's service, include and configuration in a read-only preflight and refuses before writes;
+  its failed-provider fixture passed. The earlier signed candidate's UI suite remains prior
+  evidence, not qualification of this candidate.
+
+Production qualification is still open: there is no production update-signing key or release
+channel, no second independent SSH builder configured, and the full release-preflight matrix has
+not been rerun on this candidate. Cross-host failover remains deliberately disabled; macOS is out
+of scope for this Debian single-node closeout.
+
 ## Debian single-node hardening after candidate `b66837f` — 2026-11-30
 
 The following source changes are integrated after the last signed candidate, so the checks below
