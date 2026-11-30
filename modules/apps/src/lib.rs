@@ -188,6 +188,10 @@ fn validate_compose_migration_recovery(recovery: &ComposeMigrationRecovery) -> R
     for backup in &recovery.private_backups {
         if !portable_identifier(&backup.id)
             || !portable_identifier(&backup.backup_id)
+            || backup
+                .runtime_name
+                .as_deref()
+                .is_some_and(|name| !portable_identifier(name))
             || backup.runtime_id.is_empty()
             || backup.runtime_id.len() > 256
             || backup.runtime_id.chars().any(char::is_control)
@@ -197,6 +201,10 @@ fn validate_compose_migration_recovery(recovery: &ComposeMigrationRecovery) -> R
     }
     for consumer in &recovery.stopped_consumers {
         if !portable_identifier(&consumer.id)
+            || consumer
+                .runtime_name
+                .as_deref()
+                .is_some_and(|name| !portable_identifier(name))
             || consumer.runtime_id.is_empty()
             || consumer.runtime_id.len() > 256
             || consumer.runtime_id.chars().any(char::is_control)
@@ -334,6 +342,7 @@ fn validate_monotone_compose_recovery(
         };
         if old.backup_id != new.backup_id
             || old.runtime_id != new.runtime_id
+            || old.runtime_name != new.runtime_name
             || old.was_running != new.was_running
             || (old.stopped && !new.stopped)
             || (!old.renamed && new.renamed && cleanup_pending)
@@ -539,6 +548,9 @@ struct ComposeMigrationBackup {
     id: String,
     backup_id: String,
     runtime_id: String,
+    /// Runtime-facing name; absent in legacy checkpoints where it matched `id`.
+    #[serde(default)]
+    runtime_name: Option<String>,
     was_running: bool,
     #[serde(default)]
     stopped: bool,
@@ -551,6 +563,9 @@ struct ComposeMigrationBackup {
 struct ComposeMigrationStoppedConsumer {
     id: String,
     runtime_id: String,
+    /// Runtime-facing name; absent in legacy checkpoints where it matched `id`.
+    #[serde(default)]
+    runtime_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -3679,6 +3694,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compose_migration_runtime_names_round_trip_and_legacy_checkpoints_default() {
+        let legacy: ComposeMigrationRecovery = serde_json::from_value(serde_json::json!({
+            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","was_running":true}],
+            "stopped_consumers":[{"id":"media-db","runtime_id":"runtime-db"}]
+        }))
+        .unwrap();
+        assert_eq!(legacy.private_backups[0].runtime_name, None);
+        assert_eq!(legacy.stopped_consumers[0].runtime_name, None);
+        validate_compose_migration_recovery(&legacy).unwrap();
+
+        let recovery: ComposeMigrationRecovery = serde_json::from_value(serde_json::json!({
+            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","runtime_name":"public-web","was_running":true}],
+            "stopped_consumers":[{"id":"media-db","runtime_id":"runtime-db","runtime_name":"database"}]
+        }))
+        .unwrap();
+        validate_compose_migration_recovery(&recovery).unwrap();
+        let encoded = serde_json::to_value(&recovery).unwrap();
+        let decoded: ComposeMigrationRecovery = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, recovery);
+
+        let invalid: ComposeMigrationRecovery = serde_json::from_value(serde_json::json!({
+            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","runtime_name":"../public-web","was_running":true}]
+        }))
+        .unwrap();
+        assert!(validate_compose_migration_recovery(&invalid).is_err());
+    }
+
+    #[test]
     fn compose_migration_journal_rejects_stale_and_non_monotone_checkpoints() {
         let plugin = AppsPlugin {
             state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
@@ -3688,12 +3731,12 @@ mod tests {
             .unwrap();
         let id = begun["id"].as_str().unwrap();
         let recovery = serde_json::json!({
-            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","was_running":true,"stopped":true,"renamed":true}],
+            "private_backups":[{"id":"media-web","backup_id":"hk-rb-123456789012345678901234","runtime_id":"runtime-123","runtime_name":"public-web","was_running":true,"stopped":true,"renamed":true}],
             "private_copy_attempts":[{"runtime":"podman","container":"media-web","volume":"config","source_root":"default","target_root":"fast","confirmation":"COPY MANAGED VOLUME media-web/config FROM default TO fast"}],
             "private_copy_receipts":[],
             "shared_copy_attempts":[],
             "shared_copy_receipts":[],
-            "stopped_consumers":[{"id":"media-db","runtime_id":"runtime-db"}]
+            "stopped_consumers":[{"id":"media-db","runtime_id":"runtime-db","runtime_name":"db-service"}]
         });
         let updated = plugin
             .checkpoint_compose_migration(serde_json::json!({
@@ -3734,6 +3777,18 @@ mod tests {
         }));
         assert!(
             changed_identity
+                .unwrap_err()
+                .to_string()
+                .contains("identity")
+        );
+
+        let mut changed_runtime_name = recovery.clone();
+        changed_runtime_name["private_backups"][0]["runtime_name"] = serde_json::json!("other-web");
+        let changed_runtime_name = plugin.checkpoint_compose_migration(serde_json::json!({
+            "id":id,"expected_revision":1,"phase":"staging","recovery":changed_runtime_name
+        }));
+        assert!(
+            changed_runtime_name
                 .unwrap_err()
                 .to_string()
                 .contains("identity")
@@ -3828,8 +3883,17 @@ mod tests {
             #[serde(default)]
             resolution: Option<serde_json::Value>,
         }
+        let mut previous_schema_fixture = cleanup_pending.clone();
+        previous_schema_fixture["recovery"]["private_backups"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_name");
+        previous_schema_fixture["recovery"]["stopped_consumers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime_name");
         let previous_reader: PreviousJournalSchema =
-            serde_json::from_value(cleanup_pending.clone()).unwrap();
+            serde_json::from_value(previous_schema_fixture).unwrap();
         assert_eq!(previous_reader.version, COMPOSE_MIGRATION_CLEANUP_VERSION);
         assert!(matches!(previous_reader.phase, PreviousPhase::Applying));
         assert!(!previous_reader.recovery.private_backups[0].renamed);
