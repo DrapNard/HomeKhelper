@@ -55,10 +55,15 @@ const context = vm.createContext({
   confirmAdministratorElevation: async () => calls.push(['elevation']),
   window: { prompt: () => 'REMOVE COMPOSE ROLLBACK WORKLOADS media' },
   runtimePluginId: (runtime) => `containers.${runtime}`,
+  runtimeNameForDeployment: (deployment) => deployment?.runtime_name || null,
+  runtimeTargetInput: (id, runtimeName) => ({
+    id,
+    ...(runtimeName ? { runtime_name: runtimeName } : {}),
+  }),
   parseRuntimeContainerNames: (value) =>
     value.flatMap((item) => item.Names.map((name) => name.replace(/^\/+/, ''))),
-  runtimeContainerIdentityForWorkload: (value, id) => {
-    const item = value.find((candidate) => candidate.Names.includes(`/${id}`));
+  runtimeContainerIdentityForWorkload: (value, id, runtimeName) => {
+    const item = value.find((candidate) => candidate.Names.includes(`/${runtimeName || id}`));
     return item ? { expected_runtime_id: item.ID } : null;
   },
   parseRuntimeContainerState: (value, id) => {
@@ -98,6 +103,7 @@ currentJournal = {
     private_backups: [
       {
         id: 'media-web',
+        runtime_name: 'web-service',
         backup_id: 'hk-rb-media-web',
         runtime_id: 'a'.repeat(64),
         was_running: true,
@@ -112,6 +118,8 @@ const result = await vm.runInContext('retryComposeMigrationBackupCleanup(current
 assert.equal(result.phase, 'committed');
 assert.equal(calls.filter((call) => call[1] === 'remove').length, 1);
 assert.equal(calls.find((call) => call[1] === 'remove')[2].expected_runtime_id, 'a'.repeat(64));
+assert.equal(calls.find((call) => call[1] === 'remove')[2].id, 'media-web');
+assert.equal(calls.find((call) => call[1] === 'remove')[2].runtime_name, 'hk-rb-media-web');
 assert.equal(
   calls.find((call) => call[1] === 'checkpoint_compose_migration')[2].recovery.private_backups[0]
     .renamed,
@@ -127,6 +135,7 @@ currentJournal = {
     private_backups: [
       {
         id: 'media-web',
+        runtime_name: 'web-service',
         backup_id: 'hk-rb-media-web',
         runtime_id: 'a'.repeat(64),
         was_running: true,
@@ -157,6 +166,7 @@ currentJournal = {
     private_backups: [
       {
         id: 'media-web',
+        runtime_name: 'web-service',
         backup_id: 'hk-rb-media-web',
         runtime_id: 'a'.repeat(64),
         was_running: true,

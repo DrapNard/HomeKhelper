@@ -145,6 +145,24 @@ vm.runInContext(
   `${source.slice(observedRecoveryStart, observedRecoveryEnd)}; globalThis.composeMigrationRecoveryWithObservedBackups = composeMigrationRecoveryWithObservedBackups;`,
   recoveryContext,
 );
+const serializedBackup = recoveryContext.composeMigrationRecoveryWithObservedBackups(
+  {},
+  new Map([
+    [
+      'media-web',
+      {
+        backupId: 'hk-rb-123456789012345678901234',
+        runtimeName: 'web-service',
+        runtimeId: 'a'.repeat(64),
+        wasRunning: true,
+        renamed: true,
+      },
+    ],
+  ]),
+);
+assert.equal(serializedBackup.private_backups[0].id, 'media-web');
+assert.equal(serializedBackup.private_backups[0].runtime_name, 'web-service');
+assert.equal(serializedBackup.private_backups[0].backup_id, 'hk-rb-123456789012345678901234');
 const originalRuntimeId = 'a'.repeat(64);
 let restoredState = 'stopped';
 const recoveryCheckpoints = [];
@@ -828,7 +846,11 @@ const stackManagementEnd = source.indexOf(
 assert.ok(stackManagementStart >= 0 && stackManagementEnd > stackManagementStart);
 const stackManagement = source.slice(stackManagementStart, stackManagementEnd);
 assert.ok(stackManagement.includes("pluginOperation(runtimePlugin, 'list', {})"));
-assert.ok(stackManagement.includes('stackWorkloadRuntimeStatus(inventory, id)'));
+assert.ok(
+  stackManagement.includes('runtimeNameForDeployment(packageById.get(id)?.deployment)'),
+  'stack status resolves an optional runtime alias from catalog deployment metadata',
+);
+assert.ok(stackManagement.includes('runtimeTargetInput(id, runtimeName)'));
 assert.ok(stackManagement.includes('Repair from Compose'));
 assert.ok(stackManagement.includes("runtimeStatus === 'missing'"));
 assert.ok(stackManagement.includes('inventoryError !== null'));
@@ -2283,6 +2305,12 @@ const compressionEvents = [];
 const managedVolumeData = new Map([['media-web/web-data', 'unchanged-data-sentinel']]);
 const updateWorkloadContext = vm.createContext({
   crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000001' },
+  runtimeNameForDeployment: (deployment) => deployment?.runtime_name || null,
+  runtimeTargetInput: (id, runtimeName) => ({
+    id,
+    ...(runtimeName ? { runtime_name: runtimeName } : {}),
+  }),
+  runtimeContainerIdentityForWorkload: () => null,
   visiblePluginIds: new Set(),
   managedVolumeRootMigrations: undefined,
   planCatalogProxyRouteSync: async () => [],
@@ -2425,13 +2453,19 @@ assert.ok(
 );
 
 const readinessResponses = [];
+let expectedReadinessRuntimeName = null;
 const readinessContext = vm.createContext({
   setTimeout,
   clearTimeout,
+  runtimeTargetInput: (id, runtimeName) => ({
+    id,
+    ...(runtimeName ? { runtime_name: runtimeName } : {}),
+  }),
   pluginOperation: async (plugin, operation, input) => {
     assert.equal(plugin, 'containers.docker');
     assert.equal(operation, 'inspect');
     assert.equal(input.id, 'media-db');
+    assert.equal(input.runtime_name || null, expectedReadinessRuntimeName);
     const response = readinessResponses.shift();
     return { output: response };
   },
@@ -2451,6 +2485,27 @@ await assert.rejects(
   /no configured healthcheck/,
   'service_healthy fails closed when the image has no probe',
 );
+expectedReadinessRuntimeName = 'database-service';
+readinessResponses.push(
+  inspection({
+    state: 'running',
+    exit_code: 0,
+    has_healthcheck: false,
+    health_status: null,
+  }),
+);
+await assert.rejects(
+  readinessContext.waitForComposeDependency(
+    'containers.docker',
+    'media-db',
+    'service_healthy',
+    undefined,
+    expectedReadinessRuntimeName,
+  ),
+  /no configured healthcheck/,
+  'dependency inspection targets the alias while retaining the stable workload ID',
+);
+expectedReadinessRuntimeName = null;
 readinessResponses.push(
   inspection({
     state: 'running',
@@ -2540,8 +2595,8 @@ assert.ok(
 );
 const privateMigrationEvents = [];
 const privateMigrationRuntime = new Map([
-  ['media-web', { id: 'runtime-web-old', state: 'running' }],
-  ['media-db', { id: 'runtime-db-old', state: 'running' }],
+  ['media-web', { workloadId: 'media-web', id: 'runtime-web-old', state: 'running' }],
+  ['media-db', { workloadId: 'media-db', id: 'runtime-db-old', state: 'running' }],
 ]);
 const privateMigrationDestinations = new Set();
 const privateMigrationReceipts = new Map();
@@ -2551,11 +2606,17 @@ let simulateLostPrivateCopyResponse = false;
 let hidePrivateMigrationReceipts = false;
 const privateMigrationContext = vm.createContext({
   crypto: { randomUUID: () => `00000000-0000-4000-8000-${String(Math.random()).slice(2, 14)}` },
+  runtimeTargetInput: (id, runtimeName) => ({
+    id,
+    ...(runtimeName ? { runtime_name: runtimeName } : {}),
+  }),
   errorMessage: (error, fallback) => error?.message || fallback,
   parseRuntimeContainerNames: () => [...privateMigrationRuntime.keys()],
   parseRuntimeContainerState: (_inventory, id) => privateMigrationRuntime.get(id)?.state || null,
-  runtimeContainerIdentityForWorkload: (_inventory, id) => {
-    const record = privateMigrationRuntime.get(id);
+  runtimeContainerIdentityForWorkload: (_inventory, id, runtimeName) => {
+    const record = [...privateMigrationRuntime.entries()].find(
+      ([name, entry]) => entry.workloadId === id && (!runtimeName || runtimeName === name),
+    )?.[1];
     return record ? { expected_runtime_id: record.id } : null;
   },
   pluginOperation: async (plugin, operation, input) => {
@@ -2572,22 +2633,24 @@ const privateMigrationContext = vm.createContext({
       };
     }
     if (plugin === 'containers.podman' && operation === 'stop') {
-      const record = privateMigrationRuntime.get(input.id);
+      const targetName = input.runtime_name || input.id;
+      const record = privateMigrationRuntime.get(targetName);
       assert.equal(record?.id, input.expected_runtime_id);
       assert.equal(record?.state, 'running');
       record.state = 'stopped';
       return {};
     }
     if (plugin === 'containers.podman' && operation === 'rename') {
-      const record = privateMigrationRuntime.get(input.id);
+      const targetName = input.runtime_name || input.id;
+      const record = privateMigrationRuntime.get(targetName);
       assert.equal(record?.id, input.expected_runtime_id);
       assert.equal(record?.state, 'stopped');
-      privateMigrationRuntime.delete(input.id);
+      privateMigrationRuntime.delete(targetName);
       privateMigrationRuntime.set(input.new_id, record);
       return {};
     }
     if (plugin === 'containers.podman' && operation === 'start') {
-      const record = privateMigrationRuntime.get(input.id);
+      const record = privateMigrationRuntime.get(input.runtime_name || input.id);
       assert.equal(record?.id, input.expected_runtime_id);
       assert.equal(record?.state, 'stopped');
       record.state = 'running';
@@ -2766,8 +2829,8 @@ assert.ok(
 assert.deepEqual(
   [...privateMigrationRuntime.entries()].sort(([left], [right]) => left.localeCompare(right)),
   [
-    ['media-db', { id: 'runtime-db-old', state: 'running' }],
-    ['media-web', { id: 'runtime-web-old', state: 'running' }],
+    ['media-db', { workloadId: 'media-db', id: 'runtime-db-old', state: 'running' }],
+    ['media-web', { workloadId: 'media-web', id: 'runtime-web-old', state: 'running' }],
   ],
   'both original Podman workloads return under their original identities and states',
 );

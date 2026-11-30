@@ -101,7 +101,9 @@ const interrupted = {
       },
     ],
     shared_copy_receipts: [],
-    stopped_consumers: [{ id: 'media-db', runtime_id: 'db-runtime-id' }],
+    stopped_consumers: [
+      { id: 'media-db', runtime_name: 'db-service', runtime_id: 'db-runtime-id' },
+    ],
   },
 };
 const recoveryContext = vm.createContext({
@@ -110,9 +112,16 @@ const recoveryContext = vm.createContext({
   managedVolumeCopyReceiptsForIntent: (receipts) => receipts,
   managedVolumeCopyRollbackInput: (_copy, receipt) => receipt,
   rollbackComposePrivateVolumeMigrations: async () => [],
-  runtimeContainerIdentityForWorkload: (_inventory, id) =>
-    id === 'media-db' ? { expected_runtime_id: 'db-runtime-id' } : null,
-  parseRuntimeContainerState: () => 'stopped',
+  runtimeNameForDeployment: (deployment) => deployment?.runtime_name || null,
+  runtimeTargetInput: (id, runtimeName) => ({
+    id,
+    ...(runtimeName ? { runtime_name: runtimeName } : {}),
+  }),
+  runtimeContainerIdentityForWorkload: (_inventory, id, runtimeName) =>
+    id === 'media-db' && runtimeName === 'db-service'
+      ? { expected_runtime_id: 'db-runtime-id' }
+      : null,
+  parseRuntimeContainerState: (_inventory, name) => (name === 'db-service' ? 'stopped' : 'missing'),
   composeMigrationRecoveryWithObservedBackups: (value) => value,
   errorMessage: (_error, fallback) => fallback,
   pluginOperation: async (plugin, operation, input) => {
@@ -147,14 +156,17 @@ assert.ok(
     ([plugin, operation, input]) =>
       plugin === 'containers.podman' &&
       operation === 'start' &&
-      input.expected_runtime_id === 'db-runtime-id',
+      input.expected_runtime_id === 'db-runtime-id' &&
+      input.id === 'media-db' &&
+      input.runtime_name === 'db-service',
   ),
-  'recovery restarts only the recorded runtime identity',
+  'recovery targets the stable workload ID and recorded runtime alias',
 );
 assert.ok(
   recoveredOperations.some(
     ([plugin, operation, input]) =>
-      plugin === 'apps.core' && operation === 'checkpoint_compose_migration' &&
+      plugin === 'apps.core' &&
+      operation === 'checkpoint_compose_migration' &&
       input.phase === 'rolled_back',
   ),
   'recovery durably closes the journal after compensation',
