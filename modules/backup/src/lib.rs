@@ -29,11 +29,13 @@ use uuid::Uuid;
 
 const BACKUP_JOBS_NAMESPACE: &str = "backup.jobs";
 const BACKUP_MANIFEST: &str = ".homekhelper-manifest.json";
-const BACKUP_MANIFEST_VERSION: u32 = 1;
+const LEGACY_BACKUP_MANIFEST_VERSION: u32 = 1;
+const BACKUP_MANIFEST_VERSION: u32 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BACKUP_MANIFEST_FILES: usize = 100_000;
 const MAX_BACKUP_TREE_DIRECTORIES: usize = 100_000;
 const MAX_BACKUP_TREE_DEPTH: usize = 128;
+const MAX_BACKUP_MANIFEST_DIRECTORIES: usize = 100_000;
 const RESTORE_STAGING_RECEIPT_PREFIX: &str = ".homekhelper-restore-";
 const RESTORE_STAGING_RECEIPT_SUFFIX: &str = ".owner.json";
 const RESTORE_STAGING_SCHEMA: u32 = 1;
@@ -85,6 +87,10 @@ pub struct BackupVersion {
 struct BackupManifest {
     schema_version: u32,
     files: Vec<BackupManifestFile>,
+    /// Version 1 manifests did not inventory directories. `None` means legacy/unverified;
+    /// version 2 manifests always serialize this field, including an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directories: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -907,16 +913,24 @@ fn recover_restore_staging(
     }))
 }
 
-fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Result<Vec<String>> {
+fn restore_acl_resources(
+    destination: &str,
+    files: &[BackupManifestFile],
+    directories: &[String],
+) -> Result<Vec<String>> {
     let relative_destination = destination.strip_prefix("files/").unwrap_or(destination);
     validate_acl_relative_path(relative_destination, "restore destination")?;
     let destination_resource = format!("file:/{relative_destination}");
-    let mut resources = Vec::with_capacity(files.len() + 1);
+    let mut resources = Vec::with_capacity(files.len() + directories.len() + 1);
     resources.push(destination_resource.clone());
-    for file in files {
-        validate_acl_relative_path(&file.path, "backup manifest path")?;
+    for path in files
+        .iter()
+        .map(|file| file.path.as_str())
+        .chain(directories.iter().map(String::as_str))
+    {
+        validate_acl_relative_path(path, "backup manifest path")?;
         let mut resource = destination_resource.clone();
-        for component in file.path.split('/') {
+        for component in path.split('/') {
             resource.push('/');
             resource.push_str(component);
             // A restore creates every parent directory as well as the file. Authorize each
@@ -928,6 +942,24 @@ fn restore_acl_resources(destination: &str, files: &[BackupManifestFile]) -> Res
     resources.sort();
     resources.dedup();
     Ok(resources)
+}
+
+fn restore_acl_resources_for_manifest(
+    destination: &str,
+    backup: &Path,
+    manifest: &BackupManifest,
+) -> Result<Vec<String>> {
+    let directories = restore_manifest_directories(backup, manifest)?;
+    restore_acl_resources(destination, &manifest.files, &directories)
+}
+
+fn restore_manifest_directories(backup: &Path, manifest: &BackupManifest) -> Result<Vec<String>> {
+    // Legacy manifests did not attest directory names. Inventory the actual version for ACL
+    // preflight, then compare the staged copy against that snapshot before publication.
+    match &manifest.directories {
+        Some(directories) => Ok(directories.clone()),
+        None => manifest_directories(backup),
+    }
 }
 
 fn parse_volume_restore_target(
@@ -1290,6 +1322,44 @@ fn manifest_files_with_limits(
     Ok(())
 }
 
+fn manifest_directories(root: &Path) -> Result<Vec<String>> {
+    fn collect(root: &Path, relative: &Path, output: &mut Vec<String>) -> Result<()> {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() {
+                bail!("backup version contains a symbolic link")
+            }
+            if !metadata.is_dir() {
+                continue;
+            }
+            if output.len() >= MAX_BACKUP_MANIFEST_DIRECTORIES {
+                bail!(
+                    "backup version exceeds the {MAX_BACKUP_MANIFEST_DIRECTORIES}-directory limit"
+                )
+            }
+            let child = relative.join(entry.file_name());
+            output.push(manifest_path_string(&child)?);
+            collect(&path, &child, output)?;
+        }
+        Ok(())
+    }
+
+    let mut directories = Vec::new();
+    collect(root, Path::new(""), &mut directories)?;
+    directories.sort();
+    Ok(directories)
+}
+
+fn validate_manifest_relative_path(value: &str, label: &str) -> Result<()> {
+    validate_relative_path(value, label)?;
+    if manifest_path_string(Path::new(value))? != value {
+        bail!("{label} is not a normalized portable path")
+    }
+    Ok(())
+}
+
 /// Verify a version's inventory and content hashes before exposing it or restoring any data.
 fn verify_backup(backup: &Path) -> Result<BackupManifest> {
     let manifest_path = backup.join(BACKUP_MANIFEST);
@@ -1302,15 +1372,21 @@ fn verify_backup(backup: &Path) -> Result<BackupManifest> {
 }
 
 fn validate_backup_manifest(manifest: &BackupManifest) -> Result<()> {
-    if manifest.schema_version != BACKUP_MANIFEST_VERSION {
+    if !matches!(
+        manifest.schema_version,
+        LEGACY_BACKUP_MANIFEST_VERSION | BACKUP_MANIFEST_VERSION
+    ) {
         bail!("backup integrity manifest version is unsupported")
+    }
+    if manifest.schema_version == BACKUP_MANIFEST_VERSION && manifest.directories.is_none() {
+        bail!("backup integrity manifest is missing its directory inventory")
     }
     if manifest.files.len() > MAX_BACKUP_MANIFEST_FILES {
         bail!("backup integrity manifest exceeds the file-count limit")
     }
     let mut expected = Vec::with_capacity(manifest.files.len());
     for file in &manifest.files {
-        validate_relative_path(&file.path, "backup manifest path")?;
+        validate_manifest_relative_path(&file.path, "backup manifest path")?;
         if file.path == BACKUP_MANIFEST
             || file.sha256.len() != 64
             || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -1323,6 +1399,29 @@ fn validate_backup_manifest(manifest: &BackupManifest) -> Result<()> {
     expected.sort();
     if expected.windows(2).any(|pair| pair[0] == pair[1]) {
         bail!("backup integrity manifest contains duplicate paths")
+    }
+    if let Some(directories) = &manifest.directories {
+        if directories.len() > MAX_BACKUP_MANIFEST_DIRECTORIES {
+            bail!("backup integrity manifest exceeds the directory-count limit")
+        }
+        let mut expected_directories = Vec::with_capacity(directories.len());
+        for directory in directories {
+            validate_manifest_relative_path(directory, "backup manifest directory")?;
+            if directory == BACKUP_MANIFEST {
+                bail!("backup integrity manifest contains a reserved directory entry")
+            }
+            expected_directories.push(directory.clone());
+        }
+        expected_directories.sort();
+        if expected_directories
+            .windows(2)
+            .any(|pair| pair[0] == pair[1])
+            || expected_directories
+                .iter()
+                .any(|directory| expected.binary_search(directory).is_ok())
+        {
+            bail!("backup integrity manifest contains duplicate or conflicting paths")
+        }
     }
     Ok(())
 }
@@ -1409,6 +1508,14 @@ fn verify_payload(root: &Path, manifest: &BackupManifest) -> Result<()> {
     expected.sort();
     if actual != expected {
         bail!("backup contents do not match the integrity manifest")
+    }
+    if let Some(expected_directories) = &manifest.directories {
+        let actual_directories = manifest_directories(root)?;
+        let mut expected_directories = expected_directories.clone();
+        expected_directories.sort();
+        if actual_directories != expected_directories {
+            bail!("backup directories do not match the integrity manifest")
+        }
     }
     for file in &manifest.files {
         validate_relative_path(&file.path, "backup manifest path")?;
@@ -1550,9 +1657,11 @@ fn run_local_backup_from_source(
         let mut manifest_files = Vec::new();
         let files = copy_tree(&source, &staging, Path::new(""), &mut manifest_files, false)?;
         manifest_files.sort_by(|left, right| left.path.cmp(&right.path));
+        let directories = manifest_directories(&staging)?;
         let manifest = BackupManifest {
             schema_version: BACKUP_MANIFEST_VERSION,
             files: manifest_files,
+            directories: Some(directories),
         };
         let manifest_bytes = serialize_bounded_backup_manifest(&manifest)?;
         let manifest_path = staging.join(BACKUP_MANIFEST);
@@ -1699,8 +1808,10 @@ fn prepare_local_backup_restore(
 ) -> Result<PreparedLocalRestore> {
     let backup = backup_version_directory(&backup_root, &job, version)?;
     let manifest = verify_backup(&backup).context("verify backup before restore")?;
+    let expected_directories = restore_manifest_directories(&backup, &manifest)?;
     if let Some(authorized_resources) = authorized_resources
-        && restore_acl_resources(destination, &manifest.files)? != authorized_resources
+        && restore_acl_resources_for_manifest(destination, &backup, &manifest)?
+            != authorized_resources
     {
         bail!("backup manifest changed after file.write authorization")
     }
@@ -1740,6 +1851,9 @@ fn prepare_local_backup_restore(
             &mut ignored_manifest,
             true,
         )?;
+        if manifest_directories(&staging)? != expected_directories {
+            bail!("restore staging directories changed during backup copy")
+        }
         verify_payload(&staging, &manifest).context("verify staged restore before publish")?;
         sync_regular_tree_with(&staging, &mut |entry| {
             fs::File::open(entry)
@@ -2536,7 +2650,7 @@ impl Plugin for BackupPlugin {
             }));
         }
         if operation == "list_restore_staging" {
-            let parent_resource = restore_acl_resources(&destination, &[])?;
+            let parent_resource = restore_acl_resources(&destination, &[], &[])?;
             if !context.can(&parent_resource[0], "file.read").await? {
                 bail!("restore staging inventory is not authorized for this destination")
             }
@@ -2614,7 +2728,7 @@ impl Plugin for BackupPlugin {
                 preflight_files.as_deref(),
                 &preflight_destination,
             )?;
-            restore_acl_resources(&preflight_destination, &manifest.files)
+            restore_acl_resources_for_manifest(&preflight_destination, &backup, &manifest)
         })
         .await
         .map_err(|_| anyhow!("backup restore authorization worker terminated unexpectedly"))??;
@@ -3065,7 +3179,7 @@ mod tests {
         let payload = b"legacy backup payload";
         fs::write(root.join("settings.ini"), payload).unwrap();
         let manifest = serde_json::json!({
-            "schema_version": BACKUP_MANIFEST_VERSION,
+            "schema_version": LEGACY_BACKUP_MANIFEST_VERSION,
             "files": [{
                 "path": "settings.ini",
                 "size": payload.len(),
@@ -3110,7 +3224,12 @@ mod tests {
             mode: Some(0o600),
         }];
         assert_eq!(
-            restore_acl_resources("files/restored", &files).unwrap(),
+            restore_acl_resources(
+                "files/restored",
+                &files,
+                &["nested".into(), "nested/deep".into()],
+            )
+            .unwrap(),
             vec![
                 "file:/restored".to_owned(),
                 "file:/restored/nested".to_owned(),
@@ -3118,14 +3237,14 @@ mod tests {
                 "file:/restored/nested/deep/note.txt".to_owned(),
             ]
         );
-        assert!(restore_acl_resources("files/../escape", &files).is_err());
+        assert!(restore_acl_resources("files/../escape", &files, &[]).is_err());
         let invalid_file = BackupManifestFile {
             path: "nested/../outside.txt".into(),
             size: 1,
             sha256: "b".repeat(64),
             mode: Some(0o600),
         };
-        assert!(restore_acl_resources("restored", &[invalid_file]).is_err());
+        assert!(restore_acl_resources("restored", &[invalid_file], &[]).is_err());
     }
 
     #[test]
@@ -4517,6 +4636,38 @@ mod tests {
             )
             .is_err()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_manifest_preserves_and_verifies_empty_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-empty-directories-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("source");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(source_root.join("documents/empty/nested")).unwrap();
+
+        let created = run_local_backup(source_root.clone(), backup_root.clone(), job()).unwrap();
+        let version = created["version"].as_str().unwrap();
+        let backup = backup_version_directory(&backup_root, &job(), version).unwrap();
+        let verified = verify_backup(&backup).unwrap();
+        let expected_directories = vec!["empty".to_owned(), "empty/nested".to_owned()];
+        assert_eq!(verified.directories.as_ref(), Some(&expected_directories));
+
+        restore_local_backup(
+            source_root.clone(),
+            backup_root,
+            job(),
+            version,
+            "restored-documents",
+        )
+        .unwrap();
+        assert!(source_root.join("restored-documents/empty/nested").is_dir());
+
+        fs::create_dir(backup.join("extra-empty")).unwrap();
+        assert!(verify_backup(&backup).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
