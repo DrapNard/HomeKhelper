@@ -138,6 +138,7 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
             bail!("privileged share helper returned an unexpected container response")
         }
         PrivilegedResponse::HostFilesystemEntries { .. }
+        | PrivilegedResponse::HostFilesystemText { .. }
         | PrivilegedResponse::HostFilesystemWritten { .. }
         | PrivilegedResponse::HostFilesystemArchiveCreated { .. } => {
             bail!("privileged share helper returned an unexpected host filesystem response")
