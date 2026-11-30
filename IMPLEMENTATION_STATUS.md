@@ -13,6 +13,11 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   provider rollback/failure tests pass on one CPU; rustfmt and `git diff --check` pass.
 - Both fixes are pushed. They change diagnostics and rollback behavior only; the most recent signed
   VM candidate has not yet been rebuilt to include them.
+- The OpenVSCode VM runner's preflight cleanup now tolerates failure before its VM directory exists;
+  its regression assertion and shell syntax check pass (`47246a0`). The attempted real browser
+  validation was stopped before QEMU/overlay creation because preflight spent several minutes
+  hashing the 25.7 GB base QCOW. No VM was started and the source image is intact. OpenVSCode login
+  and workbench loading were previously observed, but editing and saving a file remain unverified.
 
 ## Docker Hub App Store → Podman browser validation — runner `b7aee7e` — 2026-11-30
 
