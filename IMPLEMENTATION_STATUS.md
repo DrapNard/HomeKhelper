@@ -19,6 +19,11 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   install gate: install, same-payload upgrade, diagnostics, tamper rejection, failed-upgrade rollback,
   and interrupted-update recovery. The exact candidate then passed the Chromium browser UI gate; the
   installed daemon digest was `490abcac492a48b541819438cac82cbeea75a6f78e4ce2af285b2336adf73620`.
+- The same signed candidate passed the full plugin path in the disposable Debian guest: authenticated
+  install API → on-demand systemd buildd worker → real `corec` → signed generation activation →
+  completed job receipt. Buildd, `corec`, and installed daemon hashes matched the candidate; daemon and
+  helper health were `ok`, buildd returned idle, and no fixture, drop-in, or temporary snapshot
+  remained. Audit evidence is under `/var/tmp/homekhelper-plugin-buildd-44aa6a7`.
 - The UI gate ran in fresh QCOW2 overlays. Its Caddy setup was changed only in the clone because the
   Debian default Caddy listener collided with Nginx on port 80. The gate left no test route, container,
   network, volume, or staging directory. The VM was powered off, QEMU exited, and port 2243 closed.
