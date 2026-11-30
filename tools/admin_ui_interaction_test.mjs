@@ -60,6 +60,9 @@ class ElementStub {
       });
     }
     if (selector === 'button') return descendants.filter((node) => node.tagName === 'button');
+    if (selector === 'input, button') {
+      return descendants.filter((node) => ['input', 'button'].includes(node.tagName));
+    }
     return [];
   }
   querySelector(selector) {
@@ -287,7 +290,9 @@ async function resetPasswordRequiresMatchingConfirmation() {
   assert.ok(effects.includes('show-login'));
   assert.ok(effects.some(([kind, key]) => kind === 'csrf' && key === 'csrf-token'));
   assert.ok(
-    effects.some((entry) => Array.isArray(entry) && entry[0] === 'toast' && /Sign in again/.test(entry[1])),
+    effects.some(
+      (entry) => Array.isArray(entry) && entry[0] === 'toast' && /Sign in again/.test(entry[1]),
+    ),
   );
 
   form.values.password = 'cancelled secret';
@@ -598,7 +603,7 @@ async function partialGroupMembershipSaveReloadsCurrentState() {
   const error = new ElementStub();
   error.hidden = true;
   const submit = { disabled: false };
-  const form = { querySelector: () => submit };
+  const form = { querySelectorAll: () => [submit] };
   let finishAlice;
   let refreshReads = 0;
   const context = vm.createContext({
@@ -2288,6 +2293,64 @@ async function podmanRuntimeToggleConfirmsThePostRestartState() {
   });
 }
 
+async function groupMembersEditorLocksDuringSave() {
+  let finishRequest;
+  const dialog = { dataset: { group: 'family' }, close() {} };
+  const error = new ElementStub();
+  const form = new ElementStub('form');
+  const closeButton = new ElementStub('button');
+  const cancelButton = new ElementStub('button');
+  const submitButton = new ElementStub('button');
+  const memberCheckbox = new ElementStub('input');
+  closeButton.setAttribute('type', 'button');
+  cancelButton.setAttribute('type', 'button');
+  submitButton.setAttribute('type', 'submit');
+  memberCheckbox.checked = true;
+  form.append(closeButton, cancelButton, submitButton, memberCheckbox);
+  const member = { username: 'casey', groups: [] };
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#manage-group-members-dialog') return dialog;
+        if (selector === '#manage-group-members-error') return error;
+        if (selector === '#manage-group-members-form') return form;
+        if (selector === '#manage-group-members-options input[name="casey"]') {
+          return memberCheckbox;
+        }
+        return new ElementStub();
+      },
+    },
+    CSS: { escape: (value) => value },
+    serverUsers: [member],
+    json: () => new Promise((resolve) => (finishRequest = resolve)),
+    refreshServerDirectory: async () => ({
+      users: [{ ...member, groups: ['family'] }],
+      groups: [],
+    }),
+    openGroupMembersEditor() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+    focusAdminError() {},
+  });
+  vm.runInContext(
+    `${assignmentSource("document.querySelector('#manage-group-members-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-acl-rule"]\')')}\nthis.submit = document.querySelector('#manage-group-members-form').onsubmit;`,
+    context,
+  );
+
+  const pending = context.submit({ currentTarget: form, preventDefault() {} });
+  const controls = [closeButton, cancelButton, submitButton, memberCheckbox];
+  assert.ok(
+    controls.every((control) => control.disabled),
+    'membership choices and dialog-close actions stay locked while the batch save is pending',
+  );
+  finishRequest({});
+  await pending;
+  assert.ok(
+    controls.every((control) => !control.disabled),
+    'membership controls are restored after the save completes',
+  );
+}
+
 await createUserFlow();
 await resetPasswordRequiresMatchingConfirmation();
 await createIdentityReadbackUsesCanonicalIds();
@@ -2302,6 +2365,7 @@ await appWorkspaceRulesAvoidSanitizedGroupIdCollisions();
 await aclGrantResponseLossIsVerifiedFromServer();
 await adminUserGroupAppFileAclJourney();
 await singleSessionRoleGroupAppFilePermissionJourney();
+await groupMembersEditorLocksDuringSave();
 await aclTrustedSubjectFlow();
 await directoryPermissionFailuresClearStaleRows();
 await aclRuleEditFlow();

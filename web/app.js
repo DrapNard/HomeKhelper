@@ -4468,10 +4468,13 @@ document.querySelector('#manage-group-members-form').onsubmit = async (event) =>
   event.preventDefault();
   const dialog = document.querySelector('#manage-group-members-dialog');
   const error = document.querySelector('#manage-group-members-error');
-  const submit = event.currentTarget.querySelector('[type="submit"]');
+  const controls = [...event.currentTarget.querySelectorAll('input, button')];
+  const previousDisabledState = controls.map((control) => control.disabled);
   const group = dialog.dataset.group;
   error.hidden = true;
-  submit.disabled = true;
+  controls.forEach((control) => {
+    control.disabled = true;
+  });
   try {
     const changes = serverUsers.filter((user) => {
       const input = document.querySelector(
@@ -4514,7 +4517,9 @@ document.querySelector('#manage-group-members-form').onsubmit = async (event) =>
     error.hidden = false;
     focusAdminError(error);
   } finally {
-    submit.disabled = false;
+    controls.forEach((control, index) => {
+      control.disabled = previousDisabledState[index];
+    });
   }
 };
 document.querySelectorAll('[data-action="close-acl-rule"]').forEach((button) => {
