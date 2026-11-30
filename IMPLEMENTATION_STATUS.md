@@ -30,12 +30,13 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   Both backing QCOW2 SHA-256 values matched the earlier baseline; no host block device was used.
 - Production release signing/update distribution still needs a production trust key and release
   channel. No independent second builder host is configured. These are not replaced by the temporary
-  acceptance signer. Cross-host failover and macOS qualification remain out of this Debian single-node
-  closeout. OpenVSCode remains lower-priority and unverified: its disposable-VM run reached healthy
-  HTTPS but login returned 401 before an editor session started, so no real edit/save was exercised.
-  The test fixture now uses a loopback Caddy probe/import that avoids the Debian Nginx port-80
-  conflict and restores the prior Caddy files, permissions and service state. Fedora and SFTP
-  qualification are deferred.
+  acceptance signer. Cross-host failover and macOS qualification remain outside this Debian
+  single-node closeout. OpenVSCode remains lower-priority and unverified: a later disposable-VM run
+  reached guest-ready, but its host client failed before invoking Chromium; no login or edit/save was
+  exercised. The earlier run reached HTTPS but had a mismatched admin credential and returned 401.
+  The fixture uses a loopback Caddy probe/import that avoids Debian Nginx's port-80 conflict. Its
+  last cleanup restored the original Caddyfile and inactive state; the guest was stopped and port
+  2250 closed. Fedora and SFTP qualification are deferred.
 
 ## Post-candidate security closeout — 2026-11-30
 
@@ -48,8 +49,17 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Verification on one CPU: all 43 backup-module tests and all 164 privileged-helper tests passed;
   strict Clippy for both packages and workspace rustfmt passed. No disk image or host block device
   was used for these checks.
-- These source changes are integrated and pushed in `56ed501`, `72a06c3`, and `25ed127`. A fresh
-  installer/browser release-preflight has not been rerun after these source-only hardening changes.
+- `sha2 0.11.2` was yanked and triggered the release audit through `ed25519-dalek`; `Cargo.lock` now
+  selects compatible `sha2 0.11.3`. The security audit passes.
+- Source changes are integrated and pushed through `62d780b`. The full `make release-preflight`
+  passed on one CPU with incremental compilation and debug symbols disabled to fit the available
+  disk: format/Prettier, docs and packaging, workspace strict Clippy (including unsafe comments),
+  all workspace tests, 81 acceptance checks, four Nodes WebSocket diagnostics, security audit, and
+  the optimized daemon/performance budget. Measured daemon RSS was 19.73 MiB, median startup 11.51
+  ms, and compressed web shell 204,474 bytes. The separate signed installer/browser VM gate has
+  not yet been rerun on this newer source revision; the signed VM evidence above is for `44aa6a7`.
+- No host disk was opened, formatted, or used as a test target. Cargo cache cleanup removed 78.2 GiB
+  of generated workspace build artifacts after the first full-gate attempt ran out of disk space.
 
 ## Debian single-node candidate verification — 2026-11-30
 
