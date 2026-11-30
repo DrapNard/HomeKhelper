@@ -184,10 +184,6 @@ impl DockerPlugin {
         expected_runtime_id: Option<String>,
         expected_runtime_state: Option<homekhelper_privileged::ContainerRuntimeState>,
     ) -> Result<serde_json::Value> {
-        #[cfg(target_os = "macos")]
-        if expected_runtime_id.is_some() || expected_runtime_state.is_some() {
-            bail!("runtime-identity guarded Compose mutations are unavailable for macOS Docker")
-        }
         let runtime_name = if matches!(
             &action,
             ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
@@ -196,6 +192,53 @@ impl DockerPlugin {
         } else {
             id.clone()
         };
+        self.call_with_runtime_name(
+            action,
+            id,
+            runtime_name,
+            new_id,
+            image,
+            devices,
+            ports,
+            volumes,
+            environment,
+            command,
+            network,
+            confirmation,
+            expected_runtime_id,
+            expected_runtime_state,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_runtime_name(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        runtime_name: Option<String>,
+        new_id: Option<String>,
+        image: Option<String>,
+        devices: Vec<ContainerDevice>,
+        ports: Vec<ContainerPort>,
+        volumes: Vec<ContainerVolume>,
+        environment: Vec<ContainerEnvironment>,
+        command: Vec<String>,
+        network: Option<String>,
+        confirmation: Option<String>,
+        expected_runtime_id: Option<String>,
+        expected_runtime_state: Option<homekhelper_privileged::ContainerRuntimeState>,
+    ) -> Result<serde_json::Value> {
+        #[cfg(target_os = "macos")]
+        if expected_runtime_id.is_some() || expected_runtime_state.is_some() {
+            bail!("runtime-identity guarded Compose mutations are unavailable for macOS Docker")
+        }
+        if runtime_name
+            .as_deref()
+            .is_some_and(|name| !valid_container_name(name))
+        {
+            bail!("runtime container name is invalid")
+        }
         let timeout = homekhelper_privileged::container_client_timeout(&action);
         let request = serde_json::to_vec(&PrivilegedRequest::Container {
             runtime: ContainerRuntime::Docker,
@@ -237,6 +280,58 @@ impl DockerPlugin {
             }
             _ => bail!("unexpected privileged container response"),
         }
+    }
+
+    async fn call_runtime(
+        &self,
+        action: ContainerAction,
+        workload_id: Option<String>,
+        runtime_name: Option<String>,
+    ) -> Result<serde_json::Value> {
+        self.call_with_runtime_name(
+            action,
+            workload_id,
+            runtime_name,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn call_runtime_with_confirmation(
+        &self,
+        action: ContainerAction,
+        workload_id: Option<String>,
+        runtime_name: Option<String>,
+        volumes: Vec<ContainerVolume>,
+        confirmation: Option<String>,
+    ) -> Result<serde_json::Value> {
+        self.call_with_runtime_name(
+            action,
+            workload_id,
+            runtime_name,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            volumes,
+            Vec::new(),
+            Vec::new(),
+            None,
+            confirmation,
+            None,
+            None,
+        )
+        .await
     }
 }
 
@@ -316,6 +411,45 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         })
         .ok_or_else(|| anyhow!("container id is required"))
+}
+
+fn valid_container_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn parse_runtime_name(input: &serde_json::Value, operation: &str) -> Result<Option<String>> {
+    let Some(value) = input.get("runtime_name") else {
+        return Ok(None);
+    };
+    let allowed = matches!(
+        operation,
+        "create"
+            | "preflight_create"
+            | "logs"
+            | "inspect"
+            | "start"
+            | "stop"
+            | "restart"
+            | "remove"
+            | "rename"
+            | "connect_network"
+            | "disconnect_network"
+            | "purge_managed_volumes"
+            | "set_managed_volume_compression"
+            | "recompress_managed_volume"
+    );
+    if !allowed {
+        bail!("runtime_name is not valid for this container operation")
+    }
+    let name = value
+        .as_str()
+        .filter(|name| valid_container_name(name))
+        .ok_or_else(|| anyhow!("runtime container name is invalid"))?;
+    Ok(Some(name.to_owned()))
 }
 
 fn managed_volume_resources(operation: &str, input: &serde_json::Value) -> Result<Vec<String>> {
@@ -761,14 +895,18 @@ impl DockerPlugin {
             }
             return Ok(serde_json::json!({"authorized":true,"id":id}));
         }
+        let runtime_name = parse_runtime_name(&input, operation)?;
         let id = input
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
         if operation == "inspect"
-            && input
-                .as_object()
-                .is_none_or(|object| object.len() != 1 || !object.contains_key("id"))
+            && input.as_object().is_none_or(|object| {
+                !object.contains_key("id")
+                    || object
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "id" | "runtime_name"))
+            })
         {
             bail!("container inspection accepts only id")
         }
@@ -826,6 +964,7 @@ impl DockerPlugin {
                     !matches!(
                         key.as_str(),
                         "id" | "image"
+                            | "runtime_name"
                             | "devices"
                             | "ports"
                             | "volumes"
@@ -838,7 +977,9 @@ impl DockerPlugin {
                 bail!("container create preflight contains unsupported fields")
             }
             validate_container_environment(&environment, true)?;
-            return Ok(serde_json::json!({"authorized":true,"id":id,"image":image}));
+            return Ok(
+                serde_json::json!({"authorized":true,"id":id,"runtime_name":runtime_name,"image":image}),
+            );
         }
         let confirmation = input
             .get("confirmation")
@@ -925,9 +1066,10 @@ impl DockerPlugin {
                 .await
             }
             "create" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Create,
                     id,
+                    runtime_name.clone(),
                     None,
                     image,
                     devices,
@@ -943,28 +1085,12 @@ impl DockerPlugin {
                 .await
             }
             "logs" => {
-                self.call(
-                    ContainerAction::Logs,
-                    id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-                .await
+                self.call_runtime(ContainerAction::Logs, id, runtime_name.clone())
+                    .await
             }
             "inspect" => {
-                self.call(
-                    ContainerAction::Inspect,
-                    id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-                .await
+                self.call_runtime(ContainerAction::Inspect, id, runtime_name.clone())
+                    .await
             }
             "ensure_network" => {
                 self.call(
@@ -991,9 +1117,10 @@ impl DockerPlugin {
                 .await
             }
             "connect_network" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::NetworkConnect,
                     id,
+                    runtime_name.clone(),
                     None,
                     None,
                     Vec::new(),
@@ -1009,9 +1136,10 @@ impl DockerPlugin {
                 .await
             }
             "disconnect_network" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::NetworkDisconnect,
                     id,
+                    runtime_name.clone(),
                     None,
                     None,
                     Vec::new(),
@@ -1027,9 +1155,10 @@ impl DockerPlugin {
                 .await
             }
             "start" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Start,
                     id,
+                    runtime_name.clone(),
                     None,
                     None,
                     Vec::new(),
@@ -1045,9 +1174,10 @@ impl DockerPlugin {
                 .await
             }
             "stop" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Stop,
                     id,
+                    runtime_name.clone(),
                     None,
                     None,
                     Vec::new(),
@@ -1063,21 +1193,14 @@ impl DockerPlugin {
                 .await
             }
             "restart" => {
-                self.call(
-                    ContainerAction::Restart,
-                    id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-                .await
+                self.call_runtime(ContainerAction::Restart, id, runtime_name.clone())
+                    .await
             }
             "remove" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Remove,
                     id,
+                    runtime_name.clone(),
                     None,
                     None,
                     Vec::new(),
@@ -1097,7 +1220,10 @@ impl DockerPlugin {
                     object.keys().any(|key| {
                         !matches!(
                             key.as_str(),
-                            "id" | "new_id" | "expected_runtime_id" | "expected_runtime_state"
+                            "id" | "runtime_name"
+                                | "new_id"
+                                | "expected_runtime_id"
+                                | "expected_runtime_state"
                         )
                     })
                 }) {
@@ -1112,9 +1238,10 @@ impl DockerPlugin {
                 if id == new_id {
                     bail!("container rename target must differ from its current id")
                 }
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Rename,
                     Some(id),
+                    runtime_name.clone(),
                     Some(new_id),
                     None,
                     Vec::new(),
@@ -1131,6 +1258,14 @@ impl DockerPlugin {
             }
             "purge_managed_volumes" => {
                 if let Some(request_id) = input.get("request_id") {
+                    if runtime_name
+                        .as_deref()
+                        .is_some_and(|name| Some(name) != id.as_deref())
+                    {
+                        bail!(
+                            "runtime_name is not supported by receipt-based managed-volume purge yet"
+                        )
+                    }
                     let request_id: uuid::Uuid = serde_json::from_value(request_id.clone())?;
                     let container = id
                         .as_deref()
@@ -1147,40 +1282,31 @@ impl DockerPlugin {
                         )
                         .await;
                 }
-                self.call_with_confirmation(
+                self.call_runtime_with_confirmation(
                     ContainerAction::PurgeManagedVolumes,
                     id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
+                    runtime_name.clone(),
                     volumes,
-                    None,
                     confirmation,
                 )
                 .await
             }
             "set_managed_volume_compression" => {
-                self.call_with_confirmation(
+                self.call_runtime_with_confirmation(
                     ContainerAction::SetManagedVolumeCompression,
                     id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
+                    runtime_name.clone(),
                     volumes,
-                    None,
                     confirmation,
                 )
                 .await
             }
             "recompress_managed_volume" => {
-                self.call_with_confirmation(
+                self.call_runtime_with_confirmation(
                     ContainerAction::RecompressManagedVolume,
                     id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
+                    runtime_name.clone(),
                     volumes,
-                    None,
                     confirmation,
                 )
                 .await
@@ -1223,6 +1349,26 @@ fn parse_secret_environment(input: &serde_json::Value) -> Result<Vec<SecretEnvir
 mod tests {
     use super::*;
 
+    #[test]
+    fn runtime_name_is_validated_and_scoped_to_container_operations() {
+        assert_eq!(
+            parse_runtime_name(&serde_json::json!({"runtime_name":"public-web"}), "create")
+                .unwrap()
+                .as_deref(),
+            Some("public-web")
+        );
+        assert!(
+            parse_runtime_name(&serde_json::json!({"runtime_name":"../web"}), "create").is_err()
+        );
+        assert!(
+            parse_runtime_name(
+                &serde_json::json!({"runtime_name":"public-web"}),
+                "ensure_network"
+            )
+            .is_err()
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn compose_mutations_forward_expected_runtime_identity_and_state() {
@@ -1241,6 +1387,11 @@ mod tests {
             "connect_network",
             "disconnect_network",
         ] {
+            let expected_name = if matches!(operation, "start" | "rename") {
+                Some("public-web")
+            } else {
+                None
+            };
             let expected_state = match operation {
                 "start" => Some(ContainerRuntimeState::Stopped),
                 "stop" | "remove" | "rename" => Some(ContainerRuntimeState::Running),
@@ -1265,11 +1416,11 @@ mod tests {
                     request,
                     PrivilegedRequest::Container {
                         runtime: ContainerRuntime::Docker,
-                        runtime_name: Some(name),
+                        runtime_name,
                         expected_runtime_id: Some(id),
                         expected_runtime_state,
                         ..
-                } if name == "media-app" && id == expected_id && expected_runtime_state == expected_state
+                } if runtime_name.as_deref() == expected_name && id == expected_id && expected_runtime_state == expected_state
                 ));
                 stream
                     .write_all(
@@ -1286,8 +1437,15 @@ mod tests {
                 .invoke(
                     operation,
                     match operation {
+                        "start" => serde_json::json!({
+                            "id":"media-app",
+                            "runtime_name":"public-web",
+                            "expected_runtime_id":runtime_id,
+                            "expected_runtime_state":"stopped"
+                        }),
                         "rename" => serde_json::json!({
                             "id":"media-app",
+                            "runtime_name":"public-web",
                             "new_id":"media-app-old",
                             "expected_runtime_id":runtime_id,
                             "expected_runtime_state":"running"

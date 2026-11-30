@@ -205,10 +205,6 @@ impl PodmanPlugin {
         expected_runtime_id: Option<String>,
         expected_runtime_state: Option<homekhelper_privileged::ContainerRuntimeState>,
     ) -> Result<serde_json::Value> {
-        #[cfg(target_os = "macos")]
-        if expected_runtime_id.is_some() || expected_runtime_state.is_some() {
-            bail!("runtime-identity guarded Compose mutations are unavailable for macOS Podman")
-        }
         let runtime_name = if matches!(
             &action,
             ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
@@ -217,9 +213,62 @@ impl PodmanPlugin {
         } else {
             id.clone()
         };
+        self.call_with_runtime_name(
+            action,
+            id,
+            runtime_name,
+            new_id,
+            image,
+            devices,
+            ports,
+            volumes,
+            environment,
+            command,
+            network,
+            confirmation,
+            expected_runtime_id,
+            expected_runtime_state,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_runtime_name(
+        &self,
+        action: ContainerAction,
+        id: Option<String>,
+        runtime_name: Option<String>,
+        new_id: Option<String>,
+        image: Option<String>,
+        devices: Vec<ContainerDevice>,
+        ports: Vec<ContainerPort>,
+        volumes: Vec<ContainerVolume>,
+        environment: Vec<ContainerEnvironment>,
+        command: Vec<String>,
+        network: Option<String>,
+        confirmation: Option<String>,
+        expected_runtime_id: Option<String>,
+        expected_runtime_state: Option<homekhelper_privileged::ContainerRuntimeState>,
+    ) -> Result<serde_json::Value> {
+        #[cfg(target_os = "macos")]
+        if expected_runtime_id.is_some() || expected_runtime_state.is_some() {
+            bail!("runtime-identity guarded Compose mutations are unavailable for macOS Podman")
+        }
+        if runtime_name
+            .as_deref()
+            .is_some_and(|name| !valid_container_name(name))
+        {
+            bail!("runtime container name is invalid")
+        }
         validate_container_environment(&environment, matches!(action, ContainerAction::Create))?;
         #[cfg(target_os = "macos")]
         {
+            if runtime_name
+                .as_deref()
+                .is_some_and(|name| Some(name) != id.as_deref())
+            {
+                bail!("custom runtime names are unavailable for macOS Podman")
+            }
             call_macos_podman(
                 action,
                 id,
@@ -281,6 +330,58 @@ impl PodmanPlugin {
                 _ => bail!("unexpected privileged container response"),
             }
         }
+    }
+
+    async fn call_runtime(
+        &self,
+        action: ContainerAction,
+        workload_id: Option<String>,
+        runtime_name: Option<String>,
+    ) -> Result<serde_json::Value> {
+        self.call_with_runtime_name(
+            action,
+            workload_id,
+            runtime_name,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn call_runtime_with_confirmation(
+        &self,
+        action: ContainerAction,
+        workload_id: Option<String>,
+        runtime_name: Option<String>,
+        volumes: Vec<ContainerVolume>,
+        confirmation: Option<String>,
+    ) -> Result<serde_json::Value> {
+        self.call_with_runtime_name(
+            action,
+            workload_id,
+            runtime_name,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            volumes,
+            Vec::new(),
+            Vec::new(),
+            None,
+            confirmation,
+            None,
+            None,
+        )
+        .await
     }
 }
 
@@ -619,6 +720,45 @@ fn container_id(input: &serde_json::Value) -> Result<&str> {
         .ok_or_else(|| anyhow!("container id is required"))
 }
 
+fn valid_container_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn parse_runtime_name(input: &serde_json::Value, operation: &str) -> Result<Option<String>> {
+    let Some(value) = input.get("runtime_name") else {
+        return Ok(None);
+    };
+    let allowed = matches!(
+        operation,
+        "create"
+            | "preflight_create"
+            | "logs"
+            | "inspect"
+            | "start"
+            | "stop"
+            | "restart"
+            | "remove"
+            | "rename"
+            | "connect_network"
+            | "disconnect_network"
+            | "purge_managed_volumes"
+            | "set_managed_volume_compression"
+            | "recompress_managed_volume"
+    );
+    if !allowed {
+        bail!("runtime_name is not valid for this container operation")
+    }
+    let name = value
+        .as_str()
+        .filter(|name| valid_container_name(name))
+        .ok_or_else(|| anyhow!("runtime container name is invalid"))?;
+    Ok(Some(name.to_owned()))
+}
+
 fn validate_container_create_fields(input: &serde_json::Value) -> Result<()> {
     let object = input
         .as_object()
@@ -626,7 +766,8 @@ fn validate_container_create_fields(input: &serde_json::Value) -> Result<()> {
     if object.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "id" | "image"
+            "id" | "runtime_name"
+                | "image"
                 | "devices"
                 | "ports"
                 | "volumes"
@@ -636,6 +777,11 @@ fn validate_container_create_fields(input: &serde_json::Value) -> Result<()> {
         )
     }) {
         bail!("container create input contains unsupported fields")
+    }
+    if let Some(name) = input.get("runtime_name") {
+        if !name.as_str().is_some_and(valid_container_name) {
+            bail!("runtime container name is invalid")
+        }
     }
     Ok(())
 }
@@ -1108,14 +1254,18 @@ impl PodmanPlugin {
             }
             return Ok(serde_json::json!({"authorized":true,"id":id}));
         }
+        let runtime_name = parse_runtime_name(&input, operation)?;
         let id = input
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
         if operation == "inspect"
-            && input
-                .as_object()
-                .is_none_or(|object| object.len() != 1 || !object.contains_key("id"))
+            && input.as_object().is_none_or(|object| {
+                !object.contains_key("id")
+                    || object
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "id" | "runtime_name"))
+            })
         {
             bail!("container inspection accepts only id")
         }
@@ -1169,7 +1319,9 @@ impl PodmanPlugin {
                 .filter(|image| valid_image(image))
                 .ok_or_else(|| anyhow!("image must be an immutable SHA-256 OCI reference"))?;
             validate_container_environment(&environment, true)?;
-            return Ok(serde_json::json!({"authorized":true,"id":id,"image":image}));
+            return Ok(
+                serde_json::json!({"authorized":true,"id":id,"runtime_name":runtime_name,"image":image}),
+            );
         }
         let confirmation = input
             .get("confirmation")
@@ -1256,9 +1408,10 @@ impl PodmanPlugin {
                 .await
             }
             "create" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Create,
                     id,
+                    runtime_name,
                     None,
                     image,
                     devices,
@@ -1278,12 +1431,15 @@ impl PodmanPlugin {
                     object.keys().any(|key| {
                         !matches!(
                             key.as_str(),
-                            "id" | "new_id" | "expected_runtime_id" | "expected_runtime_state"
+                            "id" | "runtime_name"
+                                | "new_id"
+                                | "expected_runtime_id"
+                                | "expected_runtime_state"
                         )
                     })
                 }) {
                     bail!(
-                        "container rename accepts only id, new_id, and optional runtime identity/state expectations"
+                        "container rename accepts only id, runtime_name, new_id, and optional runtime identity/state expectations"
                     )
                 }
                 let id = id.ok_or_else(|| anyhow!("container id is required"))?;
@@ -1293,9 +1449,10 @@ impl PodmanPlugin {
                 if id == new_id {
                     bail!("container rename target must differ from its current id")
                 }
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Rename,
                     Some(id),
+                    runtime_name,
                     Some(new_id),
                     None,
                     Vec::new(),
@@ -1311,28 +1468,12 @@ impl PodmanPlugin {
                 .await
             }
             "logs" => {
-                self.call(
-                    ContainerAction::Logs,
-                    id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-                .await
+                self.call_runtime(ContainerAction::Logs, id, runtime_name)
+                    .await
             }
             "inspect" => {
-                self.call(
-                    ContainerAction::Inspect,
-                    id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-                .await
+                self.call_runtime(ContainerAction::Inspect, id, runtime_name)
+                    .await
             }
             "ensure_network" => {
                 self.call(
@@ -1359,9 +1500,10 @@ impl PodmanPlugin {
                 .await
             }
             "connect_network" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::NetworkConnect,
                     id,
+                    runtime_name,
                     None,
                     None,
                     Vec::new(),
@@ -1377,9 +1519,10 @@ impl PodmanPlugin {
                 .await
             }
             "disconnect_network" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::NetworkDisconnect,
                     id,
+                    runtime_name,
                     None,
                     None,
                     Vec::new(),
@@ -1395,9 +1538,10 @@ impl PodmanPlugin {
                 .await
             }
             "start" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Start,
                     id,
+                    runtime_name,
                     None,
                     None,
                     Vec::new(),
@@ -1413,9 +1557,10 @@ impl PodmanPlugin {
                 .await
             }
             "stop" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Stop,
                     id,
+                    runtime_name,
                     None,
                     None,
                     Vec::new(),
@@ -1431,21 +1576,14 @@ impl PodmanPlugin {
                 .await
             }
             "restart" => {
-                self.call(
-                    ContainerAction::Restart,
-                    id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-                .await
+                self.call_runtime(ContainerAction::Restart, id, runtime_name)
+                    .await
             }
             "remove" => {
-                self.call_with_environment(
+                self.call_with_runtime_name(
                     ContainerAction::Remove,
                     id,
+                    runtime_name,
                     None,
                     None,
                     Vec::new(),
@@ -1462,6 +1600,14 @@ impl PodmanPlugin {
             }
             "purge_managed_volumes" => {
                 if let Some(request_id) = input.get("request_id") {
+                    if runtime_name
+                        .as_deref()
+                        .is_some_and(|name| Some(name) != id.as_deref())
+                    {
+                        bail!(
+                            "receipted managed-volume retirement does not support a custom runtime name"
+                        )
+                    }
                     #[cfg(target_os = "macos")]
                     {
                         bail!(
@@ -1487,40 +1633,31 @@ impl PodmanPlugin {
                             .await;
                     }
                 }
-                self.call_with_confirmation(
+                self.call_runtime_with_confirmation(
                     ContainerAction::PurgeManagedVolumes,
                     id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
+                    runtime_name,
                     volumes,
-                    None,
                     confirmation,
                 )
                 .await
             }
             "set_managed_volume_compression" => {
-                self.call_with_confirmation(
+                self.call_runtime_with_confirmation(
                     ContainerAction::SetManagedVolumeCompression,
                     id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
+                    runtime_name,
                     volumes,
-                    None,
                     confirmation,
                 )
                 .await
             }
             "recompress_managed_volume" => {
-                self.call_with_confirmation(
+                self.call_runtime_with_confirmation(
                     ContainerAction::RecompressManagedVolume,
                     id,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
+                    runtime_name,
                     volumes,
-                    None,
                     confirmation,
                 )
                 .await
@@ -1601,6 +1738,11 @@ mod tests {
             "connect_network",
             "disconnect_network",
         ] {
+            let expected_name = if matches!(operation, "start" | "rename") {
+                Some("public-web")
+            } else {
+                None
+            };
             let expected_state = match operation {
                 "start" => Some(ContainerRuntimeState::Stopped),
                 "stop" | "remove" | "rename" => Some(ContainerRuntimeState::Running),
@@ -1621,16 +1763,20 @@ mod tests {
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes).await.unwrap();
                 let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
-                assert!(matches!(
-                    request,
-                    PrivilegedRequest::Container {
-                        runtime: ContainerRuntime::Podman,
-                        runtime_name: Some(name),
-                        expected_runtime_id: Some(id),
-                        expected_runtime_state,
-                        ..
-                } if name == "media-app" && id == expected_id && expected_runtime_state == expected_state
-                ));
+                let request_debug = format!("{request:?}");
+                assert!(
+                    matches!(
+                            request,
+                            PrivilegedRequest::Container {
+                                runtime: ContainerRuntime::Podman,
+                            runtime_name,
+                                expected_runtime_id: Some(id),
+                                expected_runtime_state,
+                                ..
+                    } if runtime_name.as_deref() == expected_name && id == expected_id && expected_runtime_state == expected_state
+                        ),
+                    "unexpected helper request for {operation}: {request_debug}"
+                );
                 stream
                     .write_all(
                         &serde_json::to_vec(&PrivilegedResponse::Containers {
@@ -1646,8 +1792,15 @@ mod tests {
                 .invoke(
                     operation,
                     match operation {
+                        "start" => serde_json::json!({
+                            "id":"media-app",
+                            "runtime_name":"public-web",
+                            "expected_runtime_id":runtime_id,
+                            "expected_runtime_state":"stopped"
+                        }),
                         "rename" => serde_json::json!({
                             "id":"media-app",
+                            "runtime_name":"public-web",
                             "new_id":"media-app-old",
                             "expected_runtime_id":runtime_id,
                             "expected_runtime_state":"running"

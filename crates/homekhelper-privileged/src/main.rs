@@ -3827,6 +3827,23 @@ impl SystemActions for LinuxActions {
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
         recover_pending_container_snapshot_quiescence()?;
+        if !matches!(&request.action, ContainerAction::Create) {
+            if let (Some(workload_id), Some(runtime_name)) =
+                (request.workload_id, request.runtime_name)
+            {
+                if runtime_name != workload_id {
+                    let binary = binary_for_container_runtime(&request.runtime);
+                    if container_runtime_has_id(binary, runtime_name)? {
+                        verify_container_runtime_workload_id(
+                            binary,
+                            &request.runtime,
+                            runtime_name,
+                            workload_id,
+                        )?;
+                    }
+                }
+            }
+        }
         let operation_locks = if matches!(
             &request.action,
             ContainerAction::Create
@@ -4027,6 +4044,7 @@ impl SystemActions for LinuxActions {
                         )
                     }
                     command.args(["create", "--pull", "never", "--name", runtime_name]);
+                    command.arg("--label").arg(homekhelper_workload_label(id)?);
                     if let Some(network) = network {
                         command.args(["--network", network]);
                     }
@@ -9133,6 +9151,13 @@ fn runtime_name_list_contains(output: &str, runtime_name: &str) -> bool {
     output.lines().any(|name| name == runtime_name)
 }
 
+fn homekhelper_workload_label(workload_id: &str) -> Result<String> {
+    if !valid_container_component(workload_id) {
+        bail!("invalid stable HomeKhelper workload identity")
+    }
+    Ok(format!("io.homekhelper.workload-id={workload_id}"))
+}
+
 fn container_runtime_has_runtime_id(binary: &str, runtime_id: &str) -> Result<bool> {
     homekhelper_privileged::validate_expected_container_runtime_id(runtime_id)?;
     let mut child = system_command(binary)
@@ -9302,6 +9327,41 @@ fn container_runtime_full_id(
     let id = id.trim();
     homekhelper_privileged::validate_expected_container_runtime_id(id)?;
     Ok(id.to_ascii_lowercase())
+}
+
+fn verify_container_runtime_workload_id(
+    binary: &str,
+    runtime: &ContainerRuntime,
+    runtime_name: &str,
+    expected_workload_id: &str,
+) -> Result<()> {
+    let labels = container_runtime_inspect(binary, "{{json .Config.Labels}}", runtime_name)?;
+    let labels = serde_json::from_str::<serde_json::Value>(labels.trim())
+        .context("container runtime returned invalid labels while resolving workload identity")?;
+    validate_container_runtime_workload_label(&labels, expected_workload_id).with_context(|| {
+        format!(
+            "{} container {runtime_name} is not bound to workload {expected_workload_id}",
+            match runtime {
+                ContainerRuntime::Docker => "Docker",
+                ContainerRuntime::Podman => "Podman",
+            }
+        )
+    })
+}
+
+fn validate_container_runtime_workload_label(
+    labels: &serde_json::Value,
+    expected_workload_id: &str,
+) -> Result<()> {
+    let actual = labels
+        .as_object()
+        .and_then(|labels| labels.get("io.homekhelper.workload-id"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow!("container has no HomeKhelper workload identity label"))?;
+    if actual != expected_workload_id {
+        bail!("container HomeKhelper workload identity does not match the requested workload")
+    }
+    Ok(())
 }
 
 fn verify_container_runtime_identity(expected: &str, actual: &str) -> Result<()> {
@@ -18062,6 +18122,16 @@ mod tests {
     }
 
     #[test]
+    fn runtime_name_alias_must_resolve_to_the_requested_stable_workload() {
+        let labels = serde_json::json!({"io.homekhelper.workload-id":"media-app"});
+        assert!(validate_container_runtime_workload_label(&labels, "media-app").is_ok());
+        assert!(validate_container_runtime_workload_label(&labels, "other-app").is_err());
+        assert!(
+            validate_container_runtime_workload_label(&serde_json::json!({}), "media-app").is_err()
+        );
+    }
+
+    #[test]
     fn expected_container_runtime_state_rejects_stale_compose_plan() {
         assert!(
             validate_expected_container_running_state(&ContainerRuntimeState::Running, true,)
@@ -18120,6 +18190,11 @@ mod tests {
             "media-stack-api"
         ));
         assert!(!runtime_name_list_contains(runtime_names, "web"));
+        assert_eq!(
+            homekhelper_workload_label("media-stack-web").unwrap(),
+            "io.homekhelper.workload-id=media-stack-web"
+        );
+        assert!(homekhelper_workload_label("../media-stack-web").is_err());
     }
 
     #[test]
