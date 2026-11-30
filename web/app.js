@@ -12325,12 +12325,6 @@ async function planCatalogProxyRouteSync(
     throw new Error('Reverse proxy returned an invalid publication list.');
   }
   const appPublications = publications.filter((publication) => publication?.app_id === appId);
-  const exposures = visiblePluginIds?.has('network.external-exposure')
-    ? await invoke('network.external-exposure', 'list', {})
-    : [];
-  if (!Array.isArray(exposures)) {
-    throw new Error('External exposure returned an invalid intent list.');
-  }
   if (!appPublications.length) return [];
 
   const installedProviders = ['vpn.reverse-proxy.caddy', 'vpn.reverse-proxy.traefik'].filter(

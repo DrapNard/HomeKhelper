@@ -1478,11 +1478,31 @@ assert.ok(
     proxyRemovalStart > applyCatalogProxyStart,
 );
 const updateProxyEvents = [];
-let updateRoutes = [{ ...routePublication, upstream_port: 8080 }];
+const unrelatedProxyRoute = {
+  ...routePublication,
+  id: 'other-app-route',
+  app_id: 'other-app',
+  upstream_port: 8080,
+};
+const sidecarProxyRoute = {
+  ...routePublication,
+  id: 'media-web-sidecar',
+  upstream_port: 9090,
+};
+const originalUpdateRoutes = [
+  { ...routePublication, upstream_port: 8080 },
+  unrelatedProxyRoute,
+  sidecarProxyRoute,
+];
+let updateRoutes = structuredClone(originalUpdateRoutes);
 let appliedProxyState = updateRoutes;
 let updateProviderApplies = 0;
 const updateProxyContext = vm.createContext({
-  visiblePluginIds: new Set(['vpn.reverse-proxy', 'vpn.reverse-proxy.caddy']),
+  visiblePluginIds: new Set([
+    'vpn.reverse-proxy',
+    'vpn.reverse-proxy.caddy',
+    'network.external-exposure',
+  ]),
   pluginOperation: async (plugin, operation, input) => {
     updateProxyEvents.push(`${plugin}/${operation}`);
     if (plugin === 'vpn.reverse-proxy' && operation === 'list') return updateRoutes;
@@ -1568,6 +1588,16 @@ const routeUpdate = await updateProxyContext.planCatalogProxyRouteSync(
 );
 assert.equal(routeUpdate.length, 1);
 assert.equal(routeUpdate[0].next.upstream_port, 8181);
+assert.equal(
+  routeUpdate[0].previous.id,
+  'media-web-vpn',
+  'Compose port synchronization selects only proxy routes owned by the edited app',
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(routeUpdate.map(({ previous }) => previous))),
+  [{ ...routePublication, upstream_port: 8080 }],
+  'routes belonging to other apps and manually targeted sidecars are not included in the edit',
+);
 const proxyPreflightEvents = [];
 await updateProxyContext.planCatalogProxyRouteSync(
   'media-web',
@@ -1577,27 +1607,32 @@ await updateProxyContext.planCatalogProxyRouteSync(
     proxyPreflightEvents.push(`${plugin}/${operation}`);
     if (plugin === 'vpn.reverse-proxy' && operation === 'list') return updateRoutes;
     if (plugin === 'vpn.reverse-proxy' && operation === 'preflight_replace_if_unchanged') {
-      assert.deepEqual(input.expected, updateRoutes[0]);
+      assert.deepEqual(
+        input.expected,
+        updateRoutes.find((route) => route.id === 'media-web-vpn'),
+      );
       assert.equal(input.next.upstream_port, 8181);
       return { ready: true };
     }
     throw new Error(`Unexpected injected proxy preflight ${plugin}/${operation}`);
   },
 );
-assert.deepEqual(proxyPreflightEvents, [
-  'vpn.reverse-proxy/list',
-  'vpn.reverse-proxy/preflight_replace_if_unchanged',
-]);
+assert.deepEqual(
+  proxyPreflightEvents,
+  ['vpn.reverse-proxy/list', 'vpn.reverse-proxy/preflight_replace_if_unchanged'],
+  'route synchronization does not require access to the optional external-exposure provider',
+);
 await assert.rejects(
   updateProxyContext.applyCatalogProxyRoutePlan(routeUpdate),
   /Caddy reload failed during update/,
   'a failed provider reload aborts the Compose update after restoring its route',
 );
-assert.deepEqual(updateRoutes, [{ ...routePublication, upstream_port: 8080 }]);
+const byRouteId = (routes) => routes.slice().sort((left, right) => left.id.localeCompare(right.id));
+assert.deepEqual(byRouteId(updateRoutes), byRouteId(originalUpdateRoutes));
 assert.deepEqual(
-  appliedProxyState,
-  [{ ...routePublication, upstream_port: 8080 }],
-  'Caddy is reloaded with the previous route after the candidate route reload fails',
+  byRouteId(appliedProxyState),
+  byRouteId(originalUpdateRoutes),
+  'Caddy is reloaded with the previous route while unrelated app and sidecar routes stay unchanged',
 );
 assert.equal(updateProviderApplies, 2);
 assert.ok(!updateProxyEvents.some((event) => event.startsWith('storage.core/')));
