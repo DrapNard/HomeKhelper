@@ -32,6 +32,8 @@ const BACKUP_MANIFEST: &str = ".homekhelper-manifest.json";
 const BACKUP_MANIFEST_VERSION: u32 = 1;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BACKUP_MANIFEST_FILES: usize = 100_000;
+const MAX_BACKUP_TREE_DIRECTORIES: usize = 100_000;
+const MAX_BACKUP_TREE_DEPTH: usize = 128;
 const RESTORE_STAGING_RECEIPT_PREFIX: &str = ".homekhelper-restore-";
 const RESTORE_STAGING_RECEIPT_SUFFIX: &str = ".owner.json";
 const RESTORE_STAGING_SCHEMA: u32 = 1;
@@ -1012,6 +1014,31 @@ fn copy_tree(
     manifest: &mut Vec<BackupManifestFile>,
     exclude_root_manifest: bool,
 ) -> Result<u64> {
+    copy_tree_with_limits(
+        source,
+        destination,
+        relative,
+        manifest,
+        exclude_root_manifest,
+        &mut 0,
+        0,
+        MAX_BACKUP_TREE_DIRECTORIES,
+        MAX_BACKUP_TREE_DEPTH,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_tree_with_limits(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    manifest: &mut Vec<BackupManifestFile>,
+    exclude_root_manifest: bool,
+    directory_count: &mut usize,
+    depth: usize,
+    max_directories: usize,
+    max_depth: usize,
+) -> Result<u64> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         bail!("backup source must be a non-symlink directory")
@@ -1042,12 +1069,25 @@ fn copy_tree(
             bail!("backup refuses symbolic links")
         }
         if metadata.is_dir() {
-            files += copy_tree(
+            if depth >= max_depth {
+                bail!("backup tree exceeds the maximum directory depth of {max_depth}")
+            }
+            *directory_count = (*directory_count)
+                .checked_add(1)
+                .context("backup directory count overflow")?;
+            if *directory_count > max_directories {
+                bail!("backup tree exceeds the maximum of {max_directories} directories")
+            }
+            files += copy_tree_with_limits(
                 &source_path,
                 &destination_path,
                 &relative.join(entry.file_name()),
                 manifest,
                 exclude_root_manifest,
+                directory_count,
+                depth + 1,
+                max_directories,
+                max_depth,
             )?;
         } else if metadata.is_file() {
             let relative_path = relative.join(entry.file_name());
@@ -1186,6 +1226,27 @@ fn source_metadata_stable(before: &fs::Metadata, after: &fs::Metadata) -> Result
 }
 
 fn manifest_files(root: &Path, relative: &Path, output: &mut Vec<String>) -> Result<()> {
+    manifest_files_with_limits(
+        root,
+        relative,
+        output,
+        &mut 0,
+        0,
+        MAX_BACKUP_TREE_DIRECTORIES,
+        MAX_BACKUP_TREE_DEPTH,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn manifest_files_with_limits(
+    root: &Path,
+    relative: &Path,
+    output: &mut Vec<String>,
+    directory_count: &mut usize,
+    depth: usize,
+    max_directories: usize,
+    max_depth: usize,
+) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1195,7 +1256,24 @@ fn manifest_files(root: &Path, relative: &Path, output: &mut Vec<String>) -> Res
             bail!("backup version contains a symbolic link")
         }
         if metadata.is_dir() {
-            manifest_files(&path, &relative.join(name), output)?;
+            if depth >= max_depth {
+                bail!("backup tree exceeds the maximum directory depth of {max_depth}")
+            }
+            *directory_count = (*directory_count)
+                .checked_add(1)
+                .context("backup directory count overflow")?;
+            if *directory_count > max_directories {
+                bail!("backup tree exceeds the maximum of {max_directories} directories")
+            }
+            manifest_files_with_limits(
+                &path,
+                &relative.join(name),
+                output,
+                directory_count,
+                depth + 1,
+                max_directories,
+                max_depth,
+            )?;
         } else if metadata.is_file() {
             let relative_path = relative.join(name);
             let text = manifest_path_string(&relative_path)?;
@@ -2949,6 +3027,35 @@ mod tests {
     }
 
     #[test]
+    fn backup_manifest_walk_enforces_directory_count_and_recursion_limits() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-manifest-tree-limits-{nonce}"));
+        fs::create_dir_all(root.join("first")).unwrap();
+        fs::create_dir(root.join("second")).unwrap();
+
+        let mut entries = Vec::new();
+        manifest_files_with_limits(&root, Path::new(""), &mut entries, &mut 0, 0, 2, 4).unwrap();
+        assert!(entries.is_empty());
+        let error =
+            manifest_files_with_limits(&root, Path::new(""), &mut Vec::new(), &mut 0, 0, 1, 4)
+                .unwrap_err();
+        assert!(error.to_string().contains("maximum of 1 directories"));
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("one/two/three")).unwrap();
+        let mut entries = Vec::new();
+        manifest_files_with_limits(&root, Path::new(""), &mut entries, &mut 0, 0, 3, 3).unwrap();
+        let error =
+            manifest_files_with_limits(&root, Path::new(""), &mut Vec::new(), &mut 0, 0, 3, 2)
+                .unwrap_err();
+        assert!(error.to_string().contains("maximum directory depth of 2"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn schema_v1_backup_without_recorded_modes_remains_restorable() {
         let root = std::env::temp_dir().join(format!(
             "homekhelper-backup-legacy-mode-{}",
@@ -3701,6 +3808,88 @@ mod tests {
         let after = opened.metadata().unwrap();
 
         assert!(!source_metadata_stable(&before, &after).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_tree_enforces_directory_count_and_recursion_limits() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-tree-limits-{nonce}"));
+        let source = root.join("source");
+        fs::create_dir_all(source.join("first")).unwrap();
+        fs::create_dir(source.join("second")).unwrap();
+        let destination = root.join("staging");
+        let error = copy_tree_with_limits(
+            &source,
+            &destination,
+            Path::new(""),
+            &mut Vec::new(),
+            false,
+            &mut 0,
+            0,
+            1,
+            8,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("maximum of 1 directories"));
+        fs::remove_dir_all(&destination).unwrap();
+        assert_eq!(
+            copy_tree_with_limits(
+                &source,
+                &destination,
+                Path::new(""),
+                &mut Vec::new(),
+                false,
+                &mut 0,
+                0,
+                2,
+                8,
+            )
+            .unwrap(),
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("homekhelper-backup-tree-depth-{nonce}"));
+        let source = root.join("source");
+        fs::create_dir_all(source.join("one/two/three")).unwrap();
+        let destination = root.join("staging-ok");
+        assert_eq!(
+            copy_tree_with_limits(
+                &source,
+                &destination,
+                Path::new(""),
+                &mut Vec::new(),
+                false,
+                &mut 0,
+                0,
+                3,
+                3,
+            )
+            .unwrap(),
+            0
+        );
+        let destination = root.join("staging-fail");
+        let error = copy_tree_with_limits(
+            &source,
+            &destination,
+            Path::new(""),
+            &mut Vec::new(),
+            false,
+            &mut 0,
+            0,
+            8,
+            2,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("maximum directory depth of 2"));
         fs::remove_dir_all(root).unwrap();
     }
 
