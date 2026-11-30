@@ -25,6 +25,7 @@ const temporaryDirectory = mkdtempSync(join(tmpdir(), 'homekhelper-plugin-tree-c
 
 try {
   const script = [
+    between('function tabDestination(', 'function menuFocusDestination('),
     between('function simpleOperationExample(', 'function sanitizePluginComponentTree('),
     between('function sanitizePluginComponentTree(', 'function renderPluginComponentTree('),
     between('function renderPluginComponentTree(', 'function appendOperationResult('),
@@ -55,6 +56,13 @@ try {
              operation: 'refresh_status',
              input: { scope: 'summary' },
            },
+          {
+            type: 'tabs',
+            items: [
+              { label: 'Overview', children: [{ type: 'text', text: 'Overview details' }] },
+              { label: 'Storage', children: [{ type: 'text', text: 'Storage details' }] },
+            ],
+          },
          ],
        },
      })}, 'fixture.health');
@@ -65,6 +73,9 @@ try {
        const unsafeText = card.querySelector('p');
        const table = card.querySelector('table');
        const feedback = target.querySelector('.plugin-component-feedback');
+       const tablist = card.querySelector('[role="tablist"]');
+       const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+       const panel = card.querySelector('[role="tabpanel"]');
        const checks = {
          title: card.querySelector('h3')?.textContent === 'Live plugin result',
          unsafeMarkupRemainsText: unsafeText?.textContent === '<img src=x onerror=alert(1)>',
@@ -72,7 +83,27 @@ try {
          tableRendered: table?.tBodies[0]?.rows[0]?.cells[0]?.textContent === 'Ready',
          authorizedOperationCalled: JSON.stringify(window.calls[0]) === JSON.stringify(['fixture.health', 'refresh_status', { scope: 'summary' }]),
          actionResultRendered: feedback?.querySelector('.plugin-component-badge')?.textContent === 'Action complete',
+         tabsExposeAccessibleSelection: tabs.length === 2 &&
+           tabs[0].getAttribute('aria-selected') === 'true' &&
+           tabs[1].getAttribute('aria-selected') === 'false' &&
+           tabs[0].getAttribute('aria-controls') === panel.id &&
+           panel.getAttribute('aria-labelledby') === tabs[0].id &&
+           panel.textContent === 'Overview details',
        };
+       tabs[0].focus();
+       tabs[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+       checks.pluginTabsArrowMovesFocus = document.activeElement === tabs[1];
+       checks.pluginTabsArrowUpdatesSelection =
+         tabs[1].getAttribute('aria-selected') === 'true' &&
+         tabs[0].getAttribute('aria-selected') === 'false';
+       checks.pluginTabsArrowUpdatesPanel =
+         panel.getAttribute('aria-labelledby') === tabs[1].id &&
+         panel.textContent === 'Storage details';
+       tabs[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+       checks.pluginTabsSupportHomeAndKeepFocusInTablist =
+         document.activeElement === tabs[0] &&
+         tabs[0].getAttribute('aria-selected') === 'true' &&
+         panel.textContent === 'Overview details';
        const schemaOperation = {
          id: 'run_typed',
          input_example: { path: 'documents', limit: 4, tags: ['daily'], mode: 'read-only', permissions: ['view'] },
