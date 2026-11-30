@@ -4028,8 +4028,8 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
-        PrivilegedRequest::InspectBtrfsMount { id } => match validate_storage_mount_id(&id)
-            .and_then(|()| actions.inspect_btrfs_mount(&id))
+        PrivilegedRequest::InspectBtrfsMount { id } => match validate_storage_mount_id(id)
+            .and_then(|()| actions.inspect_btrfs_mount(id))
         {
             Ok(diagnostics) => PrivilegedResponse::BtrfsMountDiagnostics { diagnostics },
             Err(error) => PrivilegedResponse::Rejected {
