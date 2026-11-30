@@ -2788,6 +2788,53 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lagged_mount_event_listener_requests_inventory_refresh() {
+        let events = EventBus::new(4);
+        let mut observer = events.subscribe();
+        let task = tokio::spawn(removable_storage_mount_events(events.clone()));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while events.subscriber_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("mount-change listener should subscribe before the bounded burst");
+
+        // Publish synchronously so the listener cannot drain the small ring between sends.
+        for sequence in 0..8 {
+            events.publish(Event::new(
+                "unrelated.event",
+                "test",
+                serde_json::json!({"sequence":sequence}),
+            ));
+        }
+
+        let mut refresh = None;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while refresh.is_none() {
+                match observer.recv().await {
+                    Ok(event) if event.topic == "backup.removable.media.changed" => {
+                        refresh = Some(event);
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("event bus closed before removable inventory refresh")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a lagged listener should request a bounded inventory resynchronization");
+
+        let refresh = refresh.unwrap();
+        assert_eq!(refresh.source, "backup.removable");
+        assert_eq!(refresh.payload, serde_json::json!({"state":"changed"}));
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_backup_recovery_only_matches_old_provider_staging() {
         let uuid = Uuid::new_v4();
