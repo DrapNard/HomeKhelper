@@ -38,6 +38,9 @@ CONTAINER_REMOVAL_UI_GATE = (
     Path(__file__).parent / "container_removal_ui_vm_e2e.sh"
 ).read_text()
 DOCKER_VM_GATE = (Path(__file__).parent / "docker_vm_e2e.sh").read_text()
+DOCKER_HUB_BROWSER_GATE = (
+    Path(__file__).parent / "docker_hub_store_browser_vm_e2e.sh"
+).read_text()
 TPM_HOST_GATE = (Path(__file__).parent / "tpm_host_e2e.sh").read_text()
 COMPOSE_STARTUP_RECOVERY_GATE = (
     Path(__file__).parent / "compose_startup_recovery_vm_e2e.sh"
@@ -198,6 +201,16 @@ class AcceptanceHarnessTests(unittest.TestCase):
             "step() {\n  printf 'Docker VM E2E: %s\\n' \"$*\"\n}", DOCKER_VM_GATE
         )
         self.assertIn("step 'backup and restore one shared Docker volume", DOCKER_VM_GATE)
+
+    def test_live_docker_hub_gate_skips_ready_vm_packages_and_rejects_non_https_apt(self):
+        prerequisites = DOCKER_HUB_BROWSER_GATE.split("else\n  missing_prerequisite=false", 1)[1]
+        self.assertIn("python3 -c 'import selenium'", prerequisites)
+        self.assertIn('if [[ $missing_prerequisite == true ]]; then', prerequisites)
+        self.assertIn("https://*) ;;", prerequisites)
+        self.assertIn("Refusing package install because APT source is not HTTPS", prerequisites)
+        self.assertIn("no sources were found", prerequisites)
+        self.assertIn("cleanup_guest_live", DOCKER_HUB_BROWSER_GATE)
+        self.assertIn("openssl rand -hex 32 | tr -d '\\n'", DOCKER_HUB_BROWSER_GATE)
 
     def test_luks_recovery_browser_assertion_is_scoped_to_its_form(self):
         self.assertIn(

@@ -53,14 +53,21 @@ cleanup_guest_fixture() {
       >/dev/null 2>&1 || true
   fi
 }
+cleanup_guest_live() {
+  if ! "$fixture_mode"; then
+    ssh_vm "rm -f -- /etc/systemd/system/homekhelperd.service.d/docker-hub-browser-e2e.conf; systemctl daemon-reload; systemctl restart homekhelperd.service" \
+      >/dev/null 2>&1 || true
+  fi
+}
 cleanup() {
   cleanup_guest_fixture
+  cleanup_guest_live
   cleanup_guest_script
 }
 trap cleanup EXIT
 
 if [[ ! -s $password_file ]]; then
-  (umask 077 && openssl rand -hex 32 > "$password_file")
+  (umask 077 && openssl rand -hex 32 | tr -d '\n' > "$password_file")
 fi
 readonly password_base64="$(base64 < "$password_file" | tr -d '\n')"
 
@@ -84,8 +91,62 @@ if [[ $HOMEKHELPER_DOCKER_HUB_FIXTURE_MODE == true ]]; then
   done
   python3 -c 'import selenium' >/dev/null
 else
-  apt-get update --quiet
-  apt-get install --yes --quiet podman nftables aardvark-dns chromium chromium-driver python3-selenium curl
+  missing_prerequisite=false
+  for command in podman nft chromium chromedriver curl systemd-run python3; do
+    if ! command -v "$command" >/dev/null 2>&1; then
+      missing_prerequisite=true
+    fi
+  done
+  if [[ ! -x /usr/lib/podman/aardvark-dns ]]; then
+    missing_prerequisite=true
+  fi
+  if ! python3 -c 'import selenium' >/dev/null 2>&1; then
+    missing_prerequisite=true
+  fi
+  if [[ $missing_prerequisite == true ]]; then
+    apt_uris=''
+    verified_apt_source=false
+    for source_file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+      [[ -f $source_file ]] || continue
+      source_uris="$(awk '
+        /^URIs:/ { sub(/^URIs:[[:space:]]*/, ""); print }
+        $1 == "deb" { print $3 }
+      ' "$source_file" | tr ' ' '\n')"
+      if [[ -n $(printf '%s' "$source_uris" | tr -d '\n[:space:]') ]]; then
+        verified_apt_source=true
+      fi
+      apt_uris+=$'\n'"$source_uris"
+    done
+    if [[ $verified_apt_source != true ]]; then
+      printf '%s\n' 'Cannot verify HTTPS-only APT repositories because no sources were found.' >&2
+      exit 1
+    fi
+    while IFS= read -r uri; do
+      [[ -n $uri ]] || continue
+      case "$uri" in
+        https://*) ;;
+        mirror+file://*)
+          mirror_file="${uri#mirror+file://}"
+          [[ -f $mirror_file ]] || {
+            printf 'Cannot verify HTTPS-only APT mirror: %s\n' "$uri" >&2
+            exit 1
+          }
+          while IFS= read -r mirror_uri; do
+            [[ -z $mirror_uri || $mirror_uri == https://* ]] || {
+              printf 'Refusing package install because APT mirror is not HTTPS: %s\n' "$mirror_uri" >&2
+              exit 1
+            }
+          done < "$mirror_file"
+          ;;
+        *)
+          printf 'Refusing package install because APT source is not HTTPS: %s\n' "$uri" >&2
+          exit 1
+          ;;
+      esac
+    done <<< "$apt_uris"
+    apt-get update --quiet
+    apt-get install --yes --quiet podman nftables aardvark-dns chromium chromium-driver python3-selenium curl
+  fi
 fi
 if [[ $HOMEKHELPER_DOCKER_HUB_FIXTURE_MODE == true ]]; then
   image_reference=''
@@ -141,6 +202,7 @@ elif [[ $status == 400 ]]; then
     http://127.0.0.1:9080/api/v1/auth/login)"
   if [[ $login_status != 200 && $HOMEKHELPER_DOCKER_HUB_FIXTURE_MODE == true ]]; then
     printf '%s' "$password" | /usr/bin/homectl recovery reset-password integration-admin \
+      --state-path /var/lib/homekhelper/homekhelper.db \
       --i-understand-this-resets-local-access >/dev/null
     login_status="$(curl --silent --show-error --output /run/homekhelper-login-response.json \
       --write-out '%{http_code}' --header 'content-type: application/json' --data "$payload" \
