@@ -1997,7 +1997,8 @@ impl Plugin for BackupSmbPlugin {
         })
         .await
         .map_err(|_| anyhow!("SMB backup verification worker terminated unexpectedly"))??;
-        let acl_resources = smb_restore_acl_resources(&target_relative, &manifest.files)?;
+        let acl_resources =
+            smb_restore_acl_resources(&target_relative, &manifest.directories, &manifest.files)?;
         for resource in &acl_resources {
             if !context.can(resource, "file.write").await? {
                 bail!("SMB restore is not authorized for its destination, directories, and files")
@@ -2082,24 +2083,30 @@ impl Plugin for BackupSmbPlugin {
 
 fn smb_restore_acl_resources(
     destination: &str,
+    directories: &[SmbBackupManifestDirectory],
     files: &[SmbBackupManifestFile],
 ) -> Result<Vec<String>> {
     let destination_resource = format!("file:/{destination}");
-    let mut descendants = Vec::with_capacity(files.len() * 2);
-    for file in files {
-        validate_relative_path(&file.path, "SMB restore manifest path")?;
-        if file.path.contains('\\')
-            || file
-                .path
+    let mut descendants = Vec::with_capacity((directories.len() + files.len()) * 2);
+    for path in directories
+        .iter()
+        .map(|directory| directory.path.as_str())
+        .chain(files.iter().map(|file| file.path.as_str()))
+    {
+        validate_relative_path(path, "SMB restore manifest path")?;
+        if path.contains('\\')
+            || path
                 .split('/')
                 .any(|part| part.is_empty() || matches!(part, "." | ".."))
         {
             bail!("SMB restore manifest path is not normalized")
         }
         let mut resource = destination_resource.clone();
-        for component in file.path.split('/') {
+        for component in path.split('/') {
             resource.push('/');
             resource.push_str(component);
+            // Directory entries include empty folders that cannot be inferred from file paths.
+            // Authorize their full path too, so restoring one cannot bypass an explicit deny.
             descendants.push(resource.clone());
         }
     }
@@ -2344,6 +2351,16 @@ mod tests {
 
     #[test]
     fn restore_acl_resources_include_every_created_directory_and_file() {
+        let directories = vec![
+            SmbBackupManifestDirectory {
+                path: "empty/nested".into(),
+                mode: Some(0o750),
+            },
+            SmbBackupManifestDirectory {
+                path: "photos".into(),
+                mode: Some(0o750),
+            },
+        ];
         let files = vec![
             SmbBackupManifestFile {
                 path: "photos/2026/a.jpg".into(),
@@ -2359,9 +2376,11 @@ mod tests {
             },
         ];
         assert_eq!(
-            smb_restore_acl_resources("restored", &files).unwrap(),
+            smb_restore_acl_resources("restored", &directories, &files).unwrap(),
             vec![
                 "file:/restored".to_owned(),
+                "file:/restored/empty".to_owned(),
+                "file:/restored/empty/nested".to_owned(),
                 "file:/restored/photos".to_owned(),
                 "file:/restored/photos/2026".to_owned(),
                 "file:/restored/photos/2026/a.jpg".to_owned(),
@@ -2374,7 +2393,7 @@ mod tests {
             sha256: "c".repeat(64),
             mode: None,
         }];
-        assert!(smb_restore_acl_resources("restored", &invalid).is_err());
+        assert!(smb_restore_acl_resources("restored", &[], &invalid).is_err());
     }
 
     #[cfg(target_os = "linux")]
