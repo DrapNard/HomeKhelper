@@ -11,6 +11,12 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   `e01fc62747d87ae69b20c05fb605a781900f20c22f040ec133ffacbb15099d3f`.
 - The exact installed candidate passed the Chromium admin/user/group/ACL browser integration
   test. Caddy was adjusted only inside the disposable overlay and validated before restart.
+- The exact candidate also passed the Chromium Podman Compose/Btrfs migration and workload-removal
+  flows. The migration covered two services, preserved source data, and verified recovery after a
+  lost response before a successful retry. The removal UI passed both retain-data and confirmed
+  purge modes. The only missing guest package, `aardvark-dns`, was installed from Debian HTTPS
+  through an allowlisted temporary proxy; no external non-Debian target was permitted. The tests
+  left no fixture workload, network, volume, or service override.
 - QEMU stopped, port 2298 closed, and both system and Btrfs data overlays were deleted. The base
   system and data images passed `qemu-img check` and retained their recorded hashes. The VM used
   one vCPU, restricted guest networking, and loopback SSH; no host block device was opened or
