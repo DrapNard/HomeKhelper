@@ -43,6 +43,11 @@ const browserScript = [
   between('function focusAdminError(', '\nfunction renderServerUsers('),
   between('function renderServerUsers(', '\nfunction openPasswordReset('),
   between('function openMembershipEditor(', '\nfunction renderServerGroups('),
+  between('function updateAclSubjectFields(', '\nfunction renderAclRules('),
+  between('function openRuleDialog(', '\nasync function openAccessRuleForResource('),
+  between('function policyPatternMatches(', '\nfunction filePolicyRuleApplies('),
+  between('function filePolicyRuleApplies(', '\nasync function openFileProperties('),
+  between('async function openFileProperties(', '\ndocument.addEventListener('),
   handler('create-user-form', closeUser),
   handler('create-group-form', closeGroup),
   handler('group-membership-form', closeMembership),
@@ -201,7 +206,11 @@ const browserScript = [
         }
         return clone(body);
       }
-      if (url === '/api/v1/policy/rules') return clone(state.rules);
+      if (url === '/api/v1/policy/rules') {
+        const allowed = authorize('policy', 'policy.view');
+        if (allowed.status !== 200) reject(allowed.status, allowed.body.error);
+        return clone(state.rules);
+      }
       if (url === '/api/v1/apps/photos') {
         const result = authorize('app:photos', 'app.view');
         if (result.status !== 200) throw Object.assign(new Error(result.body.error), { status: result.status });
@@ -229,6 +238,7 @@ const browserScript = [
     function deleteDirectoryRecordAndConfirm() {}
     function renderServerGroups() {}
     function renderAclRules() {}
+    function displayBytes() { return '1 KiB'; }
     const toastMessages = [];
     function toast(message) { toastMessages.push(message); }
     function errorMessage(reason, fallback) { return reason?.message || fallback; }
@@ -302,7 +312,44 @@ const browserScript = [
         window.fixture.setUser('casey');
         const appOpenAllowedBeforeDeny = await window.fixture.json('/api/v1/apps/photos/open');
         window.fixture.setUser('admin');
-        await saveRule('family-files', 'group', 'family', 'file:/shared/family/*', 'files.read', 'allow');
+        await openFileProperties('shared/family', {
+          name: 'family', directory: true, bytes: 0, modified_unix: null,
+        });
+        const addFileRead = document.querySelector(
+          '#file-properties-rules button[aria-label="Add read access for family"]',
+        );
+        if (!addFileRead) throw new Error('folder Properties did not offer Add read access');
+        addFileRead.click();
+        const fileRuleForm = document.querySelector('#create-acl-rule-form');
+        const fileRuleSeed = {
+          resource: fileRuleForm.elements.resource.value,
+          action: fileRuleForm.elements.action.value,
+        };
+        if (fileRuleSeed.resource !== 'file:/shared/family/*' || fileRuleSeed.action !== 'files.read') {
+          throw new Error('folder Properties seeded the wrong ACL resource or action');
+        }
+        fileRuleForm.elements.subject_kind.value = 'group';
+        fileRuleForm.elements.subject_value.value = 'family';
+        fileRuleForm.elements.effect.value = 'allow';
+        await submit('create-acl-rule-form');
+        const fileRuleCreatedFromProperties = state.rules.some((rule) =>
+          rule.resource === 'file:/shared/family/*' && rule.action === 'files.read' &&
+          rule.effect === 'allow' && rule.subject.group === 'family');
+        if (!fileRuleCreatedFromProperties) {
+          throw new Error('folder Properties ACL did not reach the server fixture');
+        }
+        window.fixture.setUser('casey');
+        await openFileProperties('shared/family', {
+          name: 'family', directory: true, bytes: 0, modified_unix: null,
+        });
+        const propertyAclDenied = document.querySelector(
+          '#file-properties-rules [role="alert"]',
+        );
+        const nonAdminCannotInspectAcl = propertyAclDenied?.textContent.includes(
+          'only administrators can inspect or change its permission rules',
+        ) && document.activeElement === propertyAclDenied;
+        document.querySelector('#file-properties-dialog').close();
+        window.fixture.setUser('admin');
         await saveRule('family-private-deny', 'group', 'family', 'file:/shared/family/private/*', 'files.read', 'deny');
         await saveRule('outsider-user-list', 'user', 'outsider', 'users', 'users.manage', 'allow');
         await saveRule('outsider-user-records', 'user', 'outsider', 'user:*', 'users.manage', 'allow');
@@ -412,6 +459,8 @@ const browserScript = [
           samePriorityAppOpenDenyWins: state.rules.some((rule) => rule.id === 'family-photos-open' && rule.priority === 100 && rule.effect === 'allow') &&
             state.rules.some((rule) => rule.id === 'family-photos-open-deny' && rule.priority === 100 && rule.effect === 'deny'),
           managedFileAllowedByApi: file.status === 200,
+          fileRuleCreatedFromProperties,
+          nonAdminCannotInspectAcl,
           explicitSamePriorityDenyReturns403: privateFileStatus === 403,
           nonMemberDeniedByApi: outsiderStatus === 403,
           appVisibleOnlyToGrantedGroup: app.status === 200 && outsiderStatus === 403,
@@ -436,6 +485,8 @@ const fixtureHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Adm
   <dialog id="create-group-dialog">${form('create-group-form')}</dialog>
   <dialog id="group-membership-dialog">${form('group-membership-form')}</dialog>
   <dialog id="create-acl-rule-dialog">${form('create-acl-rule-form')}</dialog>
+  <dialog id="file-properties-dialog"><h2 id="file-properties-title"></h2>
+    <p id="file-properties-path"></p><section id="file-properties-rules"></section></dialog>
   <main id="server-users"></main><main id="server-groups"></main><main id="fixture-result"></main><script>${browserScript}</script></body></html>`;
 const temporaryDirectory = mkdtempSync(join(tmpdir(), 'homekhelper-admin-acl-browser-'));
 try {
@@ -464,7 +515,7 @@ try {
     `Admin browser journey did not pass: ${journeyResult?.[1] || `stderr=${result.stderr.slice(-1000)} stdout=${result.stdout.slice(-2000)}`}`,
   );
   console.log(
-    'Admin Chromium fixture verified user/group management, role restrictions, final-admin safety, separate app.view/app.open ACLs, and file allow/deny.',
+    'Admin Chromium fixture verified user/group management, role restrictions, final-admin safety, app visibility/open ACLs, folder Properties ACL creation, denied non-admin ACL inspection, and file allow/deny.',
   );
 } finally {
   rmSync(temporaryDirectory, { recursive: true, force: true });
