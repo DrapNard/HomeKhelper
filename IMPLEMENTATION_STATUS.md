@@ -72,6 +72,16 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   `qemu-img check` with hashes matching their pre-test values. No host block device was opened or
   formatted. Candidate evidence is in `/var/tmp/homekhelper-verified-candidate.9rPo4Mnc`; guest
   logs are in `/var/tmp/homekhelper-verified-current-585307a/`.
+- The signed `f48fec9` daemon also passed `tools/podman_vm_e2e.sh` in a disposable Debian 13 Btrfs
+  guest with an attached 4 GiB test-only QCOW2 data disk. The guest had one vCPU and `restrict=on`;
+  a temporary guest proxy allowed only Debian HTTPS package hosts to install the missing
+  `aardvark-dns` package, and SSH remained loopback-only. The runner verified managed subvolume
+  creation, compression/recompression with data hashes, refusal while a workload existed, removal
+  with data retention, exact-volume purge, sibling-volume preservation, idempotent retry, and
+  create-failure compensation. It also exposed stale test cleanup that removed catalog entries
+  while they still declared volumes; the runner now checks the refusal and uses the typed,
+  elevation-protected volume-retirement API before removing each declaration. The test guest and
+  overlay were shut down, checked, and deleted; no host disk was used.
 - The OpenVSCode host wrapper now preserves bounded/redacted logs and distinguishes tunnel from
   browser failure (`f48fec9`). Its diagnostic contract test passes. The real OpenVSCode edit/save
   path remains unverified; this is lower priority than the already qualified Docker/Podman paths.
