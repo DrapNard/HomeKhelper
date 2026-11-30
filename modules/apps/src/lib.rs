@@ -4201,6 +4201,99 @@ mod tests {
     }
 
     #[test]
+    fn compose_volume_migration_journal_survives_database_reopen() {
+        let database = std::env::temp_dir().join(format!(
+            "homekhelper-compose-recovery-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let migration_id;
+        {
+            let store = StateStore::open(&database).unwrap();
+            let plugin = AppsPlugin {
+                state: RwLock::new(Some(store)),
+            };
+            let begun = plugin
+                .begin_compose_migration(serde_json::json!({
+                    "stack_id":"media",
+                    "runtime":"podman"
+                }))
+                .unwrap();
+            migration_id = begun["id"].as_str().unwrap().to_owned();
+            let recovery = serde_json::json!({
+                "private_backups":[{
+                    "id":"media-web",
+                    "backup_id":"hk-rb-123456789012345678901234",
+                    "runtime_id":"runtime-123",
+                    "was_running":true,
+                    "stopped":true,
+                    "renamed":true
+                }],
+                "private_copy_attempts":[{
+                    "runtime":"podman",
+                    "container":"media-web",
+                    "volume":"config",
+                    "source_root":"default",
+                    "target_root":"fast",
+                    "confirmation":"COPY MANAGED VOLUME media-web/config FROM default TO fast"
+                }],
+                "private_copy_receipts":[],
+                "shared_copy_attempts":[],
+                "shared_copy_receipts":[],
+                "stopped_consumers":[{
+                    "id":"media-db",
+                    "runtime_id":"runtime-db"
+                }]
+            });
+            plugin
+                .checkpoint_compose_migration(serde_json::json!({
+                    "id":migration_id,
+                    "expected_revision":0,
+                    "phase":"staging",
+                    "recovery":recovery
+                }))
+                .unwrap();
+        }
+
+        {
+            let store = StateStore::open(&database).unwrap();
+            let plugin = AppsPlugin {
+                state: RwLock::new(Some(store)),
+            };
+            let journals = plugin.list_compose_migrations().unwrap();
+            assert_eq!(journals.len(), 1);
+            assert_eq!(journals[0].id.to_string(), migration_id);
+            assert_eq!(journals[0].phase, ComposeMigrationPhase::Staging);
+            assert_eq!(journals[0].revision, 1);
+            assert_eq!(journals[0].recovery.private_backups.len(), 1);
+            assert_eq!(
+                journals[0].recovery.private_backups[0].runtime_id,
+                "runtime-123"
+            );
+            assert_eq!(journals[0].recovery.private_copy_attempts.len(), 1);
+            assert_eq!(
+                journals[0].recovery.private_copy_attempts[0].target_root,
+                "fast"
+            );
+            assert_eq!(
+                journals[0].recovery.stopped_consumers[0].runtime_id,
+                "runtime-db"
+            );
+
+            let duplicate = plugin.begin_compose_migration(serde_json::json!({
+                "stack_id":"media",
+                "runtime":"podman"
+            }));
+            assert!(duplicate.unwrap_err().to_string().contains("unfinished"));
+        }
+
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = database.as_os_str().to_owned();
+            path.push(suffix);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
     fn compose_migration_attention_is_retained_until_rollback_is_confirmed() {
         let plugin = AppsPlugin {
             state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),

@@ -74,4 +74,90 @@ assert.deepEqual(cleanupCalls, [journal]);
 assert.equal(refreshCount, 1);
 assert.match(toasts[0], /managed data was retained/i);
 
-console.log('Compose migration cleanup recovery UI checks passed.');
+const recoveryStart = source.indexOf('async function recoverComposeMigrationJournal(journal)');
+const recoveryEnd = source.indexOf(
+  '\nfunction composeMigrationRecoveryWithObservedBackups(',
+  recoveryStart,
+);
+assert.ok(recoveryStart >= 0 && recoveryEnd > recoveryStart, 'durable recovery worker exists');
+const recoveredOperations = [];
+const interrupted = {
+  id: 'migration-after-restart',
+  stack_id: 'media',
+  runtime: 'podman',
+  phase: 'staging',
+  revision: 3,
+  recovery: {
+    private_backups: [],
+    private_copy_attempts: [],
+    private_copy_receipts: [],
+    shared_copy_attempts: [
+      {
+        runtime: 'podman',
+        container: 'media-web',
+        volume: 'config',
+        source_root: 'default',
+        target_root: 'fast',
+      },
+    ],
+    shared_copy_receipts: [],
+    stopped_consumers: [{ id: 'media-db', runtime_id: 'db-runtime-id' }],
+  },
+};
+const recoveryContext = vm.createContext({
+  confirmAdministratorElevation: async () => recoveredOperations.push(['elevation']),
+  runtimePluginId: (runtime) => `containers.${runtime}`,
+  managedVolumeCopyReceiptsForIntent: (receipts) => receipts,
+  managedVolumeCopyRollbackInput: (_copy, receipt) => receipt,
+  rollbackComposePrivateVolumeMigrations: async () => [],
+  runtimeContainerIdentityForWorkload: (_inventory, id) =>
+    id === 'media-db' ? { expected_runtime_id: 'db-runtime-id' } : null,
+  parseRuntimeContainerState: () => 'stopped',
+  composeMigrationRecoveryWithObservedBackups: (value) => value,
+  errorMessage: (_error, fallback) => fallback,
+  pluginOperation: async (plugin, operation, input) => {
+    recoveredOperations.push([plugin, operation, input]);
+    if (operation === 'list_managed_volume_copies') return [];
+    if (operation === 'recover_managed_volume_copies') return { recovered: true };
+    if (operation === 'list') return [{ id: 'media-db' }];
+    if (operation === 'start') return { started: input.id };
+    if (operation === 'checkpoint_compose_migration') {
+      assert.equal(input.id, interrupted.id);
+      assert.equal(input.expected_revision, interrupted.revision);
+      return { ...interrupted, phase: input.phase, recovery: input.recovery };
+    }
+    throw new Error(`unexpected operation ${plugin}/${operation}`);
+  },
+});
+vm.runInContext(
+  `${source.slice(recoveryStart, recoveryEnd)}; globalThis.recover = recoverComposeMigrationJournal;`,
+  recoveryContext,
+);
+const recovered = await recoveryContext.recover(interrupted);
+assert.equal(recovered.phase, 'rolled_back');
+assert.ok(
+  recoveredOperations.some(
+    ([plugin, operation]) =>
+      plugin === 'storage.core' && operation === 'recover_managed_volume_copies',
+  ),
+  'recovery cleans incomplete shared-volume staging from the persisted intent',
+);
+assert.ok(
+  recoveredOperations.some(
+    ([plugin, operation, input]) =>
+      plugin === 'containers.podman' &&
+      operation === 'start' &&
+      input.expected_runtime_id === 'db-runtime-id',
+  ),
+  'recovery restarts only the recorded runtime identity',
+);
+assert.ok(
+  recoveredOperations.some(
+    ([plugin, operation, input]) =>
+      plugin === 'apps.core' && operation === 'checkpoint_compose_migration' &&
+      input.phase === 'rolled_back',
+  ),
+  'recovery durably closes the journal after compensation',
+);
+
+console.log('Compose migration persistence and UI recovery checks passed.');
