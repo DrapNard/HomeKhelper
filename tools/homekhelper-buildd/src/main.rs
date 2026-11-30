@@ -24,6 +24,9 @@ use uuid::Uuid;
 const JOB_FORMAT_VERSION: u32 = 1;
 const ARTIFACT_DIRECTORY: &str = "generation";
 const MAX_BUILD_JOB_BYTES: u64 = 16 * 1024;
+const MAX_GENERATION_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GENERATION_ARTIFACT_ENTRIES: usize = 4096;
+const MAX_GENERATION_ARTIFACT_DEPTH: usize = 128;
 
 #[derive(Parser)]
 #[command(
@@ -593,23 +596,112 @@ fn generation_id(directory: &Path) -> Result<Uuid> {
 }
 
 fn copy_tree_without_links(source: &Path, destination: &Path) -> Result<()> {
+    copy_tree_with_limits(
+        source,
+        destination,
+        ArtifactCopyLimits {
+            max_bytes: MAX_GENERATION_ARTIFACT_BYTES,
+            max_entries: MAX_GENERATION_ARTIFACT_ENTRIES,
+            max_depth: MAX_GENERATION_ARTIFACT_DEPTH,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ArtifactCopyLimits {
+    max_bytes: u64,
+    max_entries: usize,
+    max_depth: usize,
+}
+
+#[derive(Default)]
+struct ArtifactCopyBudget {
+    bytes: u64,
+    entries: usize,
+}
+
+fn copy_tree_with_limits(
+    source: &Path,
+    destination: &Path,
+    limits: ArtifactCopyLimits,
+) -> Result<()> {
     let metadata = fs::symlink_metadata(source).context("inspect generation artifact")?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         bail!("generation artifact must be a real directory")
     }
     fs::create_dir(destination)?;
+    let mut budget = ArtifactCopyBudget::default();
+    copy_tree_contents(source, destination, 0, limits, &mut budget)
+}
+
+fn copy_tree_contents(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+    limits: ArtifactCopyLimits,
+    budget: &mut ArtifactCopyBudget,
+) -> Result<()> {
+    if depth > limits.max_depth {
+        bail!("generation artifact exceeds the directory-depth limit")
+    }
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let input = entry.path();
         let output = destination.join(entry.file_name());
         let metadata = fs::symlink_metadata(&input)?;
+        budget.entries = budget
+            .entries
+            .checked_add(1)
+            .context("generation artifact entry count overflow")?;
+        if budget.entries > limits.max_entries {
+            bail!("generation artifact exceeds the entry-count limit")
+        }
         if metadata.file_type().is_symlink() {
             bail!("generation artifact may not contain symbolic links")
         }
         if metadata.is_dir() {
-            copy_tree_without_links(&input, &output)?;
+            fs::create_dir(&output)?;
+            copy_tree_contents(&input, &output, depth + 1, limits, budget)?;
         } else if metadata.is_file() {
-            fs::copy(&input, &output)?;
+            let remaining = limits
+                .max_bytes
+                .checked_sub(budget.bytes)
+                .context("generation artifact copy budget exceeded")?;
+            if metadata.len() > remaining {
+                bail!("generation artifact exceeds the total size limit")
+            }
+            let mut options = fs::OpenOptions::new();
+            options
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+            let mut input_file = options
+                .open(&input)
+                .context("open generation file without following links")?;
+            let opened_metadata = input_file.metadata()?;
+            if !opened_metadata.is_file()
+                || opened_metadata.len() > remaining
+                || opened_metadata.len() != metadata.len()
+            {
+                bail!("generation file changed or is not a bounded regular file")
+            }
+            let mut output_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)
+                .context("create staged generation file")?;
+            let mut bounded_input = (&mut input_file).take(remaining.saturating_add(1));
+            let copied = std::io::copy(&mut bounded_input, &mut output_file)
+                .context("copy bounded generation file")?;
+            if copied > remaining
+                || copied != opened_metadata.len()
+                || input_file.metadata()?.len() != copied
+            {
+                bail!("generation artifact changed or exceeds the total size limit")
+            }
+            budget.bytes = budget
+                .bytes
+                .checked_add(copied)
+                .context("generation artifact size overflow")?;
         } else {
             bail!("generation artifact may contain only regular files and directories")
         }
@@ -955,6 +1047,55 @@ mod tests {
             fs::read_to_string(destination.join("nested/payload.txt")).unwrap(),
             "before"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_rejects_generation_artifacts_over_byte_entry_and_depth_limits() {
+        let root = temporary_directory("copy-limits");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("first"), b"123").unwrap();
+        fs::write(source.join("second"), b"456").unwrap();
+        let byte_error = copy_tree_with_limits(
+            &source,
+            &root.join("byte-limit"),
+            ArtifactCopyLimits {
+                max_bytes: 5,
+                max_entries: 10,
+                max_depth: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(byte_error.to_string().contains("size limit"));
+
+        let entry_error = copy_tree_with_limits(
+            &source,
+            &root.join("entry-limit"),
+            ArtifactCopyLimits {
+                max_bytes: 100,
+                max_entries: 1,
+                max_depth: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(entry_error.to_string().contains("entry-count limit"));
+
+        let deep_source = root.join("deep-source");
+        fs::create_dir_all(deep_source.join("one/two")).unwrap();
+        fs::write(deep_source.join("one/two/payload"), b"small").unwrap();
+        let depth_error = copy_tree_with_limits(
+            &deep_source,
+            &root.join("depth-limit"),
+            ArtifactCopyLimits {
+                max_bytes: 100,
+                max_entries: 10,
+                max_depth: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(depth_error.to_string().contains("directory-depth limit"));
+
         fs::remove_dir_all(root).unwrap();
     }
 
