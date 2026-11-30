@@ -1,5 +1,25 @@
 # Service installation templates
 
+## Debian bootstrap
+
+For a host whose `/var/lib` is already on Btrfs, the checked-in Debian bootstrap combines missing
+Debian prerequisites, operator-pinned release-key import, and the signed HTTPS installer:
+
+```bash
+sudo packaging/bootstrap-debian.sh \
+  --archive-url https://releases.example.net/HomeKhelper/v1.0.0/homekhelper-v1.0.0-linux-x86_64.tar \
+  --public-key /root/keys/homekhelper-release.pub.pem \
+  --key-id release-2026 \
+  --fingerprint CONFIRMED_64_CHARACTER_SHA256_FINGERPRINT \
+  --enable
+```
+
+The URL, public key, and fingerprint are operator-supplied. The fingerprint must be confirmed
+through a trusted channel independent of the key and release host; this project has not provisioned
+a production release channel or signing key. The bootstrap installs only missing `acl`,
+`btrfs-progs`, `curl`, and `python3` packages from configured APT sources. It never formats or
+converts a disk. The bootstrap script itself must also come from a trusted source.
+
 For a production Debian 13 or Fedora installation, use the signed release wrapper. It verifies the detached
 Ed25519 signature and archive digest against the operator-provisioned trust root before extraction,
 checks the signed target/metadata and artifact digest inventory, extracts into a private temporary
