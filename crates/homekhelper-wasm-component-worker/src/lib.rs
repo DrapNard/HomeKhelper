@@ -22,6 +22,7 @@ pub const MAX_PLUGIN_STATE_TOTAL_BYTES: usize = 32 * 1024;
 pub const MAX_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
 pub const MAX_AUTHORIZATION_ACTION_BYTES: usize = 128;
 pub const MAX_AUTHORIZATION_CALLS: usize = 64;
+#[cfg(any(feature = "worker", test))]
 const NOTIFICATIONS_CAPABILITY_CODE: i32 = 2;
 const AUTHORIZATION_SOCKET_DIRECTORY: &str = "/run/homekhelper-wasm-auth";
 /// Component-model adapters may require three core instances (guest and generated ABI adapters).
