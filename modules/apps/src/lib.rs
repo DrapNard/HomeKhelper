@@ -1093,7 +1093,9 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             )
         }
         if service.container_name.is_some() {
-            bail!("Compose container_name is unsupported; HomeKhelper assigns workload identities")
+            bail!(
+                "Compose container_name cannot be honored yet: Docker and Podman lifecycle, rollback, and stack recovery address the namespaced HomeKhelper workload ID. Remove container_name and use the Compose service key; HomeKhelper assigns the runtime identity."
+            )
         }
         if !portable_identifier(&id)
             || service
@@ -6232,11 +6234,12 @@ mod tests {
         assert_eq!(import.networks, vec!["private"]);
 
         let named_container = valid.replace("  web:\n", "  web:\n    container_name: custom-web\n");
-        assert!(
+        assert_eq!(
             parse_compose_subset(&named_container)
                 .unwrap_err()
-                .to_string()
-                .contains("HomeKhelper assigns workload identities")
+                .to_string(),
+            "Compose container_name cannot be honored yet: Docker and Podman lifecycle, rollback, and stack recovery address the namespaced HomeKhelper workload ID. Remove container_name and use the Compose service key; HomeKhelper assigns the runtime identity.",
+            "unsupported runtime aliases fail during import with the lifecycle identity limitation and a safe workaround",
         );
 
         let mapped_network = format!(
