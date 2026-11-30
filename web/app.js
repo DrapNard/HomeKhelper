@@ -3626,6 +3626,8 @@ document.querySelectorAll('[data-action="close-reset-password"]').forEach((butto
 document.querySelector('#reset-user-password-form').onsubmit = async (event) => {
   event.preventDefault();
   const dialog = document.querySelector('#reset-user-password-dialog');
+  const username = dialog.dataset.username;
+  const isCurrentUser = currentSubject?.username === username;
   const form = new FormData(event.currentTarget);
   const error = document.querySelector('#reset-user-password-error');
   const submit = event.currentTarget.querySelector('[type="submit"]');
@@ -3642,7 +3644,20 @@ document.querySelector('#reset-user-password-form').onsubmit = async (event) => 
     });
     clearResetPasswordForm();
     dialog.close();
-    toast('Password reset and existing sessions revoked.');
+    if (isCurrentUser) {
+      // The reset revokes this browser session too. Clear its local CSRF/elevation state and
+      // return to sign-in immediately instead of leaving the admin on a stale authenticated UI.
+      sessionStorage.removeItem(csrfKey);
+      clearHostFilesystemElevation();
+      preferencesLoaded = false;
+      resetWorkspaceForSession();
+      setCurrentSubject(null);
+      document.querySelector('#login-username').value = username;
+      showLogin();
+      toast('Password reset. Sign in again with your new password.');
+    } else {
+      toast('Password reset and existing sessions revoked.');
+    }
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The password could not be reset.');
     error.hidden = false;

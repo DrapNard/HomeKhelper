@@ -207,9 +207,11 @@ async function createUserFlow() {
 
 async function resetPasswordRequiresMatchingConfirmation() {
   const requests = [];
+  const effects = [];
   const error = new ElementStub();
   error.hidden = true;
   const submit = { disabled: false };
+  const loginUsername = new ElementStub();
   const form = {
     values: { password: 'new secure password', password_confirmation: 'mistyped password' },
     reset() {
@@ -232,13 +234,25 @@ async function resetPasswordRequiresMatchingConfirmation() {
           '#reset-user-password-form': form,
           '#reset-user-password-dialog': dialog,
           '#reset-user-password-error': error,
+          '#login-username': loginUsername,
         }[selector];
       },
     },
     FormData: FormDataStub,
     json: async (url, options) => requests.push([url, options]),
-    toast() {},
+    toast: (message) => effects.push(['toast', message]),
     errorMessage: (reason) => reason.message,
+    currentSubject: { username: 'admin' },
+    csrfKey: 'csrf-token',
+    sessionStorage: { removeItem: (key) => effects.push(['csrf', key]) },
+    clearHostFilesystemElevation: () => effects.push('clear-elevation'),
+    preferencesLoaded: true,
+    resetWorkspaceForSession: () => effects.push('reset-workspace'),
+    setCurrentSubject(subject) {
+      context.currentSubject = subject;
+      effects.push(['subject', subject]);
+    },
+    showLogin: () => effects.push('show-login'),
   });
   vm.runInContext(
     `${functionSource('focusAdminError')}\n${functionSource('clearResetPasswordForm')}\n${assignmentSource("document.querySelector('#reset-user-password-form').onsubmit", 'function renderAuditLog(')}\nthis.submit = document.querySelector('#reset-user-password-form').onsubmit;\nthis.clear = clearResetPasswordForm;`,
@@ -259,6 +273,22 @@ async function resetPasswordRequiresMatchingConfirmation() {
   assert.deepEqual(form.values, { password: '', password_confirmation: '' });
   assert.equal('username' in dialog.dataset, false);
   assert.equal(submit.disabled, false);
+
+  dialog.dataset.username = 'admin';
+  context.currentSubject = { username: 'admin' };
+  form.values.password = 'new admin password';
+  form.values.password_confirmation = 'new admin password';
+  await context.submit(event);
+  assert.equal(loginUsername.value, 'admin');
+  assert.equal(context.currentSubject, null);
+  assert.equal(context.preferencesLoaded, false);
+  assert.ok(effects.includes('clear-elevation'));
+  assert.ok(effects.includes('reset-workspace'));
+  assert.ok(effects.includes('show-login'));
+  assert.ok(effects.some(([kind, key]) => kind === 'csrf' && key === 'csrf-token'));
+  assert.ok(
+    effects.some((entry) => Array.isArray(entry) && entry[0] === 'toast' && /Sign in again/.test(entry[1])),
+  );
 
   form.values.password = 'cancelled secret';
   form.values.password_confirmation = 'cancelled secret';
