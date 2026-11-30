@@ -1090,6 +1090,7 @@ fn copy_tree_with_limits(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn copy_tree_with_limits_and_hook(
     source: &Path,
     destination: &Path,

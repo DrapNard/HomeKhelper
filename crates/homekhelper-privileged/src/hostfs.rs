@@ -384,10 +384,10 @@ fn write_at_with(
         parent.sync_all()?;
         Ok(content.len())
     })();
-    if result.is_err() {
-        if let Some((staged_device, staged_inode)) = staged_identity {
-            unlink_staging_if_owned(parent, &temp_name, staged_device, staged_inode);
-        }
+    if result.is_err()
+        && let Some((staged_device, staged_inode)) = staged_identity
+    {
+        unlink_staging_if_owned(parent, &temp_name, staged_device, staged_inode);
     }
     result
 }
