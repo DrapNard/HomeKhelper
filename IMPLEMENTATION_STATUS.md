@@ -2,6 +2,18 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Debian diagnostics and share rollback hardening — `b1c8f42` — 2026-12-01
+
+- Installed diagnostics now require `homekhelper-installer-recovery.service`; a negative test
+  removes the unit from the expected inventory and confirms diagnostics fail with a specific
+  missing-service report. `bash -n`, the diagnostics test, and the packaging checker pass.
+- SMB/NFS/WebDAV configuration rollback now attempts every restore target and aggregates failures
+  instead of stopping at the first one. A symlink-target regression test confirms the rollback
+  does not follow the link and still restores a later NFS export. The new test plus three existing
+  provider rollback/failure tests pass on one CPU; rustfmt and `git diff --check` pass.
+- Both fixes are pushed. They change diagnostics and rollback behavior only; the most recent signed
+  VM candidate has not yet been rebuilt to include them.
+
 ## Docker Hub App Store → Podman browser validation — runner `b7aee7e` — 2026-11-30
 
 - The exact signed Debian single-node candidate `4dae369` passed the live Docker Hub catalog
