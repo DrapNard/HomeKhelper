@@ -209,6 +209,14 @@ impl PodmanPlugin {
         if expected_runtime_id.is_some() || expected_runtime_state.is_some() {
             bail!("runtime-identity guarded Compose mutations are unavailable for macOS Podman")
         }
+        let runtime_name = if matches!(
+            &action,
+            ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
+        ) {
+            None
+        } else {
+            id.clone()
+        };
         validate_container_environment(&environment, matches!(action, ContainerAction::Create))?;
         #[cfg(target_os = "macos")]
         {
@@ -233,6 +241,7 @@ impl PodmanPlugin {
             let request = serde_json::to_vec(&PrivilegedRequest::Container {
                 runtime: ContainerRuntime::Podman,
                 action,
+                runtime_name,
                 id,
                 new_id,
                 image,
@@ -1616,10 +1625,11 @@ mod tests {
                     request,
                     PrivilegedRequest::Container {
                         runtime: ContainerRuntime::Podman,
+                        runtime_name: Some(name),
                         expected_runtime_id: Some(id),
                         expected_runtime_state,
                         ..
-                } if id == expected_id && expected_runtime_state == expected_state
+                } if name == "media-app" && id == expected_id && expected_runtime_state == expected_state
                 ));
                 stream
                     .write_all(

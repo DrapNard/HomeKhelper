@@ -3842,7 +3842,7 @@ impl SystemActions for LinuxActions {
                 | ContainerAction::RecompressManagedVolume
         ) {
             let id = request
-                .id
+                .workload_id
                 .context("container operation lock requires a container id")?;
             let mut ids = vec![id.to_owned()];
             if matches!(
@@ -3871,8 +3871,10 @@ impl SystemActions for LinuxActions {
                     ContainerRuntime::Docker => "/usr/bin/docker",
                     ContainerRuntime::Podman => "/usr/bin/podman",
                 };
-                if container_runtime_has_id(binary, id)? {
-                    let mounts = container_runtime_inspect(binary, "{{json .Mounts}}", id)?;
+                let runtime_name = request.runtime_name.unwrap_or(id);
+                if container_runtime_has_id(binary, runtime_name)? {
+                    let mounts =
+                        container_runtime_inspect(binary, "{{json .Mounts}}", runtime_name)?;
                     ids.extend(managed_shared_scope_locks_from_mounts(&mounts)?);
                 }
             }
@@ -3893,7 +3895,8 @@ impl SystemActions for LinuxActions {
         let ContainerCommand {
             runtime,
             action,
-            id,
+            workload_id: id,
+            runtime_name,
             new_id,
             image,
             devices,
@@ -3910,9 +3913,11 @@ impl SystemActions for LinuxActions {
             ContainerRuntime::Docker => ("/usr/bin/docker", "Docker"),
             ContainerRuntime::Podman => ("/usr/bin/podman", "Podman"),
         };
+        let runtime_name = runtime_name.or(id);
         let resolved_runtime_id = if let Some(expected_runtime_id) = expected_runtime_id {
-            let id = id.context("expected runtime identity requires a container id")?;
-            let actual_runtime_id = container_runtime_full_id(binary, runtime, id)?;
+            let runtime_name =
+                runtime_name.context("expected runtime identity requires a runtime name")?;
+            let actual_runtime_id = container_runtime_full_id(binary, runtime, runtime_name)?;
             verify_container_runtime_identity(expected_runtime_id, &actual_runtime_id)?;
             Some(expected_runtime_id.to_ascii_lowercase())
         } else if matches!(
@@ -3924,9 +3929,9 @@ impl SystemActions for LinuxActions {
                 | ContainerAction::NetworkConnect
                 | ContainerAction::NetworkDisconnect
         ) {
-            match id {
-                Some(id) if container_runtime_has_id(binary, id)? => {
-                    Some(container_runtime_full_id(binary, runtime, id)?)
+            match runtime_name {
+                Some(runtime_name) if container_runtime_has_id(binary, runtime_name)? => {
+                    Some(container_runtime_full_id(binary, runtime, runtime_name)?)
                 }
                 _ => None,
             }
@@ -3934,14 +3939,14 @@ impl SystemActions for LinuxActions {
             None
         };
         if let Some(expected_state) = expected_runtime_state {
-            let id = id.context("expected runtime state requires a container id")?;
+            let id = runtime_name.context("expected runtime state requires a runtime name")?;
             let runtime_id = resolved_runtime_id
                 .as_deref()
                 .context("expected runtime state requires a resolved runtime identity")?;
             verify_expected_container_state(binary, runtime, id, runtime_id, expected_state)?;
         }
         let rollback_after_failure = matches!(action, ContainerAction::Create);
-        let container_id_for_rollback = id.map(str::to_owned);
+        let container_id_for_rollback = runtime_name.map(str::to_owned);
         let command_timeout = homekhelper_privileged::container_action_timeout(action);
         let mut newly_created_volumes = Vec::new();
         let result = (|| -> Result<String> {
@@ -3949,7 +3954,7 @@ impl SystemActions for LinuxActions {
             match action {
                 ContainerAction::PurgeManagedVolumes => {
                     let id = id.expect("validated container id");
-                    if container_runtime_has_id(binary, id)? {
+                    if container_runtime_has_id(binary, runtime_name.expect("runtime name"))? {
                         bail!("remove the container before purging its managed volumes")
                     }
                     purge_managed_container_volumes(id, volumes)?;
@@ -3960,7 +3965,7 @@ impl SystemActions for LinuxActions {
                     // A runtime can keep file handles and create new files while this policy is
                     // being changed. Requiring a removed workload makes this a deliberate
                     // prepare-before-recreate action rather than a racy live mutation.
-                    if container_runtime_has_id(binary, id)? {
+                    if container_runtime_has_id(binary, runtime_name.expect("runtime name"))? {
                         bail!("remove the container before changing managed volume compression")
                     }
                     let volume = volumes.first().expect("validated single managed volume");
@@ -3971,7 +3976,7 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::RecompressManagedVolume => {
                     let id = id.expect("validated container id");
-                    if container_runtime_has_id(binary, id)? {
+                    if container_runtime_has_id(binary, runtime_name.expect("runtime name"))? {
                         bail!("remove the container before recompressing its managed volume")
                     }
                     let volume = volumes.first().expect("validated single managed volume");
@@ -3985,7 +3990,7 @@ impl SystemActions for LinuxActions {
                     command.args(["network", "ls", "--format", "{{json .}}"]);
                 }
                 ContainerAction::Inspect => {
-                    let id = id.expect("validated container id");
+                    let runtime_name = runtime_name.expect("validated runtime name");
                     let template = match runtime {
                         ContainerRuntime::Docker => {
                             r#"{"state":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"has_healthcheck":{{if .Config.Healthcheck}}{{if .Config.Healthcheck.Test}}{{if eq (index .Config.Healthcheck.Test 0) "NONE"}}false{{else}}true{{end}}{{else}}false{{end}}{{else}}false{{end}},"health_status":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}}"#
@@ -3994,7 +3999,7 @@ impl SystemActions for LinuxActions {
                             r#"{"state":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"has_healthcheck":{{if .Config.Healthcheck}}{{if .Config.Healthcheck.Test}}{{if eq (index .Config.Healthcheck.Test 0) "NONE"}}false{{else}}true{{end}}{{else}}false{{end}}{{else}}false{{end}},"health_status":{{if .State.Healthcheck}}{{json .State.Healthcheck.Status}}{{else}}null{{end}}}"#
                         }
                     };
-                    command.args(["inspect", "--format", template, id]);
+                    command.args(["inspect", "--format", template, runtime_name]);
                 }
                 ContainerAction::PullImage => {
                     return pull_container_image_if_missing(
@@ -4006,12 +4011,13 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::Create => {
                     let id = id.expect("validated container id");
+                    let runtime_name = runtime_name.expect("validated runtime name");
                     // Refuse a known runtime-name collision before provisioning managed storage.
                     // The rollback path intentionally preserves volumes when runtime state is
                     // ambiguous; allocating them first would strand a fresh subvolume beside an
                     // unrelated container that already owns this name.
-                    if container_runtime_has_id(binary, id)? {
-                        bail!("{display_name} container {id} already exists")
+                    if container_runtime_has_id(binary, runtime_name)? {
+                        bail!("{display_name} container {runtime_name} already exists")
                     }
                     if let Some(network) = network
                         && container_network_is_homekhelper_owned(binary, network)? != Some(true)
@@ -4020,7 +4026,7 @@ impl SystemActions for LinuxActions {
                             "container network {network} is not a verified HomeKhelper-managed network"
                         )
                     }
-                    command.args(["create", "--pull", "never", "--name", id]);
+                    command.args(["create", "--pull", "never", "--name", runtime_name]);
                     if let Some(network) = network {
                         command.args(["--network", network]);
                     }
@@ -4055,7 +4061,12 @@ impl SystemActions for LinuxActions {
                     command.args(container_command);
                 }
                 ContainerAction::Logs => {
-                    command.args(["logs", "--tail", "200", id.expect("validated container id")]);
+                    command.args([
+                        "logs",
+                        "--tail",
+                        "200",
+                        runtime_name.expect("validated runtime name"),
+                    ]);
                 }
                 ContainerAction::NetworkCreate => {
                     let network = id.expect("validated network id");
@@ -4086,7 +4097,7 @@ impl SystemActions for LinuxActions {
                     command.args(["network", "rm", network]);
                 }
                 ContainerAction::NetworkConnect => {
-                    let container = id.expect("validated container id");
+                    let container = runtime_name.expect("validated runtime name");
                     let network = network.expect("validated network id");
                     let target =
                         container_runtime_action_target(container, resolved_runtime_id.as_deref());
@@ -4096,7 +4107,7 @@ impl SystemActions for LinuxActions {
                     command.args(["network", "connect", network, target]);
                 }
                 ContainerAction::NetworkDisconnect => {
-                    let container = id.expect("validated container id");
+                    let container = runtime_name.expect("validated runtime name");
                     let network = network.expect("validated network id");
                     let target =
                         container_runtime_action_target(container, resolved_runtime_id.as_deref());
@@ -4107,10 +4118,11 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::Start => {
                     let id = id.expect("validated container id");
-                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    let runtime_name = runtime_name.expect("validated runtime name");
+                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(runtime_name);
                     let exists = container_runtime_target_exists(
                         binary,
-                        id,
+                        runtime_name,
                         resolved_runtime_id.as_deref(),
                     )?;
                     let running = if exists {
@@ -4131,24 +4143,25 @@ impl SystemActions for LinuxActions {
                     if exists {
                         command.args(["start", runtime_id]);
                     } else {
-                        command.args(["start", id]);
+                        command.args(["start", runtime_name]);
                     }
                 }
                 ContainerAction::Stop => {
                     let id = id.expect("validated container id");
-                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    let runtime_name = runtime_name.expect("validated runtime name");
+                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(runtime_name);
                     if let Some(expected_state) = expected_runtime_state {
                         verify_expected_container_state(
                             binary,
                             runtime,
-                            id,
+                            runtime_name,
                             expected_runtime_id.unwrap_or(runtime_id),
                             expected_state,
                         )?;
                     }
                     let exists = container_runtime_target_exists(
                         binary,
-                        id,
+                        runtime_name,
                         resolved_runtime_id.as_deref(),
                     )?;
                     if !exists {
@@ -4174,8 +4187,9 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::Restart => {
                     let id = id.expect("validated container id");
-                    if container_runtime_has_id(binary, id)? {
-                        let runtime_id = container_runtime_full_id(binary, runtime, id)?;
+                    let runtime_name = runtime_name.expect("validated runtime name");
+                    if container_runtime_has_id(binary, runtime_name)? {
+                        let runtime_id = container_runtime_full_id(binary, runtime, runtime_name)?;
                         if let Some(mount_units) =
                             managed_container_supervisor_mount_units(binary, runtime, id)?
                         {
@@ -4184,24 +4198,25 @@ impl SystemActions for LinuxActions {
                         }
                         command.args(["restart", "--time", "10", runtime_id.as_str()]);
                     } else {
-                        command.args(["restart", "--time", "10", id]);
+                        command.args(["restart", "--time", "10", runtime_name]);
                     }
                 }
                 ContainerAction::Remove => {
                     let id = id.expect("validated container id");
-                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(id);
+                    let runtime_name = runtime_name.expect("validated runtime name");
+                    let runtime_id = resolved_runtime_id.as_deref().unwrap_or(runtime_name);
                     if let Some(expected_state) = expected_runtime_state {
                         verify_expected_container_state(
                             binary,
                             runtime,
-                            id,
+                            runtime_name,
                             expected_runtime_id.unwrap_or(runtime_id),
                             expected_state,
                         )?;
                     }
                     let exists = container_runtime_target_exists(
                         binary,
-                        id,
+                        runtime_name,
                         resolved_runtime_id.as_deref(),
                     )?;
                     if !exists {
@@ -4218,6 +4233,7 @@ impl SystemActions for LinuxActions {
                 }
                 ContainerAction::Rename => {
                     let id = id.expect("validated container id");
+                    let _stable_workload_id = id;
                     let runtime_id = resolved_runtime_id
                         .as_deref()
                         .context("container identity was not captured before rename")?;
@@ -9110,7 +9126,11 @@ fn container_runtime_has_id(binary: &str, id: &str) -> Result<bool> {
     }
     let output = std::str::from_utf8(&captured.bytes)
         .context("container runtime list output is not UTF-8")?;
-    Ok(output.lines().any(|name| name == id))
+    Ok(runtime_name_list_contains(output, id))
+}
+
+fn runtime_name_list_contains(output: &str, runtime_name: &str) -> bool {
+    output.lines().any(|name| name == runtime_name)
 }
 
 fn container_runtime_has_runtime_id(binary: &str, runtime_id: &str) -> Result<bool> {
@@ -18089,6 +18109,17 @@ mod tests {
         .unwrap();
         assert!(legacy_name_lookup);
         assert!(runtime_id_list_contains("short-id", &expected).is_err());
+    }
+
+    #[test]
+    fn runtime_name_lookup_detects_alias_collisions_independently_of_workload_id() {
+        let runtime_names = "media-stack-web\npublic-web\n";
+        assert!(runtime_name_list_contains(runtime_names, "public-web"));
+        assert!(!runtime_name_list_contains(
+            runtime_names,
+            "media-stack-api"
+        ));
+        assert!(!runtime_name_list_contains(runtime_names, "web"));
     }
 
     #[test]

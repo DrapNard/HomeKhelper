@@ -1961,8 +1961,13 @@ pub enum PrivilegedRequest {
         #[serde(default)]
         runtime: ContainerRuntime,
         action: ContainerAction,
+        /// Stable HomeKhelper workload identity. This remains the key for managed storage,
+        /// locks, and supervision even when Docker/Podman use a different runtime name.
         #[serde(default)]
         id: Option<String>,
+        /// Runtime-facing name. Older callers omit this and retain the historical `id` name.
+        #[serde(default)]
+        runtime_name: Option<String>,
         /// New identifier required only for the typed `rename` action.
         #[serde(default)]
         new_id: Option<String>,
@@ -2634,7 +2639,10 @@ impl Default for HelperPaths {
 pub struct ContainerCommand<'a> {
     pub runtime: &'a ContainerRuntime,
     pub action: &'a ContainerAction,
-    pub id: Option<&'a str>,
+    /// Stable HomeKhelper workload identity used for storage and internal coordination.
+    pub workload_id: Option<&'a str>,
+    /// Name used to address the runtime instance. Defaults to `workload_id` for old requests.
+    pub runtime_name: Option<&'a str>,
     pub new_id: Option<&'a str>,
     pub image: Option<&'a str>,
     pub devices: &'a [ContainerDevice],
@@ -3307,6 +3315,7 @@ pub fn handle_request(
             runtime,
             action,
             id,
+            runtime_name,
             new_id,
             image,
             devices,
@@ -3318,75 +3327,92 @@ pub fn handle_request(
             confirmation,
             expected_runtime_id,
             expected_runtime_state,
-        } => match validate_container_environment(environment).and_then(|()| {
-            if !matches!(action, ContainerAction::Create) && !environment.is_empty() {
-                bail!("container environment is only valid during create")
-            }
-            validate_container_command(command, matches!(action, ContainerAction::Create))?;
-            if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
-                if !matches!(
+        } => {
+            let runtime_name =
+                resolve_container_runtime_name(action, id.as_deref(), runtime_name.as_deref());
+            match validate_container_environment(environment).and_then(|()| {
+                if matches!(
                     action,
-                    ContainerAction::Start
-                        | ContainerAction::Stop
-                        | ContainerAction::Remove
-                        | ContainerAction::Rename
-                        | ContainerAction::NetworkConnect
-                        | ContainerAction::NetworkDisconnect
-                ) {
-                    bail!("expected runtime ID is only valid for start, stop, remove, rename, or network connect/disconnect")
+                    ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
+                ) && runtime_name.is_some()
+                {
+                    bail!("runtime container name is invalid for network operations")
                 }
-                validate_expected_container_runtime_id(expected_runtime_id)?;
-            }
-            validate_container_runtime_state_precondition(
-                action,
-                expected_runtime_id.as_deref(),
-                expected_runtime_state.as_ref(),
-            )?;
-            validate_container_request_with_new_id_and_confirmation(
-                action,
-                id.as_deref(),
-                new_id.as_deref(),
-                image.as_deref(),
-                devices,
-                ports,
-                volumes,
-                command,
-                network.as_deref(),
-                confirmation.as_deref(),
-            )
-        }) {
-            Ok(()) => {
-                match actions.manage_container(ContainerCommand {
-                    runtime,
+                if !matches!(action, ContainerAction::Create) && !environment.is_empty() {
+                    bail!("container environment is only valid during create")
+                }
+                validate_container_command(command, matches!(action, ContainerAction::Create))?;
+                if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
+                    if !matches!(
+                        action,
+                        ContainerAction::Start
+                            | ContainerAction::Stop
+                            | ContainerAction::Remove
+                            | ContainerAction::Rename
+                            | ContainerAction::NetworkConnect
+                            | ContainerAction::NetworkDisconnect
+                    ) {
+                        bail!("expected runtime ID is only valid for start, stop, remove, rename, or network connect/disconnect")
+                    }
+                    validate_expected_container_runtime_id(expected_runtime_id)?;
+                }
+                validate_container_runtime_state_precondition(
                     action,
-                    id: id.as_deref(),
-                    new_id: new_id.as_deref(),
-                    image: image.as_deref(),
+                    expected_runtime_id.as_deref(),
+                    expected_runtime_state.as_ref(),
+                )?;
+                if let Some(name) = runtime_name.as_deref()
+                    && !valid_container_identifier(name)
+                {
+                    bail!("invalid runtime container name")
+                }
+                validate_container_request_with_new_id_and_confirmation(
+                    action,
+                    id.as_deref(),
+                    new_id.as_deref(),
+                    image.as_deref(),
                     devices,
                     ports,
                     volumes,
-                    environment,
                     command,
-                    network: network.as_deref(),
-                    confirmation: confirmation.as_deref(),
-                    expected_runtime_id: expected_runtime_id.as_deref(),
-                    expected_runtime_state: expected_runtime_state.as_ref(),
-                }) {
-                    Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
-                        PrivilegedResponse::Containers { output }
+                    network.as_deref(),
+                    confirmation.as_deref(),
+                )
+            }) {
+                Ok(()) => {
+                    match actions.manage_container(ContainerCommand {
+                        runtime,
+                        action,
+                        workload_id: id.as_deref(),
+                        runtime_name: runtime_name.as_deref(),
+                        new_id: new_id.as_deref(),
+                        image: image.as_deref(),
+                        devices,
+                        ports,
+                        volumes,
+                        environment,
+                        command,
+                        network: network.as_deref(),
+                        confirmation: confirmation.as_deref(),
+                        expected_runtime_id: expected_runtime_id.as_deref(),
+                        expected_runtime_state: expected_runtime_state.as_ref(),
+                    }) {
+                        Ok(output) if output.len() <= MAX_CONTAINER_OUTPUT_BYTES => {
+                            PrivilegedResponse::Containers { output }
+                        }
+                        Ok(_) => PrivilegedResponse::Rejected {
+                            message: "container runtime response exceeds its limit".into(),
+                        },
+                        Err(error) => PrivilegedResponse::Rejected {
+                            message: bounded_response_message(error.to_string()),
+                        },
                     }
-                    Ok(_) => PrivilegedResponse::Rejected {
-                        message: "container runtime response exceeds its limit".into(),
-                    },
-                    Err(error) => PrivilegedResponse::Rejected {
-                        message: bounded_response_message(error.to_string()),
-                    },
                 }
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
             }
-            Err(error) => PrivilegedResponse::Rejected {
-                message: bounded_response_message(error.to_string()),
-            },
-        },
+        }
         PrivilegedRequest::PurgeManagedVolumes {
             runtime,
             request_id,
@@ -3413,29 +3439,37 @@ pub fn handle_request(
                         && receipt.complete
                         && !receipt.receipt_id.is_nil()
                         && receipt.volumes.len() == volumes.len()
-                        && receipt.volumes.iter().zip(volumes.iter()).all(|(evidence, requested)| {
-                            evidence.name == requested.name
-                                && evidence.mount_path == requested.mount_path
-                                && evidence.shared_scope == requested.shared_scope
-                                && evidence.storage_root == requested.storage_root
-                                && matches!(
-                                    evidence.state,
-                                    ManagedVolumePurgeState::Removed
-                                        | ManagedVolumePurgeState::AlreadyAbsent
-                                )
-                                && (evidence.state != ManagedVolumePurgeState::Removed
-                                    || (evidence.device > 0
-                                        && evidence.inode > 0
-                                        && evidence.subvolume_uuid.as_ref().is_none_or(|subvolume_uuid| {
-                                            uuid::Uuid::parse_str(subvolume_uuid)
-                                                .is_ok_and(|parsed| parsed.to_string() == *subvolume_uuid)
-                                        })))
-                        }) =>
+                        && receipt.volumes.iter().zip(volumes.iter()).all(
+                            |(evidence, requested)| {
+                                evidence.name == requested.name
+                                    && evidence.mount_path == requested.mount_path
+                                    && evidence.shared_scope == requested.shared_scope
+                                    && evidence.storage_root == requested.storage_root
+                                    && matches!(
+                                        evidence.state,
+                                        ManagedVolumePurgeState::Removed
+                                            | ManagedVolumePurgeState::AlreadyAbsent
+                                    )
+                                    && (evidence.state != ManagedVolumePurgeState::Removed
+                                        || (evidence.device > 0
+                                            && evidence.inode > 0
+                                            && evidence.subvolume_uuid.as_ref().is_none_or(
+                                                |subvolume_uuid| {
+                                                    uuid::Uuid::parse_str(subvolume_uuid).is_ok_and(
+                                                        |parsed| {
+                                                            parsed.to_string() == *subvolume_uuid
+                                                        },
+                                                    )
+                                                },
+                                            )))
+                            },
+                        ) =>
                 {
                     PrivilegedResponse::ManagedVolumesPurged { receipt }
                 }
                 Ok(_) => PrivilegedResponse::Rejected {
-                    message: "helper returned incomplete or mismatched volume purge evidence".into(),
+                    message: "helper returned incomplete or mismatched volume purge evidence"
+                        .into(),
                 },
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -3690,10 +3724,12 @@ pub fn handle_request(
         PrivilegedRequest::ReleaseManagedStateBackupSnapshot { lease_id } => {
             match validate_managed_backup_snapshot_lease_id(lease_id) {
                 Ok(()) => match actions.release_managed_state_backup_snapshot(lease_id) {
-                    Ok(already_released) => PrivilegedResponse::ManagedStateBackupSnapshotReleased {
-                        lease_id: lease_id.clone(),
-                        already_released,
-                    },
+                    Ok(already_released) => {
+                        PrivilegedResponse::ManagedStateBackupSnapshotReleased {
+                            lease_id: lease_id.clone(),
+                            already_released,
+                        }
+                    }
                     Err(error) => PrivilegedResponse::Rejected {
                         message: bounded_response_message(error.to_string()),
                     },
@@ -3907,25 +3943,23 @@ pub fn handle_request(
                 },
             }
         }
-        PrivilegedRequest::HostFilesystemReadText { path } => {
-            match validate_host_file_path(path) {
-                Ok(path) => match actions.read_host_text_file(&path) {
-                    Ok(content) if content.len() <= MAX_HOST_TEXT_READ_BYTES => {
-                        let bytes = content.len();
-                        PrivilegedResponse::HostFilesystemText { content, bytes }
-                    }
-                    Ok(_) => PrivilegedResponse::Rejected {
-                        message: "host text file exceeds its read limit".into(),
-                    },
-                    Err(error) => PrivilegedResponse::Rejected {
-                        message: bounded_response_message(error.to_string()),
-                    },
+        PrivilegedRequest::HostFilesystemReadText { path } => match validate_host_file_path(path) {
+            Ok(path) => match actions.read_host_text_file(&path) {
+                Ok(content) if content.len() <= MAX_HOST_TEXT_READ_BYTES => {
+                    let bytes = content.len();
+                    PrivilegedResponse::HostFilesystemText { content, bytes }
+                }
+                Ok(_) => PrivilegedResponse::Rejected {
+                    message: "host text file exceeds its read limit".into(),
                 },
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
                 },
-            }
-        }
+            },
+            Err(error) => PrivilegedResponse::Rejected {
+                message: bounded_response_message(error.to_string()),
+            },
+        },
         PrivilegedRequest::HostFilesystemWriteText { path, content } => {
             if content.len() > MAX_HOST_TEXT_WRITE_BYTES {
                 return PrivilegedResponse::Rejected {
@@ -4061,14 +4095,14 @@ pub fn handle_request(
                 message: bounded_response_message(error.to_string()),
             },
         },
-        PrivilegedRequest::InspectBtrfsMount { id } => match validate_storage_mount_id(id)
-            .and_then(|()| actions.inspect_btrfs_mount(id))
-        {
-            Ok(diagnostics) => PrivilegedResponse::BtrfsMountDiagnostics { diagnostics },
-            Err(error) => PrivilegedResponse::Rejected {
-                message: bounded_response_message(error.to_string()),
-            },
-        },
+        PrivilegedRequest::InspectBtrfsMount { id } => {
+            match validate_storage_mount_id(id).and_then(|()| actions.inspect_btrfs_mount(id)) {
+                Ok(diagnostics) => PrivilegedResponse::BtrfsMountDiagnostics { diagnostics },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
         PrivilegedRequest::LuksFormat { command } => match validate_luks_format(command) {
             Ok(()) => match actions.format_luks(command) {
                 Ok(()) => PrivilegedResponse::LuksFormatted {
@@ -4303,6 +4337,20 @@ pub fn handle_request(
             },
         },
     }
+}
+
+fn resolve_container_runtime_name(
+    action: &ContainerAction,
+    workload_id: Option<&str>,
+    runtime_name: Option<&str>,
+) -> Option<String> {
+    if matches!(
+        action,
+        ContainerAction::NetworkCreate | ContainerAction::NetworkRemove
+    ) {
+        return runtime_name.map(str::to_owned);
+    }
+    runtime_name.or(workload_id).map(str::to_owned)
 }
 
 fn validate_storage_format(command: &StorageFormatCommand) -> Result<()> {
@@ -8841,6 +8889,7 @@ mod tests {
                 runtime: ContainerRuntime::Docker,
                 action: ContainerAction::List,
                 id: None,
+                runtime_name: None,
                 new_id: None,
                 image: None,
                 devices: _,
@@ -8858,6 +8907,7 @@ mod tests {
             runtime: ContainerRuntime::Podman,
             action: ContainerAction::List,
             id: None,
+            runtime_name: None,
             new_id: None,
             image: None,
             devices: Vec::new(),
@@ -8875,6 +8925,32 @@ mod tests {
                 .unwrap()
                 .contains(r#""runtime":"podman""#)
         );
+    }
+
+    #[test]
+    fn workload_runtime_identity_keeps_legacy_default_and_allows_distinct_name() {
+        assert_eq!(
+            resolve_container_runtime_name(&ContainerAction::Create, Some("media-stack-web"), None,),
+            Some("media-stack-web".into())
+        );
+        assert_eq!(
+            resolve_container_runtime_name(
+                &ContainerAction::Create,
+                Some("media-stack-web"),
+                Some("public-web"),
+            ),
+            Some("public-web".into())
+        );
+        assert_eq!(
+            resolve_container_runtime_name(
+                &ContainerAction::NetworkCreate,
+                Some("media-private"),
+                None,
+            ),
+            None
+        );
+        assert!(valid_container_identifier("public-web"));
+        assert!(!valid_container_identifier("../public-web"));
     }
 
     #[test]
