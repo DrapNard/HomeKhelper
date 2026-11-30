@@ -217,6 +217,9 @@ cleanup() {
   if [[ -n $preserved_log_directory ]]; then
     install -d -m 0700 "$preserved_log_directory"
     for log_file in "$provision_log" "$vm_root/serial.log" \
+      "$vm_root/openvscode-docker-guest.log" "$vm_root/openvscode-docker-tunnel.log" \
+      "$vm_root/openvscode-docker-browser.log" "$vm_root/openvscode-podman-guest.log" \
+      "$vm_root/openvscode-podman-tunnel.log" "$vm_root/openvscode-podman-browser.log" \
       "$vm_root/qemu-img-check-overlay.log" "$vm_root/qemu-img-check-base.log"; do
       if [[ -f $log_file ]]; then
         install -m 0600 "$log_file" "$preserved_log_directory/${log_file##*/}"
@@ -459,11 +462,12 @@ nice -n 19 taskset -c 2 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecki
   "root@127.0.0.1:/tmp/"
 
 run_openvscode_host_client() {
-  local runtime=$1 host_https_port dashboard_origin guest_pid tunnel_pid status=0
+  local runtime=$1 host_https_port dashboard_origin guest_pid tunnel_pid status=0 failure_stage=ready
   host_https_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
   dashboard_origin="https://dashboard.homekhelper.test:$host_https_port"
   local guest_output="$vm_root/openvscode-$runtime-guest.log"
   local tunnel_log="$vm_root/openvscode-$runtime-tunnel.log"
+  local browser_log="$vm_root/openvscode-$runtime-browser.log"
 
   printf 'Starting guest OpenVSCode test (%s); host dashboard tunnel is loopback port %s.\n' \
     "$runtime" "$host_https_port"
@@ -503,6 +507,7 @@ run_openvscode_host_client() {
     printf 'Guest OpenVSCode test did not reach browser-ready state (%s).\n' "$runtime" >&2
     status=1
   else
+    failure_stage=tunnel
     nice -n 19 taskset -c 2 ssh -F /dev/null -N -o BatchMode=yes \
       -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
       -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$vm_root/known_hosts" \
@@ -528,6 +533,7 @@ run_openvscode_host_client() {
       printf 'Loopback SSH tunnel did not serve guest Caddy HTTPS (%s).\n' "$runtime" >&2
       status=1
     else
+      failure_stage=browser
       if nice -n 19 taskset -c 2 env \
         HOMEKHELPER_CHROMIUM=/usr/bin/chromium \
         HOMEKHELPER_OPENVSCODE_E2E_DASHBOARD_ORIGIN="$dashboard_origin" \
@@ -536,7 +542,7 @@ run_openvscode_host_client() {
         HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_PORT="$vm_ssh_port" \
         HOMEKHELPER_OPENVSCODE_E2E_GUEST_SSH_KEY="$vm_root/id_ed25519" \
         HOMEKHELPER_OPENVSCODE_E2E_GUEST_KNOWN_HOSTS="$vm_root/known_hosts" \
-        python3 tools/openvscode_browser_vm_e2e.py; then
+        python3 tools/openvscode_browser_vm_e2e.py >"$browser_log" 2>&1; then
         status=0
       else
         status=$?
@@ -547,11 +553,22 @@ run_openvscode_host_client() {
   if [[ $status == 0 ]]; then
     guest_ssh "printf passed > /run/homekhelper/openvscode-host-client.done"
   else
-    guest_ssh "printf failed > /run/homekhelper/openvscode-host-client.done" \
+    guest_ssh "printf 'failed:%s' '$failure_stage' > /run/homekhelper/openvscode-host-client.done" \
       >/dev/null 2>&1 || true
     cat "$guest_output" >&2 || true
     if [[ -f $tunnel_log ]]; then
       cat "$tunnel_log" >&2 || true
+    fi
+    if [[ -s $browser_log ]]; then
+      printf 'OpenVSCode browser client failed during %s; sanitized error follows:\n' \
+        "$failure_stage" >&2
+      sed -E \
+        -e 's#([?&][^&=]*(token|ticket|secret|password|csrf|key)=)[^&[:space:]\"]*#\1[REDACTED]#Ig' \
+        -e 's#("[^"]*(token|ticket|secret|password|csrf|authorization|credential|key)"[[:space:]]*:[[:space:]]*")[^"]*"#\1[REDACTED]"#Ig' \
+        -e 's/(authorization[=:][[:space:]]*bearer[[:space:]]+)[^[:space:],"]+/\1[REDACTED]/Ig' \
+        -e 's/((token|ticket|secret|password|csrf|authorization|credential|key)([=:])[[:space:]]*)[^[:space:],"]+/\1[REDACTED]/Ig' \
+        -e 's#(^|[=[:space:]\"])(/[[:alnum:]_.@+-]+){2,}#\1[PATH]#g' \
+        "$browser_log" | tail -c 8192 >&2 || true
     fi
   fi
   cleanup_openvscode_host_client

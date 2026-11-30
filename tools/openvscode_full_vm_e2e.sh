@@ -440,7 +440,7 @@ if [[ $host_client == 1 ]]; then
   result=$(<"$host_client_done")
   rm -f -- "$host_client_ready" "$host_client_done"
   [[ $result == passed ]] || {
-    printf '%s\n' 'Host Chromium/CDP E2E reported failure.'
+    printf 'Host Chromium/CDP E2E reported failure (%s).\n' "$result"
     exit 1
   }
   printf 'OpenVSCode external host browser phase completed (%s).\n' "$runtime"

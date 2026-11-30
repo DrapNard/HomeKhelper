@@ -3,6 +3,7 @@ set -euo pipefail
 
 readonly root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly source_script="$root/tools/openvscode_full_vm_e2e.sh"
+readonly host_wrapper="$root/tools/container_caddy_route_vm_e2e.sh"
 
 redactor=$(sed -n \
   '/^redact_openvscode_diagnostic_output() {$/,/^}$/p' "$source_script")
@@ -36,5 +37,10 @@ grep -Fq -- '--unit=homekhelper-privileged.service' "$source_script"
 grep -Fq -- '{{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' "$source_script"
 grep -Fq -- 'head -c 8192' "$source_script"
 grep -Fq -- 'head -c 4096' "$source_script"
+grep -Fq -- 'failure_stage=tunnel' "$host_wrapper"
+grep -Fq -- 'failure_stage=browser' "$host_wrapper"
+grep -Fq -- 'python3 tools/openvscode_browser_vm_e2e.py >"$browser_log" 2>&1' "$host_wrapper"
+grep -Fq -- 'openvscode-docker-browser.log' "$host_wrapper"
+grep -Fq -- 'Host Chromium/CDP E2E reported failure (%s).' "$source_script"
 
 printf '%s\n' 'OpenVSCode failure diagnostics redact secrets and paths and remain bounded.'
