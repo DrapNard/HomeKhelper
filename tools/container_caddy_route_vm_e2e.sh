@@ -208,7 +208,11 @@ cleanup() {
     fi
   fi
   if [[ -n ${HOMEKHELPER_VM_BASE_IMAGE:-} && -f $HOMEKHELPER_VM_BASE_IMAGE ]]; then
-    if qemu-img check "$HOMEKHELPER_VM_BASE_IMAGE" > "$vm_root/qemu-img-check-base.log" 2>&1; then
+    base_check_log=/dev/null
+    if [[ -d $vm_root && ! -L $vm_root ]]; then
+      base_check_log="$vm_root/qemu-img-check-base.log"
+    fi
+    if qemu-img check "$HOMEKHELPER_VM_BASE_IMAGE" > "$base_check_log" 2>&1; then
       :
     else
       status=1

@@ -999,6 +999,15 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('HOMEKHELPER_VM_LAN_LINKS', OPENVSCODE_VM_DRIVER)
         self.assertIn('SSH port explicitly bound to `127.0.0.1`', (Path(__file__).parents[1] / 'docs/plugins/openvscode.md').read_text())
 
+    def test_openvscode_vm_cleanup_handles_preprovision_failure_without_vm_root(self) -> None:
+        cleanup = OPENVSCODE_VM_DRIVER.split("cleanup() {", 1)[1].split(
+            "\ntrap cleanup EXIT", 1
+        )[0]
+        self.assertIn("base_check_log=/dev/null", cleanup)
+        self.assertIn("if [[ -d $vm_root && ! -L $vm_root ]]", cleanup)
+        self.assertIn('> "$base_check_log" 2>&1', cleanup)
+        self.assertNotIn('> "$vm_root/qemu-img-check-base.log"', cleanup)
+
     def test_openvscode_guest_cleanup_builds_valid_privileged_remove_json(self) -> None:
         self.assertIn(
             'json.dumps({"open_vs_code":{"runtime":sys.argv[1],"command":{"action":"remove","id":sys.argv[2]}}}))',
