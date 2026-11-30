@@ -1209,6 +1209,59 @@ impl UnixSocketGenerationJobController {
         self.inbox.join(format!("{id}.json"))
     }
 
+    /// Keep the worker inbox private even when the daemon inherits a permissive umask or
+    /// encounters a directory created by an older daemon version. The worker independently
+    /// enforces this boundary, so any path that creates or consumes inbox data must uphold it.
+    fn ensure_private_inbox(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+            match fs::DirBuilder::new().mode(0o700).create(&self.inbox) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error).context("create private generation job inbox"),
+            }
+
+            // O_NOFOLLOW and O_DIRECTORY make validation apply to the object we actually
+            // chmod, not to a symlink target that could be substituted between metadata calls.
+            let directory = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&self.inbox)
+                .context("open private generation job inbox without following symlinks")?;
+            let metadata = directory.metadata()?;
+            // SAFETY: geteuid has no pointer arguments or side effects and is safe to query here.
+            let daemon_uid = unsafe { libc::geteuid() };
+            if !metadata.is_dir() || metadata.uid() != daemon_uid {
+                anyhow::bail!("generation job inbox must be a real directory owned by the daemon")
+            }
+
+            if metadata.mode() & 0o7777 != 0o700 {
+                directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
+
+            let metadata = directory.metadata()?;
+            let path_metadata =
+                fs::symlink_metadata(&self.inbox).context("recheck generation job inbox path")?;
+            if !metadata.is_dir()
+                || metadata.uid() != daemon_uid
+                || metadata.mode() & 0o7777 != 0o700
+                || !path_metadata.is_dir()
+                || path_metadata.file_type().is_symlink()
+                || path_metadata.dev() != metadata.dev()
+                || path_metadata.ino() != metadata.ino()
+            {
+                anyhow::bail!("generation job inbox must be a private real directory")
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            anyhow::bail!("generation job inbox requires Unix directory permission semantics")
+        }
+    }
+
     async fn start_generation_job(&self, id: uuid::Uuid) -> Result<GenerationJobStatus> {
         let job = self.read_job(id)?;
         let current_status = self.status(id, &job);
@@ -1239,6 +1292,7 @@ impl UnixSocketGenerationJobController {
     }
 
     fn read_job(&self, id: uuid::Uuid) -> Result<GenerationJobFile> {
+        self.ensure_private_inbox()?;
         let path = self.job_path(id);
         let metadata = fs::symlink_metadata(&path).context("inspect generation job")?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -1353,17 +1407,41 @@ impl UnixSocketGenerationJobController {
     }
 
     fn persist_job(&self, id: uuid::Uuid, job: &GenerationJobFile) -> Result<()> {
+        self.ensure_private_inbox()?;
         let path = self.job_path(id);
         let temporary = self
             .inbox
             .join(format!(".{id}.{}.tmp", uuid::Uuid::new_v4()));
         let bytes = serde_json::to_vec(job)?;
         let result = (|| -> Result<()> {
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)?
+            };
+            #[cfg(not(unix))]
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temporary)?;
             file.write_all(&bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                let metadata = file.metadata()?;
+                if !metadata.is_file()
+                    // SAFETY: geteuid has no pointer arguments or side effects.
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o7777 != 0o600
+                {
+                    anyhow::bail!("generation job file must be a private regular file")
+                }
+            }
             file.sync_all()?;
             fs::rename(&temporary, &path)?;
             fs::File::open(&self.inbox)?.sync_all()?;
@@ -1455,8 +1533,10 @@ impl UnixSocketGenerationJobController {
 impl GenerationJobController for UnixSocketGenerationJobController {
     fn list(&self) -> Result<Vec<GenerationJobStatus>> {
         let mut jobs = Vec::new();
-        if !self.inbox.exists() {
-            return Ok(jobs);
+        match fs::symlink_metadata(&self.inbox) {
+            Ok(_) => self.ensure_private_inbox()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(jobs),
+            Err(error) => return Err(error).context("inspect generation job inbox"),
         }
         for entry in fs::read_dir(&self.inbox)? {
             let entry = entry?;
@@ -1546,7 +1626,7 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         let lock = self.install_lock(id).await;
         let _guard = lock.lock().await;
         self.valid_result_directory()?;
-        fs::create_dir_all(&self.inbox)?;
+        self.ensure_private_inbox()?;
         let job_path = self.job_path(id);
         let mut job = if job_path.exists() {
             let job = self.read_job(id)?;
@@ -1714,7 +1794,7 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         let lock = self.install_lock(id).await;
         let _guard = lock.lock().await;
         self.valid_result_directory()?;
-        fs::create_dir_all(&self.inbox)?;
+        self.ensure_private_inbox()?;
         let job_path = self.job_path(id);
         let mut job = if job_path.exists() {
             let job = self.read_job(id)?;
@@ -1856,7 +1936,7 @@ impl GenerationJobController for UnixSocketGenerationJobController {
     }
 
     async fn create(&self, activate: bool) -> Result<GenerationJobStatus> {
-        fs::create_dir_all(&self.inbox)?;
+        self.ensure_private_inbox()?;
         self.valid_result_directory()?;
         let id = uuid::Uuid::new_v4();
         let job = GenerationJobFile {
@@ -3083,6 +3163,102 @@ mod tests {
             "homekhelper-daemon-generation-{}",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_job_inbox_is_created_private_and_repairs_old_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            "/run/homekhelper/privileged.sock",
+        );
+
+        controller.ensure_private_inbox().unwrap();
+        let metadata = fs::symlink_metadata(&controller.inbox).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+
+        fs::set_permissions(&controller.inbox, fs::Permissions::from_mode(0o755)).unwrap();
+        controller.ensure_private_inbox().unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&controller.inbox).unwrap().mode() & 0o7777,
+            0o700
+        );
+
+        let job_id = uuid::Uuid::new_v4();
+        let job = GenerationJobFile {
+            format_version: GENERATION_JOB_FORMAT_VERSION,
+            activate: false,
+            plugin_operation: None,
+            plugin_id: None,
+            version_requirement: None,
+            builder_base_generation_id: None,
+            builder_base_generation_pinned: false,
+            state: None,
+            generation_id: None,
+            message: None,
+        };
+        controller.persist_job(job_id, &job).unwrap();
+        let metadata = fs::symlink_metadata(controller.job_path(job_id)).unwrap();
+        assert!(metadata.is_file());
+        // SAFETY: geteuid has no pointer arguments or side effects.
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generation_job_inbox_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("other-directory");
+        fs::create_dir(&target).unwrap();
+        let controller = UnixSocketGenerationJobController::new(
+            &root.join("homekhelper.db"),
+            "/run/homekhelper/privileged.sock",
+        );
+        symlink(&target, &controller.inbox).unwrap();
+
+        assert!(controller.ensure_private_inbox().is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_generation_job_inbox_initialization_is_safe() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let state_path = root.join("homekhelper.db");
+        let workers = (0..8)
+            .map(|_| {
+                let state_path = state_path.clone();
+                std::thread::spawn(move || {
+                    UnixSocketGenerationJobController::new(
+                        &state_path,
+                        "/run/homekhelper/privileged.sock",
+                    )
+                    .ensure_private_inbox()
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        let inbox = root.join("build-inbox");
+        let metadata = fs::symlink_metadata(&inbox).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.mode() & 0o7777, 0o700);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn generation_with_plugins(
