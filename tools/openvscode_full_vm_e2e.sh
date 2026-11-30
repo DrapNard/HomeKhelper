@@ -27,10 +27,10 @@ caddy_existed=false
 
 redact_openvscode_diagnostic_output() {
   sed -E \
-    -e 's#([?&][^&=]*(token|ticket|secret|password|csrf)=)[^&[:space:]\"]*#\1[REDACTED]#Ig' \
-    -e 's#("[^"]*(token|ticket|secret|password|csrf|authorization)"[[:space:]]*:[[:space:]]*")[^"]*"#\1[REDACTED]"#Ig' \
+    -e 's#([?&][^&=]*(token|ticket|secret|password|csrf|key)=)[^&[:space:]\"]*#\1[REDACTED]#Ig' \
+    -e 's#("[^"]*(token|ticket|secret|password|csrf|authorization|credential|key)"[[:space:]]*:[[:space:]]*")[^"]*"#\1[REDACTED]"#Ig' \
     -e 's/(authorization[=:][[:space:]]*bearer[[:space:]]+)[^[:space:],"]+/\1[REDACTED]/Ig' \
-    -e 's/((token|ticket|secret|password|csrf|authorization)([=:])[[:space:]]*)[^[:space:],"]+/\1[REDACTED]/Ig' \
+    -e 's/((token|ticket|secret|password|csrf|authorization|credential|key)([=:])[[:space:]]*)[^[:space:],"]+/\1[REDACTED]/Ig' \
     -e 's#(^|[=[:space:]\"])(/[[:alnum:]_.@+-]+){2,}#\1[PATH]#g'
 }
 

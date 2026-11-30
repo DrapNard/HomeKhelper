@@ -18636,7 +18636,7 @@ mod tests {
     #[test]
     fn openvscode_runtime_error_diagnostics_are_bounded_and_redacted() {
         let input = format!(
-            "denied password=hunter2 Authorization: Bearer supersecret api_key=abc {}",
+            "denied password=hunter2 Authorization: Bearer supersecret api_key=abc \"private_key\":\"private-secret\" SSH_KEY=ssh-secret client_secret:client-secret {}",
             "x".repeat(2048)
         );
         let output = redact_openvscode_diagnostic(&input);
@@ -18644,9 +18644,15 @@ mod tests {
         assert!(output.contains("password=<redacted>"));
         assert!(output.contains("Authorization: Bearer <redacted>"));
         assert!(output.contains("api_key=<redacted>"));
+        assert!(output.contains("\"private_key\":<redacted>"));
+        assert!(output.contains("SSH_KEY=<redacted>"));
+        assert!(output.contains("client_secret:<redacted>"));
         assert!(!output.contains("hunter2"));
         assert!(!output.contains("supersecret"));
         assert!(!output.contains("abc"));
+        assert!(!output.contains("private-secret"));
+        assert!(!output.contains("ssh-secret"));
+        assert!(!output.contains("client-secret"));
         assert!(output.chars().count() <= 1024);
     }
 

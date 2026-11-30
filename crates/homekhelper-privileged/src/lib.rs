@@ -5442,11 +5442,21 @@ pub fn redact_openvscode_diagnostic(input: &str) -> String {
             .split_once('=')
             .or_else(|| lower.split_once(':'))
             .map(|(key, _)| key)
-            .unwrap_or(lower.as_str());
+            .unwrap_or(lower.as_str())
+            .trim_matches(['"', '\'']);
+        // Runtime diagnostics may print credentials as JSON (`"private_key":"…"`),
+        // environment-style assignments (`SSH_KEY=…`), or ordinary `name: value` text.
+        // Redact key material by suffix as well as the common password/token fields so a new
+        // credential provider name cannot accidentally bypass this journal boundary.
         let sensitive = matches!(
             key,
-            "password" | "passwd" | "token" | "secret" | "authorization" | "api_key" | "apikey"
-        );
+            "password" | "passwd" | "token" | "secret" | "authorization" | "credential"
+        ) || key.ends_with("password")
+            || key.ends_with("passwd")
+            || key.ends_with("token")
+            || key.ends_with("secret")
+            || key.ends_with("credential")
+            || key.ends_with("key");
         if redact_next {
             if lower == "bearer" {
                 output.push_str("Bearer");

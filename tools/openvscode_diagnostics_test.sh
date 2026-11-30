@@ -12,10 +12,10 @@ redactor=$(sed -n \
 }
 eval "$redactor"
 
-sample='GET /?__hk_ticket=route-secret-value Authorization: Bearer bearer-secret-value {"access_token":"json-secret-value","path":"/home/alice/private/notes.txt"} workspace=/var/lib/homekhelper/files/openvscode/session-123/workspace'
+sample='GET /?__hk_ticket=route-secret-value Authorization: Bearer bearer-secret-value {"access_token":"json-secret-value","api_key":"api-secret-value","private_key":"private-secret-value","ssh_key":"ssh-secret-value","path":"/home/alice/private/notes.txt"} SSH_KEY=env-ssh-secret workspace=/var/lib/homekhelper/files/openvscode/session-123/workspace'
 output=$(printf '%s\n' "$sample" | redact_openvscode_diagnostic_output)
 
-for secret in route-secret-value bearer-secret-value json-secret-value; do
+for secret in route-secret-value bearer-secret-value json-secret-value api-secret-value private-secret-value ssh-secret-value env-ssh-secret; do
   if [[ $output == *"$secret"* ]]; then
     printf 'OpenVSCode diagnostic leaked secret value: %s\n' "$secret" >&2
     exit 1
