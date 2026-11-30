@@ -96,10 +96,19 @@ class AcceptanceHarnessTests(unittest.TestCase):
         target = MAKEFILE.split("luks-recovery-browser-vm-e2e:", 1)[1].split(
             "\ngeneration-vm-e2e:", 1
         )[0]
+        wrapper = (Path(__file__).parent / "luks_recovery_browser_vm_e2e.sh").read_text()
         self.assertIn("luks-recovery-browser-vm-e2e", MAKEFILE.splitlines()[0])
         self.assertIn('"$$HOMEKHELPER_EXPECTED_DAEMON_SHA256"', target)
-        self.assertIn('"$$HOMEKHELPER_UI_PASSWORD"', target)
-        self.assertIn("python3 tools/luks_recovery_browser_vm_e2e.py", target)
+        self.assertIn('"$$HOMEKHELPER_VM_ROOT"', target)
+        self.assertIn("tools/luks_recovery_browser_vm_e2e.sh", target)
+        self.assertIn('readonly ssh_target=\'root@127.0.0.1\'', wrapper)
+        self.assertIn(
+            'readonly password_file="${HOMEKHELPER_UI_PASSWORD_FILE:-$vm_root/.integration-admin-password}"',
+            wrapper,
+        )
+        self.assertIn('StrictHostKeyChecking=yes', wrapper)
+        self.assertIn('python3 luks_recovery_browser_vm_e2e.py', wrapper)
+        self.assertIn('rm -rf -- \'$remote_dir\'', wrapper)
 
     def test_container_removal_gate_matches_exact_signed_debug_or_release_daemon(self):
         verification = CONTAINER_REMOVAL_UI_GATE.index(

@@ -157,12 +157,12 @@ luks-vm-e2e:
 luks-boot-unlock-vm-e2e:
 	HOMEKHELPER_RUN_LUKS_BOOT_UNLOCK_VM_E2E=1 tools/luks_boot_unlock_vm_e2e.sh
 
-# Run the real recovery-key browser workflow inside a disposable Debian VM as root.
-# Requires the signed candidate daemon digest and integration-admin password in the environment.
+# Run the real recovery-key browser workflow inside the configured disposable Debian VM.
+# Root SSH is pinned to the loopback guest; the password is read from a mode-0600 file.
 luks-recovery-browser-vm-e2e:
 	@test -n "$$HOMEKHELPER_EXPECTED_DAEMON_SHA256" || { echo "HOMEKHELPER_EXPECTED_DAEMON_SHA256 is required" >&2; exit 2; }
-	@test -n "$$HOMEKHELPER_UI_PASSWORD" || { echo "HOMEKHELPER_UI_PASSWORD is required" >&2; exit 2; }
-	HOMEKHELPER_EXPECTED_DAEMON_SHA256="$$HOMEKHELPER_EXPECTED_DAEMON_SHA256" python3 tools/luks_recovery_browser_vm_e2e.py
+	@test -n "$$HOMEKHELPER_VM_ROOT" || { echo "HOMEKHELPER_VM_ROOT is required" >&2; exit 2; }
+	tools/luks_recovery_browser_vm_e2e.sh
 
 generation-vm-e2e:
 	tools/generation_vm_e2e.sh
