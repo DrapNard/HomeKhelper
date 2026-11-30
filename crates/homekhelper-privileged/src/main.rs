@@ -4859,6 +4859,10 @@ impl SystemActions for LinuxActions {
         homekhelper_privileged::hostfs::list(path)
     }
 
+    fn read_host_text_file(&self, path: &Path) -> Result<String> {
+        homekhelper_privileged::hostfs::read_text(path)
+    }
+
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
         homekhelper_privileged::hostfs::write_text(path, content)
     }
@@ -5021,6 +5025,10 @@ impl SystemActions for MacosActions {
 
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>> {
         homekhelper_privileged::hostfs::list(path)
+    }
+
+    fn read_host_text_file(&self, path: &Path) -> Result<String> {
+        homekhelper_privileged::hostfs::read_text(path)
     }
 
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize> {
@@ -17321,6 +17329,7 @@ fn main() -> Result<()> {
                 PrivilegedResponse::HostFilesystemEntries { entries } => {
                     println!("{}", serde_json::to_string(&entries)?);
                 }
+                PrivilegedResponse::HostFilesystemText { content, .. } => print!("{content}"),
                 PrivilegedResponse::HostFilesystemWritten { bytes } => println!("{bytes}"),
                 PrivilegedResponse::HostFilesystemArchiveCreated { entries, bytes } => {
                     println!("{} {}", entries, bytes);

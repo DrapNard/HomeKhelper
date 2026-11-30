@@ -4,7 +4,7 @@
 use crate::{
     HostFilesystemArchiveRequest, HostFilesystemEntry, HostFilesystemEntryKind,
     MAX_HOST_ARCHIVE_BYTES, MAX_HOST_ARCHIVE_ENTRIES, MAX_HOST_DIRECTORY_ENTRIES,
-    MAX_HOST_TEXT_WRITE_BYTES,
+    MAX_HOST_TEXT_READ_BYTES, MAX_HOST_TEXT_WRITE_BYTES,
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -203,6 +203,49 @@ fn write_at(parent: &File, name: &CStr, content: &str) -> Result<usize> {
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     Ok(content.len())
+}
+
+/// Read a single bounded UTF-8 regular file through a pinned parent directory descriptor.
+/// Neither parent components nor the final path component may be symlinks.
+pub fn read_text(path: &Path) -> Result<String> {
+    crate::validate_host_file_path(path)?;
+    let parent = open_directory(path.parent().context("host file has no parent directory")?)?;
+    let name = CString::new(
+        path.file_name()
+            .context("host file has no name")?
+            .as_bytes(),
+    )
+    .context("host filename contains a NUL byte")?;
+    // O_NONBLOCK prevents a hostile FIFO replacement from hanging the privileged helper. The
+    // opened descriptor is then checked with fstat before any content is read.
+    // SAFETY: parent is a pinned directory descriptor and name is NUL terminated. O_NOFOLLOW
+    // rejects a symlink in the final component; ownership transfers to File on success.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: openat returned a newly allocated descriptor with one owner.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("host text reads require a regular file")
+    }
+    if metadata.len() > MAX_HOST_TEXT_READ_BYTES as u64 {
+        bail!("host text file exceeds its read limit")
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((MAX_HOST_TEXT_READ_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_HOST_TEXT_READ_BYTES {
+        bail!("host text file exceeds its read limit")
+    }
+    String::from_utf8(bytes).context("host text file is not valid UTF-8")
 }
 
 pub fn write_text(path: &Path, content: &str) -> Result<usize> {
@@ -699,6 +742,34 @@ mod tests {
             assert!(list(Path::new(path)).is_err());
             assert!(write_text(&Path::new(path).join("item"), "bad").is_err());
         }
+    }
+    #[test]
+    fn reads_only_bounded_utf8_regular_files_without_following_symlinks() {
+        let fixture = Fixture::new();
+        let text = fixture.0.join("note.txt");
+        fs::write(&text, "héllo\n").unwrap();
+        assert_eq!(read_text(&text).unwrap(), "héllo\n");
+
+        let link = fixture.0.join("link.txt");
+        symlink(&text, &link).unwrap();
+        assert!(read_text(&link).is_err());
+        assert!(read_text(&fixture.0).is_err());
+        assert!(read_text(&text.join("child")).is_err());
+
+        let invalid_utf8 = fixture.0.join("invalid.txt");
+        fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+        assert!(read_text(&invalid_utf8).is_err());
+
+        let too_large = fixture.0.join("large.txt");
+        let file = fs::File::create(&too_large).unwrap();
+        file.set_len((MAX_HOST_TEXT_READ_BYTES + 1) as u64).unwrap();
+        assert!(read_text(&too_large).is_err());
+
+        let fifo = fixture.0.join("pipe");
+        let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is NUL terminated and points to a path within the temporary fixture.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(read_text(&fifo).is_err());
     }
     #[cfg(target_os = "macos")]
     #[test]

@@ -36,6 +36,9 @@ pub const MANAGED_VOLUME_RECOMPRESS_TIMEOUT_SECS: u64 = 6 * 60 * 60;
 /// unbounded memory transfer through the daemon.
 pub const MAX_HOST_DIRECTORY_ENTRIES: usize = 512;
 pub const MAX_HOST_TEXT_WRITE_BYTES: usize = 512 * 1024;
+/// Maximum UTF-8 file returned by the privileged host filesystem reader. The 128 KiB content
+/// limit leaves room for worst-case JSON escaping inside the helper's 1 MiB response frame.
+pub const MAX_HOST_TEXT_READ_BYTES: usize = 128 * 1024;
 /// Maximum time the privileged helper waits for one reviewed OpenVSCode runtime command.
 pub const OPENVSCODE_HELPER_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 /// The daemon's typed socket deadline exceeds the helper command deadline so it can receive a
@@ -2133,6 +2136,10 @@ pub enum PrivilegedRequest {
     HostFilesystemList {
         path: PathBuf,
     },
+    /// Read one bounded UTF-8 regular file without following its final symlink.
+    HostFilesystemReadText {
+        path: PathBuf,
+    },
     /// Write a bounded UTF-8 text file after the helper has rejected unsafe host paths.
     HostFilesystemWriteText {
         path: PathBuf,
@@ -2336,6 +2343,10 @@ pub enum PrivilegedResponse {
     },
     HostFilesystemEntries {
         entries: Vec<HostFilesystemEntry>,
+    },
+    HostFilesystemText {
+        content: String,
+        bytes: usize,
     },
     HostFilesystemWritten {
         bytes: usize,
@@ -2870,6 +2881,9 @@ pub trait SystemActions {
         bail!("managed app-volume restore inventory is unavailable")
     }
     fn list_host_directory(&self, path: &Path) -> Result<Vec<HostFilesystemEntry>>;
+    fn read_host_text_file(&self, _: &Path) -> Result<String> {
+        bail!("host text file reading is unavailable")
+    }
     fn write_host_text_file(&self, path: &Path, content: &str) -> Result<usize>;
     fn create_host_archive(&self, _: &HostFilesystemArchiveRequest) -> Result<(usize, u64)> {
         bail!("host archive creation is unavailable")
@@ -3883,6 +3897,25 @@ pub fn handle_request(
                     }
                     Ok(_) => PrivilegedResponse::Rejected {
                         message: "host directory listing exceeds its limit".into(),
+                    },
+                    Err(error) => PrivilegedResponse::Rejected {
+                        message: bounded_response_message(error.to_string()),
+                    },
+                },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::HostFilesystemReadText { path } => {
+            match validate_host_file_path(path) {
+                Ok(path) => match actions.read_host_text_file(&path) {
+                    Ok(content) if content.len() <= MAX_HOST_TEXT_READ_BYTES => {
+                        let bytes = content.len();
+                        PrivilegedResponse::HostFilesystemText { content, bytes }
+                    }
+                    Ok(_) => PrivilegedResponse::Rejected {
+                        message: "host text file exceeds its read limit".into(),
                     },
                     Err(error) => PrivilegedResponse::Rejected {
                         message: bounded_response_message(error.to_string()),
@@ -8214,6 +8247,10 @@ mod tests {
             Ok(Vec::new())
         }
 
+        fn read_host_text_file(&self, _: &Path) -> Result<String> {
+            Ok("hello".into())
+        }
+
         fn write_host_text_file(&self, _: &Path, content: &str) -> Result<usize> {
             Ok(content.len())
         }
@@ -9170,7 +9207,7 @@ mod tests {
             assert!(matches!(
                 handle_request(
                     &PrivilegedRequest::HostFilesystemWriteText {
-                        path,
+                        path: path.clone(),
                         content: "test".into(),
                     },
                     &paths,
@@ -9178,7 +9215,39 @@ mod tests {
                 ),
                 PrivilegedResponse::Rejected { .. }
             ));
+            assert!(matches!(
+                handle_request(
+                    &PrivilegedRequest::HostFilesystemReadText { path },
+                    &paths,
+                    &actions,
+                ),
+                PrivilegedResponse::Rejected { .. }
+            ));
         }
+    }
+
+    #[test]
+    fn host_filesystem_text_read_dispatches_and_enforces_response_limit() {
+        let actions = TestActions::stable();
+        let paths = paths("host-filesystem-read");
+        assert_eq!(
+            handle_request(
+                &PrivilegedRequest::HostFilesystemReadText {
+                    path: PathBuf::from("/tmp/example.txt"),
+                },
+                &paths,
+                &actions,
+            ),
+            PrivilegedResponse::HostFilesystemText {
+                content: "hello".into(),
+                bytes: 5,
+            }
+        );
+        let worst_case = PrivilegedResponse::HostFilesystemText {
+            content: "\0".repeat(MAX_HOST_TEXT_READ_BYTES),
+            bytes: MAX_HOST_TEXT_READ_BYTES,
+        };
+        assert!(serde_json::to_vec(&worst_case).unwrap().len() as u64 <= MAX_REQUEST_BYTES);
     }
 
     #[test]

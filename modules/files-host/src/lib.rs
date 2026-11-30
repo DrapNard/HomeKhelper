@@ -22,6 +22,9 @@ const HELPER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 #[async_trait]
 pub trait HostFilesystemApplier: Send + Sync {
     async fn list(&self, path: PathBuf) -> Result<Vec<HostFilesystemEntry>>;
+    async fn read_text(&self, _: PathBuf) -> Result<String> {
+        bail!("host text file reading is unavailable")
+    }
     async fn write_text(&self, path: PathBuf, content: String) -> Result<usize>;
     async fn create_archive(
         &self,
@@ -68,6 +71,47 @@ impl HostFilesystemApplier for UnixSocketHostFilesystemApplier {
                 .map_err(|error| anyhow!("invalid privileged helper response: {error}"))?
             {
                 PrivilegedResponse::HostFilesystemEntries { entries } => Ok(entries),
+                PrivilegedResponse::Rejected { message } => {
+                    bail!("privileged host filesystem request rejected: {message}")
+                }
+                _ => bail!("privileged helper returned an unexpected response"),
+            }
+        })
+        .await
+        .context("privileged host filesystem helper did not respond within five seconds")?
+    }
+
+    async fn read_text(&self, path: PathBuf) -> Result<String> {
+        let request = serde_json::to_vec(&PrivilegedRequest::HostFilesystemReadText { path })?;
+        if request.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+            bail!("host filesystem request exceeds the privileged helper limit")
+        }
+        tokio::time::timeout(HELPER_REQUEST_TIMEOUT, async {
+            let mut stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|error| {
+                    anyhow!("connect to privileged host filesystem helper: {error}")
+                })?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                bail!("privileged helper response exceeds 1 MiB")
+            }
+            match serde_json::from_slice(&response)? {
+                PrivilegedResponse::HostFilesystemText { content, bytes }
+                    if content.len() == bytes
+                        && bytes <= homekhelper_privileged::MAX_HOST_TEXT_READ_BYTES =>
+                {
+                    Ok(content)
+                }
+                PrivilegedResponse::HostFilesystemText { .. } => {
+                    bail!("privileged helper returned an invalid host text response")
+                }
                 PrivilegedResponse::Rejected { message } => {
                     bail!("privileged host filesystem request rejected: {message}")
                 }
@@ -358,6 +402,14 @@ impl Plugin for HostFilesPlugin {
                 input_example: serde_json::json!({"path":"/"}),
             },
             PluginOperation {
+                id: "read_text".into(),
+                title: "Read host text file".into(),
+                description: format!("Read a UTF-8 regular file up to {} KiB after administrator elevation; symlinks and kernel filesystems are refused.", homekhelper_privileged::MAX_HOST_TEXT_READ_BYTES / 1024),
+                kind: OperationKind::Query,
+                capability: "filesystem.host.read".into(),
+                input_example: serde_json::json!({"path":"/etc/hosts"}),
+            },
+            PluginOperation {
                 id: "write_text".into(),
                 title: "Write host text file".into(),
                 description: "Create or replace a bounded text file after administrator elevation."
@@ -386,7 +438,7 @@ impl Plugin for HostFilesPlugin {
                     .ok_or_else(|| anyhow!("archive destination is not UTF-8"))?,
             );
         }
-        if operation != "list" && operation != "write_text" {
+        if operation != "list" && operation != "read_text" && operation != "write_text" {
             bail!("unknown host filesystem operation")
         }
         let path = input
@@ -457,7 +509,7 @@ impl Plugin for HostFilesPlugin {
             let (entries, bytes) = self.applier.create_archive(archive_input(&input)?).await?;
             return Ok(serde_json::json!({"entries": entries, "bytes": bytes}));
         }
-        if operation != "list" && operation != "write_text" {
+        if operation != "list" && operation != "read_text" && operation != "write_text" {
             bail!("unknown host filesystem operation")
         }
         let path = input
@@ -471,6 +523,14 @@ impl Plugin for HostFilesPlugin {
         match operation {
             "list" => {
                 Ok(serde_json::json!({ "entries": self.applier.list(PathBuf::from(path)).await? }))
+            }
+            "read_text" => {
+                let content = self.applier.read_text(PathBuf::from(path)).await?;
+                let bytes = content.len();
+                if bytes > homekhelper_privileged::MAX_HOST_TEXT_READ_BYTES {
+                    bail!("host text file exceeds its read limit")
+                }
+                Ok(serde_json::json!({ "content": content, "bytes": bytes }))
             }
             "write_text" => {
                 let content = input
@@ -506,6 +566,11 @@ mod tests {
                 path: PathBuf::from("/home"),
                 kind: homekhelper_privileged::HostFilesystemEntryKind::Directory,
             }])
+        }
+
+        async fn read_text(&self, path: PathBuf) -> Result<String> {
+            self.requested.lock().unwrap().push(path);
+            Ok("existing text".into())
         }
 
         async fn write_text(&self, path: PathBuf, _: String) -> Result<usize> {
@@ -556,6 +621,49 @@ mod tests {
                 .invoke("list", serde_json::json!({"path":"/srv/../etc"}))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn text_read_uses_the_validated_resource_and_returns_content() {
+        let applier = Arc::new(TestApplier {
+            requested: Mutex::new(Vec::new()),
+        });
+        let plugin = HostFilesPlugin::with_applier(applier.clone());
+        assert_eq!(
+            plugin
+                .operation_resource("read_text", &serde_json::json!({"path":"/etc/hosts"}))
+                .unwrap(),
+            "host-file:/etc/hosts"
+        );
+        let operation = plugin
+            .operations()
+            .into_iter()
+            .find(|operation| operation.id == "read_text")
+            .unwrap();
+        assert_eq!(operation.capability, "filesystem.host.read");
+
+        let output = plugin
+            .invoke("read_text", serde_json::json!({"path":"/etc/hosts"}))
+            .await
+            .unwrap();
+        assert_eq!(output["content"], "existing text");
+        assert_eq!(output["bytes"], "existing text".len());
+        assert_eq!(
+            applier.requested.lock().unwrap().as_slice(),
+            [PathBuf::from("/etc/hosts")]
+        );
+        assert!(
+            plugin
+                .invoke("read_text", serde_json::json!({"path":"/etc/../shadow"}))
+                .await
+                .is_err()
+        );
+        assert!(
+            plugin
+                .invoke("read_text", serde_json::json!({"path":"/etc/hosts"}))
+                .await
+                .is_ok()
         );
     }
 
