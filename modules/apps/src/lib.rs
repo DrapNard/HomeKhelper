@@ -318,7 +318,11 @@ fn validate_monotone_compose_recovery(
     previous: &ComposeMigrationRecovery,
     next: &ComposeMigrationRecovery,
     cleanup_pending: bool,
+    rollback_completed: bool,
 ) -> Result<()> {
+    if rollback_completed && next.private_backups.iter().any(|backup| backup.renamed) {
+        bail!("a rolled-back Compose migration cannot retain renamed workload backups")
+    }
     let backup_by_id: BTreeMap<_, _> = next
         .private_backups
         .iter()
@@ -333,7 +337,7 @@ fn validate_monotone_compose_recovery(
             || old.was_running != new.was_running
             || (old.stopped && !new.stopped)
             || (!old.renamed && new.renamed && cleanup_pending)
-            || (old.renamed && !new.renamed && !cleanup_pending)
+            || (old.renamed && !new.renamed && !cleanup_pending && !rollback_completed)
         {
             bail!("Compose migration checkpoint cannot change a saved runtime identity")
         }
@@ -1777,6 +1781,7 @@ impl AppsPlugin {
                 &journal.recovery,
                 &request.recovery,
                 request.cleanup_pending,
+                request.phase == ComposeMigrationPhase::RolledBack,
             )?;
             journal.phase = request.phase;
             if request.cleanup_pending {
@@ -4217,6 +4222,72 @@ mod tests {
             }))
             .unwrap();
         assert!(plugin.list_compose_migrations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rollback_checkpoint_can_restore_original_workload_names() {
+        let plugin = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        let begun = plugin
+            .begin_compose_migration(serde_json::json!({"stack_id":"media","runtime":"podman"}))
+            .unwrap();
+        let id = begun["id"].as_str().unwrap();
+        let recovery = serde_json::json!({
+            "private_backups":[{
+                "id":"media-web",
+                "backup_id":"hk-rb-123456789012345678901234",
+                "runtime_id":"original-runtime-id",
+                "was_running":true,
+                "stopped":true,
+                "renamed":true
+            }]
+        });
+        let staged = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,
+                "expected_revision":0,
+                "phase":"staging",
+                "recovery":recovery.clone()
+            }))
+            .unwrap();
+
+        let mut restored = recovery.clone();
+        restored["private_backups"][0]["renamed"] = serde_json::json!(false);
+        let rolled_back = plugin
+            .checkpoint_compose_migration(serde_json::json!({
+                "id":id,
+                "expected_revision":staged["revision"],
+                "phase":"rolled_back",
+                "recovery":restored
+            }))
+            .unwrap();
+
+        assert_eq!(rolled_back["phase"], "rolled_back");
+        assert_eq!(
+            rolled_back["recovery"]["private_backups"][0]["renamed"],
+            false
+        );
+        assert!(plugin.list_compose_migrations().unwrap().is_empty());
+
+        let unfinished = AppsPlugin {
+            state: RwLock::new(Some(StateStore::open(":memory:").unwrap())),
+        };
+        let begun = unfinished
+            .begin_compose_migration(serde_json::json!({"stack_id":"media","runtime":"podman"}))
+            .unwrap();
+        let rejected = unfinished.checkpoint_compose_migration(serde_json::json!({
+            "id":begun["id"],
+            "expected_revision":0,
+            "phase":"rolled_back",
+            "recovery":recovery
+        }));
+        assert!(
+            rejected
+                .unwrap_err()
+                .to_string()
+                .contains("cannot retain renamed workload backups")
+        );
     }
 
     #[test]
