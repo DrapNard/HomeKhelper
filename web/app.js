@@ -2186,7 +2186,8 @@ function renderGenerationJobs(root, jobs) {
   root.append(heading, intro);
   renderPluginBuilderInstall(root);
 
-  for (const pendingPluginJob of pendingPluginInstallJobs()) {
+  const pendingPluginJobs = pendingPluginInstallJobs();
+  for (const pendingPluginJob of pendingPluginJobs) {
     const recovered = jobs.find((job) => job.id === pendingPluginJob.id);
     const notice = document.createElement('p');
     notice.className = 'hint';
@@ -2279,6 +2280,7 @@ function renderGenerationJobs(root, jobs) {
     }
   });
   root.append(activateLabel, input, upload);
+  const locallyTrackedPluginJobs = new Set(pendingPluginJobs.map((job) => job.id));
   if (!jobs.length) {
     root.append(
       ui.emptyState(
@@ -2304,6 +2306,15 @@ function renderGenerationJobs(root, jobs) {
       progress.textContent = 'Waiting for signed deployment and health verification…';
       details.append(progress);
       watchGenerationJobStatus(root, progress, job.id);
+    } else if (job.plugin_operation && isActiveGenerationJob(job)) {
+      if (!locallyTrackedPluginJobs.has(job.id)) {
+        const progress = document.createElement('span');
+        progress.className = 'muted-copy';
+        progress.setAttribute('role', 'status');
+        progress.textContent = `Plugin ${job.plugin_operation === 'remove' ? 'removal' : 'install'} is ${job.state}; checking automatically.`;
+        details.append(progress);
+        watchPluginInstallStatus(root, progress, job.id);
+      }
     }
     row.append(details);
     if (job.state === 'installing') {
