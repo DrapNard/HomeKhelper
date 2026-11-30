@@ -173,21 +173,11 @@ async fn recover_one(
     // managed-root IDs and refuses any final-volume or source deletion.
     let mut staging_targets = BTreeSet::new();
     for copy in &copies {
-        let key = format!(
-            "{}\0{}\0{}\0{}",
-            copy.runtime, copy.container, copy.source_root, copy.target_root
-        );
+        let key = volume_copy_recovery_target(copy);
         if !staging_targets.insert(key) {
             continue;
         }
-        let input = json!({
-            "runtime": copy.runtime,
-            "container": copy.container,
-            "shared_scope": copy.shared_scope,
-            "source_root": copy.source_root,
-            "target_root": copy.target_root,
-            "confirmation": format!("RECOVER MANAGED VOLUME COPIES {} FROM {} TO {}", copy.container, copy.source_root, copy.target_root),
-        });
+        let input = volume_copy_recovery_input(copy);
         if let Err(error) = invoke_as_user(
             core,
             subject,
@@ -433,6 +423,34 @@ async fn recover_one(
         )
     }
     Ok(())
+}
+
+fn volume_copy_recovery_input(copy: &VolumeCopy) -> Value {
+    let mut confirmation = format!(
+        "RECOVER MANAGED VOLUME COPIES {} FROM {} TO {}",
+        copy.container, copy.source_root, copy.target_root
+    );
+    if let Some(shared_scope) = &copy.shared_scope {
+        confirmation.push_str(&format!(" SHARED SCOPE {shared_scope}"));
+    }
+    json!({
+        "runtime": copy.runtime,
+        "container": copy.container,
+        "shared_scope": copy.shared_scope,
+        "source_root": copy.source_root,
+        "target_root": copy.target_root,
+        "confirmation": confirmation,
+    })
+}
+
+fn volume_copy_recovery_target(copy: &VolumeCopy) -> (&str, &str, &str, &str, Option<&str>) {
+    (
+        &copy.runtime,
+        &copy.container,
+        &copy.source_root,
+        &copy.target_root,
+        copy.shared_scope.as_deref(),
+    )
 }
 
 fn receipt_identity_matches(receipt: &Value, copy: &VolumeCopy) -> bool {
@@ -812,6 +830,29 @@ mod tests {
             "target_root": "volume-target-1"
         }))
         .expect("valid copy intent")
+    }
+
+    #[test]
+    fn shared_volume_recovery_request_binds_scope_in_confirmation() {
+        let mut copy = copy_intent_record();
+        copy.shared_scope = Some("demo-web".into());
+
+        let request = volume_copy_recovery_input(&copy);
+        assert_eq!(
+            request["confirmation"],
+            "RECOVER MANAGED VOLUME COPIES demo-web FROM volume-source-1 TO volume-target-1 SHARED SCOPE demo-web"
+        );
+        assert_eq!(request["shared_scope"], "demo-web");
+
+        let parsed: homekhelper_privileged::ManagedVolumeCopyRecovery =
+            serde_json::from_value(request.clone()).expect("typed volume recovery request");
+        homekhelper_privileged::validate_managed_volume_copy_recovery(&parsed)
+            .expect("shared recovery scope must pass helper validation");
+
+        let private_copy = copy_intent_record();
+        let mut targets = BTreeSet::new();
+        assert!(targets.insert(volume_copy_recovery_target(&private_copy)));
+        assert!(targets.insert(volume_copy_recovery_target(&copy)));
     }
 
     fn published_copy_receipt() -> Value {
