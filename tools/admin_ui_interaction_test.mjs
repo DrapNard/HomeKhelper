@@ -578,6 +578,62 @@ async function groupMembershipFlow() {
   assert.deepEqual(toasts, ['Group membership saved']);
 }
 
+async function groupMembershipHttpFailureIsNotReportedAsSuccess() {
+  const member = { username: 'casey', groups: [] };
+  const currentUser = { ...member, groups: ['family'] };
+  const dialog = { dataset: { username: 'casey' }, close() {} };
+  const error = new ElementStub();
+  const form = {};
+  error.hidden = true;
+  const checkbox = { checked: true };
+  const toasts = [];
+  const reopened = [];
+  const focused = [];
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#group-membership-dialog') return dialog;
+        if (selector === '#group-membership-error') return error;
+        if (selector === '#group-membership-form') return form;
+        if (selector.includes('#group-membership-options input')) return checkbox;
+        return new ElementStub();
+      },
+    },
+    CSS: { escape: (value) => value },
+    serverGroups: [{ name: 'family', display_name: 'Family' }],
+    serverUsers: [member],
+    json: async (url) => {
+      if (url === '/api/v1/users/casey/groups') {
+        const failure = new Error('Membership saved but audit write failed.');
+        failure.status = 500;
+        throw failure;
+      }
+      if (url === '/api/v1/users') return [currentUser];
+      if (url === '/api/v1/groups') return [{ name: 'family', display_name: 'Family' }];
+      throw new Error(`Unexpected request: ${url}`);
+    },
+    renderServerUsers() {},
+    renderServerGroups() {},
+    openMembershipEditor: (user) => reopened.push(user),
+    toast: (message) => toasts.push(message),
+    errorMessage: (reason) => reason.message,
+    focusAdminError: (node) => focused.push(node),
+  });
+  vm.runInContext(
+    `${asyncFunctionSource('refreshServerDirectory')}\n${assignmentSource("document.querySelector('#group-membership-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-manage-group-members"]\')')}\nthis.handler = document.querySelector('#group-membership-form').onsubmit;`,
+    context,
+  );
+
+  await context.handler({ preventDefault() {} });
+
+  assert.equal(error.hidden, false);
+  assert.match(error.textContent, /server reported a failure/i);
+  assert.match(error.textContent, /check the audit status/i);
+  assert.deepEqual(reopened, [currentUser], 'the editor reopens with the persisted membership');
+  assert.deepEqual(toasts, [], 'an HTTP failure is never reported as a successful save');
+  assert.deepEqual(focused, [error]);
+}
+
 async function partialGroupMembershipSaveReloadsCurrentState() {
   const users = [
     { username: 'alice', groups: [] },
@@ -1069,7 +1125,11 @@ async function aclPriorityDenyFlow() {
   for (const invalidPriority of ['1.5', '2147483648', '-2147483649', '']) {
     values.priority = invalidPriority;
     await context.handler({ currentTarget: { values }, preventDefault() {} });
-    assert.equal(requests.length, 0, `invalid ACL priority ${invalidPriority} is not sent to the API`);
+    assert.equal(
+      requests.length,
+      0,
+      `invalid ACL priority ${invalidPriority} is not sent to the API`,
+    );
     assert.match(error.textContent, /whole number between -2147483648 and 2147483647/);
   }
   values.priority = '25';
@@ -2365,6 +2425,7 @@ await userEditDeleteFlow();
 await groupCreateDeleteFlow();
 await directoryDisplayNameEditFlow();
 await groupMembershipFlow();
+await groupMembershipHttpFailureIsNotReportedAsSuccess();
 await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
 await appGrantPartialFailureReloadsAndCanRetry();

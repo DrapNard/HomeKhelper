@@ -4438,6 +4438,13 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
       const actual = [...(currentUser?.groups || [])].sort();
       if (currentUser && JSON.stringify(actual) === JSON.stringify(expected)) {
         dialog.close();
+        if (mutationError.status) {
+          openMembershipEditor(currentUser);
+          error.textContent = `${errorMessage(mutationError, 'Group membership could not be saved.')} The refreshed account shows the requested memberships, but the server reported a failure. Check the audit status before retrying.`;
+          error.hidden = false;
+          focusAdminError(error);
+          return;
+        }
         toast('Group membership saved');
         return;
       }
