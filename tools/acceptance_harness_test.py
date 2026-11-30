@@ -587,6 +587,14 @@ class AcceptanceHarnessTests(unittest.TestCase):
         )
         self.assertIn("groupadd --system homekhelper", PASSKEY_VM_GATE)
 
+    def test_passkey_browser_recovery_can_use_verified_signed_candidate_binaries(self) -> None:
+        self.assertIn("HOMEKHELPER_SIGNED_CANDIDATE_DIR", PASSKEY_VM_GATE)
+        self.assertIn('candidate_artifact.sh" verify "$candidate_directory"', PASSKEY_VM_GATE)
+        self.assertIn('candidate_commit == "$(git -C "$source_root" rev-parse HEAD)"', PASSKEY_VM_GATE)
+        self.assertIn('artifact_path="target/debug/$binary"', PASSKEY_VM_GATE)
+        self.assertIn('sha256sum --check --status', PASSKEY_VM_GATE)
+        self.assertIn("Running passkey and browser-recovery flow against signed candidate", PASSKEY_VM_GATE)
+
     def test_passkey_https_proxy_preserves_nonstandard_origin_port(self) -> None:
         self.assertIn("proxy_set_header Host \\$http_host;", PASSKEY_VM_GATE)
         self.assertNotIn("proxy_set_header Host \\$host;", PASSKEY_VM_GATE)
