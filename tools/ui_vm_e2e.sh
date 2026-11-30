@@ -160,14 +160,21 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
     readonly candidate_stage=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-ui-candidate.XXXXXXXX")
     readonly candidate_daemon="$candidate_stage/homekhelperd"
     readonly remote_root="/tmp/homekhelper-ui-candidate-$(id -u)-$$"
+    candidate_remote_staging_started=0
     ssh_vm() {
         ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"
     }
+    # This read-only preflight must run before package installation, remote staging, or any
+    # browser fixture can create runtime objects or apply a proxy route.
+    # shellcheck source=tools/ui_candidate_caddy_preflight.sh
+    source "$source_root/tools/ui_candidate_caddy_preflight.sh"
     cleanup_candidate() {
         rm -rf -- "$candidate_stage"
-        ssh_vm "case '$remote_root' in /tmp/homekhelper-ui-candidate-*) rm -rf -- '$remote_root';; esac" \
-            >/dev/null 2>&1 || true
+        if (( candidate_remote_staging_started )); then
+            ssh_vm "case '$remote_root' in /tmp/homekhelper-ui-candidate-*) rm -rf -- '$remote_root';; esac" \
+                >/dev/null 2>&1 || true
+        fi
     }
     trap cleanup_candidate EXIT
     [[ $HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E == 1 ]] || {
@@ -207,7 +214,12 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
     }
     ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13' \
         || { printf '%s\n' 'candidate browser E2E requires the loopback Debian 13 QEMU guest'; exit 1; }
+    if ! ui_candidate_caddy_preflight ssh_vm; then
+        printf '%s\n' 'candidate browser E2E stopped before guest mutation; restore Caddy and rerun after its preflight passes' >&2
+        exit 1
+    fi
     ssh_vm 'if ! command -v chromium >/dev/null; then export TMPDIR=/var/tmp; apt-get update >/dev/null && apt-get install --yes chromium >/dev/null; fi'
+    candidate_remote_staging_started=1
     ssh_vm "install --directory --mode 0700 '$remote_root'"
     scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
         -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
