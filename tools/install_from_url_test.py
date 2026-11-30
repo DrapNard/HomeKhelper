@@ -216,6 +216,8 @@ def main() -> None:
         http_requests: list[str] = []
 
         class ReleaseHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
                 if isinstance(self.server, RedirectServer):
                     http_requests.append(self.path)
@@ -225,6 +227,21 @@ def main() -> None:
                     self.send_response(302)
                     self.send_header("Location", f"http://127.0.0.1:{http_server.server_port}/must-not-fetch")
                     self.end_headers()
+                    return
+                if self.path.startswith("/oversized/"):
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b"x" * (4 * 1024 * 1024)
+                    try:
+                        self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
+                    except OSError:
+                        # The downloader should stop reading after its bounded prefix.
+                        pass
+                    self.close_connection = True
+                    return
+                if self.path.startswith("/not-found/"):
+                    self.send_error(404)
                     return
                 name = self.path.removeprefix("/release/")
                 if name not in {f"{RELEASE}.tar", f"{RELEASE}.manifest", f"{RELEASE}.sig"}:
@@ -260,6 +277,28 @@ def main() -> None:
         Path(env["HOMEKHELPER_TEST_OS_RELEASE"]).write_text('ID=debian\nVERSION_ID="13"\n')
         install_log.write_text("")
         base = f"https://127.0.0.1:{tls_server.server_port}"
+        bounded_installer = packaging / "install-from-url-bounded.sh"
+        bounded_source = (packaging / "install-from-url.sh").read_text()
+        bounded_call = "download_release_file tar 4294967296"
+        if bounded_source.count(bounded_call) != 1:
+            raise RuntimeError("could not locate archive size limit for bounded-transfer fixture")
+        bounded_installer.write_text(
+            bounded_source.replace(bounded_call, "download_release_file tar 1024", 1)
+        )
+        bounded_installer.chmod(0o755)
+        fake_temp_directory = root / "fake-mktemp-bin"
+        fake_temp_directory.mkdir()
+        fake_mktemp = fake_temp_directory / "mktemp"
+        fake_mktemp.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "if sys.argv[1:] != ['-d', '/var/tmp/homekhelper-online-install.XXXXXXXX']:\n"
+            "    raise SystemExit('unexpected mktemp invocation')\n"
+            "path = pathlib.Path(os.environ['HOMEKHELPER_TEST_INSTALL_TMPDIR'])\n"
+            "path.mkdir(mode=0o700)\n"
+            "print(path)\n"
+        )
+        fake_mktemp.chmod(0o755)
         command = [
             str(packaging / "install-from-url.sh"),
             "--base-url",
@@ -292,6 +331,88 @@ def main() -> None:
         ]
 
         try:
+            # HTTP error responses must still fail, and the private temporary directory must be
+            # removed by the same cleanup path used after successful downloads.
+            http_error_tmp = root / "http-error-install-tmp"
+            http_error_env = env.copy()
+            http_error_env["PATH"] = f"{fake_temp_directory}:{env['PATH']}"
+            http_error_env["HOMEKHELPER_TEST_INSTALL_TMPDIR"] = str(http_error_tmp)
+            http_error = run(
+                [
+                    str(bounded_installer),
+                    "--archive-url",
+                    f"{base}/not-found/{RELEASE}.tar",
+                    "--trust-directory",
+                    str(trust),
+                ],
+                env=http_error_env,
+            )
+            if (
+                http_error.returncode == 0
+                or "could not download signed release .tar" not in http_error.stderr
+                or http_error_tmp.exists()
+            ):
+                raise RuntimeError(
+                    "HTTP error was not rejected or left installer temporary files: "
+                    f"rc={http_error.returncode}, stderr={http_error.stderr!r}, "
+                    f"temporary_exists={http_error_tmp.exists()}"
+                )
+
+            # A chunked response has no Content-Length for curl to check. Keep this small test
+            # limit local to the fixture and prove the real HTTPS path rejects the transfer before
+            # invoking signature verification.
+            oversized = run(
+                [
+                    str(bounded_installer),
+                    "--archive-url",
+                    f"{base}/oversized/{RELEASE}.tar",
+                    "--trust-directory",
+                    str(trust),
+                ],
+                env=env,
+            )
+            if oversized.returncode == 0 or (
+                "could not download signed release .tar" not in oversized.stderr
+            ):
+                raise RuntimeError(
+                    "chunked oversized archive was not rejected by the installer: "
+                    f"rc={oversized.returncode}, stderr={oversized.stderr!r}"
+                )
+
+            # Simulate an older or non-conforming curl that ignores --max-filesize for an
+            # unknown-length body. The head-based output cap must still stop it at limit + 1.
+            fake_curl_directory = root / "fake-curl-bin"
+            fake_curl_directory.mkdir()
+            fake_curl = fake_curl_directory / "curl"
+            fake_curl.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+            "sys.stdout.buffer.write(b'x' * (4 * 1024 * 1024))\n"
+            )
+            fake_curl.chmod(0o755)
+            bounded_env = env.copy()
+            bounded_env["PATH"] = f"{fake_curl_directory}:{fake_temp_directory}:{env['PATH']}"
+            bounded_env["HOMEKHELPER_TEST_INSTALL_TMPDIR"] = str(root / "oversized-install-tmp")
+            bounded_result = run(
+                [
+                    str(bounded_installer),
+                    "--archive-url",
+                    f"{base}/{RELEASE}.tar",
+                    "--trust-directory",
+                    str(trust),
+                ],
+                env=bounded_env,
+            )
+            oversized_tmp = Path(bounded_env["HOMEKHELPER_TEST_INSTALL_TMPDIR"])
+            if bounded_result.returncode == 0 or (
+                "exceeds its size limit" not in bounded_result.stderr
+            ) or oversized_tmp.exists():
+                raise RuntimeError(
+                    "installer failed to cap a curl body that ignores --max-filesize: "
+                    f"rc={bounded_result.returncode}, stderr={bounded_result.stderr!r}, "
+                    f"temporary_exists={oversized_tmp.exists()}"
+                )
+
             # Corrupt signature: all bytes arrive over trusted loopback TLS, but the real verifier
             # must stop before the signed package's distro installer can run.
             signature_path = server_root / f"{RELEASE}.sig"
@@ -334,7 +455,9 @@ def main() -> None:
             tls_thread.join(timeout=2)
             http_thread.join(timeout=2)
 
-    print("signed HTTPS install, signature-before-install, and HTTPS-only redirect checks passed.")
+    print(
+        "bounded signed HTTPS install, signature-before-install, and HTTPS-only redirect checks passed."
+    )
 
 
 if __name__ == "__main__":

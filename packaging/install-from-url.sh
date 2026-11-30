@@ -82,15 +82,21 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 download_release_file() {
-    local suffix=$1 limit=$2
+    local suffix=$1 limit=$2 curl_status=0 actual_size
+    # curl's size-limit enforcement can depend on whether the server declares a response size.
+    # Bound bytes written to disk too, so a chunked or dishonest endpoint cannot fill /var/tmp.
     curl --fail --silent --show-error --location \
         --proto '=https' --proto-redir '=https' \
         --connect-timeout 15 --max-time 900 --max-filesize "$limit" \
-        --output "$work_directory/$release_name.$suffix" \
         "$base_url/$release_name.$suffix" \
-        || fail "could not download signed release .$suffix over HTTPS"
+        | head --bytes="$((limit + 1))" > "$work_directory/$release_name.$suffix" \
+        || curl_status=$?
     [[ -f $work_directory/$release_name.$suffix && ! -L $work_directory/$release_name.$suffix ]] \
         || fail "downloaded release .$suffix is not a regular file"
+    actual_size=$(wc -c < "$work_directory/$release_name.$suffix" | tr -d '[:space:]')
+    [[ $actual_size =~ ^[0-9]+$ ]] || fail "could not measure downloaded release .$suffix"
+    (( actual_size <= limit )) || fail "downloaded release .$suffix exceeds its size limit"
+    (( curl_status == 0 )) || fail "could not download signed release .$suffix over HTTPS"
 }
 
 download_release_file tar 4294967296
