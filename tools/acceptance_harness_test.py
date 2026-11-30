@@ -357,6 +357,8 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('"docker.io/library/nginx:1.27.2-alpine"', guest)
         self.assertIn('neither pinned BusyBox nor Nginx test image is already cached', guest)
         self.assertIn('"--network",\n                "none"', guest)
+        self.assertIn('"--stop-signal",\n                "SIGTERM"', guest)
+        self.assertIn('timeout=145,', guest)
         self.assertEqual(len(re.findall(r'command\(\s*\[\s*"podman",\s*"create"', guest)), 1)
         self.assertEqual(len(re.findall(r'command\(\["podman",\s*"start"', guest)), 1)
         self.assertEqual(len(re.findall(r'command\(\["podman",\s*"rm",\s*"--force"', guest)), 1)

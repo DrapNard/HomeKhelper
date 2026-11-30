@@ -299,6 +299,11 @@ def main() -> int:
                 app_id,
                 "--network",
                 "none",
+                # The cached Nginx fallback declares SIGQUIT as its stop signal, while the
+                # minimal test process handles TERM. Pin this fixture to TERM so either cached
+                # image can demonstrate a graceful stop rather than an artificial force kill.
+                "--stop-signal",
+                "SIGTERM",
                 "--mount",
                 f"type=bind,src={volume_root},dst=/data",
                 image,
@@ -356,7 +361,27 @@ def main() -> int:
                 and str(journal.get("runtime_id", "")).lower() == runtime_id
             )
 
-        wait_until("stopped exact workload and durable journal at Btrfs snapshot command", journal_at_snapshot_boundary)
+        try:
+            # The helper allows Podman up to 130 seconds for graceful stop. Do not let the
+            # acceptance harness kill the VM before that bounded operation can finish.
+            wait_until(
+                "stopped exact workload and durable journal at Btrfs snapshot command",
+                journal_at_snapshot_boundary,
+                timeout=145,
+            )
+        except RuntimeError as error:
+            try:
+                workload_running = running(app_id)
+            except Exception as state_error:  # noqa: BLE001 - include diagnostic state on failure
+                workload_running = f"unavailable: {state_error}"
+            journal_state = "missing"
+            if HELPER_JOURNAL.is_file() and not HELPER_JOURNAL.is_symlink():
+                journal_state = HELPER_JOURNAL.read_text(encoding="utf-8")[:2048]
+            raise RuntimeError(
+                f"{error}; request_running={request_process.poll() is None}, "
+                f"snapshot_marker={marker.exists()}, workload_running={workload_running}, "
+                f"journal={journal_state!r}"
+            ) from error
         journal = json.loads(HELPER_JOURNAL.read_text(encoding="utf-8"))
         if (journal.get("runtime_id", "").lower()) != runtime_id:
             raise RuntimeError("durable journal runtime ID differs from the original Podman ID")
