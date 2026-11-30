@@ -149,6 +149,22 @@ grep -Fxq 'generation runtime link: verified' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder service: disabled' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder client: disabled' "$temporary_directory/linux.out"
 
+# The build worker requires the installer recovery unit before running a generation activation.
+# Diagnostics must therefore reject an inventory that omits its recovery prerequisite.
+inventory_backup="$temporary_directory/installed-artifacts.sha256"
+cp -- "$inventory" "$inventory_backup"
+grep -v '  etc/systemd/system/homekhelper-installer-recovery.service$' \
+    "$inventory_backup" > "$inventory"
+if HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
+    "$root_directory/tools/installed_diagnostics.sh" \
+    > "$temporary_directory/missing-recovery-unit.out" 2>&1; then
+    printf '%s\n' 'diagnostics accepted an inventory that omitted the installer recovery unit' >&2
+    exit 1
+fi
+grep -Fq 'installed artifact inventory omits etc/systemd/system/homekhelper-installer-recovery.service' \
+    "$temporary_directory/missing-recovery-unit.out"
+mv -- "$inventory_backup" "$inventory"
+
 # A selected generation must be signature-verified and match the systemd runtime link.
 generation_id=12345678-1234-1234-1234-123456789abc
 generation_root="$diagnostics_root/var/lib/homekhelper-generations"
