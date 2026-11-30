@@ -1221,6 +1221,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
 
     def test_every_gate_requires_candidate_verification_after_candidate_setup(self) -> None:
         runner = shell_function("run", "\n# The installer deliberately")
+        formatter = shell_function("format_command_label", "\nrun()")
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "tools").mkdir()
@@ -1237,7 +1238,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
                 'results_file="$record_directory/results.tsv"\n'
                 'candidate_artifact_ready=1\n'
                 "step_number=0\n"
-                f"{runner}\n"
+                f"{formatter}\n{runner}\n"
                 "run bash -c 'echo fixture-gate-passed'\n"
                 'touch "$record_directory/continued"\n'
             )
@@ -1615,6 +1616,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
 
     def test_failed_step_preserves_output_and_stops_later_steps(self) -> None:
         runner = shell_function("run", "\n# The installer")
+        formatter = shell_function("format_command_label", "\nrun()")
         for exit_code in (0, 7):
             with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as record:
                 script = (
@@ -1622,7 +1624,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
                     f"record_directory={shlex.quote(record)}\n"
                     'results_file="$record_directory/results.tsv"\n'
                     "step_number=0\n"
-                    f"{runner}\n"
+                    f"{formatter}\n{runner}\n"
                     f"run bash -c 'echo fixture; exit {exit_code}'\n"
                     'touch "$record_directory/continued"\n'
                 )
