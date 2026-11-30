@@ -5681,15 +5681,18 @@ async function renderHostFileBrowser(root) {
   }
   for (const entry of entries) {
     const openers = entry.kind === 'file' ? hostFileOpeners(entry.name) : [];
+    const textFile = entry.kind === 'file' && hostTextFileSupported(entry.name);
     const row = document.createElement('button');
     row.type = 'button';
     row.className = 'file-row';
     row.title = entry.directory
       ? `Open folder ${entry.name}`
-      : openers.length
-        ? `Preview ${entry.name} with ${openers[0][1].title}`
-        : `No installed previewer supports ${entry.name}`;
-    row.disabled = entry.kind !== 'directory' && openers.length === 0;
+      : textFile
+        ? `Edit ${entry.name} with the protected text editor`
+        : openers.length
+          ? `Preview ${entry.name} with ${openers[0][1].title}`
+          : `No installed previewer supports ${entry.name}`;
+    row.disabled = entry.kind !== 'directory' && !textFile && openers.length === 0;
     const iconWrap = document.createElement('span');
     iconWrap.className = 'file-row-icon';
     iconWrap.append(icon(entry.kind === 'directory' ? 'folder' : 'file'));
@@ -5702,6 +5705,8 @@ async function renderHostFileBrowser(root) {
       if (entry.kind === 'directory') {
         hostFileBrowserPath = entry.path;
         renderHostFileBrowser(root).catch((error) => renderPluginError(root, error));
+      } else if (textFile) {
+        openHostTextFile(root, entry.path, entry.name);
       } else if (openers.length) {
         openHostFileWith(entry.path, entry.name, openers[0][0], openers[0][1]);
       }
@@ -5710,6 +5715,157 @@ async function renderHostFileBrowser(root) {
   }
   shell.append(list);
   root.append(shell);
+}
+
+const hostTextFileExtensions = new Set([
+  'c',
+  'cfg',
+  'conf',
+  'csv',
+  'css',
+  'env',
+  'go',
+  'h',
+  'html',
+  'ini',
+  'js',
+  'json',
+  'log',
+  'list',
+  'md',
+  'properties',
+  'py',
+  'rs',
+  'service',
+  'sh',
+  'sql',
+  'toml',
+  'ts',
+  'txt',
+  'xml',
+  'yaml',
+  'yml',
+]);
+
+const hostTextFileNames = new Set([
+  '.bashrc',
+  '.gitconfig',
+  '.profile',
+  '.zshrc',
+  'fstab',
+  'group',
+  'hosts',
+  'hostname',
+  'passwd',
+  'resolv.conf',
+]);
+
+function hostTextFileSupported(name) {
+  const normalizedName = name.toLocaleLowerCase();
+  const extension = normalizedName.includes('.') ? normalizedName.split('.').pop() : '';
+  return hostTextFileNames.has(normalizedName) || hostTextFileExtensions.has(extension);
+}
+
+async function openHostTextFile(root, path, name) {
+  if (!hostFilesystemElevationActive()) {
+    toast('Unlock system files before opening this item.');
+    return;
+  }
+
+  const dialog = document.querySelector('#file-editor-dialog');
+  dialog.replaceChildren();
+  const content = document.createElement('div');
+  content.className = 'file-editor-content';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.id = 'file-editor-title';
+  title.textContent = name;
+  const close = ui.button('Close', { variant: 'ghost' });
+  heading.append(title, close);
+
+  const location = document.createElement('p');
+  location.className = 'hint';
+  location.textContent = `Protected system file · ${path}`;
+  const warning = document.createElement('p');
+  warning.className = 'ui-alert ui-alert--warning';
+  warning.textContent =
+    'Changes are written to the system file after administrator elevation. Review the contents before saving.';
+  const editor = document.createElement('textarea');
+  editor.className = 'host-file-editor-textarea';
+  editor.maxLength = 128 * 1024;
+  editor.spellcheck = false;
+  editor.disabled = true;
+  editor.setAttribute('aria-label', `Text contents of ${path}`);
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.textContent = 'Loading protected text file…';
+  const actions = document.createElement('div');
+  actions.className = 'file-editor-actions';
+  const save = ui.button('Save changes', { variant: 'primary' });
+  save.disabled = true;
+  actions.append(status, save);
+  content.append(heading, location, warning, editor, actions);
+  dialog.append(content);
+  dialog.setAttribute('aria-labelledby', title.id);
+  dialog.showModal();
+
+  let dirty = false;
+  dialog.oncancel = (event) => {
+    if (dirty && !window.confirm('Discard unsaved changes to this system file?')) {
+      event.preventDefault();
+    }
+  };
+  close.onclick = () => {
+    if (dirty && !window.confirm('Discard unsaved changes to this system file?')) return;
+    dialog.close();
+  };
+  editor.oninput = () => {
+    dirty = true;
+    status.textContent = 'Unsaved changes';
+  };
+
+  try {
+    const result = await hostFileOperation('read_text', { path });
+    editor.value = result.content;
+    editor.disabled = false;
+    save.disabled = false;
+    dirty = false;
+    status.textContent = `${result.bytes} bytes · Loaded as UTF-8 text`;
+    editor.focus();
+  } catch (error) {
+    editor.disabled = true;
+    save.disabled = true;
+    status.textContent = errorMessage(error, 'This file cannot be opened as UTF-8 text.');
+    if (hostFilesystemElevationRejected(error)) {
+      clearHostFilesystemElevation();
+      toast('Protected host access expired. Confirm your password again to continue.');
+      dialog.close();
+      await renderHostFileBrowser(root);
+    }
+    return;
+  }
+
+  save.onclick = async () => {
+    save.disabled = true;
+    try {
+      const result = await hostFileOperation('write_text', { path, content: editor.value });
+      dirty = false;
+      status.textContent = `${result.bytes} bytes saved`;
+      toast('System file saved');
+    } catch (error) {
+      status.textContent = errorMessage(error, 'Could not save this system file.');
+      if (hostFilesystemElevationRejected(error)) {
+        clearHostFilesystemElevation();
+        toast('Protected host access expired. Confirm your password again to continue.');
+        dialog.close();
+        await renderHostFileBrowser(root);
+      }
+    } finally {
+      save.disabled = false;
+    }
+  };
 }
 
 function hostTextFileCreationForm(root) {

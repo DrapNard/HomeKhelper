@@ -36,6 +36,7 @@ check:
 	node tools/plugin_component_tree_ui_test.mjs
 	node tools/admin_ui_interaction_test.mjs
 	node tools/admin_access_browser_fixture.mjs
+	node tools/host_files_editor_ui_test.mjs
 	node tools/acl_quick_access_a11y_ui_test.mjs
 	node tools/file_acl_status_accessibility_ui_test.mjs
 	node tools/system_power_ui_contract_test.mjs

@@ -2096,6 +2096,19 @@ main.file-mode .workspace-tabs {
 .file-editor-dialog .file-editor-content {
   min-height: 48vh;
 }
+.host-file-editor-textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 48vh;
+  resize: vertical;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: inherit;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  line-height: 1.55;
+}
 .file-media-preview {
   display: grid;
   min-height: 240px;
