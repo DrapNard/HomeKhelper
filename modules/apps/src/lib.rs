@@ -629,6 +629,10 @@ pub struct AppPackage {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerDeployment {
+    /// Optional runtime-facing container name. The stable catalog/workload id remains the
+    /// HomeKhelper identity used for storage and authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_name: Option<String>,
     #[serde(default)]
     pub ports: Vec<PublishedPort>,
     #[serde(default)]
@@ -1098,10 +1102,7 @@ pub fn parse_compose_subset(document: &str) -> Result<ComposeImport> {
             )
         }
         if !portable_identifier(&id)
-            || service
-                .container_name
-                .as_deref()
-                .is_some_and(|name| !portable_identifier(name))
+            || compose_runtime_name(service.container_name.as_deref()).is_err()
         {
             return Err(anyhow!("Compose service identifier is invalid"));
         }
@@ -1438,10 +1439,11 @@ fn compose_catalog_entries(
                     .collect::<Result<Vec<_>>>()?
             };
             let requires_device_access = !service.devices.is_empty();
+            let runtime_name = compose_runtime_name(service.container_name.as_deref())?;
             let entry = AppCatalogEntry {
                 manifest_version: APP_MANIFEST_VERSION,
                 id: format!("{prefix}-{}", service.id),
-                name: service.container_name.unwrap_or(service.id),
+                name: service.id,
                 runtime: runtime.into(),
                 description: service
                     .description
@@ -1450,6 +1452,7 @@ fn compose_catalog_entries(
                     format_version: APP_PACKAGE_FORMAT_VERSION,
                     image: service.image,
                     deployment: Some(ContainerDeployment {
+                        runtime_name,
                         ports: service.ports,
                         volumes: service.volumes,
                         networks: networks
@@ -2868,6 +2871,13 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         return Err(anyhow!("container deployment exceeds a manifest limit"));
     }
     if deployment
+        .runtime_name
+        .as_deref()
+        .is_some_and(|name| !portable_identifier(name))
+    {
+        bail!("container runtime name is invalid")
+    }
+    if deployment
         .depends_on
         .iter()
         .any(|id| !portable_identifier(id))
@@ -3075,6 +3085,18 @@ fn portable_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn compose_runtime_name(value: Option<&str>) -> Result<Option<String>> {
+    value
+        .map(|name| {
+            if portable_identifier(name) {
+                Ok(name.to_owned())
+            } else {
+                bail!("Compose runtime container name is invalid")
+            }
+        })
+        .transpose()
 }
 
 fn validate_url(value: &str) -> Result<()> {
@@ -4781,6 +4803,7 @@ mod tests {
                 format_version: APP_PACKAGE_FORMAT_VERSION,
                 image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
                 deployment: Some(ContainerDeployment {
+                    runtime_name: None,
                     ports: Vec::new(),
                     volumes,
                     networks: Vec::new(),
@@ -4880,11 +4903,40 @@ mod tests {
     }
 
     #[test]
+    fn deployment_runtime_name_is_typed_serialized_and_kept_separate_from_catalog_name() {
+        let package = AppPackage {
+            format_version: APP_PACKAGE_FORMAT_VERSION,
+            image: format!("registry.example/web@sha256:{}", "d".repeat(64)),
+            deployment: Some(ContainerDeployment {
+                runtime_name: Some("public-web".into()),
+                ports: Vec::new(),
+                volumes: Vec::new(),
+                networks: Vec::new(),
+                depends_on: Vec::new(),
+                dependency_conditions: Vec::new(),
+                secret_environment: Vec::new(),
+                requested_capabilities: Vec::new(),
+                privileged_access: Vec::new(),
+                devices: Vec::new(),
+                launcher: None,
+            }),
+        };
+        validate_app_package(&package).unwrap();
+        let encoded = serde_json::to_value(&package).unwrap();
+        assert_eq!(encoded["deployment"]["runtime_name"], "public-web");
+
+        let mut invalid = package;
+        invalid.deployment.as_mut().unwrap().runtime_name = Some("../public-web".into());
+        assert!(validate_app_package(&invalid).is_err());
+    }
+
+    #[test]
     fn deployment_is_declarative_and_rejects_unsafe_mounts_or_secret_values() {
         let package = AppPackage {
             format_version: APP_PACKAGE_FORMAT_VERSION,
             image: format!("registry.example/app@sha256:{}", "b".repeat(64)),
             deployment: Some(ContainerDeployment {
+                runtime_name: None,
                 ports: vec![PublishedPort {
                     host_port: Some(8080),
                     container_port: 8080,
@@ -4973,6 +5025,7 @@ mod tests {
             format_version: APP_PACKAGE_FORMAT_VERSION,
             image: format!("registry.example/app@sha256:{}", "c".repeat(64)),
             deployment: Some(ContainerDeployment {
+                runtime_name: None,
                 ports: Vec::new(),
                 volumes: Vec::new(),
                 networks: Vec::new(),
@@ -4995,6 +5048,7 @@ mod tests {
             serde_json::from_str(r#"{"host_path":"/dev/dri/renderD128"}"#).unwrap();
         assert!(device.read_only);
         let mut deployment = ContainerDeployment {
+            runtime_name: None,
             ports: Vec::new(),
             volumes: Vec::new(),
             networks: Vec::new(),
@@ -5018,6 +5072,7 @@ mod tests {
     #[test]
     fn dependency_conditions_must_match_declared_dependencies() {
         let mut deployment = ContainerDeployment {
+            runtime_name: None,
             ports: Vec::new(),
             volumes: Vec::new(),
             networks: Vec::new(),
@@ -5088,6 +5143,7 @@ mod tests {
                 format_version: APP_PACKAGE_FORMAT_VERSION,
                 image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
                 deployment: Some(ContainerDeployment {
+                    runtime_name: None,
                     ports: Vec::new(),
                     volumes,
                     networks: Vec::new(),
@@ -6154,6 +6210,7 @@ mod tests {
                 format_version: APP_PACKAGE_FORMAT_VERSION,
                 image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
                 deployment: Some(ContainerDeployment {
+                    runtime_name: None,
                     ports: Vec::new(),
                     volumes: Vec::new(),
                     networks: Vec::new(),
