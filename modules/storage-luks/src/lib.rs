@@ -19,7 +19,10 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::{Zeroize, Zeroizing};
 
-const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+// LUKS operations may trigger several Argon2 keyslot checks (especially recovery-key rotation).
+// Keep this work on-demand, but allow slow single-core hosts enough time to finish without
+// returning a false timeout while the privileged helper is still safely processing the request.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
 const SECRET_NAMESPACE: &str = "storage.luks";
 
 #[async_trait]

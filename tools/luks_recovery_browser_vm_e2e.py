@@ -7,9 +7,11 @@ backed by a new sparse image created below /var/tmp; existing guest and host dis
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -26,6 +28,8 @@ import ui_browser_vm_e2e as browser
 
 BASE_URL = os.environ.get("HOMEKHELPER_UI_BASE_URL", "http://127.0.0.1:9080")
 USERNAME = os.environ.get("HOMEKHELPER_UI_USERNAME", "integration-admin")
+EXPECTED_DAEMON_SHA256 = os.environ.get("HOMEKHELPER_EXPECTED_DAEMON_SHA256", "").strip().lower()
+PACKAGE_DAEMON = Path("/usr/bin/homekhelperd")
 DROPIN_DIR = Path("/run/systemd/system/homekhelperd.service.d")
 DROPIN_PATH = DROPIN_DIR / "99-luks-browser-e2e.conf"
 
@@ -97,6 +101,38 @@ def systemd_value(property_name: str) -> str:
     ).stdout.decode().strip()
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_daemon_head() -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", EXPECTED_DAEMON_SHA256):
+        raise RuntimeError(
+            "HOMEKHELPER_EXPECTED_DAEMON_SHA256 must contain the candidate daemon SHA-256"
+        )
+    pid_text = systemd_value("MainPID")
+    try:
+        pid = int(pid_text)
+    except ValueError as error:
+        raise RuntimeError("systemd did not report a valid homekhelperd MainPID") from error
+    if pid <= 1:
+        raise RuntimeError("homekhelperd has no live MainPID")
+
+    if not PACKAGE_DAEMON.is_file():
+        raise RuntimeError("the candidate package daemon binary is missing")
+    package_hash = sha256_file(PACKAGE_DAEMON)
+    process_hash = sha256_file(Path("/proc") / str(pid) / "exe")
+    if package_hash != EXPECTED_DAEMON_SHA256 or process_hash != EXPECTED_DAEMON_SHA256:
+        raise RuntimeError(
+            "active daemon SHA-256 does not match the expected signed candidate "
+            f"(expected={EXPECTED_DAEMON_SHA256}, package={package_hash}, running={process_hash})"
+        )
+
+
 def install_test_dropin(loop: str, state: dict[str, bool]) -> None:
     """Expose only the test loop node to the service while preserving its sandbox."""
     if DROPIN_PATH.exists():
@@ -135,6 +171,7 @@ def install_test_dropin(loop: str, state: dict[str, bool]) -> None:
     run(["/usr/bin/systemctl", "daemon-reload"])
     run(["/usr/bin/systemctl", "restart", "homekhelperd.service"])
     wait_for_health()
+    verify_daemon_head()
 
 
 def restore_service(created_directory: bool) -> bool:
@@ -210,44 +247,144 @@ def browser_flow(device_name: str, references: dict[str, str], password: str) ->
           const flow = form.elements.flow;
           const calls = [];
           const operationCalls = [];
+          const diagnostics = {{network:[], errors:[], openedDialogs:[]}};
+          const ids = {json.dumps(references)};
+          const sensitiveValues = [window.__luksRecoveryTestPassword, ...Object.values(ids)];
+          const redact = value => {{
+            let safe = String(value ?? '');
+            for (const sensitive of sensitiveValues) {{
+              if (sensitive) safe = safe.split(sensitive).join('[redacted]');
+            }}
+            return safe.slice(0, 400);
+          }};
+          const safeFailureText = selector => [...document.querySelectorAll(selector)]
+            .filter(node => !node.hidden && node.getAttribute('aria-hidden') !== 'true')
+            .map(node => redact(node.textContent.trim()))
+            .filter(Boolean);
+          const onWindowError = event => diagnostics.errors.push({{kind:'error',message:redact(event.message)}});
+          const onUnhandledRejection = event => diagnostics.errors.push({{kind:'unhandledrejection',message:redact(event.reason?.message || event.reason)}});
+          window.addEventListener('error', onWindowError);
+          window.addEventListener('unhandledrejection', onUnhandledRejection);
+          const originalShowModal = HTMLDialogElement.prototype.showModal;
+          HTMLDialogElement.prototype.showModal = function(...args) {{
+            diagnostics.openedDialogs.push(this.id || 'unnamed-dialog');
+            return originalShowModal.apply(this, args);
+          }};
           const originalFetch = window.fetch.bind(window);
           window.fetch = async (input, init = {{}}) => {{
             const url = new URL(typeof input === 'string' ? input : input.url, location.href);
             const method = String(init.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+            const relevant = url.pathname.startsWith('/api/v1/auth/host-access-token') ||
+              url.pathname.startsWith('/api/v1/plugins/storage.core/operations/') ||
+              url.pathname.startsWith('/api/v1/plugins/storage.luks/operations/');
+            const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
             if (method === 'POST' && url.pathname.startsWith('/api/v1/plugins/storage.luks/operations/')) {{
-              const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
-              operationCalls.push({{operation:url.pathname.split('/').at(-1), body:JSON.parse(init.body || '{{}}'), csrf:Boolean(headers.get('x-csrf-token')), elevated:Boolean(headers.get('x-homekhelper-host-access-token'))}});
+              let keys = [];
+              try {{ keys = Object.keys(JSON.parse(init.body || '{{}}')).sort(); }} catch {{}}
+              operationCalls.push({{operation:url.pathname.split('/').at(-1), keys, csrf:Boolean(headers.get('x-csrf-token')), elevated:Boolean(headers.get('x-homekhelper-host-access-token'))}});
             }}
-            return originalFetch(input, init);
+            try {{
+              const response = await originalFetch(input, init);
+              if (relevant) {{
+                let message = '';
+                if (!response.ok) {{
+                  const body = await response.clone().text();
+                  try {{ message = JSON.parse(body).error || ''; }} catch {{ message = body; }}
+                }}
+                diagnostics.network.push({{path:url.pathname,method,status:response.status,error:message ? redact(message) : ''}});
+              }}
+              return response;
+            }} catch (error) {{
+              if (relevant) diagnostics.network.push({{path:url.pathname,method,networkError:redact(error?.message || error)}});
+              throw error;
+            }}
           }};
           window.confirm = message => {{ calls.push({{confirmation:message}}); return true; }};
+          const collectFailureDiagnostics = (phase, operation) => {{
+            const invalidFields = [...form.elements]
+              .filter(element => element.willValidate && !element.validity.valid)
+              .map(element => ({{
+                name:element.name || element.id || element.tagName.toLowerCase(),
+                valueMissing:element.validity.valueMissing,
+                typeMismatch:element.validity.typeMismatch,
+                patternMismatch:element.validity.patternMismatch,
+                tooLong:element.validity.tooLong,
+                message:redact(element.validationMessage)
+              }}));
+            const roles = typeof currentSubject === 'undefined' ? null : (currentSubject?.roles || null);
+            return {{
+              phase,
+              operation,
+              administratorRoles:roles,
+              accountRoleLabel:redact(document.querySelector('#account-detail')?.textContent || ''),
+              elevationTokenPresent:Boolean(sessionStorage.getItem('homekhelper.host-access-token')),
+              elevationDialogOpen:Boolean(document.querySelector('#host-access-dialog')?.open),
+              hostAccessError:safeFailureText('#host-access-error'),
+              formAlerts:safeFailureText('.luks-recovery-form [role="alert"], .luks-recovery-form .ui-alert--danger'),
+              toast:safeFailureText('#toast'),
+              invalidFields,
+              submitDisabled:form.querySelector('[type="submit"]')?.disabled ?? null,
+              operationCalls,
+              selectedDeviceIsFixture:device.value === {json.dumps(device_name)},
+              openedDialogs:diagnostics.openedDialogs,
+              network:diagnostics.network,
+              browserErrors:diagnostics.errors
+            }};
+          }};
+          const waitForState = async (predicate, operation, phase, timeout = 12000) => {{
+            const until = Date.now() + timeout;
+            while (Date.now() < until) {{
+              if (predicate()) return;
+              await new Promise(resolve => setTimeout(resolve, 50));
+            }}
+            throw new Error(`${{operation}} ${{phase}} did not complete; diagnostics=${{JSON.stringify(collectFailureDiagnostics(phase, operation))}}`);
+          }};
           const perform = async (operation, fields, confirmation) => {{
             flow.value = operation; flow.dispatchEvent(new Event('change', {{bubbles:true}}));
             device.value = {json.dumps(device_name)}; device.dispatchEvent(new Event('change', {{bubbles:true}}));
             await new Promise(r => setTimeout(r, 20));
             for (const [name, value] of Object.entries(fields)) form.elements[name].value = value;
-            form.elements.confirmation.value = confirmation;
+            form.elements.confirmation.value = confirmation();
             sessionStorage.removeItem('homekhelper.host-access-token');
             sessionStorage.removeItem('homekhelper.host-access-expiry');
+            const previousSuccess = [...form.querySelectorAll('.ui-alert--success')]
+              .map(node => node.textContent.trim());
             form.requestSubmit();
-            await waitFor(() => document.querySelector('#host-access-dialog')?.open, `${{operation}} administrator prompt`);
+            await waitForState(
+              () => Boolean(document.querySelector('#host-access-dialog')?.open),
+              operation,
+              'administrator prompt',
+            );
             const elevation = document.querySelector('#host-access-form');
             if (!elevation) throw new Error('administrator elevation form is unavailable');
             elevation.elements.password.value = window.__luksRecoveryTestPassword;
+            elevation.elements.acknowledged.checked = true;
             elevation.requestSubmit();
-            await waitFor(() => !document.querySelector('#host-access-dialog')?.open, `${{operation}} elevation completion`);
-            await waitFor(() => [...form.querySelectorAll('.ui-alert--success')].some(node => node.textContent.includes('completed')), `${{operation}} success`);
+            await waitForState(
+              () => !document.querySelector('#host-access-dialog')?.open,
+              operation,
+              'administrator elevation completion',
+            );
+            await waitForState(
+              () => [...form.querySelectorAll('.ui-alert--success')].some(node =>
+                node.textContent.includes('completed') && !previousSuccess.includes(node.textContent.trim())),
+              operation,
+              'LUKS operation success',
+              180000,
+            );
             form.elements.flow.value = operation;
           }};
           const confirmation = operation => `${{operation}} LUKS RECOVERY KEY /dev/${{device.value}}`;
-          const ids = {json.dumps(references)};
-          await perform('enroll_recovery_key', {{current_secret_key:ids.current,recovery_secret_key:ids.first}}, confirmation('ENROLL'));
-          await perform('rotate_recovery_key', {{current_secret_key:ids.current,old_recovery_secret_key:ids.first,new_recovery_secret_key:ids.second}}, confirmation('ROTATE'));
-          await perform('remove_recovery_key', {{current_secret_key:ids.current,recovery_secret_key:ids.second}}, confirmation('REMOVE'));
+          await perform('enroll_recovery_key', {{current_secret_key:ids.current,recovery_secret_key:ids.first}}, () => confirmation('ENROLL'));
+          await perform('rotate_recovery_key', {{current_secret_key:ids.current,old_recovery_secret_key:ids.first,new_recovery_secret_key:ids.second}}, () => confirmation('ROTATE'));
+          await perform('remove_recovery_key', {{current_secret_key:ids.current,recovery_secret_key:ids.second}}, () => confirmation('REMOVE'));
           window.fetch = originalFetch;
-          return JSON.stringify({{login:200,device:{json.dumps(device_name)},confirmations:calls.map(item => item.confirmation),operations:operationCalls}});
+          HTMLDialogElement.prototype.showModal = originalShowModal;
+          window.removeEventListener('error', onWindowError);
+          window.removeEventListener('unhandledrejection', onUnhandledRejection);
+          return JSON.stringify({{login:200,device:{json.dumps(device_name)},confirmations:calls.map(item => item.confirmation),operations:operationCalls,network:diagnostics.network,openedDialogs:diagnostics.openedDialogs}});
         }})()"""
-        return json.loads(browser.evaluate(devtools, script, timeout=180))
+        return json.loads(browser.evaluate(devtools, script, timeout=600))
     finally:
         if devtools is not None:
             try:
@@ -288,6 +425,9 @@ def main() -> None:
     password = os.environ.get("HOMEKHELPER_UI_PASSWORD")
     if not password:
         raise SystemExit("HOMEKHELPER_UI_PASSWORD is required")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", EXPECTED_DAEMON_SHA256):
+        raise SystemExit("HOMEKHELPER_EXPECTED_DAEMON_SHA256 must contain the signed candidate daemon SHA-256")
+    verify_daemon_head()
     if DROPIN_PATH.exists():
         raise SystemExit(f"refusing LUKS E2E: temporary drop-in already exists at {DROPIN_PATH}")
     for required in ("/usr/sbin/cryptsetup", "/usr/sbin/losetup", "/usr/bin/homectl", "/usr/bin/chromium"):
@@ -305,9 +445,11 @@ def main() -> None:
     service_restored = False
     stored_names: list[str] = []
     names = {name: f"browser-e2e-{secrets.token_hex(8)}-{name}" for name in ("current", "first", "second")}
-    current = secrets.token_bytes(32)
-    first = secrets.token_bytes(32)
-    second = secrets.token_bytes(32)
+    # SecretStore LUKS values deliberately reject NUL bytes before passing them to cryptsetup.
+    # URL-safe random tokens preserve high entropy while keeping this fixture within that API.
+    current = secrets.token_urlsafe(32).encode("ascii")
+    first = secrets.token_urlsafe(32).encode("ascii")
+    second = secrets.token_urlsafe(32).encode("ascii")
     try:
         for path, value in ((current_file, current), (old_recovery_file, first), (new_recovery_file, second)):
             path.write_bytes(value)
@@ -352,7 +494,7 @@ def main() -> None:
             result.get("confirmations") != expected_confirmations
             or not isinstance(operations, list)
             or len(operations) != 3
-            or [sorted(operation.get("body", {}).keys()) for operation in operations] != expected_operation_keys
+            or [sorted(operation.get("keys", [])) for operation in operations] != expected_operation_keys
             or [operation.get("operation") for operation in operations]
             != ["enroll_recovery_key", "rotate_recovery_key", "remove_recovery_key"]
             or not all(operation.get("csrf") and operation.get("elevated") for operation in operations)
@@ -372,6 +514,10 @@ def main() -> None:
         if dropin_state["owned"]:
             try:
                 service_restored = restore_service(dropin_state["directory_created"])
+                try:
+                    verify_daemon_head()
+                except Exception as error:
+                    cleanup_errors.append(f"restored daemon does not match the expected candidate: {error}")
             except Exception as error:
                 cleanup_errors.append(f"failed to restore homekhelperd after temporary device access: {error}")
                 stopped = subprocess.run(
