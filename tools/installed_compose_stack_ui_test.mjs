@@ -82,6 +82,10 @@ assert.ok(
   recoverySource.includes("'rollback_managed_volume_copy'"),
   'shared copies use receipt-bound rollback',
 );
+assert.ok(
+  recoverySource.includes('composeMigrationRecoveryWithObservedBackups('),
+  'recovery checkpoints observed private-backup state instead of stale journal flags',
+);
 assert.ok(!source.includes('async function resumeComposeApplyingJournal('));
 assert.ok(!source.includes('Rebuild plan and resume'));
 const recoverySectionSource = source.slice(
@@ -91,6 +95,119 @@ const recoverySectionSource = source.slice(
 assert.ok(
   !recoverySectionSource.includes('resumeComposeApplyingJournal'),
   'the Apps UI never executes a client-supplied Compose recovery target',
+);
+
+const recoveryContext = vm.createContext({
+  confirmAdministratorElevation: async () => {},
+  errorMessage: (error) => String(error),
+  managedVolumeCopyReceiptsForIntent: () => [],
+  managedVolumeCopyRollbackInput: () => ({}),
+  runtimePluginId: () => 'containers.podman',
+  structuredClone: globalThis.structuredClone,
+});
+const runtimeIdentityStart = source.indexOf('function parseRuntimeJsonRecords(');
+const runtimeIdentityEnd = source.indexOf(
+  '\nasync function removeRuntimeWorkloadWithCompensation(',
+  runtimeIdentityStart,
+);
+assert.ok(
+  runtimeIdentityStart >= 0 && runtimeIdentityEnd > runtimeIdentityStart,
+  'runtime identity verification helpers exist',
+);
+vm.runInContext(source.slice(runtimeIdentityStart, runtimeIdentityEnd), recoveryContext);
+const privateRollbackStart = source.indexOf(
+  'async function rollbackComposePrivateVolumeMigrations(',
+);
+const privateRollbackEnd = source.indexOf(
+  '\nasync function reconcileComposeWorkloads(',
+  privateRollbackStart,
+);
+assert.ok(
+  privateRollbackStart >= 0 && privateRollbackEnd > privateRollbackStart,
+  'private-volume recovery helper exists',
+);
+vm.runInContext(
+  `${source.slice(privateRollbackStart, privateRollbackEnd)}; globalThis.rollbackComposePrivateVolumeMigrations = rollbackComposePrivateVolumeMigrations;`,
+  recoveryContext,
+);
+const observedRecoveryStart = source.indexOf(
+  'function composeMigrationRecoveryWithObservedBackups(',
+);
+const observedRecoveryEnd = source.indexOf(
+  '\nasync function retryComposeMigrationBackupCleanup(',
+  observedRecoveryStart,
+);
+assert.ok(
+  observedRecoveryStart >= 0 && observedRecoveryEnd > observedRecoveryStart,
+  'recovery checkpoint serializer exists',
+);
+vm.runInContext(
+  `${source.slice(observedRecoveryStart, observedRecoveryEnd)}; globalThis.composeMigrationRecoveryWithObservedBackups = composeMigrationRecoveryWithObservedBackups;`,
+  recoveryContext,
+);
+const originalRuntimeId = 'a'.repeat(64);
+let restoredState = 'stopped';
+const recoveryCheckpoints = [];
+recoveryContext.pluginOperation = async (plugin, operation, input) => {
+  if (plugin === 'containers.podman' && operation === 'list') {
+    return {
+      output: JSON.stringify([
+        { Names: ['media-web'], ID: originalRuntimeId, State: restoredState },
+      ]),
+    };
+  }
+  if (plugin === 'containers.podman' && operation === 'start') {
+    restoredState = 'running';
+    return { output: '' };
+  }
+  if (plugin === 'apps.core' && operation === 'checkpoint_compose_migration') {
+    recoveryCheckpoints.push(input);
+    return { phase: input.phase, recovery: input.recovery };
+  }
+  throw new Error(`unexpected recovery operation ${plugin}/${operation}`);
+};
+const recoverStart = source.indexOf('async function recoverComposeMigrationJournal(');
+const recoverEnd = source.indexOf(
+  '\nasync function retryComposeMigrationBackupCleanup(',
+  recoverStart,
+);
+assert.ok(recoverStart >= 0 && recoverEnd > recoverStart, 'Compose journal recovery exists');
+vm.runInContext(
+  `${source.slice(recoverStart, recoverEnd)}; globalThis.recoverComposeMigrationJournal = recoverComposeMigrationJournal;`,
+  recoveryContext,
+);
+const staleRenameJournal = {
+  id: '10000000-0000-4000-8000-000000000003',
+  runtime: 'podman',
+  phase: 'needs_attention',
+  revision: 13,
+  recovery: {
+    private_backups: [
+      {
+        id: 'media-web',
+        backup_id: 'hk-rb-123456789012345678901234',
+        runtime_id: originalRuntimeId,
+        was_running: true,
+        stopped: true,
+        renamed: true,
+      },
+    ],
+    private_copy_attempts: [],
+    private_copy_receipts: [],
+    shared_copy_attempts: [],
+    shared_copy_receipts: [],
+    stopped_consumers: [],
+  },
+};
+const recoveredJournal = await recoveryContext.recoverComposeMigrationJournal(staleRenameJournal);
+assert.equal(recoveredJournal.phase, 'rolled_back');
+assert.equal(restoredState, 'running', 'the original runtime identity is restarted');
+assert.equal(recoveryCheckpoints.length, 1);
+assert.equal(recoveryCheckpoints[0].phase, 'rolled_back');
+assert.equal(
+  recoveryCheckpoints[0].recovery.private_backups[0].renamed,
+  false,
+  'the terminal checkpoint records the verified restored identity rather than the stale rename flag',
 );
 const uiElement = (tagName) => ({
   tagName,

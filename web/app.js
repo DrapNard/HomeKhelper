@@ -7931,12 +7931,29 @@ async function recoverComposeMigrationJournal(journal) {
     id: journal.id,
     expected_revision: journal.revision,
     phase,
-    recovery: journal.recovery,
+    recovery: composeMigrationRecoveryWithObservedBackups(
+      journal.recovery,
+      privateTransaction.backups,
+    ),
   });
   if (errors.length) {
     throw new Error(`Recovery remains incomplete (${result.phase}): ${errors.join('; ')}`);
   }
   return result;
+}
+
+function composeMigrationRecoveryWithObservedBackups(recovery = {}, backups = new Map()) {
+  return {
+    ...structuredClone(recovery),
+    private_backups: [...backups].map(([id, backup]) => ({
+      id,
+      backup_id: backup.backupId,
+      runtime_id: backup.runtimeId,
+      was_running: Boolean(backup.wasRunning),
+      stopped: Boolean(backup.stopped),
+      renamed: Boolean(backup.renamed),
+    })),
+  };
 }
 
 async function retryComposeMigrationBackupCleanup(journal) {
@@ -14194,22 +14211,35 @@ async function rollbackComposePrivateVolumeMigrations(transaction, runtimePlugin
           expected_runtime_id: backup.runtimeId,
           expected_runtime_state: 'stopped',
         });
-        backup.renamed = false;
       }
+      let restored = await pluginOperation(runtimePlugin, 'list', {});
+      let restoredIdentity = runtimeContainerIdentityForWorkload(restored, id);
+      if (restoredIdentity?.expected_runtime_id !== backup.runtimeId) {
+        throw new Error(`Restored workload identity for ${id} could not be verified.`);
+      }
+      let restoredState = parseRuntimeContainerState(restored, id);
       if (backup.wasRunning) {
-        const restored = await pluginOperation(runtimePlugin, 'list', {});
-        const restoredIdentity = runtimeContainerIdentityForWorkload(restored, id);
-        if (restoredIdentity?.expected_runtime_id !== backup.runtimeId) {
-          throw new Error(`Restored workload identity for ${id} could not be verified.`);
-        }
-        if (parseRuntimeContainerState(restored, id) === 'stopped') {
+        if (restoredState === 'stopped') {
           await pluginOperation(runtimePlugin, 'start', {
             id,
             expected_runtime_id: backup.runtimeId,
             expected_runtime_state: 'stopped',
           });
         }
+        restored = await pluginOperation(runtimePlugin, 'list', {});
+        restoredIdentity = runtimeContainerIdentityForWorkload(restored, id);
+        if (
+          restoredIdentity?.expected_runtime_id !== backup.runtimeId ||
+          parseRuntimeContainerState(restored, id) !== 'running'
+        ) {
+          throw new Error(`Restored running workload identity for ${id} could not be verified.`);
+        }
+      } else if (restoredState !== 'stopped') {
+        throw new Error(`Restored stopped workload state for ${id} could not be verified.`);
       }
+      // Clear the saved rename flag only after the original runtime identity and expected
+      // running/stopped state have been observed in a fresh inventory.
+      backup.renamed = false;
     } catch (error) {
       errors.push(`${id} original workload: ${errorMessage(error, 'restore failed')}`);
     }
