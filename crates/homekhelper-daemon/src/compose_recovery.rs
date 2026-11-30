@@ -46,12 +46,18 @@ struct RuntimeBackup {
     backup_id: String,
     runtime_id: String,
     was_running: bool,
+    /// Runtime-facing name restored after rollback. Missing means the legacy name equals `id`.
+    #[serde(default)]
+    runtime_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 struct StoppedConsumer {
     id: String,
     runtime_id: String,
+    /// Runtime-facing name used to stop/start this stable workload identity.
+    #[serde(default)]
+    runtime_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -276,7 +282,12 @@ async fn recover_one(
         }
         match runtime_inventory(core, subject, runtime_plugin).await {
             Ok(inventory) => {
-                let backup_identity = match runtime_identity(&inventory, &backup.backup_id) {
+                let backup_identity = match runtime_identity(
+                    &inventory,
+                    &backup.id,
+                    Some(&backup.backup_id),
+                    backup.runtime_name.is_some(),
+                ) {
                     Ok(identity) => identity,
                     Err(error) => {
                         failures.push(format!("{} backup identity: {error:#}", backup.id));
@@ -297,8 +308,9 @@ async fn recover_one(
                         runtime_plugin,
                         "rename",
                         json!({
-                            "id": backup.backup_id,
-                            "new_id": backup.id,
+                            "id": backup.id,
+                            "runtime_name": backup.backup_id,
+                            "new_id": backup.runtime_name.as_deref().unwrap_or(&backup.id),
                             "expected_runtime_id": backup.runtime_id,
                             "expected_runtime_state": "stopped",
                         }),
@@ -308,10 +320,15 @@ async fn recover_one(
                         failures.push(format!("{} restore rename: {error:#}", backup.id));
                         continue;
                     }
-                } else if runtime_identity(&inventory, &backup.id)
-                    .ok()
-                    .flatten()
-                    .is_none_or(|identity| identity.id != backup.runtime_id)
+                } else if runtime_identity(
+                    &inventory,
+                    &backup.id,
+                    backup.runtime_name.as_deref(),
+                    backup.runtime_name.is_some(),
+                )
+                .ok()
+                .flatten()
+                .is_none_or(|identity| identity.id != backup.runtime_id)
                 {
                     failures.push(format!(
                         "{} original runtime identity is missing or changed",
@@ -322,7 +339,14 @@ async fn recover_one(
                 if backup.was_running {
                     match runtime_inventory(core, subject, runtime_plugin)
                         .await
-                        .and_then(|inventory| runtime_identity(&inventory, &backup.id))
+                        .and_then(|inventory| {
+                            runtime_identity(
+                                &inventory,
+                                &backup.id,
+                                backup.runtime_name.as_deref(),
+                                backup.runtime_name.is_some(),
+                            )
+                        })
                     {
                         Ok(Some(identity)) if identity.id == backup.runtime_id => {
                             if identity.state == RuntimeState::Stopped
@@ -333,6 +357,7 @@ async fn recover_one(
                                     "start",
                                     json!({
                                         "id": backup.id,
+                                        "runtime_name": backup.runtime_name.as_deref().unwrap_or(&backup.id),
                                         "expected_runtime_id": backup.runtime_id,
                                         "expected_runtime_state": "stopped",
                                     }),
@@ -366,8 +391,14 @@ async fn recover_one(
         }
         match runtime_inventory(core, subject, runtime_plugin)
             .await
-            .and_then(|inventory| runtime_identity(&inventory, &consumer.id))
-        {
+            .and_then(|inventory| {
+                runtime_identity(
+                    &inventory,
+                    &consumer.id,
+                    consumer.runtime_name.as_deref(),
+                    consumer.runtime_name.is_some(),
+                )
+            }) {
             Ok(Some(identity)) if identity.id == consumer.runtime_id => {
                 if identity.state == RuntimeState::Stopped
                     && let Err(error) = invoke_as_user(
@@ -377,6 +408,7 @@ async fn recover_one(
                         "start",
                         json!({
                             "id": consumer.id,
+                            "runtime_name": consumer.runtime_name.as_deref().unwrap_or(&consumer.id),
                             "expected_runtime_id": consumer.runtime_id,
                             "expected_runtime_state": "stopped",
                         }),
@@ -543,6 +575,10 @@ fn validate_journal_scope(journal: &MigrationJournal, recovery: &MigrationRecove
         if !backup.id.starts_with(&format!("{}-", journal.stack_id))
             || !backup.backup_id.starts_with("hk-rb-")
             || !valid_runtime_id(&backup.runtime_id)
+            || backup
+                .runtime_name
+                .as_deref()
+                .is_some_and(|name| !portable_identifier(name))
         {
             bail!("Compose runtime backup does not belong to its saved stack")
         }
@@ -550,6 +586,10 @@ fn validate_journal_scope(journal: &MigrationJournal, recovery: &MigrationRecove
     for consumer in &recovery.stopped_consumers {
         if !consumer.id.starts_with(&format!("{}-", journal.stack_id))
             || !valid_runtime_id(&consumer.runtime_id)
+            || consumer
+                .runtime_name
+                .as_deref()
+                .is_some_and(|name| !portable_identifier(name))
         {
             bail!("Compose stopped consumer does not belong to its saved stack")
         }
@@ -582,9 +622,15 @@ async fn runtime_inventory(
     invoke_as_user(core, subject, runtime_plugin, "list", json!({})).await
 }
 
-fn runtime_identity(inventory: &Value, workload_id: &str) -> Result<Option<RuntimeIdentity>> {
+fn runtime_identity(
+    inventory: &Value,
+    workload_id: &str,
+    runtime_name: Option<&str>,
+    require_workload_label: bool,
+) -> Result<Option<RuntimeIdentity>> {
     let records = runtime_records(inventory)?;
     let mut matches = Vec::new();
+    let runtime_name = runtime_name.unwrap_or(workload_id);
     for record in records {
         let raw_names = record
             .get("Names")
@@ -603,9 +649,18 @@ fn runtime_identity(inventory: &Value, workload_id: &str) -> Result<Option<Runti
         if !names
             .iter()
             .map(|name| name.trim_start_matches('/'))
-            .any(|name| name == workload_id)
+            .any(|name| name == runtime_name)
         {
             continue;
+        }
+        let recorded_workload_id = runtime_workload_id_label(&record)?;
+        if require_workload_label && recorded_workload_id != Some(workload_id) {
+            bail!("runtime name {runtime_name} is not bound to workload {workload_id}");
+        }
+        if let Some(recorded_workload_id) = recorded_workload_id
+            && recorded_workload_id != workload_id
+        {
+            bail!("runtime name {runtime_name} is owned by a different workload");
         }
         let ids: Vec<&str> = ["ID", "Id", "id"]
             .iter()
@@ -649,6 +704,35 @@ fn runtime_identity(inventory: &Value, workload_id: &str) -> Result<Option<Runti
         bail!("runtime inventory has multiple identities for {workload_id}")
     }
     Ok(matches.pop())
+}
+
+fn runtime_workload_id_label(record: &Value) -> Result<Option<&str>> {
+    const LABEL: &str = "io.homekhelper.workload-id";
+    let labels = record.get("Labels").or_else(|| record.get("labels"));
+    match labels {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(labels)) => labels
+            .get(LABEL)
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| anyhow!("runtime workload identity label is not a string"))
+            })
+            .transpose(),
+        Some(Value::String(labels)) => {
+            let mut matching = labels
+                .split(',')
+                .filter_map(|label| label.trim().split_once('='))
+                .filter(|(key, _)| *key == LABEL)
+                .map(|(_, value)| value);
+            let value = matching.next();
+            if matching.next().is_some() {
+                bail!("runtime workload identity label is duplicated")
+            }
+            Ok(value)
+        }
+        Some(_) => bail!("runtime returned workload labels in an unsupported shape"),
+    }
 }
 
 fn runtime_records(inventory: &Value) -> Result<Vec<Value>> {
@@ -981,10 +1065,12 @@ mod tests {
                 backup_id: "hk-rb-demo-web".into(),
                 runtime_id: valid_runtime_id(),
                 was_running: true,
+                runtime_name: None,
             }],
             stopped_consumers: vec![StoppedConsumer {
                 id: "demo-db".into(),
                 runtime_id: valid_runtime_id(),
+                runtime_name: None,
             }],
             ..MigrationRecovery::default()
         };
@@ -996,6 +1082,7 @@ mod tests {
                 backup_id: "untrusted-backup".into(),
                 runtime_id: "short".into(),
                 was_running: true,
+                runtime_name: None,
             }],
             ..MigrationRecovery::default()
         };
@@ -1007,6 +1094,7 @@ mod tests {
             stopped_consumers: vec![StoppedConsumer {
                 id: "other-db".into(),
                 runtime_id: valid_runtime_id(),
+                runtime_name: None,
             }],
             ..MigrationRecovery::default()
         };
@@ -1017,27 +1105,91 @@ mod tests {
     }
 
     #[test]
+    fn legacy_journals_default_runtime_names_and_aliases_are_validated() {
+        let legacy = serde_json::from_value::<MigrationRecovery>(json!({
+            "private_backups": [{
+                "id": "demo-web",
+                "backup_id": "hk-rb-demo-web",
+                "runtime_id": valid_runtime_id(),
+                "was_running": true
+            }],
+            "stopped_consumers": [{
+                "id": "demo-db",
+                "runtime_id": valid_runtime_id()
+            }]
+        }))
+        .unwrap();
+        assert_eq!(legacy.private_backups[0].runtime_name, None);
+        assert_eq!(legacy.stopped_consumers[0].runtime_name, None);
+        validate_journal_scope(&journal(None, "staging", json!({})), &legacy).unwrap();
+
+        let mut invalid_alias = legacy;
+        invalid_alias.private_backups[0].runtime_name = Some("../foreign".into());
+        assert!(
+            validate_journal_scope(&journal(None, "staging", json!({})), &invalid_alias).is_err()
+        );
+    }
+
+    #[test]
     fn runtime_identity_requires_full_unambiguous_identity_and_known_state() {
         let inventory = json!({"output": "[{\"Names\":[\"/hk-rb-abc\"],\"ID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"State\":\"exited\"}]"});
-        let identity = runtime_identity(&inventory, "hk-rb-abc").unwrap().unwrap();
+        let identity = runtime_identity(&inventory, "hk-rb-abc", None, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(identity.state, RuntimeState::Stopped);
         assert_eq!(identity.id, "a".repeat(64));
 
         let jsonl = json!({"output": "{\"Names\":[\"unrelated\"],\"ID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"State\":\"running\"}\n{\"Names\":[\"hk-rb-abc\"],\"ID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"State\":\"exited\"}\n"});
         assert_eq!(
-            runtime_identity(&jsonl, "hk-rb-abc").unwrap().unwrap().id,
+            runtime_identity(&jsonl, "hk-rb-abc", None, false)
+                .unwrap()
+                .unwrap()
+                .id,
             "a".repeat(64)
         );
 
         let malformed = json!({"output": "[{\"Names\":[\"hk-rb-abc\"],\"ID\":\"short\",\"State\":\"exited\"}]"});
-        assert!(runtime_identity(&malformed, "hk-rb-abc").is_err());
+        assert!(runtime_identity(&malformed, "hk-rb-abc", None, false).is_err());
         let unknown_state = json!({"output": "[{\"Names\":[\"hk-rb-abc\"],\"ID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"State\":\"paused\"}]"});
-        assert!(runtime_identity(&unknown_state, "hk-rb-abc").is_err());
+        assert!(runtime_identity(&unknown_state, "hk-rb-abc", None, false).is_err());
 
         let duplicated = json!({"output": "[{\"Names\":[\"hk-rb-abc\"],\"ID\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"State\":\"exited\"},{\"Names\":[\"/hk-rb-abc\"],\"ID\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"State\":\"exited\"}]"});
-        assert!(runtime_identity(&duplicated, "hk-rb-abc").is_err());
+        assert!(runtime_identity(&duplicated, "hk-rb-abc", None, false).is_err());
 
         let absent = json!({"output": "[]"});
-        assert!(runtime_identity(&absent, "hk-rb-abc").unwrap().is_none());
+        assert!(
+            runtime_identity(&absent, "hk-rb-abc", None, false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn runtime_name_alias_requires_unique_matching_workload_label() {
+        let runtime_id = "a".repeat(64);
+        let matching_alias = json!({"output": format!(
+            "[{{\"Names\":[\"public-web\"],\"Labels\":{{\"io.homekhelper.workload-id\":\"demo-web\"}},\"ID\":\"{runtime_id}\",\"State\":\"running\"}}]"
+        )});
+        let identity = runtime_identity(&matching_alias, "demo-web", Some("public-web"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.id, runtime_id);
+        assert_eq!(identity.state, RuntimeState::Running);
+
+        let missing_label = json!({"output": format!(
+            "[{{\"Names\":[\"public-web\"],\"ID\":\"{runtime_id}\",\"State\":\"running\"}}]"
+        )});
+        assert!(runtime_identity(&missing_label, "demo-web", Some("public-web"), true).is_err());
+
+        let foreign_label = json!({"output": format!(
+            "[{{\"Names\":[\"public-web\"],\"Labels\":\"io.homekhelper.workload-id=other-web\",\"ID\":\"{runtime_id}\",\"State\":\"running\"}}]"
+        )});
+        assert!(runtime_identity(&foreign_label, "demo-web", Some("public-web"), true).is_err());
+
+        let duplicate_alias = json!({"output": format!(
+            "[{{\"Names\":[\"public-web\"],\"Labels\":{{\"io.homekhelper.workload-id\":\"demo-web\"}},\"ID\":\"{runtime_id}\",\"State\":\"running\"}},{{\"Names\":[\"public-web\"],\"Labels\":{{\"io.homekhelper.workload-id\":\"demo-web\"}},\"ID\":\"{}\",\"State\":\"running\"}}]",
+            "b".repeat(64)
+        )});
+        assert!(runtime_identity(&duplicate_alias, "demo-web", Some("public-web"), true).is_err());
     }
 }
