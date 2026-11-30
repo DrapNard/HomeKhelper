@@ -9,11 +9,11 @@ umask 077
 : "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set to the signed candidate for the exact worktree}"
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-readonly fixture_root=/var/tmp/homekhelper-runtime-cc6efc0-btrfs-20261126
-readonly fixture_system="$fixture_root/system-overlay.qcow2"
-readonly fixture_data="$fixture_root/data-btrfs.qcow2"
-readonly known_hosts="$fixture_root/known_hosts"
-readonly ssh_key=/tmp/homekhelper-debian13-final-2026/id_ed25519
+readonly fixture_root="${HOMEKHELPER_SNAPSHOT_VM_FIXTURE_ROOT:-/var/tmp/homekhelper-runtime-cc6efc0-btrfs-20261126}"
+readonly fixture_system="${HOMEKHELPER_SNAPSHOT_VM_SYSTEM_IMAGE:-$fixture_root/system-overlay.qcow2}"
+readonly fixture_data="${HOMEKHELPER_SNAPSHOT_VM_DATA_IMAGE:-$fixture_root/data-btrfs.qcow2}"
+readonly known_hosts="${HOMEKHELPER_SNAPSHOT_VM_KNOWN_HOSTS:-$fixture_root/known_hosts}"
+readonly ssh_key="${HOMEKHELPER_SNAPSHOT_VM_SSH_KEY:-/tmp/homekhelper-debian13-final-2026/id_ed25519}"
 readonly ssh_port="${HOMEKHELPER_SNAPSHOT_VM_SSH_PORT:-2225}"
 readonly verify_cpu="${HOMEKHELPER_VERIFY_CPU:-2}"
 readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)
