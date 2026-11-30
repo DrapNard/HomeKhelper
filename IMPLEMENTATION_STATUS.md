@@ -2,6 +2,17 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Compose runtime aliases — `e62fca9` — 2026-12-01
+
+- Compose imports now preserve the service key as HomeKhelper's stable catalog/workload identity
+  while carrying an optional `container_name` as a separately validated runtime locator. Duplicate
+  effective runtime names are rejected, and Apple Container rejects aliases it cannot honor.
+- The 63 Apps module tests, workspace rustfmt check, and `git diff --check` passed with compilation
+  and tests limited to one logical CPU. The commit is pushed to `github/main`.
+- Docker/Podman adapter, helper, recovery journal, and UI alias-routing tests passed in preceding
+  commits. A new signed Debian VM candidate has not yet been rebuilt to exercise imported aliases
+  end to end. Production release signing key/channel provisioning is still external and unconfigured.
+
 ## Debian diagnostics and share rollback hardening — `b1c8f42` — 2026-12-01
 
 - Installed diagnostics now require `homekhelper-installer-recovery.service`; a negative test
