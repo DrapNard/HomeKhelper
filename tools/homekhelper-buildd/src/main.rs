@@ -299,10 +299,12 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
             None => run_corec(
                 cli,
                 [
-                    OsStr::new("verify-no-core-changes"),
+                    OsStr::new("verify-core-release"),
                     staging.as_os_str(),
                     OsStr::new("--root"),
                     cli.generation_root.as_os_str(),
+                    OsStr::new("--snapshot"),
+                    OsStr::new("/etc/homekhelper/core-release.snapshot.json"),
                 ],
             )?,
             Some(_) => bail!("unsupported generation job operation"),

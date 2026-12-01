@@ -217,6 +217,26 @@ enum Command {
         #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
     },
+    /// Fetch the release payload manifest over HTTPS, compare it with GitHub's Release API
+    /// SHA-256, and write a root-owned offline snapshot for homekhelper-buildd.
+    RefreshCoreRelease {
+        #[arg(long)]
+        tag: String,
+        #[arg(long, default_value = "linux-x86_64")]
+        target: String,
+        #[arg(long, default_value = "DrapNard/HomeKhelper")]
+        repository: String,
+        #[arg(long, default_value = "/etc/homekhelper/core-release.snapshot.json")]
+        snapshot: PathBuf,
+    },
+    /// Permit only core payloads independently matched to a root-pinned GitHub release manifest.
+    VerifyCoreRelease {
+        generation: PathBuf,
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
+        root: PathBuf,
+        #[arg(long, default_value = "/etc/homekhelper/core-release.snapshot.json")]
+        snapshot: PathBuf,
+    },
     /// Verify a plugin-removal candidate changes only the requested plugin files.
     VerifyPluginRemoval {
         generation: PathBuf,
@@ -362,6 +382,9 @@ const MAX_REGISTRY_PACKAGES: usize = 10_000;
 const MAX_PLUGIN_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_PLUGIN_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PLUGIN_CLOSURE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CORE_RELEASE_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CORE_RELEASE_PAYLOADS: usize = 4096;
+const HOMEKHELPER_RELEASE_REPOSITORY: &str = "DrapNard/HomeKhelper";
 const MAX_PLUGIN_CLOSURE_PACKAGES: usize = 256;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1106,6 +1129,79 @@ struct GithubReleaseAssetMetadata {
     digest: Option<String>,
     size: u64,
     browser_download_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorePayloadReleaseManifest {
+    format_version: u32,
+    repository: String,
+    tag: String,
+    version: String,
+    target: String,
+    commit: String,
+    payload_sha256: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootCoreReleaseSnapshot {
+    format_version: u32,
+    repository: String,
+    asset_name: String,
+    asset_sha256: String,
+    manifest: CorePayloadReleaseManifest,
+}
+
+fn validate_core_payload_manifest(
+    manifest: &CorePayloadReleaseManifest,
+    expected_repository: &str,
+    expected_tag: &str,
+    expected_target: &str,
+) -> Result<()> {
+    validate_github_repository(expected_repository)?;
+    validate_github_release_tag(expected_tag)?;
+    if manifest.format_version != 1
+        || manifest.repository != expected_repository
+        || manifest.tag != expected_tag
+        || manifest.target != expected_target
+        || !matches!(expected_target, "linux-x86_64" | "linux-aarch64")
+        || manifest.version.is_empty()
+        || manifest.version.len() > 96
+        || expected_tag.strip_prefix('v') != Some(manifest.version.as_str())
+        || !matches!(manifest.commit.len(), 40 | 64)
+        || !manifest.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || manifest.payload_sha256.is_empty()
+        || manifest.payload_sha256.len() > MAX_CORE_RELEASE_PAYLOADS
+    {
+        bail!("GitHub core payload manifest has an invalid release identity or payload set")
+    }
+    if !manifest.payload_sha256.contains_key("bin/homekhelperd") {
+        bail!("core payload manifest omits bin/homekhelperd")
+    }
+    for (path, digest) in &manifest.payload_sha256 {
+        let safe_web_path = path
+            .strip_prefix("web/")
+            .is_some_and(|relative| !relative.is_empty() && safe_relative_payload_path(relative));
+        if (path != "bin/homekhelperd" && !safe_web_path) || !valid_digest(digest) {
+            bail!("core payload manifest contains an unsupported path or digest")
+        }
+    }
+    Ok(())
+}
+
+fn safe_relative_payload_path(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('/')
+        && !value.contains('\\')
+        && value.split('/').all(|component| {
+            !component.is_empty()
+                && component != "."
+                && component != ".."
+                && component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._@+-".contains(&byte))
+        })
 }
 
 fn github_release_asset_metadata(
@@ -2266,6 +2362,245 @@ fn verify_generation_has_no_core_changes(generation: &Path, root: &Path) -> Resu
         bail!(
             "core update installation is disabled until a root-pinned GitHub release verifier exists"
         )
+    }
+    Ok(())
+}
+
+async fn fetch_core_release_snapshot(
+    repository: &str,
+    tag: &str,
+    target: &str,
+) -> Result<RootCoreReleaseSnapshot> {
+    if repository != HOMEKHELPER_RELEASE_REPOSITORY {
+        bail!("core updates are pinned to the HomeKhelper GitHub repository")
+    }
+    validate_github_repository(repository)?;
+    validate_github_release_tag(tag)?;
+    if !matches!(target, "linux-x86_64" | "linux-aarch64") {
+        bail!("unsupported Linux release target")
+    }
+    let version = tag
+        .strip_prefix('v')
+        .context("release tag must start with v")?;
+    let asset_name = format!("homekhelper-v{version}-{target}-core-payloads.json");
+    validate_github_release_asset_name(&asset_name)?;
+
+    let client = github_source_client()?;
+    let api_url = format!("https://api.github.com/repos/{repository}/releases/tags/{tag}");
+    let response = client
+        .get(api_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .context("fetch HomeKhelper GitHub Release metadata")?;
+    if !response.status().is_success() {
+        bail!("GitHub Release API did not return a successful response")
+    }
+    let release: GithubReleaseMetadata =
+        serde_json::from_slice(&response_bytes_bounded(response, 4 * 1024 * 1024).await?)
+            .context("parse HomeKhelper GitHub Release metadata")?;
+    let asset = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == asset_name)
+        .context("GitHub Release is missing its core payload manifest asset")?;
+    let asset_sha256 = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .context("GitHub Release API did not publish the core manifest SHA-256")?
+        .to_owned();
+    if !valid_digest(&asset_sha256) {
+        bail!("GitHub core payload manifest has a malformed Release SHA-256")
+    }
+    let manifest_bytes = fetch_github_release_asset(
+        &client,
+        repository,
+        tag,
+        &asset_name,
+        &asset_sha256,
+        MAX_CORE_RELEASE_MANIFEST_BYTES,
+    )
+    .await?;
+    let manifest: CorePayloadReleaseManifest =
+        serde_json::from_slice(&manifest_bytes).context("parse GitHub core payload manifest")?;
+    validate_core_payload_manifest(&manifest, repository, tag, target)?;
+    if serde_json::to_vec(&manifest)? != manifest_bytes {
+        bail!("GitHub core payload manifest is not in its canonical byte representation")
+    }
+    if asset.size != manifest_bytes.len() as u64 {
+        bail!("GitHub core payload manifest size differs from Release API metadata")
+    }
+    Ok(RootCoreReleaseSnapshot {
+        format_version: 1,
+        repository: repository.to_owned(),
+        asset_name,
+        asset_sha256,
+        manifest,
+    })
+}
+
+fn write_root_core_release_snapshot(
+    snapshot: &RootCoreReleaseSnapshot,
+    output: &Path,
+) -> Result<()> {
+    if !output.is_absolute() || output.parent().is_none() {
+        bail!("core release snapshot path must be absolute")
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no memory safety preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            bail!("refreshing a core release snapshot requires root")
+        }
+    }
+    let parent = output
+        .parent()
+        .context("core release snapshot has no parent")?;
+    let parent_metadata =
+        fs::symlink_metadata(parent).context("inspect core release snapshot directory")?;
+    if !parent_metadata.is_dir() || parent_metadata.file_type().is_symlink() {
+        bail!("core release snapshot parent must be a real directory")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if parent_metadata.uid() != 0 || parent_metadata.mode() & 0o022 != 0 {
+            bail!("core release snapshot directory must be root-owned and not group/world writable")
+        }
+    }
+    let encoded = serde_json::to_vec_pretty(snapshot)?;
+    if let Ok(existing) = fs::symlink_metadata(output) {
+        if !existing.is_file() || existing.file_type().is_symlink() {
+            bail!("existing core release snapshot must be a regular file")
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if existing.uid() != 0 || existing.mode() & 0o077 != 0 {
+                bail!("existing core release snapshot must be root-owned and private")
+            }
+        }
+    }
+    let temporary = parent.join(format!(".core-release-{}.tmp", Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> Result<()> {
+        let mut file = options
+            .open(&temporary)
+            .context("create root-owned core release snapshot staging file")?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        fs::rename(&temporary, output).context("atomically publish core release snapshot")?;
+        sync_directory(parent)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result?;
+    Ok(())
+}
+
+fn load_root_core_release_snapshot(path: &Path) -> Result<RootCoreReleaseSnapshot> {
+    let metadata =
+        fs::symlink_metadata(path).context("inspect root-pinned core release snapshot")?;
+    if !path.is_absolute()
+        || !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() == 0
+        || metadata.len() > MAX_CORE_RELEASE_MANIFEST_BYTES as u64 * 2
+    {
+        bail!("root-pinned core release snapshot is not a bounded regular file")
+    }
+    #[cfg(all(unix, not(test)))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+            bail!("core release snapshot must be root-owned and private")
+        }
+    }
+    let bytes = fs::read(path).context("read root-pinned core release snapshot")?;
+    let snapshot: RootCoreReleaseSnapshot =
+        serde_json::from_slice(&bytes).context("parse root-pinned core release snapshot")?;
+    let manifest_bytes = serde_json::to_vec(&snapshot.manifest)?;
+    if snapshot.format_version != 1
+        || snapshot.repository != HOMEKHELPER_RELEASE_REPOSITORY
+        || !valid_digest(&snapshot.asset_sha256)
+        || hex(&Sha256::digest(&manifest_bytes)) != snapshot.asset_sha256
+    {
+        bail!("root-pinned core release snapshot does not match the GitHub asset digest")
+    }
+    validate_core_payload_manifest(
+        &snapshot.manifest,
+        &snapshot.repository,
+        &snapshot.manifest.tag,
+        &snapshot.manifest.target,
+    )?;
+    let expected_asset = format!(
+        "homekhelper-{}-{}-core-payloads.json",
+        snapshot.manifest.tag, snapshot.manifest.target
+    );
+    if snapshot.asset_name != expected_asset {
+        bail!("root-pinned core release snapshot asset identity is inconsistent")
+    }
+    Ok(snapshot)
+}
+
+fn is_core_release_payload(path: &str) -> bool {
+    path == "bin/homekhelperd" || path.starts_with("web/")
+}
+
+fn verify_generation_against_core_release(
+    generation: &Path,
+    root: &Path,
+    snapshot_path: &Path,
+) -> Result<()> {
+    let candidate_id = verify_artifact(generation)?;
+    let candidate_manifest = verify_generation_contents(generation, false)?;
+    if candidate_manifest.unsigned.id != candidate_id {
+        bail!("candidate generation identity changed during core release verification")
+    }
+    let current_id = read_pointer(root, "current")?.context("no active generation is available")?;
+    let current_path = root.join(current_id.to_string());
+    verify_generation_for_runtime(root, &current_path)
+        .context("verify active base generation for core release update")?;
+    let current_manifest = verify_generation_contents(&current_path, true)?;
+    if candidate_manifest.unsigned.payload_sha256 == current_manifest.unsigned.payload_sha256 {
+        return Ok(());
+    }
+
+    let snapshot = load_root_core_release_snapshot(snapshot_path)?;
+    let release = &snapshot.manifest;
+    let (release_os, release_arch) = match release.target.as_str() {
+        "linux-x86_64" => ("linux", "x86_64"),
+        "linux-aarch64" => ("linux", "aarch64"),
+        _ => bail!("root-pinned core release target is unsupported"),
+    };
+    if candidate_manifest.unsigned.target_os != release_os
+        || candidate_manifest.unsigned.target_arch != release_arch
+        || candidate_manifest.unsigned.homekhelper_version != release.version
+    {
+        bail!("candidate generation platform or version differs from the pinned core release")
+    }
+    let mut expected = current_manifest
+        .unsigned
+        .payload_sha256
+        .into_iter()
+        .filter(|(path, _)| !is_core_release_payload(path))
+        .collect::<BTreeMap<_, _>>();
+    for (path, digest) in &release.payload_sha256 {
+        if expected.insert(path.clone(), digest.clone()).is_some() {
+            bail!("core release payload collides with an unrelated active generation payload")
+        }
+    }
+    if candidate_manifest.unsigned.payload_sha256 != expected {
+        bail!("candidate generation does not exactly match the root-pinned GitHub core release")
     }
     Ok(())
 }
@@ -5391,6 +5726,30 @@ fn main() -> Result<()> {
                 "verified non-plugin generation payloads are unchanged from active generation"
             );
         }
+        Command::RefreshCoreRelease {
+            tag,
+            target,
+            repository,
+            snapshot,
+        } => {
+            let verified = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(fetch_core_release_snapshot(&repository, &tag, &target))?;
+            write_root_core_release_snapshot(&verified, &snapshot)?;
+            println!(
+                "root-pinned GitHub core release {} {} verified (asset SHA-256 {})",
+                verified.manifest.tag, verified.manifest.target, verified.asset_sha256
+            );
+        }
+        Command::VerifyCoreRelease {
+            generation,
+            root,
+            snapshot,
+        } => {
+            verify_generation_against_core_release(&generation, &root, &snapshot)?;
+            println!("generation payloads match the root-pinned GitHub core release");
+        }
         Command::VerifyPluginRemoval {
             generation,
             root,
@@ -6585,6 +6944,133 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("homekhelper-corec-{label}-{nonce}"))
+    }
+
+    #[test]
+    fn core_release_manifest_accepts_only_bound_linux_core_payloads() {
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        let manifest = CorePayloadReleaseManifest {
+            format_version: 1,
+            repository: HOMEKHELPER_RELEASE_REPOSITORY.to_owned(),
+            tag: format!("v{version}"),
+            version,
+            target: "linux-x86_64".into(),
+            commit: "a".repeat(40),
+            payload_sha256: BTreeMap::from([
+                ("bin/homekhelperd".into(), "b".repeat(64)),
+                ("web/app.js".into(), "c".repeat(64)),
+            ]),
+        };
+        assert!(
+            validate_core_payload_manifest(
+                &manifest,
+                HOMEKHELPER_RELEASE_REPOSITORY,
+                &manifest.tag,
+                "linux-x86_64",
+            )
+            .is_ok()
+        );
+
+        let mut unsafe_path = manifest.clone();
+        unsafe_path
+            .payload_sha256
+            .insert("web/../outside".into(), "d".repeat(64));
+        assert!(
+            validate_core_payload_manifest(
+                &unsafe_path,
+                HOMEKHELPER_RELEASE_REPOSITORY,
+                &manifest.tag,
+                "linux-x86_64",
+            )
+            .is_err()
+        );
+        assert!(
+            validate_core_payload_manifest(
+                &manifest,
+                "attacker/fork",
+                &manifest.tag,
+                "linux-x86_64",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn offline_core_release_verification_matches_release_and_preserves_non_core_payloads() {
+        let root = temp_dir("core-release-root");
+        let inputs = temp_dir("core-release-inputs");
+        let base_web = inputs.join("base-web");
+        let next_web = inputs.join("next-web");
+        let base = inputs.join("base-generation");
+        let next = inputs.join("next-generation");
+        let snapshot_path = inputs.join("core-release.snapshot.json");
+        fs::create_dir_all(&base_web).unwrap();
+        fs::create_dir_all(&next_web).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        fs::write(inputs.join("base-daemon"), b"base daemon").unwrap();
+        fs::write(inputs.join("released-daemon"), b"released daemon").unwrap();
+        fs::write(base_web.join("app.js"), b"base web").unwrap();
+        fs::write(next_web.join("app.js"), b"released web").unwrap();
+        assemble_generation_from(&inputs.join("base-daemon"), &base_web, &base, &[], &[]).unwrap();
+        fs::create_dir(base.join("migrations")).unwrap();
+        fs::write(base.join("migrations/keep.json"), b"unchanged migration").unwrap();
+        let base_id = build_hash_only(&base, false).unwrap();
+        install_generation(&root, &base).unwrap();
+        write_pointer(&root, "current", base_id).unwrap();
+
+        assemble_generation_from(&inputs.join("released-daemon"), &next_web, &next, &[], &[])
+            .unwrap();
+        fs::create_dir(next.join("migrations")).unwrap();
+        fs::write(next.join("migrations/keep.json"), b"unchanged migration").unwrap();
+        build_hash_only(&next, false).unwrap();
+
+        let target = if std::env::consts::ARCH == "aarch64" {
+            "linux-aarch64"
+        } else {
+            "linux-x86_64"
+        };
+        let mut payload_sha256 = BTreeMap::new();
+        payload_sha256.insert(
+            "bin/homekhelperd".into(),
+            hex(&Sha256::digest(b"released daemon")),
+        );
+        payload_sha256.insert("web/app.js".into(), hex(&Sha256::digest(b"released web")));
+        let manifest = CorePayloadReleaseManifest {
+            format_version: 1,
+            repository: HOMEKHELPER_RELEASE_REPOSITORY.to_owned(),
+            tag: format!("v{}", env!("CARGO_PKG_VERSION")),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            target: target.to_owned(),
+            commit: "a".repeat(40),
+            payload_sha256,
+        };
+        let snapshot = RootCoreReleaseSnapshot {
+            format_version: 1,
+            repository: HOMEKHELPER_RELEASE_REPOSITORY.to_owned(),
+            asset_name: format!("homekhelper-{}-{target}-core-payloads.json", manifest.tag),
+            asset_sha256: hex(&Sha256::digest(serde_json::to_vec(&manifest).unwrap())),
+            manifest,
+        };
+        fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        assert!(verify_generation_against_core_release(&next, &root, &snapshot_path).is_ok());
+
+        let mut tampered_snapshot = snapshot.clone();
+        tampered_snapshot.asset_sha256 = "f".repeat(64);
+        fs::write(
+            &snapshot_path,
+            serde_json::to_vec(&tampered_snapshot).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_generation_against_core_release(&next, &root, &snapshot_path).is_err());
+        fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        fs::write(next.join("migrations/keep.json"), b"unreleased change").unwrap();
+        build_hash_only(&next, false).unwrap();
+        assert!(verify_generation_against_core_release(&next, &root, &snapshot_path).is_err());
+
+        fs::remove_dir_all(inputs).unwrap();
+        remove_install_root(&root);
     }
 
     #[test]

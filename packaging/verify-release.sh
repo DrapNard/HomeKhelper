@@ -150,6 +150,17 @@ fi
     cd -- "$package_root"
     sha256sum --check --strict ARTIFACTS.sha256 >/dev/null
 ) || fail 'an extracted release artifact does not match its digest inventory'
+[[ -f $package_root/CORE-PAYLOADS.json && ! -L $package_root/CORE-PAYLOADS.json \
+    && -d $package_root/web && ! -L $package_root/web \
+    && -f $package_root/packaging/create_core_payload_manifest.py \
+    && ! -L $package_root/packaging/create_core_payload_manifest.py ]] \
+    || fail 'release core payload manifest or web payload is missing'
+expected_core_payloads=$(python3 "$package_root/packaging/create_core_payload_manifest.py" \
+    "$package_root" "v$release_version" "$release_version" "$release_target" "$release_commit") \
+    || fail 'could not reconstruct release core payload manifest'
+actual_core_payloads=$(cat -- "$package_root/CORE-PAYLOADS.json")
+[[ $actual_core_payloads == "$expected_core_payloads" ]] \
+    || fail 'release core payload manifest does not match its daemon and web files'
 [[ -f $package_root/packaging/install-debian.sh && ! -L $package_root/packaging/install-debian.sh ]] \
     || fail 'shared Debian/Fedora systemd installer is missing from the release package'
 [[ -f $package_root/packaging/install-fedora.sh \

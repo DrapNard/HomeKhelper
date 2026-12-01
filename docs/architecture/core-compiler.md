@@ -105,6 +105,24 @@ not accepted as new artifacts. For Debian system packages, the online installer 
 archive against GitHub's HTTPS Releases API asset digest before extraction. No HomeKhelper release
 signing authority is used. This does not make compiler outputs reproducible by itself; builders
 still need pinned toolchains, hermetic dependency inputs, and independent artifact comparison.
+
+Linux core updates use a narrower path. Each Debian/Linux release publishes a canonical
+`homekhelper-vVERSION-TARGET-core-payloads.json` asset. It lists the SHA-256 digests of the
+released daemon and every web-shell file at their exact generation paths; the release workflow
+reconstructs that manifest from the release package before upload. A root administrator refreshes
+the offline trust snapshot with:
+
+```bash
+sudo /usr/bin/corec refresh-core-release --tag vVERSION --target linux-x86_64
+```
+
+Use `linux-aarch64` on ARM64. `homekhelper-buildd` stays network-denied: before installing a
+changed generation it checks the root-owned snapshot and requires the candidate's daemon and web
+payloads to match those release hashes exactly. Every plugin and migration payload must remain
+byte-identical to the active generation. Without a refreshed snapshot, core changes continue to
+fail closed. The trust anchor is the public GitHub repository and its Release API over HTTPS; no
+separate signing authority is introduced.
+
 Source digesting opens each file relative to pinned workspace and parent
 directory descriptors, rejects symlinked parent/final components and filesystem-boundary changes,
 checks regular-file type and size, and rejects a file whose size changes during the read. A Linux

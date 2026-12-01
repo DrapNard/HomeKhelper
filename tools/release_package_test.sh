@@ -27,12 +27,15 @@ fi
 
 mkdir -p -- "$fixture/tools" "$fixture/packaging/systemd" "$fixture/packaging/launchd" \
     "$fixture/packaging/reverse-proxy/nginx" \
+    "$fixture/web" \
     "$artifact_directory" "$extraction_directory"
 python3 "$root_directory/tools/github_release_download_test.py"
 python3 "$root_directory/tools/install_from_url_test.py"
 cp -- "$root_directory/tools/release_package.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/reproducible_archive.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/installed_diagnostics.sh" "$fixture/tools/"
+cp -- "$root_directory/tools/create_core_payload_manifest.py" "$fixture/tools/"
+cp -R -- "$root_directory/web/." "$fixture/web/"
 cp -- "$root_directory/LICENSE" "$fixture/"
 cp -- "$root_directory/packaging/install-debian.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/install-fedora.sh" "$fixture/packaging/"
@@ -59,7 +62,7 @@ done
 git -C "$fixture" init -q
 git -C "$fixture" config user.name 'Release Package Test'
 git -C "$fixture" config user.email 'release-package-test@example.invalid'
-git -C "$fixture" add LICENSE tools packaging
+git -C "$fixture" add LICENSE tools packaging web
 git -C "$fixture" commit -qm 'fixture release source'
 git -C "$fixture" tag -a v1.2.3 -m 'HomeKhelper v1.2.3'
 
@@ -84,6 +87,9 @@ verify_archive() {
     return "$result"
 }
 grep -Fxq 'target linux-x86_64' "$extracted_package/RELEASE-METADATA.txt"
+test -f "$extracted_package/CORE-PAYLOADS.json"
+test -f "$extracted_package/web/app.js"
+test -f "$temporary_directory/first-core-payloads.json"
 test -x "$extracted_package/packaging/homekhelper-diagnostics.sh"
 test -x "$extracted_package/packaging/install-verified-debian.sh"
 test -x "$extracted_package/packaging/install-from-url.sh"

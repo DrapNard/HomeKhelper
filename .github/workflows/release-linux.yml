@@ -43,6 +43,13 @@ jobs:
             printf 'invalid release tag: %s\n' "$RELEASE_TAG" >&2
             exit 1
           }
+          release_version=${BASH_REMATCH[1]}
+          workspace_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          [[ $workspace_version == "$release_version" ]] || {
+            printf 'release tag version %s does not match Cargo workspace version %s\n' \
+              "$release_version" "$workspace_version" >&2
+            exit 1
+          }
           [[ $(uname -m) == "$EXPECTED_ARCH" ]] || {
             printf 'wrong native runner: expected %s, got %s\n' "$EXPECTED_ARCH" "$(uname -m)" >&2
             exit 1
@@ -55,7 +62,7 @@ jobs:
             printf '%s\n' 'release checkout is not clean' >&2
             exit 1
           }
-          export RELEASE_VERSION="${BASH_REMATCH[1]}"
+          export RELEASE_VERSION="$release_version"
           echo "RELEASE_VERSION=$RELEASE_VERSION" >>"$GITHUB_ENV"
           cargo build --release --workspace --locked --jobs 1
       - name: Package deterministic release archive
@@ -86,7 +93,7 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: release-${{ matrix.target }}
-          path: ${{ runner.temp }}/homekhelper-v*-${{ matrix.target }}.tar*
+          path: ${{ runner.temp }}/homekhelper-v*-${{ matrix.target }}*
           if-no-files-found: error
           retention-days: 7
 
@@ -114,11 +121,14 @@ jobs:
           for target in linux-x86_64 linux-aarch64; do
             archive="$assets_directory/homekhelper-v$release_version-$target.tar"
             checksum="$archive.sha256"
-            [[ -f $archive && ! -L $archive && -f $checksum && ! -L $checksum ]] || {
+            payload_manifest="$assets_directory/homekhelper-v$release_version-$target-core-payloads.json"
+            [[ -f $archive && ! -L $archive && -f $checksum && ! -L $checksum \
+              && -f $payload_manifest && ! -L $payload_manifest ]] || {
               printf 'release asset set is incomplete for %s\n' "$target" >&2
               exit 1
             }
             (cd "$assets_directory" && sha256sum --check --strict "$(basename "$checksum")")
+            python3 -m json.tool "$payload_manifest" >/dev/null
           done
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             printf 'refusing to overwrite an existing GitHub release: %s\n' "$RELEASE_TAG" >&2

@@ -68,6 +68,7 @@ case "$target" in
             "$source_root/packaging/recover-debian-install.sh" \
             "$source_root/packaging/verify-release.sh" \
             "$source_root/packaging/homekhelper-builder-setup.sh" \
+            "$source_root/tools/create_core_payload_manifest.py" \
             "$package_root/packaging/"
         cp -- "$source_root/packaging/README.md" "$package_root/packaging/"
         mkdir -p -- "$package_root/packaging/reverse-proxy/nginx"
@@ -114,6 +115,14 @@ for binary in "${binaries[@]}"; do
     install -m 0755 -- "$candidate" "$package_root/artifacts/$binary"
 done
 
+if [[ $target == linux-* ]]; then
+    mkdir -p -- "$package_root/web"
+    cp -R -- "$source_root/web/." "$package_root/web/"
+    python3 "$package_root/packaging/create_core_payload_manifest.py" \
+        "$package_root" "$tag" "$version" "$target" "$tag_commit" \
+        > "$package_root/CORE-PAYLOADS.json"
+fi
+
 {
     printf 'format homekhelper-release-package-v1\n'
     printf 'version %s\n' "$version"
@@ -129,6 +138,13 @@ done
         shasum -a 256 artifacts/* > ARTIFACTS.sha256
     fi
 )
+
+if [[ $target == linux-* ]]; then
+    readonly payload_manifest_output="${output_path%.tar}-core-payloads.json"
+    [[ ! -e $payload_manifest_output && ! -L $payload_manifest_output ]] \
+        || fail 'refusing to replace an existing core payload manifest'
+    install -m 0644 -- "$package_root/CORE-PAYLOADS.json" "$payload_manifest_output"
+fi
 
 "$source_root/tools/reproducible_archive.sh" \
     "$stage_root" "$output_path" "$package_name"

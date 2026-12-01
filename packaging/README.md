@@ -196,6 +196,24 @@ authority. The
 catalog owner and GitHub repository still need to be trusted, and digest verification does not
 establish that a plugin is benign.
 
+## Root-pinned Linux core updates
+
+Each Linux GitHub Release includes a target-specific `*-core-payloads.json` asset. It binds the
+released `homekhelperd` binary and all release web assets to their generation payload paths. After
+installing the release's `corec`, an administrator can refresh the root-owned, offline verifier
+snapshot explicitly:
+
+```bash
+sudo /usr/bin/corec refresh-core-release --tag vVERSION --target linux-x86_64
+```
+
+Use `linux-aarch64` for ARM64. The refresh command checks GitHub's HTTPS Release API SHA-256 for
+the exact manifest asset. `homekhelper-buildd` then verifies changed generations offline: daemon
+and web payloads must match the pinned manifest, and plugins/migrations must remain identical to
+the active generation. Until the refresh succeeds, changed core generations are rejected. No
+external signing key or signing authority is used; GitHub and repository access remain the trust
+boundary.
+
 A public catalog is not currently published by this repository. Until one is published, plugin
 installation remains unavailable on a fresh install. A catalog maintainer can prepare a
 hash-only generation to use as the builder's baseline and then configure the service:
