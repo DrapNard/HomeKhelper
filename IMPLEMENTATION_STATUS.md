@@ -40,6 +40,21 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`.
 - No production release key or update channel was used; the signing key was ephemeral and test-only.
 
+## Exact-HEAD Debian installer transaction gate — `11fb8ae` — 2026-12-01
+
+- The ephemeral signed candidate built from exact HEAD `11fb8ae` passed install, same-payload
+  upgrade, health/diagnostics, tamper rejection without mutation, failed-upgrade rollback, and
+  interrupted-update recovery in a disposable Debian 13 VM. Archive SHA-256:
+  `41dc3ed4124d3c9eb726229864866a53a5e64b357f62834bdec0de3683608630`; manifest SHA-256:
+  `f887fe0756cf9fcfd8da2284f239efc3f25631df82a719b70a36b798d94b2038`.
+- The guest used ext4 for this installer-transaction lane; SnapshotFS correctly reported Btrfs
+  unsupported there. This does not requalify Btrfs. QEMU stopped cleanly, SSH port 2301 closed,
+  overlay passed `qemu-img check` before deletion, and the Debian base image SHA-256 was unchanged:
+  `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`.
+- The test used a disposable acceptance signing key. Production release signing key/channel remain
+  unconfigured. The candidate gate covers installer transactions; Compose runtime alias execution
+  still has source/UI tests but was not exercised end to end by this VM run.
+
 ## Local OIDC consent management — `4060fbc` — 2026-12-01
 
 - The signed-in account dialog now lists its own connected OIDC clients and approved scopes and
@@ -50,7 +65,7 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   test for listing/revocation/disabled provider/no session, JS syntax, Prettier, rustfmt, docs-check
   and `git diff --check` pass. A follow-up `tools/ui_accessibility_test.mjs` and global Prettier
   check also pass. These focused checks ran with Rust limited to one logical CPU. This commit is
-  pushed; it was not included in the `d9e07f6` installer VM artifact above.
+  pushed; it was added after the `d9e07f6` candidate and included in `11fb8ae` above.
 
 ## OpenVSCode acceptance status
 
