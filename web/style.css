@@ -166,6 +166,7 @@ body.sidebar-collapsed .nav-item {
   overflow: visible;
 }
 .brand-mark .bloom-symbol {
+  transform: scale(1.3);
   filter: drop-shadow(0 3px 7px color-mix(in srgb, var(--accent), transparent 72%));
 }
 .bloom-rotor {

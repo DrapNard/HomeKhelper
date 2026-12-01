@@ -39,7 +39,7 @@ The repository includes reusable [gradient and monochrome marks](assets/branding
 
 ## Interface preview
 
-These are real browser captures from a local HomeKhelper development instance. The sidebar Bloom mark in these media has been refreshed from the app's current SVG at its current size; the launcher cards and file entries are temporary demo data, the external app URLs are examples, and no container workloads were started. The short tour is assembled from the captures rather than recorded as a live installation walkthrough.
+These are real browser captures from a local HomeKhelper development instance. The sidebar Bloom mark has been enlarged and refreshed with the official gradient so it remains visible at README scale. Launcher cards and file entries are temporary demo data, external app URLs are examples, and no container workloads were started. The short tour is assembled from the captures rather than recorded as a live installation walkthrough.
 
 <p align="center">
   <img src="docs/media/screenshots/home-dashboard.png" alt="HomeKhelper home dashboard with app shortcuts and system widgets" width="100%" />
