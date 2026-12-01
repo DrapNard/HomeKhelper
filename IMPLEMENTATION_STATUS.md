@@ -48,8 +48,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   checks for revocation. The optional section stays hidden if the provider is disabled.
 - Six provider tests (including Alice/Bob isolation), the focused API consent/PKCE test, the new UI
   test for listing/revocation/disabled provider/no session, JS syntax, Prettier, rustfmt, docs-check
-  and `git diff --check` pass. These focused checks ran with Rust limited to one logical CPU. This
-  commit is pushed; it was not included in the `d9e07f6` installer VM artifact above.
+  and `git diff --check` pass. A follow-up `tools/ui_accessibility_test.mjs` and global Prettier
+  check also pass. These focused checks ran with Rust limited to one logical CPU. This commit is
+  pushed; it was not included in the `d9e07f6` installer VM artifact above.
 
 ## OpenVSCode acceptance status
 
