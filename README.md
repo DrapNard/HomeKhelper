@@ -30,7 +30,7 @@ HomeKhelper is designed for Linux and macOS. The current installation and operat
 The four-petal Bloom mark represents separate modules connected as one personal infrastructure. Its official blue-to-lavender gradient is used for project identity; the application can adapt the same shape to the user's theme and accent color.
 
 <p align="center">
-  <img src="assets/branding/logos/bloom.svg" alt="HomeKhelper Bloom logo" width="88" />
+  <img src="assets/branding/logos/homekhelper-horizontal.svg" alt="HomeKhelper Bloom logo and wordmark" width="360" />
 </p>
 
 See the [Bloom design reference](docs/design/bloom.md) for the mark, palette, motion rules and accessibility requirements.
@@ -39,7 +39,7 @@ The repository includes reusable [gradient and monochrome marks](assets/branding
 
 ## Interface preview
 
-These are real browser captures from a local HomeKhelper development instance. The launcher cards and file entries are temporary demo data; the external app URLs are examples, and no container workloads were started. The short tour is assembled from the captures rather than recorded as a live installation walkthrough.
+These are real browser captures from a local HomeKhelper development instance. The sidebar Bloom mark in these media has been refreshed from the app's current SVG at its current size; the launcher cards and file entries are temporary demo data, the external app URLs are examples, and no container workloads were started. The short tour is assembled from the captures rather than recorded as a live installation walkthrough.
 
 <p align="center">
   <img src="docs/media/screenshots/home-dashboard.png" alt="HomeKhelper home dashboard with app shortcuts and system widgets" width="100%" />

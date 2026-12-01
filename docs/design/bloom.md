@@ -55,7 +55,7 @@ The brief's illustrative transition ideas—petal deployment, success pulse, war
 
 The app renders Bloom in the global brand mark and the server connection indicator. The latter reflects the real initial loading, online and offline results. CSS also defines progress, success, error, retry, warning, reconnecting, update, sleeping and shutdown treatments, but those states must only be connected to real operation events. Plugin installation, generation updates, backup and migration progress do not yet publish those events to the shared Bloom component, so those animations are not presented as live product behavior.
 
-The repository does not yet include sanitized screenshots from a running product, exported GIF/WebM demos or a full interactive motion showcase. These require capturing actual working flows and should be produced once those flows are available; the social illustration above is artwork, not a substitute. Treat the shipped code and [implementation status](../../IMPLEMENTATION_STATUS.md) as authoritative; this page documents the design direction without claiming unfinished effects are implemented.
+Sanitized product screenshots and a short GIF/WebM interface tour are available from the local development UI in [`docs/media/`](../media/). The tour is assembled from those captures rather than recorded as a live installation walkthrough. The social illustration above remains authored artwork, not a product screenshot. The repository does not include a full interactive motion showcase. Treat the shipped code and [implementation status](../../IMPLEMENTATION_STATUS.md) as authoritative; this page documents the design direction without claiming unfinished effects are implemented.
 
 ## Asset use
 
