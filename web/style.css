@@ -153,9 +153,9 @@ body.sidebar-collapsed .nav-item {
   padding: 0 9px 22px;
 }
 .brand-mark {
-  width: 31px;
-  height: 31px;
-  flex: 0 0 31px;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
   display: grid;
   place-items: center;
 }

@@ -4422,8 +4422,17 @@ document.querySelectorAll('[data-action="close-membership"]').forEach((button) =
 document.querySelector('#group-membership-form').onsubmit = async (event) => {
   event.preventDefault();
   const dialog = document.querySelector('#group-membership-dialog');
+  const formElement = event.currentTarget || document.querySelector('#group-membership-form');
+  if (dialog.dataset.saving === 'true') return;
+  dialog.dataset.saving = 'true';
+  const controls = [...(formElement.querySelectorAll?.('input, button') || [])];
+  const previousDisabledState = controls.map((control) => control.disabled);
   const error = document.querySelector('#group-membership-error');
   error.hidden = true;
+  formElement.setAttribute?.('aria-busy', 'true');
+  controls.forEach((control) => {
+    control.disabled = true;
+  });
   try {
     const groups = serverGroups
       .filter(
@@ -4483,6 +4492,12 @@ document.querySelector('#group-membership-form').onsubmit = async (event) => {
     error.textContent = errorMessage(reason, 'Group membership could not be saved.');
     error.hidden = false;
     focusAdminError(error);
+  } finally {
+    controls.forEach((control, index) => {
+      control.disabled = previousDisabledState[index];
+    });
+    formElement.removeAttribute?.('aria-busy');
+    delete dialog.dataset.saving;
   }
 };
 document.querySelectorAll('[data-action="close-manage-group-members"]').forEach((button) => {
@@ -8536,7 +8551,9 @@ async function renderAppsManager(root) {
             try {
               retry = JSON.parse(localStorage.getItem(retryKey) || 'null');
             } catch {
-              throw new Error('The saved retirement retry record is unreadable; data was not changed.');
+              throw new Error(
+                'The saved retirement retry record is unreadable; data was not changed.',
+              );
             }
             const currentVolume = currentEntry.package?.deployment?.volumes?.find(
               (volume) => volume.name === volumeName,
@@ -9822,7 +9839,9 @@ function newManagedVolumePurgeRequestId() {
   if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID();
   const bytes = new Uint8Array(16);
   if (typeof crypto?.getRandomValues === 'function') crypto.getRandomValues(bytes);
-  else for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  else
+    for (let index = 0; index < bytes.length; index += 1)
+      bytes[index] = Math.floor(Math.random() * 256);
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0'));
@@ -9853,7 +9872,9 @@ async function purgeDeclaredManagedVolumes(
       try {
         saved = JSON.parse(storage.getItem(requestKey) || 'null');
       } catch {
-        throw new Error(`Could not read the pending purge record for ${label}; data was not changed.`);
+        throw new Error(
+          `Could not read the pending purge record for ${label}; data was not changed.`,
+        );
       }
       if (saved && (saved.binding !== binding || typeof saved.request_id !== 'string')) {
         throw new Error(
@@ -9892,7 +9913,9 @@ async function purgeDeclaredManagedVolumes(
         }
       }
       if (result?.receipt?.request_id !== requestId) {
-        const error = new Error(`The helper receipt for ${label} did not match its saved request ID.`);
+        const error = new Error(
+          `The helper receipt for ${label} did not match its saved request ID.`,
+        );
         error.completedManagedVolumes = completed.slice();
         error.failedManagedVolume = label;
         throw error;

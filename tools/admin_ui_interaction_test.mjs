@@ -578,6 +578,86 @@ async function groupMembershipFlow() {
   assert.deepEqual(toasts, ['Group membership saved']);
 }
 
+async function groupMembershipSaveCannotBeSubmittedTwice() {
+  let writeCount = 0;
+  let finishWrite;
+  let savedGroups = [];
+  const dialog = { dataset: { username: 'casey' }, close() {} };
+  const checkbox = { checked: true, disabled: false };
+  const saveButton = { disabled: false };
+  const cancelButton = { disabled: true };
+  const controls = [checkbox, saveButton, cancelButton];
+  const form = {
+    attributes: {},
+    querySelectorAll: () => controls,
+    setAttribute(name, value) {
+      this.attributes[name] = value;
+    },
+    removeAttribute(name) {
+      delete this.attributes[name];
+    },
+  };
+  const error = new ElementStub();
+  error.hidden = true;
+  const context = vm.createContext({
+    document: {
+      querySelector(selector) {
+        if (selector === '#group-membership-dialog') return dialog;
+        if (selector === '#group-membership-form') return form;
+        if (selector === '#group-membership-error') return error;
+        if (selector.includes('#group-membership-options input')) return checkbox;
+        return new ElementStub();
+      },
+    },
+    CSS: { escape: (value) => value },
+    serverGroups: [{ name: 'family', display_name: 'Family' }],
+    serverUsers: [{ username: 'casey', groups: [] }],
+    json: async (url, options = {}) => {
+      if (url === '/api/v1/users/casey/groups' && options.method === 'PUT') {
+        writeCount += 1;
+        return await new Promise((resolve) => {
+          finishWrite = () => {
+            savedGroups = JSON.parse(options.body).groups;
+            resolve({});
+          };
+        });
+      }
+      if (url === '/api/v1/users') return [{ username: 'casey', groups: savedGroups }];
+      if (url === '/api/v1/groups') return [{ name: 'family', display_name: 'Family' }];
+      throw new Error(`Unexpected request: ${url}`);
+    },
+    renderServerUsers() {},
+    renderServerGroups() {},
+    toast() {},
+    errorMessage: (reason) => reason.message,
+  });
+  vm.runInContext(
+    `${asyncFunctionSource('refreshServerDirectory')}\n${assignmentSource("document.querySelector('#group-membership-form').onsubmit", 'document.querySelectorAll(\'[data-action="close-manage-group-members"]\')')}\nthis.handler = document.querySelector('#group-membership-form').onsubmit;`,
+    context,
+  );
+
+  const firstSubmission = context.handler({ preventDefault() {}, currentTarget: form });
+  await Promise.resolve();
+  assert.equal(dialog.dataset.saving, 'true', 'the dialog is marked while its save is pending');
+  assert.equal(form.attributes['aria-busy'], 'true', 'assistive technology receives busy state');
+  assert.ok(
+    controls.every((control) => control.disabled),
+    'all membership controls are locked',
+  );
+  await context.handler({ preventDefault() {}, currentTarget: form });
+  assert.equal(writeCount, 1, 'a repeated submit cannot send the membership mutation twice');
+
+  finishWrite();
+  await firstSubmission;
+  assert.equal(dialog.dataset.saving, undefined, 'the save lock is released after completion');
+  assert.equal(form.attributes['aria-busy'], undefined, 'the busy state is cleared');
+  assert.deepEqual(
+    controls.map((control) => control.disabled),
+    [false, false, true],
+    'the original disabled state of each control is restored',
+  );
+}
+
 async function groupMembershipHttpFailureIsNotReportedAsSuccess() {
   const member = { username: 'casey', groups: [] };
   const currentUser = { ...member, groups: ['family'] };
@@ -2425,6 +2505,7 @@ await userEditDeleteFlow();
 await groupCreateDeleteFlow();
 await directoryDisplayNameEditFlow();
 await groupMembershipFlow();
+await groupMembershipSaveCannotBeSubmittedTwice();
 await groupMembershipHttpFailureIsNotReportedAsSuccess();
 await partialGroupMembershipSaveReloadsCurrentState();
 await aclPriorityDenyFlow();
@@ -2671,8 +2752,7 @@ assert.ok(sharedStackFlow.includes("expected_runtime_state: 'stopped'"));
 assert.ok(
   sharedStackFlow.indexOf(
     "'stop', {\n          ...runtimeTargetInput(consumer.id, consumerAction.runtimeName),",
-  ) <
-    sharedStackFlow.indexOf("'copy_managed_volume'") &&
+  ) < sharedStackFlow.indexOf("'copy_managed_volume'") &&
     sharedStackFlow.indexOf("'copy_managed_volume'") <
       sharedStackFlow.indexOf('updateCatalogWorkloadWithRollback('),
   'shared migration stops consumers, copies once, then recreates workloads',
