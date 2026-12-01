@@ -14,7 +14,7 @@ use std::{net::IpAddr, sync::RwLock};
 const NAMESPACE: &str = "dns.records";
 const MAX_RECORDS: usize = 4096;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum RecordType {
     A,
@@ -96,6 +96,60 @@ pub fn validate_record(record: &DnsRecord) -> Result<()> {
     Ok(())
 }
 
+/// Validate desired records as DNS RRsets, not just as individual JSON rows. DNS names are
+/// case-insensitive, CNAMEs must stand alone at an owner, and all records in an RRset share a TTL.
+fn validate_record_set(records: &[DnsRecord]) -> Result<()> {
+    let mut rrsets: std::collections::BTreeMap<(String, RecordType), (u32, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    let mut cname_owners = std::collections::BTreeSet::new();
+    let mut other_owners = std::collections::BTreeSet::new();
+
+    for record in records {
+        validate_record(record)?;
+        let owner = record.name.to_ascii_lowercase();
+        match record.record_type {
+            RecordType::Cname => {
+                if !cname_owners.insert(owner.clone()) {
+                    bail!("only one CNAME record is allowed for a DNS name")
+                }
+            }
+            _ => {
+                other_owners.insert(owner.clone());
+            }
+        }
+
+        let rrset = rrsets
+            .entry((owner, record.record_type))
+            .or_insert_with(|| (record.ttl_seconds, Vec::new()));
+        if rrset.0 != record.ttl_seconds {
+            bail!("records in the same DNS RRset must use one TTL")
+        }
+        let value = match record.record_type {
+            RecordType::Cname => record.value.to_ascii_lowercase(),
+            _ => record.value.clone(),
+        };
+        if rrset.1.contains(&value) {
+            bail!("duplicate DNS record value")
+        }
+        rrset.1.push(value);
+    }
+
+    if cname_owners
+        .iter()
+        .any(|owner| other_owners.contains(owner))
+    {
+        bail!("a DNS name with a CNAME cannot have other record types")
+    }
+    Ok(())
+}
+
+fn canonicalize_record(record: &mut DnsRecord) {
+    record.name.make_ascii_lowercase();
+    if record.record_type == RecordType::Cname {
+        record.value.make_ascii_lowercase();
+    }
+}
+
 /// Load the full validated desired state for an opt-in provider. This does not perform any DNS
 /// activity itself, keeping `dns.core` portable and inert when no provider is enabled.
 pub fn load_records(state: &StateStore) -> Result<Vec<DnsRecord>> {
@@ -107,6 +161,7 @@ pub fn load_records(state: &StateStore) -> Result<Vec<DnsRecord>> {
     for record in &records {
         validate_record(record)?;
     }
+    validate_record_set(&records)?;
     records.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(records)
 }
@@ -194,13 +249,18 @@ impl Plugin for DnsCorePlugin {
                 match operation {
                     "list" => Ok(serde_json::to_value(self.list()?)?),
                     "upsert" => {
-                        let record: DnsRecord = serde_json::from_value(input)?;
+                        let mut record: DnsRecord = serde_json::from_value(input)?;
+                        canonicalize_record(&mut record);
                         validate_record(&record)?;
-                        if self.list()?.len() >= MAX_RECORDS
+                        let mut records = self.list()?;
+                        if records.len() >= MAX_RECORDS
                             && self.store()?.get(NAMESPACE, &record.id)?.is_none()
                         {
                             bail!("DNS record limit reached")
                         }
+                        records.retain(|existing| existing.id != record.id);
+                        records.push(record.clone());
+                        validate_record_set(&records)?;
                         self.store()?.put(
                             NAMESPACE,
                             &record.id,
@@ -272,5 +332,79 @@ mod tests {
             plugin.invoke("list", serde_json::json!({})).await.unwrap()[0]["name"],
             "home.example.test"
         );
+    }
+
+    #[tokio::test]
+    async fn canonicalizes_names_and_rejects_invalid_rrsets_atomically() {
+        let plugin = DnsCorePlugin::default();
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let cname = DnsRecord {
+            id: "www-cname".into(),
+            name: "WWW.Example.Test".into(),
+            record_type: RecordType::Cname,
+            value: "Target.Example.Test".into(),
+            ttl_seconds: 300,
+        };
+        plugin
+            .invoke("upsert", serde_json::to_value(cname).unwrap())
+            .await
+            .unwrap();
+
+        let saved = plugin.invoke("list", serde_json::json!({})).await.unwrap();
+        assert_eq!(saved[0]["name"], "www.example.test");
+        assert_eq!(saved[0]["value"], "target.example.test");
+
+        let conflicting_a = DnsRecord {
+            id: "www-a".into(),
+            name: "www.example.test".into(),
+            record_type: RecordType::A,
+            value: "192.0.2.10".into(),
+            ttl_seconds: 300,
+        };
+        assert!(
+            plugin
+                .invoke("upsert", serde_json::to_value(conflicting_a).unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            plugin
+                .invoke("list", serde_json::json!({}))
+                .await
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn rrset_records_share_a_ttl_and_have_unique_values() {
+        let first = DnsRecord {
+            id: "a-one".into(),
+            name: "home.example.test".into(),
+            record_type: RecordType::A,
+            value: "192.0.2.10".into(),
+            ttl_seconds: 300,
+        };
+        let mut second = first.clone();
+        second.id = "a-two".into();
+        second.value = "192.0.2.11".into();
+        assert!(validate_record_set(&[first.clone(), second.clone()]).is_ok());
+
+        second.ttl_seconds = 600;
+        assert!(validate_record_set(&[first.clone(), second.clone()]).is_err());
+
+        second.ttl_seconds = first.ttl_seconds;
+        second.value = first.value.clone();
+        assert!(validate_record_set(&[first, second]).is_err());
     }
 }
