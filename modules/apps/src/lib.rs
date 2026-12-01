@@ -3111,7 +3111,17 @@ fn portable_identifier(value: &str) -> bool {
 fn compose_runtime_name(value: Option<&str>) -> Result<Option<String>> {
     value
         .map(|name| {
-            if portable_identifier(name) {
+            // Docker and Podman runtime names must begin with an ASCII letter or digit. The
+            // broader portable identifier helper is also used for HomeKhelper catalog IDs,
+            // where leading punctuation is harmless, but accepting it here only defers a
+            // predictable runtime rejection until after an import has been saved.
+            if !name.is_empty()
+                && name.len() <= 96
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
                 Ok(name.to_owned())
             } else {
                 bail!("Compose runtime container name is invalid")
@@ -6911,6 +6921,28 @@ mod tests {
             apple_error.contains("container_name is not supported by the Apple Container adapter")
         );
         assert!(compose_catalog_entries("apple_container", "legacy", &legacy).is_ok());
+
+        for invalid_name in ["-web", "_web", ".web"] {
+            let invalid = legacy.replace(
+                "  web:\n",
+                &format!("  web:\n    container_name: {invalid_name}\n"),
+            );
+            assert!(
+                parse_compose_subset(&invalid).is_err(),
+                "runtime-invalid container name {invalid_name:?} must fail during import"
+            );
+        }
+
+        for valid_name in ["web-1", "web_name", "web.name", "1web"] {
+            let valid = legacy.replace(
+                "  web:\n",
+                &format!("  web:\n    container_name: {valid_name}\n"),
+            );
+            assert!(
+                parse_compose_subset(&valid).is_ok(),
+                "portable runtime container name {valid_name:?} should be accepted"
+            );
+        }
     }
 
     #[test]
