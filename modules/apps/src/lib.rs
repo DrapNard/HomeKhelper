@@ -2894,7 +2894,7 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
     if deployment
         .runtime_name
         .as_deref()
-        .is_some_and(|name| !portable_identifier(name))
+        .is_some_and(|name| compose_runtime_name(Some(name)).is_err())
     {
         bail!("container runtime name is invalid")
     }
@@ -5005,9 +5005,23 @@ mod tests {
         let encoded = serde_json::to_value(&package).unwrap();
         assert_eq!(encoded["deployment"]["runtime_name"], "public-web");
 
-        let mut invalid = package;
-        invalid.deployment.as_mut().unwrap().runtime_name = Some("../public-web".into());
-        assert!(validate_app_package(&invalid).is_err());
+        for invalid_name in ["../public-web", "-web", "_web", ".web"] {
+            let mut invalid = package.clone();
+            invalid.deployment.as_mut().unwrap().runtime_name = Some(invalid_name.into());
+            assert!(
+                validate_app_package(&invalid).is_err(),
+                "invalid runtime name {invalid_name:?} must fail package validation"
+            );
+        }
+
+        for valid_name in ["web-1", "web_name", "web.name", "1web"] {
+            let mut valid = package.clone();
+            valid.deployment.as_mut().unwrap().runtime_name = Some(valid_name.into());
+            assert!(
+                validate_app_package(&valid).is_ok(),
+                "valid runtime name {valid_name:?} should be accepted"
+            );
+        }
     }
 
     #[test]

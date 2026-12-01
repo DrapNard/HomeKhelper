@@ -13,12 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
-#[cfg(unix)]
 use std::{
-    ffi::{CStr, CString},
-    os::fd::{AsRawFd, FromRawFd},
-};
-use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -27,6 +23,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(unix)]
+use std::{
+    ffi::{CStr, CString},
+    os::fd::{AsRawFd, FromRawFd},
 };
 use uuid::Uuid;
 
@@ -83,6 +84,17 @@ pub struct BackupJob {
 pub struct BackupVersion {
     pub version: String,
 }
+
+/// A bounded, ACL-filtered view of one immediate child in a backup version.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct BackupContentEntry {
+    path: String,
+    kind: String,
+    size: Option<u64>,
+    mode: Option<u32>,
+}
+
+const MAX_BACKUP_CONTENT_PAGE_SIZE: usize = 100;
 
 /// Content inventory for a completed backup. Paths are UTF-8, slash-separated paths relative to
 /// the version root; SHA-256 detects accidental corruption before a restore is published.
@@ -378,6 +390,109 @@ fn list_versions(backup_root: &Path, job: &BackupJob) -> Result<Vec<BackupVersio
     }
     versions.sort_by(|left, right| right.version.cmp(&left.version));
     Ok(versions)
+}
+
+fn list_backup_contents(
+    backup_root: &Path,
+    job: &BackupJob,
+    version: &str,
+    prefix: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<serde_json::Value> {
+    if limit == 0 || limit > MAX_BACKUP_CONTENT_PAGE_SIZE {
+        bail!("backup content page size is outside the allowed limit")
+    }
+    if !prefix.is_empty() {
+        validate_manifest_relative_path(prefix, "backup content path")?;
+    }
+    let backup = backup_version_directory(backup_root, job, version)?;
+    let manifest = read_backup_manifest(&backup)?;
+    validate_backup_manifest(&manifest)?;
+
+    let mut directories = manifest.directories.clone().unwrap_or_default();
+    if directories.is_empty() && manifest.schema_version == LEGACY_BACKUP_MANIFEST_VERSION {
+        // Legacy manifests did not record directories. Derive their names from the verified
+        // relative file paths, without following links or exposing host filesystem paths.
+        for file in &manifest.files {
+            let mut parent = Path::new(&file.path).parent();
+            while let Some(path) = parent {
+                if path.as_os_str().is_empty() {
+                    break;
+                }
+                directories.push(manifest_path_string(path)?);
+                parent = path.parent();
+            }
+        }
+        directories.sort();
+        directories.dedup();
+    }
+
+    let prefix_with_slash = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}/")
+    };
+    let mut entries = BTreeMap::<String, BackupContentEntry>::new();
+    for path in &directories {
+        if !path.starts_with(&prefix_with_slash) || path == prefix {
+            continue;
+        }
+        let remainder = &path[prefix_with_slash.len()..];
+        let Some(name) = remainder.split('/').next().filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let child_path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        entries
+            .entry(child_path.clone())
+            .or_insert(BackupContentEntry {
+                path: child_path,
+                kind: "directory".into(),
+                size: None,
+                mode: None,
+            });
+    }
+    for file in &manifest.files {
+        if !file.path.starts_with(&prefix_with_slash) {
+            continue;
+        }
+        let remainder = &file.path[prefix_with_slash.len()..];
+        if remainder.is_empty() || remainder.contains('/') {
+            continue;
+        }
+        entries.insert(
+            file.path.clone(),
+            BackupContentEntry {
+                path: file.path.clone(),
+                kind: "file".into(),
+                size: Some(file.size),
+                mode: file.mode,
+            },
+        );
+    }
+    let total = entries.len();
+    let page = entries
+        .into_values()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let page_len = page.len();
+    let has_more = offset.saturating_add(page_len) < total;
+    Ok(serde_json::json!({
+        "job_id": job.id,
+        "version": version,
+        "prefix": prefix,
+        "verified": false,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
+        "next_offset": has_more.then_some(offset.saturating_add(page_len)),
+        "entries": page,
+    }))
 }
 
 fn list_staging_backups(backup_root: &Path, job: &BackupJob) -> Result<Vec<StagingBackup>> {
@@ -1719,12 +1834,17 @@ fn validate_manifest_relative_path(value: &str, label: &str) -> Result<()> {
 
 /// Verify a version's inventory and content hashes before exposing it or restoring any data.
 fn verify_backup(backup: &Path) -> Result<BackupManifest> {
+    let manifest = read_backup_manifest(backup)?;
+    verify_payload(backup, &manifest)?;
+    Ok(manifest)
+}
+
+fn read_backup_manifest(backup: &Path) -> Result<BackupManifest> {
     let manifest_path = backup.join(BACKUP_MANIFEST);
     let manifest_bytes = read_bounded_backup_manifest(&manifest_path)?;
     let manifest: BackupManifest =
         serde_json::from_slice(&manifest_bytes).context("parse backup integrity manifest")?;
     validate_backup_manifest(&manifest)?;
-    verify_payload(backup, &manifest)?;
     Ok(manifest)
 }
 
@@ -2438,6 +2558,14 @@ impl Plugin for BackupPlugin {
                 input_example: serde_json::json!({"id":"documents","version":"00000000000000000001"}),
             },
             PluginOperation {
+                id: "list_contents".into(),
+                title: "Browse backup contents".into(),
+                description: "Browse a bounded page of a backup inventory. File-backed sources are filtered through the central file.read ACL. This lists manifest names and metadata; run Verify before relying on content integrity.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.view".into(),
+                input_example: serde_json::json!({"id":"documents","version":"00000000000000000001","prefix":"photos","offset":0,"limit":50}),
+            },
+            PluginOperation {
                 id: "restore".into(),
                 title: "Restore backup".into(),
                 description: "Restore one verified version into a managed directory or replace an app volume through a protected Btrfs transaction. Shared Compose volumes are restored only after all Docker and Podman consumers are identified and coordinated. Volume replacement requires its exact confirmation phrase.".into(),
@@ -2501,6 +2629,7 @@ impl Plugin for BackupPlugin {
             | "list_staging"
             | "recover_staging"
             | "verify"
+            | "list_contents"
             | "restore"
             | "list_restore_staging"
             | "recover_restore_staging"
@@ -2691,7 +2820,8 @@ impl Plugin for BackupPlugin {
     ) -> Result<serde_json::Value> {
         if !matches!(
             operation,
-            "restore"
+            "list_contents"
+                | "restore"
                 | "list_restore_staging"
                 | "recover_restore_staging"
                 | "finalize_volume_restore"
@@ -2752,6 +2882,88 @@ impl Plugin for BackupPlugin {
             .get("id")
             .and_then(serde_json::Value::as_str)
             .context("backup job id is required")?;
+        if operation == "list_contents" {
+            let version = input
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .context("backup version is required")?
+                .to_owned();
+            let prefix = input
+                .get("prefix")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let offset = input
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let limit = input
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(50);
+            if offset > (MAX_BACKUP_MANIFEST_FILES + MAX_BACKUP_MANIFEST_DIRECTORIES) as u64
+                || limit == 0
+                || limit > MAX_BACKUP_CONTENT_PAGE_SIZE as u64
+            {
+                bail!("backup content pagination is outside the allowed limits")
+            }
+            let job = self.job(id)?;
+            let source_relative = job.source.strip_prefix("files/").map(str::to_owned);
+            let lease = self.begin_data_operation()?;
+            let backup_root = self.backup_root.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _lease = lease;
+                list_backup_contents(
+                    &backup_root,
+                    &job,
+                    &version,
+                    &prefix,
+                    offset as usize,
+                    limit as usize,
+                )
+            })
+            .await
+            .map_err(|_| anyhow!("backup content inventory worker terminated unexpectedly"))??;
+            let Some(source_relative) = source_relative else {
+                return Ok(result);
+            };
+            if !context
+                .can(&format!("file:/{source_relative}"), "file.read")
+                .await?
+            {
+                bail!("backup content inventory is not authorized for its Files source")
+            }
+            let mut visible_entries = Vec::new();
+            if let Some(entries) = result.get("entries").and_then(serde_json::Value::as_array) {
+                for entry in entries {
+                    let relative = entry
+                        .get("path")
+                        .and_then(serde_json::Value::as_str)
+                        .context("backup content entry has no path")?;
+                    validate_manifest_relative_path(relative, "backup content entry")?;
+                    let mut resource = format!("file:/{source_relative}");
+                    let mut allowed = true;
+                    for component in Path::new(relative).components() {
+                        let Component::Normal(name) = component else {
+                            bail!("backup content entry is not a safe relative path")
+                        };
+                        resource.push('/');
+                        resource
+                            .push_str(name.to_str().context("backup content path is not UTF-8")?);
+                        if !context.can(&resource, "file.read").await? {
+                            allowed = false;
+                            break;
+                        }
+                    }
+                    if allowed {
+                        visible_entries.push(entry.clone());
+                    }
+                }
+            }
+            let mut filtered = result;
+            filtered["entries"] = serde_json::Value::Array(visible_entries);
+            return Ok(filtered);
+        }
         let version = if operation == "restore" {
             input
                 .get("version")
@@ -3188,6 +3400,10 @@ mod tests {
         allowed_calls: usize,
     }
 
+    struct BackupContentReadPolicy {
+        denied_file: String,
+    }
+
     #[async_trait]
     impl InvocationAuthorizer for FileWritePolicy {
         async fn can(&self, resource: &str, action: &str) -> Result<bool> {
@@ -3210,6 +3426,17 @@ mod tests {
                 }
                 _ => Ok(false),
             }
+        }
+    }
+
+    #[async_trait]
+    impl InvocationAuthorizer for BackupContentReadPolicy {
+        async fn can(&self, resource: &str, action: &str) -> Result<bool> {
+            Ok(match action {
+                "backup.view" => resource == "backup:documents",
+                "file.read" => resource != self.denied_file,
+                _ => false,
+            })
         }
     }
 
@@ -3494,6 +3721,126 @@ mod tests {
             .unwrap();
         assert!(read_bounded_backup_manifest(&manifest).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_content_inventory_is_bounded_sorted_and_confined_to_prefixes() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-content-inventory-{}",
+            Uuid::new_v4().simple()
+        ));
+        let version = "20261201090000000001";
+        let backup = root.join("documents").join(version);
+        fs::create_dir_all(backup.join("photos/vacation"))?;
+        fs::write(backup.join("readme.txt"), b"hello")?;
+        fs::write(backup.join("photos/vacation/photo.jpg"), b"photo")?;
+        let manifest = BackupManifest {
+            schema_version: BACKUP_MANIFEST_VERSION,
+            files: vec![
+                BackupManifestFile {
+                    path: "photos/vacation/photo.jpg".into(),
+                    size: 5,
+                    sha256: "a".repeat(64),
+                    mode: Some(0o644),
+                },
+                BackupManifestFile {
+                    path: "readme.txt".into(),
+                    size: 5,
+                    sha256: "b".repeat(64),
+                    mode: Some(0o600),
+                },
+            ],
+            directories: Some(vec!["photos".into(), "photos/vacation".into()]),
+        };
+        fs::write(backup.join(BACKUP_MANIFEST), serde_json::to_vec(&manifest)?)?;
+        let job = BackupJob {
+            id: "documents".into(),
+            name: "Documents".into(),
+            source: "documents".into(),
+            destination: "documents".into(),
+            enabled: true,
+            keep_versions: None,
+        };
+
+        let first = list_backup_contents(&root, &job, version, "", 0, 1)?;
+        assert_eq!(first["entries"][0]["path"], "photos");
+        assert_eq!(first["entries"][0]["kind"], "directory");
+        assert_eq!(first["has_more"], true);
+        assert_eq!(first["next_offset"], 1);
+
+        let readme = list_backup_contents(&root, &job, version, "", 1, 50)?;
+        assert_eq!(readme["entries"][0]["path"], "readme.txt");
+        assert_eq!(readme["entries"][0]["size"], 5);
+        assert_eq!(readme["verified"], false);
+
+        let nested = list_backup_contents(&root, &job, version, "photos", 0, 50)?;
+        assert_eq!(nested["entries"][0]["path"], "photos/vacation");
+        assert_eq!(nested["entries"][0]["kind"], "directory");
+        assert!(list_backup_contents(&root, &job, version, "../escape", 0, 50).is_err());
+        assert!(list_backup_contents(&root, &job, version, "", 0, 101).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backup_content_inventory_filters_files_through_central_read_acl() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "homekhelper-backup-content-acl-{}",
+            Uuid::new_v4().simple()
+        ));
+        let source_root = root.join("data");
+        let files_root = root.join("files");
+        let backup_root = root.join("backups");
+        fs::create_dir_all(files_root.join("docs/nested"))?;
+        fs::write(files_root.join("docs/nested/allowed.txt"), b"allowed")?;
+        fs::write(files_root.join("docs/nested/secret.txt"), b"secret")?;
+        let mut files_job = job();
+        files_job.source = "files/docs".into();
+        let result = run_local_backup_with_files(
+            source_root.clone(),
+            Some(files_root.clone()),
+            backup_root.clone(),
+            files_job.clone(),
+        )?;
+        let version = result["version"]
+            .as_str()
+            .context("backup version missing")?;
+        let plugin = BackupPlugin::new(&source_root, &backup_root).with_files_root(&files_root);
+        plugin
+            .init(PluginContext {
+                events: EventBus::default(),
+                state: StateStore::open(":memory:")?,
+            })
+            .await?;
+        plugin
+            .invoke("upsert", serde_json::to_value(files_job)?)
+            .await?;
+        let context = InvocationContext::new(
+            Subject::bootstrap_admin(),
+            Arc::new(BackupContentReadPolicy {
+                denied_file: "file:/docs/nested/secret.txt".into(),
+            }),
+        );
+
+        let root_page = plugin
+            .invoke_with_context(
+                "list_contents",
+                serde_json::json!({"id":"documents", "version":version}),
+                context.clone(),
+            )
+            .await?;
+        assert_eq!(root_page["entries"][0]["path"], "nested");
+        let nested_page = plugin
+            .invoke_with_context(
+                "list_contents",
+                serde_json::json!({"id":"documents", "version":version, "prefix":"nested"}),
+                context,
+            )
+            .await?;
+        assert_eq!(nested_page["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(nested_page["entries"][0]["path"], "nested/allowed.txt");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

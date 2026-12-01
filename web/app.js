@@ -489,6 +489,14 @@ function tabDestination(index, count, key) {
   return undefined;
 }
 
+function visibleTabDestination(tabs, current, key) {
+  const visibleTabs = tabs.filter((tab) => !tab.hidden);
+  const index = visibleTabs.indexOf(current);
+  if (index < 0) return undefined;
+  const destination = tabDestination(index, visibleTabs.length, key);
+  return destination === undefined ? undefined : visibleTabs[destination];
+}
+
 function menuFocusDestination(index, count, key) {
   if (!count) return undefined;
   if (key === 'ArrowDown') return (index + 1) % count;
@@ -1517,6 +1525,10 @@ document.querySelector('#add-app-form').onsubmit = async (event) => {
   }
 };
 function selectSettingsTab(name) {
+  const targetTab = [...document.querySelectorAll('[data-settings-tab]')].find(
+    (tab) => tab.dataset.settingsTab === name,
+  );
+  if (!targetTab || targetTab.hidden) return;
   document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
     const selected = tab.dataset.settingsTab === name;
     tab.classList.toggle('active', selected);
@@ -1531,11 +1543,9 @@ document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
   tab.onclick = () => selectSettingsTab(tab.dataset.settingsTab);
   tab.onkeydown = (event) => {
     const tabs = [...document.querySelectorAll('[data-settings-tab]')];
-    const index = tabs.indexOf(tab);
-    const destination = tabDestination(index, tabs.length, event.key);
-    if (destination === undefined) return;
+    const next = visibleTabDestination(tabs, tab, event.key);
+    if (!next) return;
     event.preventDefault();
-    const next = tabs[destination];
     selectSettingsTab(next.dataset.settingsTab);
     next.focus();
   };
@@ -1767,9 +1777,11 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
   const networkRoot = document.querySelector('#server-network');
   const oidcProviderRoot = document.querySelector('#server-oidc-provider');
   const securityRoot = document.querySelector('#server-security');
+  const deploymentsTab = document.querySelector('[data-settings-tab="deployments"]');
   powerRoot.replaceChildren();
   const isAdministrator = currentSubject?.roles?.includes('administrator') === true;
   document.querySelector('[data-settings-tab="security"]').hidden = !isAdministrator;
+  deploymentsTab.hidden = !isAdministrator;
   root.textContent = 'Loading server information…';
   usersRoot.replaceChildren();
   groupsRoot.replaceChildren();
@@ -1857,12 +1869,6 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
       (plugins) => renderExternalPlugins(pluginsRoot, plugins),
     ),
     loadSettingsSection(
-      generationsRoot,
-      'generation management',
-      () => json('/api/v1/generations/jobs'),
-      (jobs) => renderGenerationJobs(generationsRoot, jobs),
-    ),
-    loadSettingsSection(
       appsRoot,
       'application management',
       () => renderServerApps(appsRoot),
@@ -1881,6 +1887,14 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
       () => {},
     ),
   ]);
+  if (isAdministrator) {
+    await loadSettingsSection(
+      generationsRoot,
+      'generation management',
+      () => json('/api/v1/generations/jobs'),
+      (jobs) => renderGenerationJobs(generationsRoot, jobs),
+    );
+  }
   if (isAdministrator) await renderHostAccessPolicy(securityRoot);
 };
 
@@ -2352,6 +2366,131 @@ async function handlePluginSubmissionFailure(root, jobId, error, fallbackMessage
   toast(errorMessage(error, fallbackMessage));
 }
 
+function renderCoreReleaseRefresh(root) {
+  if (currentSubject?.roles?.includes('administrator') !== true) return;
+
+  const section = document.createElement('section');
+  section.className = 'ui-card settings-section';
+  const heading = document.createElement('h3');
+  heading.textContent = 'Prepare a HomeKhelper update';
+  const description = document.createElement('p');
+  description.className = 'access-intro';
+  description.textContent =
+    'Downloads the selected public GitHub release using the root-pinned SHA-256 snapshot, verifies it, and stages a hash-only generation. Starting deployment is a separate action.';
+
+  const form = document.createElement('form');
+  form.className = 'settings-create-form';
+  const label = document.createElement('label');
+  label.className = 'ui-field';
+  label.textContent = 'Release tag';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'ui-field-control';
+  input.name = 'tag';
+  input.placeholder = 'v1.2.3';
+  input.autocomplete = 'off';
+  input.required = true;
+  input.maxLength = 128;
+  input.setAttribute('aria-label', 'HomeKhelper GitHub release tag');
+  label.append(input);
+
+  const activateLabel = document.createElement('label');
+  activateLabel.className = 'checkbox-label';
+  const activate = document.createElement('input');
+  activate.type = 'checkbox';
+  activate.checked = true;
+  activateLabel.append(activate, document.createTextNode(' Activate after installation'));
+
+  const status = document.createElement('p');
+  status.className = 'ui-alert';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.textContent = 'No update has been prepared from this page yet.';
+  const button = document.createElement('button');
+  button.className = 'ui-button';
+  button.textContent = 'Download and stage';
+  button.type = 'submit';
+  form.append(label, activateLabel, button);
+
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (button.disabled) return;
+    const tag = input.value.trim();
+    if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag)) {
+      status.className = 'ui-alert ui-alert--danger';
+      status.setAttribute('role', 'alert');
+      status.textContent = 'Enter a semantic-version tag such as v1.2.3.';
+      input.focus();
+      return;
+    }
+
+    button.disabled = true;
+    form.setAttribute('aria-busy', 'true');
+    status.className = 'ui-alert';
+    status.setAttribute('role', 'status');
+    status.textContent = `Checking GitHub’s published digest for ${tag}…`;
+    let job;
+    try {
+      const verified = await json('/api/v1/generations/core-release/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tag }),
+      });
+      status.textContent = `GitHub digest verified for ${verified.tag}; creating a deployment job…`;
+      job = await json('/api/v1/generations/jobs', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activate: activate.checked }),
+      });
+      status.textContent = `GitHub digest verified. Downloading, checking, and staging ${tag}…`;
+      const prepared = await json('/api/v1/generations/core-release/prepare', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ job_id: job.id, tag }),
+      });
+      status.textContent = `${tag} is staged as generation ${prepared.job.generation_id}. It has not been installed or activated.`;
+      const install = document.createElement('button');
+      install.type = 'button';
+      install.className = 'ui-button';
+      install.textContent = 'Install generation';
+      install.onclick = async () => {
+        install.disabled = true;
+        status.textContent = 'Starting offline verification and installation…';
+        try {
+          const started = await json(
+            `/api/v1/generations/jobs/${encodeURIComponent(job.id)}/start`,
+            { method: 'POST' },
+          );
+          status.textContent = started.state === 'completed'
+            ? `Generation ${prepared.job.generation_id} installed${job.activate ? ' and activated' : ''}.`
+            : `Generation deployment is ${started.state || 'running'}; HomeKhelper will verify it${job.activate ? ' and activate it with the health gate' : ''}.`;
+          button.hidden = true;
+        } catch (error) {
+          status.className = 'ui-alert ui-alert--danger';
+          status.setAttribute('role', 'alert');
+          status.textContent = errorMessage(error, `Could not start deployment job ${job.id}.`);
+          install.disabled = false;
+        }
+      };
+      section.append(install);
+    } catch (error) {
+      status.className = 'ui-alert ui-alert--danger';
+      status.setAttribute('role', 'alert');
+      status.textContent = errorMessage(
+        error,
+        job
+          ? `Release preparation failed for job ${job.id}; the same job can be retried from its status.`
+          : 'The deployment job could not be created.',
+      );
+    } finally {
+      button.disabled = false;
+      form.removeAttribute('aria-busy');
+    }
+  };
+
+  section.append(heading, description, form, status);
+  root.append(section);
+}
 function renderGenerationJobs(root, jobs) {
   root.replaceChildren();
   const heading = document.createElement('div');
@@ -2364,6 +2503,7 @@ function renderGenerationJobs(root, jobs) {
     'Import a generation folder. HomeKhelper copies it into protected staging and verifies every payload hash before activation.';
   heading.append(title);
   root.append(heading, intro);
+  renderCoreReleaseRefresh(root);
   renderPluginBuilderInstall(root);
 
   const pendingPluginJobs = pendingPluginInstallJobs();
@@ -2477,7 +2617,12 @@ function renderGenerationJobs(root, jobs) {
     const id = document.createElement('strong');
     id.textContent = job.generation_id || job.id;
     const status = document.createElement('span');
-    status.textContent = `${job.state}${job.activate ? ' · activation requested' : ' · install only'}${job.message ? ` · ${job.message}` : ''}`;
+    const subject = job.core_release_tag
+      ? `Core update ${job.core_release_tag}`
+      : job.plugin_operation
+        ? `Plugin ${job.plugin_operation}`
+        : 'Generation';
+    status.textContent = `${subject} · ${job.state}${job.activate ? ' · activation requested' : ' · install only'}${job.message ? ` · ${job.message}` : ''}`;
     details.append(id, status);
     if (job.plugin_operation == null && isActiveGenerationJob(job)) {
       const progress = document.createElement('span');
@@ -2497,7 +2642,22 @@ function renderGenerationJobs(root, jobs) {
       }
     }
     row.append(details);
-    if (job.state === 'installing') {
+    if (job.state === 'staged' && job.plugin_operation == null) {
+      const start = settingsLaunchButton('Install generation', async () => {
+        start.disabled = true;
+        try {
+          await json(`/api/v1/generations/jobs/${encodeURIComponent(job.id)}/start`, {
+            method: 'POST',
+          });
+          renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
+        } catch (error) {
+          start.disabled = false;
+          toast(errorMessage(error, 'Generation deployment could not be started.'));
+        }
+      });
+      start.setAttribute('aria-label', `Install staged generation ${job.generation_id || job.id}`);
+      row.append(start);
+    } else if (job.state === 'installing') {
       const resume = settingsLaunchButton('Resume deployment', async () => {
         resume.disabled = true;
         try {
@@ -2564,70 +2724,123 @@ function renderPluginBuilderInstall(root) {
       if (!Array.isArray(installedPlugins)) {
         throw new Error('The installed plugin inventory is malformed.');
       }
+      const catalog = await json('/api/v1/generations/plugins/catalog');
+      if (
+        !catalog ||
+        typeof catalog.sha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(catalog.sha256) ||
+        !Array.isArray(catalog.packages)
+      ) {
+        throw new Error('The verified plugin catalog response is malformed.');
+      }
       state.remove();
       const form = document.createElement('form');
       form.className = 'settings-form';
-      const updateLabel = document.createElement('label');
-      updateLabel.textContent = 'Update an installed plugin';
-      const updatePlugin = document.createElement('select');
-      updatePlugin.className = 'ui-field-control';
-      const noUpdate = document.createElement('option');
-      noUpdate.value = '';
-      noUpdate.textContent = 'Install a new plugin';
-      updatePlugin.append(noUpdate);
       const installedPluginIds = new Set(
         installedPlugins.map((plugin) => plugin.id).filter((id) => typeof id === 'string'),
       );
-      for (const plugin of installedPlugins) {
-        if (typeof plugin.id !== 'string') continue;
-        const option = document.createElement('option');
-        option.value = plugin.id;
-        option.textContent = `${plugin.name} (${plugin.id} · v${plugin.version})`;
-        updatePlugin.append(option);
+      const verifiedPackages = catalog.packages
+        .filter(
+          (entry) =>
+            entry &&
+            typeof entry.id === 'string' &&
+            typeof entry.version === 'string' &&
+            typeof entry.source_repository === 'string' &&
+            typeof entry.source_commit === 'string' &&
+            typeof entry.source_release_tag === 'string' &&
+            typeof entry.source_release_asset === 'string' &&
+            typeof entry.payload_sha256 === 'string' &&
+            /^[a-f0-9]{64}$/.test(entry.payload_sha256) &&
+            Number.isSafeInteger(entry.payload_size_bytes),
+        )
+        .sort((left, right) =>
+          left.id === right.id
+            ? left.version.localeCompare(right.version, undefined, { numeric: true })
+            : left.id.localeCompare(right.id),
+        );
+      if (!verifiedPackages.length) {
+        state.remove();
+        const empty = document.createElement('p');
+        empty.className = 'muted-copy';
+        empty.textContent = 'The verified plugin catalog contains no installable packages.';
+        section.append(empty);
+        return;
       }
-      updateLabel.append(updatePlugin);
+      const catalogInfo = document.createElement('p');
+      catalogInfo.className = 'muted-copy';
+      catalogInfo.textContent = `Verified catalog SHA-256 ${catalog.sha256.slice(0, 12)}… · expires ${new Date(catalog.expires_at_unix * 1000).toLocaleString()}`;
+      const packageLabel = document.createElement('label');
+      packageLabel.textContent = 'Package from verified catalog';
+      const packageSelect = document.createElement('select');
+      packageSelect.className = 'ui-field-control';
+      packageSelect.required = true;
+      const choosePackage = document.createElement('option');
+      choosePackage.value = '';
+      choosePackage.textContent = 'Choose a plugin and version';
+      packageSelect.append(choosePackage);
+      verifiedPackages.forEach((plugin, index) => {
+        const option = document.createElement('option');
+        option.value = String(index);
+        option.textContent = `${plugin.id} · v${plugin.version}${installedPluginIds.has(plugin.id) ? ' · update' : ''}`;
+        packageSelect.append(option);
+      });
+      packageLabel.append(packageSelect);
       const pluginLabel = document.createElement('label');
       pluginLabel.textContent = 'Plugin ID';
       const pluginId = document.createElement('input');
       pluginId.required = true;
-      pluginId.maxLength = 128;
-      pluginId.pattern = '[A-Za-z0-9._-]+';
-      pluginId.placeholder = 'example.notify';
+      pluginId.readOnly = true;
       pluginLabel.append(pluginId);
       const versionLabel = document.createElement('label');
-      versionLabel.textContent = 'Version requirement';
+      versionLabel.textContent = 'Verified version';
       const version = document.createElement('input');
       version.required = true;
-      version.maxLength = 128;
-      version.value = '*';
-      version.placeholder = '^1.2.0';
+      version.readOnly = true;
       versionLabel.append(version);
+      const provenance = document.createElement('p');
+      provenance.className = 'hint';
+      provenance.setAttribute('role', 'status');
+      provenance.textContent =
+        'Select a package to inspect its pinned GitHub source and Release asset.';
       const install = document.createElement('button');
       install.type = 'submit';
       install.className = 'ui-button ui-button--primary';
       install.textContent = 'Build and install';
+      install.disabled = true;
+      const selectedPackage = () =>
+        packageSelect.value === '' ? null : verifiedPackages[Number(packageSelect.value)] || null;
       const syncActionLabel = () => {
         const isUpdate = installedPluginIds.has(pluginId.value.trim());
         install.textContent = isUpdate ? 'Build plugin update' : 'Build and install';
       };
-      updatePlugin.addEventListener('change', () => {
-        pluginId.value = updatePlugin.value;
+      packageSelect.addEventListener('change', () => {
+        const selected = selectedPackage();
+        if (!selected) {
+          pluginId.value = '';
+          version.value = '';
+          install.disabled = true;
+          provenance.textContent =
+            'Select a package to inspect its pinned GitHub source and Release asset.';
+          syncActionLabel();
+          return;
+        }
+        pluginId.value = selected.id;
+        version.value = `=${selected.version}`;
+        install.disabled = false;
+        provenance.textContent = `${selected.source_repository}@${selected.source_commit} · GitHub Release ${selected.source_release_tag}/${selected.source_release_asset} · SHA-256 ${selected.payload_sha256}`;
         syncActionLabel();
       });
-      pluginId.addEventListener('input', () => {
-        if (pluginId.value.trim() !== updatePlugin.value) updatePlugin.value = '';
-        syncActionLabel();
-      });
-      form.append(updateLabel, pluginLabel, versionLabel, install);
+      form.append(catalogInfo, packageLabel, pluginLabel, versionLabel, provenance, install);
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        if (!form.reportValidity()) return;
+        const selected = selectedPackage();
+        if (!selected || !form.reportValidity()) return;
         install.disabled = true;
         const jobId = crypto.randomUUID();
         const installRequest = {
           id: jobId,
-          plugin_id: pluginId.value.trim(),
-          version_requirement: version.value.trim(),
+          plugin_id: selected.id,
+          version_requirement: `=${selected.version}`,
         };
         rememberPendingPluginInstall(installRequest);
         try {
@@ -2636,8 +2849,8 @@ function renderPluginBuilderInstall(root) {
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
               job_id: jobId,
-              plugin_id: pluginId.value.trim(),
-              version_requirement: version.value.trim(),
+              plugin_id: selected.id,
+              version_requirement: `=${selected.version}`,
             }),
           });
           toast(
@@ -2750,7 +2963,7 @@ function renderPluginBuilderInstall(root) {
     .catch((error) => {
       state.textContent = errorMessage(
         error,
-        'Plugin installation is unavailable while generated artifacts lack independent verification.',
+        'The verified plugin catalog could not be loaded. Check its configured GitHub commit pin, expiry, and server connectivity.',
       );
     });
 }
@@ -12164,7 +12377,9 @@ async function updateCatalogWorkloadWithRollback(
         catalogWorkloadCreateInput(nextEntry, nextEntry.package.image),
       );
     }
-    if (hadApfsAllocation || volumeCopies.length) await confirmAdministratorElevation();
+    if (hadApfsAllocation || volumeCopies.length || volumeCompressionChanges.length) {
+      await confirmAdministratorElevation();
+    }
     if (imageChanged) {
       await pluginOperation(runtimePlugin, 'pull_image', { image: nextEntry.package.image });
     }
@@ -13007,18 +13222,38 @@ function composeProxyPublicationInputs(item, configuration) {
     const externalBind = String(configuration.externalBind || '').trim();
     const publicAddress = String(configuration.publicAddress || '').trim();
     const ipv4Pattern = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-    if (!ipv4Pattern.test(externalBind)) {
-      throw new Error('Enter the private LAN IPv4 address used by the external proxy listener.');
-    }
-    if (!ipv4Pattern.test(publicAddress)) {
-      throw new Error('Enter the public IPv4 address for the DNS record.');
+    const isIpv6 = publicAddress.includes(':');
+    const isGlobalIpv6Literal = (value) => {
+      if (!value.includes(':')) return false;
+      try {
+        new URL(`http://[${value}]/`);
+      } catch {
+        return false;
+      }
+      const firstSegment = Number.parseInt(value.split(':', 1)[0] || '0', 16);
+      return firstSegment >= 0x2000 && firstSegment <= 0x3fff;
+    };
+    if (isIpv6) {
+      if (!isGlobalIpv6Literal(publicAddress)) {
+        throw new Error('Enter a stable global IPv6 address assigned to the proxy host.');
+      }
+      if (!String(configuration.vpnBind || '').trim()) {
+        throw new Error('Enter a private or VPN address for the IPv6 fallback listener.');
+      }
+    } else {
+      if (!ipv4Pattern.test(externalBind)) {
+        throw new Error('Enter the private LAN IPv4 address used by the external proxy listener.');
+      }
+      if (!ipv4Pattern.test(publicAddress)) {
+        throw new Error('Enter the public IPv4 address for the DNS record.');
+      }
     }
     publications.push({
       id,
       app_id: item.id,
       provider_id: providerId,
       hostname,
-      bind_address: externalBind,
+      bind_address: isIpv6 ? publicAddress : externalBind,
       upstream_port: publishedPort.host_port,
       // The DNS/proxy saga activates this route only after the desired DNS record is applied.
       mode: 'vpn_only',
@@ -13029,7 +13264,8 @@ function composeProxyPublicationInputs(item, configuration) {
         publication_id: id,
         hostname,
         public_address: publicAddress,
-        proxy_address: externalBind,
+        proxy_address: isIpv6 ? publicAddress : externalBind,
+        vpn_bind_address: isIpv6 ? String(configuration.vpnBind || '').trim() : null,
         external_port: 443,
         proxy_port: 443,
         protocol: 'tcp',
@@ -13122,7 +13358,7 @@ function renderComposeProxyFields(item) {
   const hint = document.createElement('p');
   hint.className = 'hint';
   hint.textContent =
-    'Optional. Choose the published TCP port that serves this app. External HTTPS publication requires an explicitly selected public DNS provider and applies DNS before the proxy route.';
+    'Optional. Choose the published TCP port that serves this app. External HTTPS requires a configured DNS and firewall provider. IPv4 uses a private listener; IPv6 binds the exact stable global address and requires a separate VPN fallback. No network changes happen until you confirm deployment.';
   const enabled = document.createElement('input');
   enabled.type = 'checkbox';
   const enabledLabel = document.createElement('label');
@@ -13195,10 +13431,10 @@ function renderComposeProxyFields(item) {
     { placeholder: '192.168.1.10' },
   );
   const publicAddress = managerTextField(
-    'Public IPv4 address for DNS',
+    'Public IPv4 or stable global IPv6 address',
     'proxy-public-address',
     '',
-    { placeholder: '203.0.113.10' },
+    { placeholder: '203.0.113.10 or 2001:4860:4860::8888' },
   );
   const fields = [
     upstreamPortLabel,
@@ -13210,18 +13446,23 @@ function renderComposeProxyFields(item) {
     publicAddress,
   ];
   const updateVisibility = () => {
+    const ipv6 = publicAddress.querySelector('input').value.includes(':');
     for (const field of fields) field.hidden = !enabled.checked;
     upstreamPort.required = enabled.checked;
     hostname.querySelector('input').required = enabled.checked;
-    vpnBind.hidden = !enabled.checked || exposure.value === 'external';
-    vpnBind.querySelector('input').required = enabled.checked && exposure.value !== 'external';
-    externalBind.hidden = !enabled.checked || exposure.value === 'vpn';
-    externalBind.querySelector('input').required = enabled.checked && exposure.value !== 'vpn';
+    vpnBind.hidden =
+      !enabled.checked || (exposure.value === 'external' && !ipv6);
+    vpnBind.querySelector('input').required =
+      enabled.checked && (exposure.value !== 'external' || ipv6);
+    externalBind.hidden = !enabled.checked || exposure.value === 'vpn' || ipv6;
+    externalBind.querySelector('input').required =
+      enabled.checked && exposure.value !== 'vpn' && !ipv6;
     publicAddress.hidden = !enabled.checked || exposure.value === 'vpn';
     publicAddress.querySelector('input').required = enabled.checked && exposure.value !== 'vpn';
   };
   enabled.onchange = updateVisibility;
   exposure.onchange = updateVisibility;
+  publicAddress.querySelector('input').oninput = updateVisibility;
   updateVisibility();
   fieldset.append(legend, hint, enabledLabel, ...fields);
   return {
@@ -16761,7 +17002,11 @@ async function pluginOperation(pluginId, operation, input, options = {}) {
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
     (['containers.docker', 'containers.podman'].includes(pluginId) &&
-      operation === 'purge_managed_volumes') ||
+      [
+        'purge_managed_volumes',
+        'set_managed_volume_compression',
+        'recompress_managed_volume',
+      ].includes(operation)) ||
     (pluginId === 'storage.raid' && ['create_array', 'assemble_array'].includes(operation)) ||
     (pluginId === 'storage.core' &&
       [
@@ -18250,6 +18495,7 @@ const unifiedRestoreProviders = [
     list: 'list',
     versions: 'list_versions',
     verify: 'verify',
+    contents: 'list_contents',
     restore: 'restore',
     versionField: 'version',
     verifyField: 'version',
@@ -18621,6 +18867,112 @@ async function renderUnifiedBackupRestoreWorkspace(
               }
             };
             actions.append(verify);
+            if (provider.contents) {
+              const browse = ui.button('Browse manifest', { variant: 'ghost' });
+              const contentsPanel = document.createElement('section');
+              contentsPanel.className = 'backup-manifest-browser';
+              contentsPanel.hidden = true;
+              const contentsStatus = document.createElement('p');
+              contentsStatus.className = 'hint';
+              contentsStatus.setAttribute('role', 'status');
+              contentsStatus.setAttribute('aria-live', 'polite');
+              const contentsList = document.createElement('div');
+              contentsList.className = 'backup-manifest-entries';
+              const contentsMore = ui.button('Load more', { variant: 'ghost' });
+              contentsMore.hidden = true;
+              contentsPanel.append(contentsStatus, contentsList, contentsMore);
+              let contentsPrefix = '';
+              let contentsOffset = 0;
+              const loadContents = async (prefix, offset = 0, append = false) => {
+                contentsStatus.textContent = 'Loading backup manifest entries…';
+                contentsMore.disabled = true;
+                try {
+                  const page = await pluginOperation(provider.id, provider.contents, {
+                    id: plan.id,
+                    version,
+                    prefix,
+                    offset,
+                    limit: 50,
+                  });
+                  if (!page || !Array.isArray(page.entries) || page.prefix !== prefix) {
+                    throw new Error('Backup provider returned an invalid content inventory.');
+                  }
+                  contentsPrefix = prefix;
+                  if (!append) contentsList.replaceChildren();
+                  if (!append && prefix) {
+                    const parent = ui.button('Up one folder', { variant: 'ghost' });
+                    parent.onclick = () =>
+                      loadContents(prefix.split('/').slice(0, -1).join('/')).catch((error) => {
+                        contentsStatus.textContent = errorMessage(
+                          error,
+                          'Backup manifest could not be loaded.',
+                        );
+                      });
+                    contentsList.append(parent);
+                  }
+                  for (const entry of page.entries) {
+                    if (
+                      !entry ||
+                      typeof entry.path !== 'string' ||
+                      !entry.path ||
+                      entry.path.startsWith('/') ||
+                      entry.path.split('/').some((part) => !part || part === '.' || part === '..') ||
+                      !['file', 'directory'].includes(entry.kind)
+                    ) {
+                      throw new Error('Backup provider returned an unsafe manifest path.');
+                    }
+                    const row = document.createElement('div');
+                    row.className = 'backup-manifest-entry';
+                    if (entry.kind === 'directory') {
+                      const openFolder = ui.button(entry.path.split('/').at(-1), {
+                        variant: 'ghost',
+                        icon: 'folder',
+                      });
+                      openFolder.onclick = () =>
+                        loadContents(entry.path).catch((error) => {
+                          contentsStatus.textContent = errorMessage(
+                            error,
+                            'Backup manifest could not be loaded.',
+                          );
+                        });
+                      row.append(openFolder);
+                    } else {
+                      const name = document.createElement('span');
+                      name.textContent = entry.path.split('/').at(-1);
+                      const detail = document.createElement('span');
+                      detail.className = 'hint';
+                      detail.textContent =
+                        entry.size === undefined ? 'File' : `${displayBytes(entry.size)} · File`;
+                      row.append(name, detail);
+                    }
+                    contentsList.append(row);
+                  }
+                  contentsOffset = Number.isSafeInteger(page.next_offset)
+                    ? page.next_offset
+                    : offset + page.entries.length;
+                  contentsMore.hidden = page.has_more !== true;
+                  contentsStatus.textContent =
+                    'Manifest names are shown without reading file contents. Verify integrity before restoring.';
+                } catch (error) {
+                  contentsStatus.textContent = errorMessage(
+                    error,
+                    'Backup manifest could not be loaded.',
+                  );
+                } finally {
+                  contentsMore.disabled = false;
+                }
+              };
+              browse.onclick = () => {
+                contentsPanel.hidden = !contentsPanel.hidden;
+                if (!contentsPanel.hidden && !contentsList.children.length) {
+                  return loadContents('').catch(() => {});
+                }
+              };
+              contentsMore.onclick = () =>
+                loadContents(contentsPrefix, contentsOffset, true).catch(() => {});
+              actions.append(browse);
+              versionCard.append(contentsPanel);
+            }
             const restoreForm = document.createElement('form');
             restoreForm.className = 'manager-form backup-restore-form';
             const destinationLabel = document.createElement('label');
@@ -21824,7 +22176,7 @@ function simpleOperationExample(value) {
   const textEncoder = new TextEncoder();
   const budget = { fields: 0, values: maximumValues };
   const validName = (name) => /^[A-Za-z0-9._-]{1,128}$/.test(name);
-  const simpleValue = (item, objectDepth = 0) => {
+  const simpleValue = (item, objectDepth = 0, arrayDepth = 0) => {
     if (budget.values <= 0) return false;
     budget.values -= 1;
     if (item === null || typeof item === 'boolean') return true;
@@ -21832,8 +22184,9 @@ function simpleOperationExample(value) {
     if (typeof item === 'string') return textEncoder.encode(item).length <= maximumStringBytes;
     if (Array.isArray(item)) {
       return (
+        arrayDepth < 2 &&
         item.length <= maximumValues &&
-        item.every((entry) => !Array.isArray(entry) && simpleValue(entry, objectDepth))
+        item.every((entry) => simpleValue(entry, objectDepth, arrayDepth + 1))
       );
     }
     if (typeof item !== 'object' || objectDepth >= maximumObjectDepth) return false;
@@ -21844,7 +22197,7 @@ function simpleOperationExample(value) {
     budget.fields += names.length;
     return (
       budget.fields <= maximumTotalFields &&
-      Object.values(item).every((entry) => simpleValue(entry, objectDepth + 1))
+      Object.values(item).every((entry) => simpleValue(entry, objectDepth + 1, 0))
     );
   };
   if (
@@ -22414,6 +22767,9 @@ function pluginOperationSchemaFields(schema) {
       let itemType = null;
       let itemOptions = null;
       let itemChildren = null;
+      let nestedItemType = null;
+      let nestedItemOptions = null;
+      let nestedItemFormat = null;
       let options = null;
       let children = null;
       if (type === 'object') {
@@ -22452,7 +22808,57 @@ function pluginOperationSchemaFields(schema) {
         if (Object.hasOwn(property, 'enum')) {
           throw new Error('This plugin declares unsupported array enum values.');
         }
-        if (itemType === 'object') {
+        if (itemType === 'array') {
+          const nestedItems = property.items.items;
+          if (
+            Object.keys(property.items).some((key) => !['type', 'items'].includes(key)) ||
+            !nestedItems ||
+            typeof nestedItems !== 'object' ||
+            Array.isArray(nestedItems)
+          ) {
+            throw new Error('This plugin declares an unsupported nested array field.');
+          }
+          nestedItemType = nestedItems.type;
+          if (
+            !['string', 'boolean', 'integer', 'number'].includes(nestedItemType) ||
+            Object.keys(nestedItems).some((key) => !['type', 'enum', 'format'].includes(key))
+          ) {
+            throw new Error('Nested plugin arrays must contain primitive values.');
+          }
+          if (Object.hasOwn(nestedItems, 'enum')) {
+            nestedItemOptions = nestedItems.enum;
+            if (
+              nestedItemType !== 'string' ||
+              !Array.isArray(nestedItemOptions) ||
+              nestedItemOptions.length < 1 ||
+              nestedItemOptions.length > 32 ||
+              nestedItemOptions.some(
+                (value) =>
+                  typeof value !== 'string' ||
+                  value.length < 1 ||
+                  value.length > 128 ||
+                  (nestedItems.format === 'char' && Array.from(value).length !== 1),
+              ) ||
+              new Set(nestedItemOptions).size !== nestedItemOptions.length
+            ) {
+              throw new Error('This plugin declares invalid nested array enum options.');
+            }
+          }
+          if (
+            Object.hasOwn(nestedItems, 'format') &&
+            !(
+              (nestedItemType === 'string' && nestedItems.format === 'char') ||
+              (nestedItemType === 'integer' &&
+                ['int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64'].includes(
+                  nestedItems.format,
+                )) ||
+              (nestedItemType === 'number' && nestedItems.format === 'float32')
+            )
+          ) {
+            throw new Error('This plugin declares an unsupported nested item format.');
+          }
+          nestedItemFormat = nestedItems.format ?? null;
+        } else if (itemType === 'object') {
           if (
             objectDepth >= 4 ||
             property.items.additionalProperties !== false ||
@@ -22529,6 +22935,9 @@ function pluginOperationSchemaFields(schema) {
         itemType,
         itemOptions,
         itemChildren,
+        nestedItemType,
+        nestedItemOptions,
+        nestedItemFormat,
         options,
         children,
         required: required.has(name),
@@ -22589,6 +22998,10 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
               if (item.itemGroups) {
                 for (const entry of item.itemGroups) {
                   entry.remove.disabled = disabled;
+                  if (entry.add) entry.add.disabled = disabled;
+                  if (entry.inputs) entry.inputs.forEach((input) => (input.disabled = disabled));
+                  if (entry.valueRemovals)
+                    entry.valueRemovals.forEach((remove) => (remove.disabled = disabled));
                   setDisabled(entry.fields, disabled);
                 }
               }
@@ -22604,6 +23017,39 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
         fields.push({ ...field, fields: nestedFields, includeInput });
         continue;
       }
+      const nestedValueMatches = (item) => {
+        if (field.nestedItemOptions) {
+          return (
+            typeof item === 'string' &&
+            field.nestedItemOptions.includes(item) &&
+            (field.nestedItemFormat !== 'char' || Array.from(item).length === 1)
+          );
+        }
+        if (field.nestedItemType === 'string') {
+          return (
+            typeof item === 'string' &&
+            (field.nestedItemFormat !== 'char' || Array.from(item).length === 1)
+          );
+        }
+        if (field.nestedItemType === 'boolean') return typeof item === 'boolean';
+        if (field.nestedItemType === 'integer') {
+          if (!Number.isSafeInteger(item)) return false;
+          const limits = {
+            int8: [-128, 127],
+            int16: [-32768, 32767],
+            int32: [-2147483648, 2147483647],
+            uint8: [0, 255],
+            uint16: [0, 65535],
+            uint32: [0, 4294967295],
+          }[field.nestedItemFormat];
+          return !limits || (item >= limits[0] && item <= limits[1]);
+        }
+        return (
+          typeof item === 'number' &&
+          Number.isFinite(item) &&
+          (field.nestedItemFormat !== 'float32' || Math.abs(item) <= 3.4028234663852886e38)
+        );
+      };
       const validExample = field.options
         ? typeof example === 'string' && field.options.includes(example)
         : field.type === 'string'
@@ -22615,25 +23061,202 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
               : field.type === 'number'
                 ? typeof example === 'number' && Number.isFinite(example)
                 : Array.isArray(example) &&
-                  (field.itemChildren
-                    ? example.every(
-                        (item) => item && typeof item === 'object' && !Array.isArray(item),
-                      )
-                    : example.every((item) =>
-                        field.itemOptions
-                          ? typeof item === 'string' && field.itemOptions.includes(item)
-                          : field.itemType === 'string'
-                            ? typeof item === 'string'
-                            : field.itemType === 'boolean'
-                              ? typeof item === 'boolean'
-                              : field.itemType === 'integer'
-                                ? Number.isSafeInteger(item)
-                                : typeof item === 'number' && Number.isFinite(item),
-                      ));
+                  (field.itemType === 'array'
+                    ? example.every((list) => Array.isArray(list) && list.every(nestedValueMatches))
+                    : field.itemChildren
+                      ? example.every(
+                          (item) => item && typeof item === 'object' && !Array.isArray(item),
+                        )
+                      : example.every((item) =>
+                          field.itemOptions
+                            ? typeof item === 'string' && field.itemOptions.includes(item)
+                            : field.itemType === 'string'
+                              ? typeof item === 'string'
+                              : field.itemType === 'boolean'
+                                ? typeof item === 'boolean'
+                                : field.itemType === 'integer'
+                                  ? Number.isSafeInteger(item)
+                                  : typeof item === 'number' && Number.isFinite(item),
+                        ));
       const initial =
         Object.hasOwn(exampleObject, field.name) && validExample ? example : undefined;
       let input;
       let choiceInputs = null;
+      if (field.type === 'array' && field.itemType === 'array') {
+        const group = document.createElement('fieldset');
+        group.className = 'ui-field ui-nested-array';
+        const legend = document.createElement('legend');
+        legend.textContent = humanizeField(field.name);
+        group.append(legend);
+        const rows = document.createElement('div');
+        rows.className = 'ui-object-array-items';
+        const itemGroups = [];
+        const maxValues = 4096;
+        const totalValues = () =>
+          itemGroups.reduce((total, entry) => total + entry.inputs.length, 0);
+        const totalNodes = () => itemGroups.length + totalValues();
+        const addList = document.createElement('button');
+        addList.type = 'button';
+        addList.className = 'button button-secondary button-small';
+        addList.textContent = 'Add list';
+        addList.onclick = () => addNestedList();
+        const updateLimits = () => {
+          const atLimit = totalNodes() >= maxValues;
+          addList.disabled = atLimit;
+          itemGroups.forEach((entry) => {
+            entry.add.disabled = atLimit;
+            entry.add.setAttribute('aria-disabled', String(atLimit));
+          });
+          addList.setAttribute('aria-disabled', String(addList.disabled));
+        };
+        const createScalarInput = (value) => {
+          if (field.nestedItemOptions) {
+            const select = document.createElement('select');
+            const empty = document.createElement('option');
+            empty.value = '';
+            empty.textContent = 'Select a value';
+            select.append(empty);
+            for (const optionValue of field.nestedItemOptions) {
+              const option = document.createElement('option');
+              option.value = optionValue;
+              option.textContent = optionValue;
+              select.append(option);
+            }
+            select.value = typeof value === 'string' ? value : '';
+            select.required = true;
+            return select;
+          }
+          const control = document.createElement('input');
+          control.type =
+            field.nestedItemType === 'boolean'
+              ? 'checkbox'
+              : field.nestedItemType === 'string'
+                ? 'text'
+                : 'number';
+          if (control.type === 'checkbox') {
+            control.checked = typeof value === 'boolean' ? value : false;
+          } else {
+            control.value = value === undefined ? '' : String(value);
+            control.required = field.nestedItemType !== 'string';
+            if (field.nestedItemFormat === 'char') control.maxLength = 2;
+            control.step = field.nestedItemType === 'integer' ? '1' : 'any';
+            const numericLimits = {
+              int8: [-128, 127],
+              int16: [-32768, 32767],
+              int32: [-2147483648, 2147483647],
+              uint8: [0, 255],
+              uint16: [0, 65535],
+              uint32: [0, 4294967295],
+            }[field.nestedItemFormat];
+            if (numericLimits) {
+              control.min = String(numericLimits[0]);
+              control.max = String(numericLimits[1]);
+            }
+          }
+          return control;
+        };
+        const addNestedList = (values = []) => {
+          if (totalNodes() >= maxValues) return;
+          const row = document.createElement('fieldset');
+          row.className = 'ui-field ui-object-group ui-object-array-item';
+          const rowLegend = document.createElement('legend');
+          const remove = document.createElement('button');
+          remove.type = 'button';
+          remove.className = 'button button-secondary button-small';
+          const inputs = [];
+          const entry = { row, legend: rowLegend, remove, inputs, valueRemovals: [], add: null };
+          itemGroups.push(entry);
+          const labelList = () =>
+            `${humanizeField(field.name)} list ${itemGroups.indexOf(entry) + 1}`;
+          rowLegend.textContent = labelList();
+          remove.textContent = 'Remove list';
+          remove.setAttribute('aria-label', `Remove ${labelList()}`);
+          rowLegend.append(' ', remove);
+          row.append(rowLegend);
+          const valuesElement = document.createElement('div');
+          valuesElement.className = 'ui-object-array-items';
+          const addValue = (value) => {
+            if (totalNodes() >= maxValues) return;
+            const valueRow = document.createElement('div');
+            valueRow.className = 'ui-field';
+            const itemLabel = document.createElement('label');
+            itemLabel.className = 'ui-field';
+            itemLabel.append(
+              document.createTextNode(`${humanizeField(field.name)} value ${inputs.length + 1}`),
+            );
+            const control = createScalarInput(value);
+            control.name = `${field.name}[]`;
+            control.className = 'ui-field-control';
+            itemLabel.append(control);
+            const removeValue = document.createElement('button');
+            removeValue.type = 'button';
+            removeValue.className = 'button button-secondary button-small';
+            removeValue.textContent = 'Remove item';
+            removeValue.setAttribute(
+              'aria-label',
+              `Remove value ${inputs.length + 1} from ${labelList()}`,
+            );
+            removeValue.onclick = () => {
+              const index = inputs.indexOf(control);
+              if (index >= 0) inputs.splice(index, 1);
+              const removeIndex = entry.valueRemovals.indexOf(removeValue);
+              if (removeIndex >= 0) entry.valueRemovals.splice(removeIndex, 1);
+              valueRow.remove();
+              inputs.forEach((_input, itemIndex) => {
+                const itemName = `${humanizeField(field.name)} value ${itemIndex + 1}`;
+                const inputLabel = inputs[itemIndex].parentNode;
+                if (inputLabel?.firstChild?.nodeType === 3)
+                  inputLabel.firstChild.textContent = itemName;
+                entry.valueRemovals[itemIndex]?.setAttribute(
+                  'aria-label',
+                  `Remove value ${itemIndex + 1} from ${labelList()}`,
+                );
+              });
+              updateLimits();
+            };
+            valueRow.append(itemLabel, removeValue);
+            valuesElement.append(valueRow);
+            inputs.push(control);
+            entry.valueRemovals.push(removeValue);
+            updateLimits();
+          };
+          const add = document.createElement('button');
+          add.type = 'button';
+          add.className = 'button button-secondary button-small';
+          add.textContent = 'Add item';
+          add.setAttribute('aria-label', `Add item to ${labelList()}`);
+          add.onclick = () => addValue();
+          entry.add = add;
+          values.forEach((value) => addValue(value));
+          remove.onclick = () => {
+            row.remove();
+            const index = itemGroups.indexOf(entry);
+            if (index >= 0) itemGroups.splice(index, 1);
+            itemGroups.forEach((item, itemIndex) => {
+              const listName = `${humanizeField(field.name)} list ${itemIndex + 1}`;
+              item.legend.replaceChildren(document.createTextNode(listName + ' '), item.remove);
+              item.remove.setAttribute('aria-label', `Remove ${listName}`);
+              item.add.setAttribute('aria-label', `Add item to ${listName}`);
+            });
+            updateLimits();
+          };
+          row.append(valuesElement, add);
+          rows.append(row);
+          updateLimits();
+        };
+        if (Array.isArray(initial)) initial.forEach((values) => addNestedList(values));
+        if (field.description) {
+          const hint = document.createElement('span');
+          hint.className = 'hint';
+          hint.textContent = field.description;
+          group.append(rows, addList, hint);
+        } else {
+          group.append(rows, addList);
+        }
+        parent.append(group);
+        fields.push({ ...field, input: addList, itemGroups });
+        continue;
+      }
       if (field.type === 'array' && field.itemChildren) {
         const group = document.createElement('fieldset');
         group.className = 'ui-field ui-object-array';
@@ -22802,6 +23425,58 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
         }
         if (field.type === 'array' && field.itemChildren) {
           const value = field.itemGroups.map((item) => collectFields(item.fields));
+          if (field.required || value.length) values[field.name] = value;
+          continue;
+        }
+        if (field.type === 'array' && field.itemType === 'array') {
+          const value = field.itemGroups.map((list) =>
+            list.inputs.map((item) => {
+              if (field.nestedItemOptions) {
+                if (!field.nestedItemOptions.includes(item.value)) {
+                  throw new Error(
+                    `${humanizeField(field.name)} contains an invalid listed option.`,
+                  );
+                }
+                return item.value;
+              }
+              if (field.nestedItemType === 'string') {
+                if (
+                  item.value.length > 65_536 ||
+                  (field.nestedItemFormat === 'char' && Array.from(item.value).length !== 1)
+                ) {
+                  throw new Error(`${humanizeField(field.name)} contains an oversized string.`);
+                }
+                return item.value;
+              }
+              if (field.nestedItemType === 'boolean') return item.checked;
+              const parsed = Number(item.value);
+              const integerLimits = {
+                int8: [-128, 127],
+                int16: [-32768, 32767],
+                int32: [-2147483648, 2147483647],
+                uint8: [0, 255],
+                uint16: [0, 65535],
+                uint32: [0, 4294967295],
+              }[field.nestedItemFormat];
+              if (
+                item.value.trim() === '' ||
+                !Number.isFinite(parsed) ||
+                (field.nestedItemType === 'integer' && !Number.isSafeInteger(parsed)) ||
+                (integerLimits && (parsed < integerLimits[0] || parsed > integerLimits[1])) ||
+                (field.nestedItemFormat === 'uint64' && parsed < 0) ||
+                (field.nestedItemFormat === 'float32' && Math.abs(parsed) > 3.4028234663852886e38)
+              ) {
+                throw new Error(
+                  `${humanizeField(field.name)} contains an invalid ${field.nestedItemType} value.`,
+                );
+              }
+              return parsed;
+            }),
+          );
+          const valueCount = value.reduce((total, list) => total + list.length, value.length);
+          if (valueCount > 4096) {
+            throw new Error(`${humanizeField(field.name)} exceeds the nested list item limit.`);
+          }
           if (field.required || value.length) values[field.name] = value;
           continue;
         }

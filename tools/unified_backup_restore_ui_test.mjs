@@ -134,6 +134,20 @@ const context = vm.createContext({
         },
       ];
     }
+    if (plugin === 'backup.core' && operation === 'list_contents') {
+      return {
+        prefix: input.prefix,
+        offset: input.offset,
+        has_more: false,
+        entries:
+          input.prefix === ''
+            ? [
+                { path: 'photos', kind: 'directory' },
+                { path: 'readme.txt', kind: 'file', size: 5 },
+              ]
+            : [],
+      };
+    }
     if (plugin === 'backup.core' && operation === 'recover_restore_staging') {
       return { staging_removed: true };
     }
@@ -268,6 +282,40 @@ for (const provider of pluginIds) {
     `${provider} uses its declared integrity verification operation`,
   );
 }
+
+const browseManifest = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Browse manifest',
+);
+assert.ok(browseManifest, 'local restore provides a bounded manifest browser');
+await browseManifest.onclick();
+assert.ok(
+  calls.some(
+    (call) =>
+      call.plugin === 'backup.core' &&
+      call.operation === 'list_contents' &&
+      call.input.prefix === '' &&
+      call.input.limit === 50,
+  ),
+  'manifest browsing uses a bounded root page',
+);
+assert.ok(
+  descendants(root).some((element) => element.textContent.includes('Verify integrity before restoring')),
+  'the UI distinguishes browsing metadata from verified content',
+);
+const openPhotos = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'photos',
+);
+assert.ok(openPhotos, 'manifest directories can be browsed');
+await openPhotos.onclick();
+assert.ok(
+  calls.some(
+    (call) =>
+      call.plugin === 'backup.core' &&
+      call.operation === 'list_contents' &&
+      call.input.prefix === 'photos',
+  ),
+  'opening a folder requests only its manifest prefix',
+);
 
 const recoveryForm = descendants(root).find(
   (element) => element.tagName === 'form' && element.className === 'manager-form',

@@ -273,6 +273,71 @@ for (const providerId of providers) {
   }
 }
 
+context.visiblePluginIds.add('network.external-exposure');
+const ipv6Item = {
+  id: 'compose-ipv6-web',
+  next: {
+    package: {
+      deployment: {
+        ports: [{ host_port: 18080, container_port: 8080, protocol: 'tcp' }],
+      },
+    },
+  },
+};
+const ipv6Editor = context.renderComposeProxyFields(ipv6Item);
+const ipv6Inputs = ipv6Editor.fieldset.querySelectorAll('input');
+const ipv6Selects = ipv6Editor.fieldset.querySelectorAll('select');
+ipv6Inputs[0].checked = true;
+ipv6Inputs[1].value = 'web.example.test';
+ipv6Inputs[2].value = 'fd00::10';
+ipv6Inputs[4].value = '2606:4700::20';
+ipv6Inputs[4].oninput();
+ipv6Selects[0].value = '18080';
+ipv6Selects[1].value = providers[0];
+ipv6Selects[2].value = 'external';
+ipv6Selects[2].onchange();
+assert.equal(ipv6Editor.fieldset.querySelectorAll('label')[5].hidden, false);
+assert.equal(ipv6Inputs[2].required, true);
+ipv6Selects[2].value = 'both';
+ipv6Selects[2].onchange();
+const ipv6ItemForRoutes = { id: ipv6Item.id, next: ipv6Item.next };
+const ipv6Publications = context.composeProxyPublicationInputs(
+  ipv6ItemForRoutes,
+  ipv6Editor.read(),
+);
+assert.equal(
+  ipv6Editor.fieldset.querySelectorAll('label')[6].hidden,
+  true,
+  'the IPv4-only listener field is hidden for a direct IPv6 exposure',
+);
+assert.equal(ipv6Publications[0].bind_address, 'fd00::10');
+assert.equal(ipv6Publications[1].bind_address, '2606:4700::20');
+assert.deepEqual(
+  JSON.parse(JSON.stringify(ipv6ItemForRoutes.proxyExposurePlan[0])),
+  {
+    id: 'compose-ipv6-web-external',
+    publication_id: 'compose-ipv6-web-external',
+    hostname: 'web.example.test',
+    public_address: '2606:4700::20',
+    proxy_address: '2606:4700::20',
+    vpn_bind_address: 'fd00::10',
+    external_port: 443,
+    proxy_port: 443,
+    protocol: 'tcp',
+  },
+  'IPv6 exposure binds the exact public address and retains a private/VPN fallback',
+);
+assert.throws(
+  () =>
+    context.composeProxyPublicationInputs(
+      { id: ipv6Item.id, next: ipv6Item.next },
+      { ...ipv6Editor.read(), vpnBind: '', exposure: 'external' },
+    ),
+  /VPN address for the IPv6 fallback/,
+  'external IPv6 requires a fallback address even without a separate VPN route',
+);
+context.visiblePluginIds.delete('network.external-exposure');
+
 const vpnOnlyEditor = context.renderComposeProxyFields({
   id: 'compose-without-exposure-provider',
   next: {

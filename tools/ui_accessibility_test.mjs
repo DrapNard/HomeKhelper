@@ -318,6 +318,33 @@ assert.equal(tabsContext.menuFocusDestination(3, 4, 'ArrowDown'), 0);
 assert.equal(tabsContext.menuFocusDestination(1, 4, 'Home'), 0);
 assert.equal(tabsContext.menuFocusDestination(1, 4, 'End'), 3);
 
+const visibleTabsContext = vm.createContext({});
+vm.runInContext(
+  `${functionSource('function tabDestination(', 'function visibleTabDestination(')}\n${namedFunctionSource('visibleTabDestination')}`,
+  visibleTabsContext,
+);
+const visibleAdminTab = { hidden: false, dataset: { settingsTab: 'access' } };
+const hiddenSecurityTab = { hidden: true, dataset: { settingsTab: 'security' } };
+const visibleAppsTab = { hidden: false, dataset: { settingsTab: 'apps' } };
+const visibleSettingsTabs = [visibleAdminTab, hiddenSecurityTab, visibleAppsTab];
+assert.ok(app.includes('const next = visibleTabDestination(tabs, tab, event.key);'));
+assert.ok(app.includes('if (!targetTab || targetTab.hidden) return;'));
+assert.equal(
+  visibleTabsContext.visibleTabDestination(visibleSettingsTabs, visibleAdminTab, 'ArrowRight'),
+  visibleAppsTab,
+  'keyboard navigation skips server settings tabs hidden from non-admins',
+);
+assert.equal(
+  visibleTabsContext.visibleTabDestination(visibleSettingsTabs, visibleAdminTab, 'End'),
+  visibleAppsTab,
+  'End selects the last visible server settings tab',
+);
+assert.equal(
+  visibleTabsContext.visibleTabDestination(visibleSettingsTabs, hiddenSecurityTab, 'ArrowRight'),
+  undefined,
+  'hidden admin tabs cannot become the keyboard navigation origin',
+);
+
 class TabStub {
   constructor(dataKey, value) {
     this.dataset = { [dataKey]: value };

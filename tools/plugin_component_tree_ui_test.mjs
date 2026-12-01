@@ -67,7 +67,12 @@ const context = vm.createContext({
   TextEncoder,
   document: {
     createElement: (tagName) => new ElementFixture(tagName),
-    createTextNode: (text) => ({ tagName: '#TEXT', textContent: String(text), children: [] }),
+    createTextNode: (text) => ({
+      tagName: '#TEXT',
+      nodeType: 3,
+      textContent: String(text),
+      children: [],
+    }),
   },
   humanizeField: (value) => value.replaceAll('_', ' '),
   errorMessage: (error, fallback) => error?.message || fallback,
@@ -190,6 +195,7 @@ assert.deepEqual(
   structuredInput,
 );
 assert.equal(context.simpleOperationExample({ values: [[[1]]] }), false);
+assert.equal(context.simpleOperationExample({ values: [[1, 2], [3]] }), true);
 assert.equal(context.simpleOperationExample({ 'invalid name': true }), false);
 let overDeepInput = true;
 for (let depth = 0; depth < 5; depth += 1) overDeepInput = { nested: overDeepInput };
@@ -402,9 +408,9 @@ const addEndpoint = endpointGroup.children.find(
 );
 assert.ok(addEndpoint, 'arrays of records expose an Add action');
 addEndpoint.onclick();
-const endpointRow = endpointGroup.children
-  .find((node) => node.className === 'ui-object-array-items')
-  .children[0];
+const endpointRow = endpointGroup.children.find(
+  (node) => node.className === 'ui-object-array-items',
+).children[0];
 const controls = [];
 const collectControls = (node) => {
   if (['INPUT', 'SELECT', 'TEXTAREA'].includes(node.tagName)) controls.push(node);
@@ -420,6 +426,145 @@ await endpointForm.onsubmit({ preventDefault() {} });
 assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
   endpoints: [{ host: 'node.local', port: 8443 }],
 });
+
+const matrixSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['matrix'],
+  properties: {
+    matrix: {
+      type: 'array',
+      items: { type: 'array', items: { type: 'integer', format: 'uint8' } },
+    },
+  },
+};
+const matrixOperation = {
+  id: 'apply_matrix',
+  input_example: { matrix: [[1, 2], [3]] },
+  input_schema: matrixSchema,
+};
+const matrixEditor = new ElementFixture('section');
+const matrixFeedback = new ElementFixture('div');
+const matrixForm = new ElementFixture('form');
+context.renderSchemaOperationEditor(
+  'fixture.matrix',
+  matrixOperation,
+  matrixEditor,
+  matrixFeedback,
+  matrixForm,
+  new ElementFixture('button'),
+);
+const matrixGroup = matrixForm.children.find((node) =>
+  node.className?.split(' ').includes('ui-nested-array'),
+);
+assert.ok(matrixGroup, 'list<list<primitive>> gets a guided list editor');
+const matrixRows = matrixGroup.children.find((node) =>
+  node.className?.split(' ').includes('ui-object-array-items'),
+);
+assert.equal(matrixRows.children.length, 2, 'nested list examples are rendered');
+const firstList = matrixRows.children[0];
+const addMatrixItem = firstList.children.find(
+  (node) => node.tagName === 'BUTTON' && node.textContent === 'Add item',
+);
+assert.ok(addMatrixItem);
+assert.match(addMatrixItem.getAttribute('aria-label'), /matrix list 1/i);
+addMatrixItem.onclick();
+const firstListInputs = firstList.children
+  .find((node) => node.className?.split(' ').includes('ui-object-array-items'))
+  .children.map((row) =>
+    row.children
+      .find((node) => node.tagName === 'LABEL')
+      .children.find((node) => node.tagName === 'INPUT'),
+  );
+assert.deepEqual(
+  firstListInputs.map((control) => control.value),
+  ['1', '2', ''],
+);
+firstListInputs[2].value = '4';
+const removeFirstValue = firstList.children
+  .find((node) => node.className?.split(' ').includes('ui-object-array-items'))
+  .children[0].children.find((node) => node.tagName === 'BUTTON');
+removeFirstValue.onclick();
+const updatedInputs = firstList.children
+  .find((node) => node.className?.split(' ').includes('ui-object-array-items'))
+  .children.map((row) =>
+    row.children
+      .find((node) => node.tagName === 'LABEL')
+      .children.find((node) => node.tagName === 'INPUT'),
+  );
+assert.deepEqual(
+  updatedInputs.map((control) => control.value),
+  ['2', '4'],
+);
+const addMatrixList = matrixGroup.children.find(
+  (node) => node.tagName === 'BUTTON' && node.textContent === 'Add list',
+);
+assert.ok(addMatrixList, 'outer list can be extended with a keyboard-accessible button');
+addMatrixList.onclick();
+const thirdList = matrixRows.children[2];
+const addToThirdList = thirdList.children.find(
+  (node) => node.tagName === 'BUTTON' && node.textContent === 'Add item',
+);
+addToThirdList.onclick();
+const thirdListInput = thirdList.children
+  .find((node) => node.className?.split(' ').includes('ui-object-array-items'))
+  .children[0].children.find((node) => node.tagName === 'LABEL')
+  .children.find((node) => node.tagName === 'INPUT');
+thirdListInput.value = '5';
+await matrixForm.onsubmit({ preventDefault() {} });
+assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
+  matrix: [[2, 4], [3], [5]],
+});
+const callsBeforeInvalidNestedValue = operationCalls.length;
+thirdListInput.value = '256';
+await matrixForm.onsubmit({ preventDefault() {} });
+assert.equal(operationCalls.length, callsBeforeInvalidNestedValue);
+assert.match(matrixFeedback.children[0].textContent, /invalid integer value/i);
+thirdListInput.value = '5';
+const removeSecondList = matrixRows.children[1].children
+  .find((node) => node.tagName === 'LEGEND')
+  .children.find((node) => node.tagName === 'BUTTON');
+assert.match(removeSecondList.getAttribute('aria-label'), /remove matrix list 2/i);
+removeSecondList.onclick();
+await matrixForm.onsubmit({ preventDefault() {} });
+assert.deepEqual(JSON.parse(JSON.stringify(operationCalls.at(-1)[2])), {
+  matrix: [[2, 4], [5]],
+});
+assert.match(
+  thirdList.children.find((node) => node.tagName === 'LEGEND').children[0].textContent,
+  /matrix list 2/i,
+  'removing a list updates the accessible labels of the remaining lists',
+);
+assert.throws(
+  () =>
+    context.pluginOperationSchemaFields({
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        invalid: {
+          type: 'array',
+          items: { type: 'array', items: { type: 'array', items: { type: 'string' } } },
+        },
+      },
+    }),
+  /primitive values/i,
+  'a third list layer remains unsupported by the UI schema contract',
+);
+const charListSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    characters: {
+      type: 'array',
+      items: { type: 'array', items: { type: 'string', format: 'char' } },
+    },
+  },
+};
+assert.equal(
+  context.pluginOperationSchemaFields(charListSchema)[0].nestedItemFormat,
+  'char',
+  'WIT char lists remain supported by the schema form',
+);
 
 const objectAtDepth = (depth) =>
   depth === 0

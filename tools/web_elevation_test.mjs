@@ -307,9 +307,11 @@ assert.ok(
     pluginBuilderUi.includes("json('/api/v1/plugins/external')") &&
     pluginBuilderUi.includes('job_id: jobId') &&
     pluginBuilderUi.includes('rememberPendingPluginInstall(installRequest)') &&
-    pluginBuilderUi.includes('plugin_id: pluginId.value.trim()') &&
-    pluginBuilderUi.includes('version_requirement: version.value.trim()'),
-  'plugin installation UI must send only a typed plugin ID and SemVer requirement to the trusted builder API',
+    pluginBuilderUi.includes('plugin_id: selected.id') &&
+    pluginBuilderUi.includes('version_requirement: `=${selected.version}`') &&
+    pluginBuilderUi.includes('pluginId.readOnly = true') &&
+    pluginBuilderUi.includes('version.readOnly = true'),
+  'plugin installation UI must send only the selected verified catalog ID and exact version to the builder API',
 );
 assert.ok(
   pluginBuilderUi.includes("const installedPlugins = await json('/api/v1/plugins/external');") &&
@@ -318,12 +320,11 @@ assert.ok(
   'plugin installation must stop when its installed-plugin inventory is unavailable instead of misclassifying updates as installs',
 );
 assert.ok(
-  pluginBuilderUi.includes('Update an installed plugin') &&
-    pluginBuilderUi.includes('Build plugin update') &&
-    pluginBuilderUi.includes("updatePlugin.addEventListener('change'") &&
-    pluginBuilderUi.includes('pluginId.value = updatePlugin.value') &&
+  pluginBuilderUi.includes('Build plugin update') &&
+    pluginBuilderUi.includes('syncActionLabel()') &&
+    pluginBuilderUi.includes('installedPluginIds.has(plugin.id)') &&
     pluginBuilderUi.includes('installedPluginIds.has(installRequest.plugin_id)'),
-  'the plugin builder UI must let administrators request an update for an installed plugin',
+  'the verified catalog UI must label installed packages as updates and submit the selected update request',
 );
 assert.ok(
   pluginBuilderUi.includes('Remove an installed plugin') &&
@@ -817,6 +818,24 @@ const pluginBuilderContext = vm.createContext({
     if (path.endsWith('/plugins/external')) {
       return [{ id: 'example.notify', name: 'Notifications', version: '1.0.0' }];
     }
+    if (path.endsWith('/plugins/catalog')) {
+      return {
+        sha256: 'a'.repeat(64),
+        expires_at_unix: 1_900_000_000,
+        packages: [
+          {
+            id: 'example.notify',
+            version: '1.2.3',
+            source_repository: 'homekhelper/example-notify',
+            source_commit: 'b'.repeat(40),
+            source_release_tag: 'v1.2.3',
+            source_release_asset: 'example-notify.wasm',
+            payload_sha256: 'c'.repeat(64),
+            payload_size_bytes: 4096,
+          },
+        ],
+      };
+    }
     if (path.endsWith('/generations/plugins/install')) {
       pluginBuilderPosts.push(JSON.parse(options.body || '{}'));
       return { state: 'queued', generation_id: 'generation-42' };
@@ -850,7 +869,7 @@ const collectPluginBuilderElements = (element) => {
 collectPluginBuilderElements(pluginBuilderRoot);
 const pluginUpdateSelect = pluginBuilderElements.find((element) => element.tagName === 'SELECT');
 const pluginIdInput = pluginBuilderElements.find(
-  (element) => element.tagName === 'INPUT' && element.pattern === '[A-Za-z0-9._-]+',
+  (element) => element.tagName === 'INPUT' && element.readOnly === true,
 );
 const pluginBuildButton = pluginBuilderElements.find(
   (element) => element.tagName === 'BUTTON' && element.type === 'submit',
@@ -859,19 +878,20 @@ assert.ok(pluginUpdateSelect && pluginIdInput && pluginBuildButton);
 assert.deepEqual(pluginBuilderRequests, [
   '/api/v1/generations/plugin-builder',
   '/api/v1/plugins/external',
+  '/api/v1/generations/plugins/catalog',
 ]);
 assert.equal(pluginUpdateSelect.children.length, 2, 'installed plugin appears as an update option');
-pluginUpdateSelect.value = 'example.notify';
+pluginUpdateSelect.value = '0';
 pluginUpdateSelect.listeners.get('change')();
 assert.equal(pluginIdInput.value, 'example.notify');
 assert.equal(pluginBuildButton.textContent, 'Build plugin update');
 const pluginInstallForm = pluginBuilderElements.find((element) => element.tagName === 'FORM');
 const pluginVersionInput = pluginBuilderElements.find(
-  (element) => element.tagName === 'INPUT' && element.value === '*',
+  (element) => element.tagName === 'INPUT' && element.readOnly === true && element !== pluginIdInput,
 );
-assert.ok(pluginInstallForm && pluginVersionInput, 'plugin install form exposes version input');
+assert.ok(pluginInstallForm && pluginVersionInput, 'plugin install form exposes a verified version');
 pluginInstallForm.reportValidity = () => true;
-pluginVersionInput.value = '^1.2.0';
+assert.equal(pluginVersionInput.value, '=1.2.3');
 let pluginSubmitPrevented = false;
 await pluginInstallForm.listeners.get('submit')({
   preventDefault() {
@@ -883,16 +903,17 @@ assert.deepEqual(pluginBuilderPosts, [
   {
     job_id: 'install-job-42',
     plugin_id: 'example.notify',
-    version_requirement: '^1.2.0',
+    version_requirement: '=1.2.3',
   },
 ]);
 assert.deepEqual(pluginBuilderRequests, [
   '/api/v1/generations/plugin-builder',
   '/api/v1/plugins/external',
+  '/api/v1/generations/plugins/catalog',
   '/api/v1/generations/plugins/install',
 ]);
 assert.deepEqual(JSON.parse(JSON.stringify(pluginBuilderEffects.pending)), [
-  { id: 'install-job-42', plugin_id: 'example.notify', version_requirement: '^1.2.0' },
+  { id: 'install-job-42', plugin_id: 'example.notify', version_requirement: '=1.2.3' },
 ]);
 assert.equal(
   pluginBuilderEffects.refreshes.length,
@@ -937,6 +958,56 @@ assert.ok(
 assert.ok(
   !failedPluginInventoryElements.some((element) => element.tagName === 'FORM'),
   'the UI must not offer install/update/removal while installed plugin state is unknown',
+);
+
+const missingVerifiedCatalogRoot = new TestElement();
+const missingVerifiedCatalogRequests = [];
+const missingVerifiedCatalogContext = vm.createContext({
+  document: { createElement: (tagName) => new TestElement(tagName) },
+  ui: { card: () => new TestElement('article') },
+  json: async (path) => {
+    missingVerifiedCatalogRequests.push(path);
+    if (path.endsWith('/plugin-builder')) return { configured: true };
+    if (path.endsWith('/plugins/external')) {
+      return [{ id: 'example.notify', name: 'Notifications', version: '1.0.0' }];
+    }
+    if (path.endsWith('/plugins/catalog')) {
+      throw new Error('verified GitHub catalog is unavailable');
+    }
+    throw new Error(`unexpected request: ${path}`);
+  },
+  settingsLaunchButton: (label) => {
+    const button = new TestElement('button');
+    button.textContent = label;
+    return button;
+  },
+  errorMessage: (error) => error.message,
+});
+vm.runInContext(pluginBuilderUi, missingVerifiedCatalogContext);
+missingVerifiedCatalogContext.renderPluginBuilderInstall(missingVerifiedCatalogRoot);
+await new Promise((resolve) => setTimeout(resolve, 0));
+const missingVerifiedCatalogElements = [];
+const collectMissingVerifiedCatalogElements = (element) => {
+  missingVerifiedCatalogElements.push(element);
+  for (const child of element.children) {
+    if (child instanceof TestElement) collectMissingVerifiedCatalogElements(child);
+  }
+};
+collectMissingVerifiedCatalogElements(missingVerifiedCatalogRoot);
+assert.deepEqual(missingVerifiedCatalogRequests, [
+  '/api/v1/generations/plugin-builder',
+  '/api/v1/plugins/external',
+  '/api/v1/generations/plugins/catalog',
+]);
+assert.ok(
+  missingVerifiedCatalogElements.some((element) =>
+    element.textContent.includes('verified GitHub catalog is unavailable'),
+  ),
+  'the UI must explain when the GitHub-verified plugin catalog is unavailable',
+);
+assert.ok(
+  !missingVerifiedCatalogElements.some((element) => element.tagName === 'FORM'),
+  'the UI must refuse install and update while the verified GitHub catalog is unavailable',
 );
 assert.ok(
   s3DestinationUi.includes('Older remote backup data will be deleted'),
@@ -1381,6 +1452,26 @@ for (const [plugin, operation, input] of [
       volumes: [{ name: 'config', mount_path: '/config' }],
       confirmation: 'PURGE MANAGED VOLUMES media-app',
     },
+  ],
+  [
+    'containers.docker',
+    'set_managed_volume_compression',
+    { id: 'media-app', volumes: [{ name: 'config', btrfs_compression: 'zstd' }] },
+  ],
+  [
+    'containers.docker',
+    'recompress_managed_volume',
+    { id: 'media-app', volumes: [{ name: 'config', btrfs_compression: 'zstd' }] },
+  ],
+  [
+    'containers.podman',
+    'set_managed_volume_compression',
+    { id: 'media-app', volumes: [{ name: 'config', btrfs_compression: 'zstd' }] },
+  ],
+  [
+    'containers.podman',
+    'recompress_managed_volume',
+    { id: 'media-app', volumes: [{ name: 'config', btrfs_compression: 'zstd' }] },
   ],
   ['storage.format', 'format', { device: 'test-only' }],
 ]) {

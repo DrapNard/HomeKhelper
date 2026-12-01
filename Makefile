@@ -41,6 +41,7 @@ check:
 	node tools/acl_quick_access_a11y_ui_test.mjs
 	node tools/file_acl_status_accessibility_ui_test.mjs
 	node tools/system_power_ui_contract_test.mjs
+	node tools/core_release_refresh_ui_test.mjs
 	node tools/nodes_identity_mapping_ui_test.mjs
 
 linux-ci-local:
