@@ -550,6 +550,11 @@ mod generated_integer_input {
 }
 
 #[cfg(test)]
+mod generated_nested_list_input {
+    include!("generated_nested_list_input.rs");
+}
+
+#[cfg(test)]
 mod tests {
     extern crate alloc;
 
@@ -787,6 +792,30 @@ mod tests {
         assert_eq!(
             round_trip,
             r#"{"name":"backup","retries":null,"tags":null}"#
+        );
+    }
+
+    #[test]
+    fn generated_nested_wit_lists_round_trip_bounded_guest_json() {
+        let input = super::generated_nested_list_input::NestedListInput {
+            optional_batches: Some(alloc::vec![
+                alloc::vec![alloc::string::String::from("first")],
+                alloc::vec![],
+            ]),
+            rows: alloc::vec![alloc::vec![0, u16::MAX], alloc::vec![]],
+        };
+        let encoded = super::encode_json(&input).expect("nested typed input is under the limit");
+        let decoded: super::generated_nested_list_input::NestedListInput =
+            super::decode_json(&encoded).expect("generated nested list JSON should decode");
+        assert_eq!(decoded, input);
+
+        let omitted: super::generated_nested_list_input::NestedListInput =
+            super::decode_json(br#"{"rows":[[0,65535],[]]}"#)
+                .expect("optional nested-list field can be omitted");
+        assert_eq!(omitted.optional_batches, None);
+        assert_eq!(
+            omitted.rows,
+            alloc::vec![alloc::vec![0, u16::MAX], alloc::vec![]]
         );
     }
 

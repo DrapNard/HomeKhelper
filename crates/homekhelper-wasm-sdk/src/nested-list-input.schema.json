@@ -1,0 +1,29 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "optional-batches": {
+      "items": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "rows": {
+      "items": {
+        "items": {
+          "format": "uint16",
+          "type": "integer"
+        },
+        "type": "array"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "rows"
+  ],
+  "title": "nested-list-input",
+  "type": "object"
+}

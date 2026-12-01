@@ -1958,7 +1958,7 @@ pub fn validate_operation_input_schema(schema: &serde_json::Value) -> Result<()>
     }
     let mut total_fields = properties.len();
     for property in properties.values() {
-        validate_input_property_schema(property, 0, &mut total_fields)?;
+        validate_input_property_schema(property, 0, &mut total_fields, 0)?;
     }
     if total_fields > MAX_OPERATION_INPUT_SCHEMA_FIELDS {
         return Err(anyhow!("plugin input schema has too many total fields"));
@@ -1969,6 +1969,8 @@ pub fn validate_operation_input_schema(schema: &serde_json::Value) -> Result<()>
 /// Maximum number of nested closed object properties accepted by plugin operation schemas.
 /// The root input object is not counted; this bounds both generated forms and recursive checks.
 pub const MAX_OPERATION_INPUT_OBJECT_DEPTH: usize = 4;
+/// Maximum consecutive array layers in an operation field, allowing one bounded nested list.
+pub const MAX_OPERATION_INPUT_ARRAY_DEPTH: usize = 2;
 /// Maximum declared fields in any single input object.
 pub const MAX_OPERATION_INPUT_OBJECT_PROPERTIES: usize = 64;
 /// Maximum declared fields counted across the root and all nested objects.
@@ -1999,6 +2001,7 @@ fn validate_input_property_schema(
     schema: &serde_json::Value,
     depth: usize,
     total_fields: &mut usize,
+    array_depth: usize,
 ) -> Result<()> {
     if depth > 8 {
         return Err(anyhow!("plugin input schema exceeds the nesting limit"));
@@ -2049,6 +2052,11 @@ fn validate_input_property_schema(
             }
         }
         Some("array") => {
+            if array_depth >= MAX_OPERATION_INPUT_ARRAY_DEPTH {
+                return Err(anyhow!(
+                    "plugin input schema exceeds the array nesting limit"
+                ));
+            }
             if object.contains_key("enum") {
                 return Err(anyhow!(
                     "plugin input array schema cannot declare enum values"
@@ -2063,13 +2071,13 @@ fn validate_input_property_schema(
                 .and_then(serde_json::Value::as_str);
             if !matches!(
                 item_type,
-                Some("string" | "boolean" | "integer" | "number" | "object")
+                Some("string" | "boolean" | "integer" | "number" | "object" | "array")
             ) {
                 return Err(anyhow!(
-                    "plugin input arrays must contain primitive or closed object values"
+                    "plugin input arrays must contain primitive, bounded array, or closed object values"
                 ));
             }
-            validate_input_property_schema(item, depth + 1, total_fields)?;
+            validate_input_property_schema(item, depth + 1, total_fields, array_depth + 1)?;
         }
         Some("object") => {
             if depth >= MAX_OPERATION_INPUT_OBJECT_DEPTH {
@@ -2125,7 +2133,7 @@ fn validate_input_property_schema(
                 ));
             }
             for property in properties.values() {
-                validate_input_property_schema(property, depth + 1, total_fields)?;
+                validate_input_property_schema(property, depth + 1, total_fields, 0)?;
             }
         }
         _ => return Err(anyhow!("plugin input schema declares an unsupported type")),
@@ -3680,6 +3688,36 @@ mod tests {
             "properties":{"x":{"type":"string","description":"x".repeat(65_537)}}
         });
         assert!(validate_operation_input_schema(&oversized_schema).is_err());
+    }
+
+    #[test]
+    fn declared_operation_schema_accepts_one_bounded_nested_array_level() {
+        let schema = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "required":["matrix"],
+            "properties":{"matrix":{"type":"array","items":{"type":"array","items":{"type":"integer","format":"uint16"}}}}
+        });
+        validate_operation_input_schema(&schema).unwrap();
+        validate_operation_input(
+            &schema,
+            &serde_json::json!({"matrix":[[0, 65535], [], [4]]}),
+        )
+        .unwrap();
+        assert!(
+            validate_operation_input(&schema, &serde_json::json!({"matrix":[[65536]]})).is_err()
+        );
+        assert!(
+            validate_operation_input(&schema, &serde_json::json!({"matrix":[["not-a-number"]]}))
+                .is_err()
+        );
+
+        let too_deep = serde_json::json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{"matrix":{"type":"array","items":{"type":"array","items":{"type":"array","items":{"type":"integer"}}}}}
+        });
+        assert!(validate_operation_input_schema(&too_deep).is_err());
     }
 
     #[test]

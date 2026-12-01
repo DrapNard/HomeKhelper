@@ -1,0 +1,8 @@
+package homekhelper:guest;
+
+interface nested-list-operation {
+    record nested-list-input {
+        rows: list<list<u16>>,
+        optional-batches: option<list<list<string>>>,
+    }
+}

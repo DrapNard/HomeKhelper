@@ -3,7 +3,7 @@
 //! This is deliberately a parser for a small source subset, not a WebAssembly component parser.
 //! It extracts named WIT records composed of primitive fields (including Unicode scalar `char`),
 //! aliases, optional fields, lists of
-//! primitives, simple WIT enums or named records, and bounded acyclic record references.
+//! primitives, simple WIT enums or named records, bounded nested lists, and acyclic record references.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -589,8 +589,11 @@ fn parse_field_type(
             aliases,
             resolving_aliases,
         )?;
-        if matches!(item, ValueType::Array(_) | ValueType::Optional(_)) {
-            bail!("nested WIT lists and lists of optional values are not supported")
+        if matches!(&item, ValueType::Optional(_)) || contains_optional(&item) {
+            bail!("WIT lists of optional values are not supported")
+        }
+        if array_depth(&item) + 1 > homekhelper_plugin_api::MAX_OPERATION_INPUT_ARRAY_DEPTH {
+            bail!("nested WIT lists exceed the supported depth")
         }
         if tokens.get(next).map(String::as_str) != Some(">") {
             bail!("WIT list field is missing its closing angle bracket")
@@ -618,6 +621,21 @@ fn parse_field_type(
         return Ok((ValueType::Optional(Box::new(inner)), next + 1));
     }
     bail!("unsupported WIT operation input type {token:?}")
+}
+
+fn array_depth(value_type: &ValueType) -> usize {
+    match value_type {
+        ValueType::Array(item) => 1 + array_depth(item),
+        _ => 0,
+    }
+}
+
+fn contains_optional(value_type: &ValueType) -> bool {
+    match value_type {
+        ValueType::Optional(_) => true,
+        ValueType::Array(item) => contains_optional(item),
+        _ => false,
+    }
 }
 
 fn tokenize(source: &str) -> Result<Vec<String>> {
@@ -821,10 +839,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nested_and_malformed_optional_wit_types() {
+    fn generates_one_bounded_nested_wit_list_and_rejects_deeper_lists() {
+        let wit = "package x:y; interface i { record input { matrix: list<list<u16>>, } }";
+        let (rust, schema) = generate_record(wit, "input").unwrap();
+        assert!(rust.contains("pub matrix: Vec<Vec<u16>>"), "{rust}");
+        let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        assert_eq!(schema["properties"]["matrix"]["type"], "array");
+        assert_eq!(schema["properties"]["matrix"]["items"]["type"], "array");
+        assert_eq!(
+            schema["properties"]["matrix"]["items"]["items"]["format"],
+            "uint16"
+        );
+        homekhelper_plugin_api::validate_operation_input_schema(&schema).unwrap();
+        assert!(validate_ui_input_schema(&serde_json::to_vec(&schema).unwrap()).is_err());
+
         for wit in [
             "package x:y; interface i { record input { data: option<option<string>>, } }",
-            "package x:y; interface i { record input { data: list<list<string>>, } }",
+            "package x:y; interface i { record input { data: list<list<list<string>>>, } }",
+            "package x:y; interface i { record input { data: list<option<string>>, } }",
             "package x:y; interface i { record input { data: option<string, } }",
         ] {
             assert!(generate_record(wit, "input").is_err());
@@ -888,6 +920,25 @@ mod tests {
         let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
         assert_eq!(schema["properties"]["tags"]["items"]["type"], "string");
         assert_eq!(schema["properties"]["retries"]["type"], "integer");
+    }
+
+    #[test]
+    fn generated_nested_list_guest_binding_and_schema_match_fixtures() {
+        let wit = include_str!("../../../crates/homekhelper-wasm-sdk/wit/nested-list-input.wit");
+        let (rust, schema) = generate_record(wit, "nested-list-input").unwrap();
+        assert_eq!(
+            rust,
+            include_str!("../../../crates/homekhelper-wasm-sdk/src/generated_nested_list_input.rs")
+        );
+        assert_eq!(
+            schema.as_slice(),
+            &include_bytes!(
+                "../../../crates/homekhelper-wasm-sdk/src/nested-list-input.schema.json"
+            )[..]
+        );
+        let schema_value: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+        homekhelper_plugin_api::validate_operation_input_schema(&schema_value).unwrap();
+        assert!(validate_ui_input_schema(&schema).is_err());
     }
 
     #[test]
