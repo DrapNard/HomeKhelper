@@ -1352,10 +1352,12 @@ fn read_smb_restore_receipt(
         bail!("SMB restore ownership receipt is not a bounded regular file")
     }
     #[cfg(unix)]
-    if metadata.nlink() != 1
-        || metadata.uid() != unsafe { libc::getuid() }
-        || metadata.mode() & 0o077 != 0
-    {
+    let daemon_uid = {
+        // SAFETY: `getuid` has no pointer arguments and reads the current process identity.
+        unsafe { libc::getuid() }
+    };
+    #[cfg(unix)]
+    if metadata.nlink() != 1 || metadata.uid() != daemon_uid || metadata.mode() & 0o077 != 0 {
         bail!("SMB restore ownership receipt is not private and daemon-owned")
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);

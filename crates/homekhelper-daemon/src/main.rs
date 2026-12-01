@@ -2015,10 +2015,11 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         {
             use std::os::unix::fs::MetadataExt;
             let metadata = fs::symlink_metadata(&job_directory)?;
-            // SAFETY: geteuid has no pointer arguments or side effects.
+            // SAFETY: `geteuid` has no pointer arguments and reads the current process identity.
+            let daemon_uid = unsafe { libc::geteuid() };
             if !metadata.is_dir()
                 || metadata.file_type().is_symlink()
-                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.uid() != daemon_uid
                 || metadata.mode() & 0o7777 != 0o700
             {
                 anyhow::bail!("core release job directory must be a private daemon-owned directory")
