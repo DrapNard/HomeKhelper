@@ -25,16 +25,23 @@ runtime limits.
 
 ## Publish and fetch packages
 
-Create an unsigned catalog from plugin source manifests already bound to public GitHub commits:
+Create an unsigned catalog from plugin source manifests already bound to public GitHub commits.
+For a checked-out package set, place each manifest and its declared payload in one directory and
+run the repository wrapper:
 
 ```sh
-corec registry-publish \
-  --plugin ./plugins/example.notify/plugin.json \
+tools/publish_plugin_catalog.sh \
+  --manifest-dir ./plugin-catalog/manifests \
   --output ./dist/plugin-catalog
 ```
 
-The output contains `index.json` and immutable package files. Host it through HTTPS with redirects
-disabled. To fetch a package and all of its declared dependencies:
+The wrapper sorts manifest paths deterministically, refuses empty input and refuses to replace an
+existing snapshot. Set `HOMEKHELPER_COREC` if `corec` is not in `target/release`, `target/debug`, or
+`PATH`. It delegates all provenance, GitHub Release digest, dependency and payload checks to
+`corec registry-publish`. The output contains `index.json` and immutable package files. This command
+only creates a local snapshot; an operator must publish it to static HTTPS hosting with redirects
+disabled. Keep each snapshot immutable so configured clients can pin the catalog URL to the full
+Git commit that contains it. To fetch a package and all of its declared dependencies:
 
 ```sh
 corec registry-fetch-closure \
@@ -73,8 +80,12 @@ entries. HTTPS and GitHub's API establish where those bytes came from; they do n
 plugin author or code is safe. Administrators must choose a catalog they trust, and plugin
 capabilities remain subject to HomeKhelper's central policy.
 
-No public plugin catalog is currently published by this repository, so a fresh HomeKhelper
-installation cannot yet complete a live public plugin installation. An operator can exercise the
-pipeline with a catalog published from their own public GitHub repository and a local builder
-configured by `packaging/homekhelper-builder-setup.sh`. This limitation is distinct from the
-Debian HomeKhelper release archive: its GitHub Release digest verifies that archive only.
+No plugin package manifests or public plugin catalog are currently published by this repository,
+so a fresh HomeKhelper installation cannot yet complete a first-party public plugin installation.
+To enable it, publish at least one plugin source repository publicly, tag a release containing the
+exact payload asset, add its manifest and payload to a catalog input directory, run the publisher,
+and host the resulting immutable snapshot through HTTPS. Then configure the root-owned builder with
+that snapshot's full-commit raw GitHub URL and run `client-refresh-catalog`. An operator can already
+exercise the same pipeline with a catalog they publish from their own public GitHub repository.
+This limitation is distinct from the Debian HomeKhelper release archive: its GitHub Release digest
+verifies that archive only.
