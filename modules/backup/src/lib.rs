@@ -1930,12 +1930,11 @@ fn apply_retention(destination: &Path, keep_versions: u32) -> Result<u64> {
         if canonical.parent() != Some(destination.as_path()) {
             bail!("backup retention target escapes destination")
         }
-        let manifest_bytes = read_bounded_backup_manifest(&canonical.join(BACKUP_MANIFEST))
+        // Verify every candidate before deleting anything. A structurally valid manifest can
+        // still describe missing, changed, or corrupt payload files; pruning older versions in
+        // that state could remove the only restorable copy while keeping a damaged newest one.
+        verify_backup(&canonical)
             .with_context(|| format!("refuse retention of unverified backup version {name}"))?;
-        let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)
-            .with_context(|| format!("parse backup version manifest {name} for retention"))?;
-        validate_backup_manifest(&manifest)
-            .with_context(|| format!("validate backup version manifest {name} for retention"))?;
         versions.push((name, canonical));
     }
     versions.sort_by(|left, right| right.0.cmp(&left.0));
@@ -5049,6 +5048,62 @@ mod tests {
         ] {
             assert!(root.join(version).exists());
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_verifies_payload_hashes_before_deleting_any_version() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("homekhelper-backup-retention-corrupt-{nonce}"));
+        let previous = root.join("00000000000000000001");
+        let latest = root.join("00000000000000000002");
+        fs::create_dir_all(&previous).unwrap();
+        fs::create_dir_all(&latest).unwrap();
+
+        let previous_payload = b"last known good backup";
+        fs::write(previous.join("payload.txt"), previous_payload).unwrap();
+        let previous_manifest = BackupManifest {
+            schema_version: LEGACY_BACKUP_MANIFEST_VERSION,
+            files: vec![BackupManifestFile {
+                path: "payload.txt".into(),
+                size: previous_payload.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(previous_payload)),
+                mode: None,
+            }],
+            directories: None,
+        };
+        fs::write(
+            previous.join(BACKUP_MANIFEST),
+            serde_json::to_vec(&previous_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let expected_latest_payload = b"new backup before corruption";
+        fs::write(latest.join("payload.txt"), b"corrupt payload").unwrap();
+        let latest_manifest = BackupManifest {
+            schema_version: LEGACY_BACKUP_MANIFEST_VERSION,
+            files: vec![BackupManifestFile {
+                path: "payload.txt".into(),
+                size: expected_latest_payload.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(expected_latest_payload)),
+                mode: None,
+            }],
+            directories: None,
+        };
+        fs::write(
+            latest.join(BACKUP_MANIFEST),
+            serde_json::to_vec(&latest_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let error = apply_retention(&root, 1).unwrap_err();
+        assert!(error.to_string().contains("backup version"));
+        assert!(previous.join("payload.txt").exists());
+        assert!(latest.join("payload.txt").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
