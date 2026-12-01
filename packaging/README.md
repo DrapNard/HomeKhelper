@@ -2,15 +2,25 @@
 
 ## Debian bootstrap
 
-For a Debian host whose `/var/lib` is already on Btrfs, install a published version with:
+For a Debian 13 host whose `/var/lib` is already on Btrfs, install a published version with one
+command (replace `1.0.0` with an existing public GitHub Release tag):
 
 ```bash
-sudo packaging/bootstrap-debian.sh --version 1.0.0 --enable
+curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/main/packaging/bootstrap-debian.sh \
+  | sudo bash -s -- --version 1.0.0 --enable
 ```
 
-The bootstrap installs only missing `acl`, `btrfs-progs`, and `python3` packages from configured
-APT sources. It never formats or converts a disk. Get the bootstrap itself from the public
-HomeKhelper GitHub repository.
+The bootstrap checks `/var/lib` is already Btrfs before installing prerequisites, installs only
+missing `acl`, `btrfs-progs`, `ca-certificates`, `curl` and `python3` packages from configured APT
+sources, and fetches its small helper scripts from the exact selected tag over HTTPS. It never
+formats or converts a disk. Review the bootstrap source before running it as root.
+
+**No public release is published yet.** The command will work after a maintainer pushes an annotated
+`vVERSION` tag and the release workflow publishes the Debian/Linux archives. The workflow builds
+native x86-64 and ARM64 artifacts, verifies each package, creates a draft release, uploads the
+archives and SHA-256 files, then publishes it. The installer checks the archive against the
+SHA-256 digest returned by GitHub's HTTPS Releases API; it does not depend on a separate signing
+authority. Existing releases are never overwritten by the workflow.
 
 The online installer asks the fixed `DrapNard/HomeKhelper` GitHub Releases API for the exact tag
 and platform asset. It checks the HTTPS response, exact tag, canonical download URL, asset size,

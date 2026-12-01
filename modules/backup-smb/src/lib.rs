@@ -16,7 +16,7 @@ use homekhelper_state::StateStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -35,6 +35,7 @@ const SMB_BACKUP_MANIFEST_SCHEMA: u32 = 2;
 const SMB_BACKUP_LEGACY_MANIFEST_SCHEMA: u32 = 1;
 const SMB_BACKUP_MANIFEST_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const SMB_BACKUP_MAX_FILES: usize = 100_000;
+const SMB_RESTORE_RECEIPT_MAX_BYTES: u64 = 4096;
 static LAST_VERSION_NANOS: AtomicU64 = AtomicU64::new(0);
 
 /// A versioned backup stored below an already mounted CIFS share.
@@ -82,6 +83,34 @@ struct SmbBackupManifestFile {
     /// Source permission bits (without setuid/setgid/sticky); absent in legacy manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SmbRestoreReceipt {
+    schema_version: u32,
+    restore_id: String,
+    plan_id: String,
+    version: String,
+    destination: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct SmbRestoreAttempt {
+    restore_id: String,
+    version: String,
+    destination: String,
+    staging_present: bool,
+    destination_present: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SmbRestoreCleanup {
+    id: String,
+    destination: String,
+    restore_id: String,
+    confirmation: String,
 }
 
 /// Host-specific proof that a resolved directory is a CIFS/SMB mount point.
@@ -1205,6 +1234,19 @@ fn resolve_restore_target_pinned(
     files_root: &Path,
     relative: &str,
 ) -> Result<(PinnedDirectory, PathBuf)> {
+    let (parent, target) = resolve_restore_parent_pinned(files_root, relative)?;
+    match fs::symlink_metadata(&target) {
+        Ok(_) => bail!("SMB restore destination exists; overwrite is not supported"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect SMB restore destination"),
+    }
+    Ok((parent, target))
+}
+
+fn resolve_restore_parent_pinned(
+    files_root: &Path,
+    relative: &str,
+) -> Result<(PinnedDirectory, PathBuf)> {
     validate_relative_path(relative, "SMB restore destination")?;
     let root = fs::canonicalize(files_root).context("resolve managed Files root")?;
     let mut components = Path::new(relative)
@@ -1228,12 +1270,190 @@ fn resolve_restore_target_pinned(
     // publication attached to the validated parent if another process renames or replaces its
     // original name while the restore is in progress.
     let target = parent.path().join(name);
-    match fs::symlink_metadata(&target) {
-        Ok(_) => bail!("SMB restore destination exists; overwrite is not supported"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("inspect SMB restore destination"),
-    }
     Ok((parent, target))
+}
+
+fn smb_restore_names(
+    parent: &Path,
+    destination: &str,
+    restore_id: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let relative = destination
+        .strip_prefix("files/")
+        .context("SMB restore destination must be below files/")?;
+    validate_relative_path(relative, "SMB restore destination")?;
+    let parsed = Uuid::parse_str(restore_id).context("SMB restore id is invalid")?;
+    if parsed.to_string() != restore_id {
+        bail!("SMB restore id is not canonical")
+    }
+    let name = Path::new(relative)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("SMB restore destination name is invalid")?;
+    let stem = format!(".{name}.homekhelper-smb-restore-{restore_id}");
+    Ok((
+        parent.join(format!("{stem}.staging")),
+        parent.join(format!("{stem}.receipt")),
+    ))
+}
+
+fn validate_smb_restore_receipt(receipt: &SmbRestoreReceipt) -> Result<()> {
+    if receipt.schema_version != 1
+        || Uuid::parse_str(&receipt.restore_id)
+            .map(|uuid| uuid.to_string() != receipt.restore_id)
+            .unwrap_or(true)
+        || !portable_identifier(&receipt.plan_id)
+        || !is_version(&receipt.version)
+    {
+        bail!("SMB restore ownership receipt contains invalid identity data")
+    }
+    receipt
+        .destination
+        .strip_prefix("files/")
+        .context("SMB restore ownership receipt destination is invalid")
+        .and_then(|relative| validate_relative_path(relative, "SMB restore receipt destination"))
+}
+
+fn write_smb_restore_receipt(parent: &Path, receipt: &SmbRestoreReceipt) -> Result<PathBuf> {
+    validate_smb_restore_receipt(receipt)?;
+    let (_, path) = smb_restore_names(parent, &receipt.destination, &receipt.restore_id)?;
+    let bytes = serde_json::to_vec(receipt)?;
+    if bytes.len() as u64 > SMB_RESTORE_RECEIPT_MAX_BYTES {
+        bail!("SMB restore ownership receipt exceeds its size limit")
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let mut file = options
+        .open(&path)
+        .context("create SMB restore ownership receipt")?;
+    file.write_all(&bytes)?;
+    file.sync_all().context("synchronize SMB restore receipt")?;
+    sync_directory(parent).context("synchronize SMB restore receipt directory")?;
+    Ok(path)
+}
+
+fn read_smb_restore_receipt(
+    parent: &Path,
+    destination: &str,
+    restore_id: &str,
+) -> Result<SmbRestoreReceipt> {
+    let (_, path) = smb_restore_names(parent, destination, restore_id)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options
+        .open(path)
+        .context("open SMB restore ownership receipt")?;
+    let metadata = file.metadata().context("inspect SMB restore receipt")?;
+    if !metadata.is_file() || metadata.len() > SMB_RESTORE_RECEIPT_MAX_BYTES {
+        bail!("SMB restore ownership receipt is not a bounded regular file")
+    }
+    #[cfg(unix)]
+    if metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::getuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        bail!("SMB restore ownership receipt is not private and daemon-owned")
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(SMB_RESTORE_RECEIPT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > SMB_RESTORE_RECEIPT_MAX_BYTES {
+        bail!("SMB restore ownership receipt exceeds its size limit")
+    }
+    let receipt: SmbRestoreReceipt =
+        serde_json::from_slice(&bytes).context("decode SMB restore ownership receipt")?;
+    validate_smb_restore_receipt(&receipt)?;
+    if receipt.restore_id != restore_id || receipt.destination != destination {
+        bail!("SMB restore receipt does not match the requested destination")
+    }
+    Ok(receipt)
+}
+
+fn list_smb_restore_attempts(
+    files_root: &Path,
+    plan_id: &str,
+    destination: &str,
+) -> Result<Vec<SmbRestoreAttempt>> {
+    let relative = destination
+        .strip_prefix("files/")
+        .context("SMB restore destination must be below files/")?;
+    let (parent, target) = resolve_restore_parent_pinned(files_root, relative)?;
+    let parent_path = parent.path();
+    let name = target
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("SMB restore destination name is invalid")?;
+    let prefix = format!(".{name}.homekhelper-smb-restore-");
+    let mut attempts = Vec::new();
+    for entry in fs::read_dir(&parent_path).context("list SMB restore receipts")? {
+        let entry = entry?;
+        let Some(entry_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(restore_id) = entry_name
+            .strip_prefix(&prefix)
+            .and_then(|name| name.strip_suffix(".receipt"))
+        else {
+            continue;
+        };
+        let receipt = read_smb_restore_receipt(&parent_path, destination, restore_id)?;
+        if receipt.plan_id != plan_id {
+            continue;
+        }
+        let (staging, _) = smb_restore_names(&parent_path, destination, restore_id)?;
+        let staging_present = match fs::symlink_metadata(&staging) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
+            Ok(_) => bail!("owned SMB restore staging path is not a real directory"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("inspect owned SMB restore staging"),
+        };
+        let destination_present = match fs::symlink_metadata(&target) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("inspect SMB restore destination"),
+        };
+        attempts.push(SmbRestoreAttempt {
+            restore_id: receipt.restore_id,
+            version: receipt.version,
+            destination: receipt.destination,
+            staging_present,
+            destination_present,
+        });
+    }
+    attempts.sort_by(|left, right| left.restore_id.cmp(&right.restore_id));
+    Ok(attempts)
+}
+
+fn discard_smb_restore_attempt(
+    files_root: &Path,
+    plan_id: &str,
+    destination: &str,
+    restore_id: &str,
+    confirmation: &str,
+) -> Result<()> {
+    let relative = destination
+        .strip_prefix("files/")
+        .context("SMB restore destination must be below files/")?;
+    let (parent, target) = resolve_restore_parent_pinned(files_root, relative)?;
+    let parent_path = parent.path();
+    let receipt = read_smb_restore_receipt(&parent_path, destination, restore_id)?;
+    if receipt.plan_id != plan_id {
+        bail!("SMB restore record belongs to another backup plan")
+    }
+    let expected = format!("DISCARD SMB RESTORE {plan_id} {restore_id} {destination}");
+    if confirmation != expected {
+        bail!("SMB restore cleanup confirmation does not match")
+    }
+    let (staging, receipt_path) = smb_restore_names(&parent_path, destination, restore_id)?;
+    cleanup_restore_staging(&parent_path, &staging)?;
+    fs::remove_file(&receipt_path).context("remove SMB restore ownership receipt")?;
+    sync_directory(&parent_path).context("synchronize SMB restore cleanup")?;
+    let _published_destination_is_preserved = target;
+    Ok(())
 }
 
 fn version_directory(
@@ -1292,12 +1512,14 @@ fn restore_smb_backup(
 struct PreparedSmbRestore {
     parent: PinnedDirectory,
     staging: PathBuf,
+    receipt: PathBuf,
     target: PathBuf,
     mount_path: PathBuf,
     mount_identity: String,
     plan_id: String,
     version: String,
     destination: String,
+    restore_id: String,
     files: u64,
     bytes: u64,
 }
@@ -1329,18 +1551,26 @@ fn prepare_smb_restore(
     mount_check()?;
     let (parent, target) = resolve_restore_target_pinned(files_root, relative)?;
     let parent_path = parent.path();
-    let name = target
-        .file_name()
-        .and_then(|value| value.to_str())
-        .context("SMB restore destination name is invalid")?;
-    let staging = parent_path.join(format!(
-        ".{name}.homekhelper-smb-restore-{}.staging",
-        Uuid::new_v4()
-    ));
+    let restore_id = Uuid::new_v4().to_string();
+    let receipt = SmbRestoreReceipt {
+        schema_version: 1,
+        restore_id: restore_id.clone(),
+        plan_id: plan.id.clone(),
+        version: version.to_owned(),
+        destination: destination.to_owned(),
+    };
+    let receipt_path = write_smb_restore_receipt(&parent_path, &receipt)?;
+    let (staging, _) = smb_restore_names(&parent_path, destination, &restore_id)?;
     match fs::symlink_metadata(&staging) {
-        Ok(_) => bail!("SMB restore staging collision"),
+        Ok(_) => {
+            let _ = fs::remove_file(&receipt_path);
+            bail!("SMB restore staging collision")
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("inspect SMB restore staging"),
+        Err(error) => {
+            let _ = fs::remove_file(&receipt_path);
+            return Err(error).context("inspect SMB restore staging");
+        }
     }
     let staged = (|| {
         let (files, bytes) = copy_tree(
@@ -1387,19 +1617,23 @@ fn prepare_smb_restore(
         Ok(PreparedSmbRestore {
             parent,
             staging: staging.clone(),
+            receipt: receipt_path.clone(),
             target: target.clone(),
             mount_path: resolved_version.mount_path.clone(),
             mount_identity: resolved_version.mount_identity.clone(),
             plan_id: plan.id.clone(),
             version: version.to_owned(),
             destination: destination.to_owned(),
+            restore_id: restore_id.clone(),
             files,
             bytes,
         })
     })();
     match staged {
         Ok(prepared) => Ok(prepared),
-        Err(error) => match cleanup_restore_staging(&parent_path, &staging) {
+        Err(error) => match cleanup_restore_staging(&parent_path, &staging)
+            .and_then(|()| fs::remove_file(&receipt_path).map_err(Into::into))
+        {
             Ok(()) => Err(error),
             Err(cleanup) => Err(error.context(format!(
                 "SMB restore failed; staging cleanup also failed at {}: {cleanup:#}",
@@ -1410,7 +1644,10 @@ fn prepare_smb_restore(
 }
 
 fn discard_prepared_smb_restore(prepared: PreparedSmbRestore) -> Result<()> {
-    cleanup_restore_staging(&prepared.parent.path(), &prepared.staging)
+    let parent = prepared.parent.path();
+    cleanup_restore_staging(&parent, &prepared.staging)?;
+    fs::remove_file(&prepared.receipt).context("remove SMB restore ownership receipt")?;
+    sync_directory(&parent).context("synchronize discarded SMB restore")
 }
 
 fn publish_prepared_smb_restore(
@@ -1418,11 +1655,27 @@ fn publish_prepared_smb_restore(
     inspector: &dyn SmbMountInspector,
 ) -> Result<serde_json::Value> {
     let parent_path = prepared.parent.path();
-    let publication = (|| {
+    let publication: Result<serde_json::Value> = (|| {
         verify_cifs_mount_identity(&prepared.mount_path, &prepared.mount_identity, inspector)?;
         publish_no_replace(&prepared.staging, &prepared.target)
             .context("publish SMB restore atomically without replacement")?;
         sync_directory(&parent_path).context("synchronize SMB restore publication")?;
+        if let Err(error) = fs::remove_file(&prepared.receipt)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| sync_directory(&parent_path))
+        {
+            return Ok(serde_json::json!({
+                "id": prepared.plan_id,
+                "version": prepared.version,
+                "destination": prepared.destination,
+                "files_restored": prepared.files,
+                "bytes_restored": prepared.bytes,
+                "overwrite_policy": "never",
+                "recovery_required": true,
+                "restore_id": prepared.restore_id,
+                "receipt_cleanup_error": error.to_string(),
+            }));
+        }
         Ok(serde_json::json!({
             "id": prepared.plan_id,
             "version": prepared.version,
@@ -1434,13 +1687,23 @@ fn publish_prepared_smb_restore(
     })();
     match publication {
         Ok(result) => Ok(result),
-        Err(error) => match cleanup_restore_staging(&parent_path, &prepared.staging) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(error.context(format!(
-                "SMB restore failed; staging cleanup also failed at {}: {cleanup:#}",
-                prepared.staging.display()
-            ))),
-        },
+        Err(error) => {
+            if !prepared.staging.exists() && prepared.target.exists() {
+                return Err(error.context(format!(
+                    "SMB restore destination may already be published; recovery receipt {} retained",
+                    prepared.restore_id
+                )));
+            }
+            match cleanup_restore_staging(&parent_path, &prepared.staging)
+                .and_then(|()| fs::remove_file(&prepared.receipt).map_err(Into::into))
+            {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(error.context(format!(
+                    "SMB restore failed; staging or receipt cleanup also failed at {}: {cleanup:#}",
+                    prepared.staging.display()
+                ))),
+            }
+        }
     }
 }
 
@@ -1809,13 +2072,36 @@ impl Plugin for BackupSmbPlugin {
                     "destination":"files/restored-documents"
                 }),
             },
+            PluginOperation {
+                id: "list_restore_staging".into(),
+                title: "Inspect interrupted SMB restores".into(),
+                description: "List only SMB restore staging directories with a private HomeKhelper receipt for the selected Files destination. Published data is never removed.".into(),
+                kind: OperationKind::Query,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"id":"nas-documents","destination":"files/restored-documents"}),
+            },
+            PluginOperation {
+                id: "discard_restore_staging".into(),
+                title: "Clean up interrupted SMB restore".into(),
+                description: "Remove only the receipt-owned SMB restore staging directory after exact confirmation. A published Files destination is never removed.".into(),
+                kind: OperationKind::Command,
+                capability: "backup.restore".into(),
+                input_example: serde_json::json!({"id":"nas-documents","destination":"files/restored-documents","restore_id":"01234567-89ab-cdef-0123-456789abcdef","confirmation":"DISCARD SMB RESTORE nas-documents 01234567-89ab-cdef-0123-456789abcdef files/restored-documents"}),
+            },
         ]
     }
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
             "list" => Ok("plugin:backup.smb".into()),
-            "upsert" | "remove" | "run" | "list_versions" | "verify" | "restore" => {
+            "upsert"
+            | "remove"
+            | "run"
+            | "list_versions"
+            | "verify"
+            | "restore"
+            | "list_restore_staging"
+            | "discard_restore_staging" => {
                 let id = input
                     .get("id")
                     .and_then(serde_json::Value::as_str)
@@ -1930,7 +2216,9 @@ impl Plugin for BackupSmbPlugin {
                 .await
                 .map_err(|_| anyhow!("SMB backup verification worker terminated unexpectedly"))?
             }
-            "restore" => bail!("SMB backup restore requires an invocation authorization context"),
+            "restore" | "list_restore_staging" | "discard_restore_staging" => {
+                bail!("SMB restore operations require an invocation authorization context")
+            }
             _ => bail!("unknown SMB backup operation {operation}"),
         }
     }
@@ -1941,10 +2229,93 @@ impl Plugin for BackupSmbPlugin {
         input: serde_json::Value,
         context: InvocationContext,
     ) -> Result<serde_json::Value> {
-        if operation != "restore" {
+        if !matches!(
+            operation,
+            "restore" | "list_restore_staging" | "discard_restore_staging"
+        ) {
             return self.invoke(operation, input).await;
         }
         let _operation = self.operation_gate.enter()?;
+        if operation == "list_restore_staging" {
+            let id = input
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| portable_identifier(id))
+                .context("SMB backup plan id is required")?;
+            let destination = input
+                .get("destination")
+                .and_then(serde_json::Value::as_str)
+                .context("SMB restore destination is required")?;
+            let relative = destination
+                .strip_prefix("files/")
+                .context("SMB restore destination must be below files/")?;
+            validate_relative_path(relative, "SMB restore destination")?;
+            let backup_resource = format!("backup.smb:{id}");
+            if !context.can(&backup_resource, "backup.restore").await? {
+                bail!("SMB backup restore is not authorized")
+            }
+            let file_resource = format!("file:/{relative}");
+            if !context.can(&file_resource, "file.write").await? {
+                bail!("SMB restore destination is not authorized")
+            }
+            let files_root = self
+                .files_root
+                .as_ref()
+                .context("managed file-explorer restore root is unavailable")?
+                .clone();
+            let id = id.to_owned();
+            let destination = destination.to_owned();
+            let attempts = tokio::task::spawn_blocking(move || {
+                list_smb_restore_attempts(&files_root, &id, &destination)
+            })
+            .await
+            .map_err(|_| anyhow!("SMB restore inventory worker terminated unexpectedly"))??;
+            return Ok(serde_json::to_value(attempts)?);
+        }
+        if operation == "discard_restore_staging" {
+            let request: SmbRestoreCleanup = serde_json::from_value(input)?;
+            let relative = request
+                .destination
+                .strip_prefix("files/")
+                .context("SMB restore destination must be below files/")?;
+            validate_relative_path(relative, "SMB restore destination")?;
+            let backup_resource = format!("backup.smb:{}", request.id);
+            let file_resource = format!("file:/{relative}");
+            if !context.can(&backup_resource, "backup.restore").await?
+                || !context.can(&file_resource, "file.write").await?
+            {
+                bail!("SMB restore cleanup is not authorized")
+            }
+            let files_root = self
+                .files_root
+                .as_ref()
+                .context("managed file-explorer restore root is unavailable")?
+                .clone();
+            if !context
+                .revalidate(&backup_resource, "backup.restore")
+                .await?
+                || !context.revalidate(&file_resource, "file.write").await?
+            {
+                bail!("SMB restore cleanup permission was revoked before publication")
+            }
+            let request_for_worker = request.clone();
+            tokio::task::spawn_blocking(move || {
+                discard_smb_restore_attempt(
+                    &files_root,
+                    &request_for_worker.id,
+                    &request_for_worker.destination,
+                    &request_for_worker.restore_id,
+                    &request_for_worker.confirmation,
+                )
+            })
+            .await
+            .map_err(|_| anyhow!("SMB restore cleanup worker terminated unexpectedly"))??;
+            return Ok(serde_json::json!({
+                "discarded": true,
+                "restore_id": request.restore_id,
+                "destination_preserved": true,
+            }));
+        }
         let id = input
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -2394,6 +2765,101 @@ mod tests {
             mode: None,
         }];
         assert!(smb_restore_acl_resources("restored", &[], &invalid).is_err());
+    }
+
+    #[test]
+    fn interrupted_smb_restore_cleanup_only_removes_receipted_staging() {
+        let root = root("smb-restore-recovery");
+        let files_root = root.join("files");
+        fs::create_dir_all(&files_root).unwrap();
+        let restore_id = "01234567-89ab-cdef-0123-456789abcdef";
+        let destination = "files/restored";
+        let receipt = SmbRestoreReceipt {
+            schema_version: 1,
+            restore_id: restore_id.into(),
+            plan_id: "nas-documents".into(),
+            version: "00000000000000000001".into(),
+            destination: destination.into(),
+        };
+        let receipt_path = write_smb_restore_receipt(&files_root, &receipt).unwrap();
+        let (staging, _) = smb_restore_names(&files_root, destination, restore_id).unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("partial.txt"), b"partial data").unwrap();
+
+        let attempts =
+            list_smb_restore_attempts(&files_root, "nas-documents", destination).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].staging_present);
+        assert!(!attempts[0].destination_present);
+
+        let published = files_root.join("restored");
+        fs::create_dir(&published).unwrap();
+        fs::write(published.join("keep.txt"), b"published data").unwrap();
+        discard_smb_restore_attempt(
+            &files_root,
+            "nas-documents",
+            destination,
+            restore_id,
+            &format!("DISCARD SMB RESTORE nas-documents {restore_id} {destination}"),
+        )
+        .unwrap();
+
+        assert!(!staging.exists());
+        assert!(!receipt_path.exists());
+        assert_eq!(
+            fs::read(published.join("keep.txt")).unwrap(),
+            b"published data"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_smb_restore_cleanup_rejects_bad_confirmation_and_wrong_plan() {
+        let root = root("smb-restore-recovery-refusal");
+        let files_root = root.join("files");
+        fs::create_dir_all(&files_root).unwrap();
+        let restore_id = "01234567-89ab-cdef-0123-456789abcdef";
+        let destination = "files/restored";
+        let receipt = SmbRestoreReceipt {
+            schema_version: 1,
+            restore_id: restore_id.into(),
+            plan_id: "nas-documents".into(),
+            version: "00000000000000000001".into(),
+            destination: destination.into(),
+        };
+        write_smb_restore_receipt(&files_root, &receipt).unwrap();
+        let (staging, _) = smb_restore_names(&files_root, destination, restore_id).unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("keep.txt"), b"unowned contents").unwrap();
+        assert!(
+            discard_smb_restore_attempt(
+                &files_root,
+                "nas-documents",
+                destination,
+                restore_id,
+                "wrong confirmation"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(staging.join("keep.txt")).unwrap(),
+            b"unowned contents"
+        );
+        assert!(
+            discard_smb_restore_attempt(
+                &files_root,
+                "different-plan",
+                destination,
+                restore_id,
+                &format!("DISCARD SMB RESTORE different-plan {restore_id} {destination}"),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(staging.join("keep.txt")).unwrap(),
+            b"unowned contents"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

@@ -169,7 +169,7 @@ def check_component_worker_systemd() -> None:
 
 
 def check_optional_builder_deployment() -> None:
-    """Keep the installed generation worker narrow and remote plugin builds fail-closed."""
+    """Keep the generation worker narrow and verify public GitHub plugin release digests."""
     worker = (ROOT / "packaging/systemd/homekhelper-buildd@.service").read_text()
     for required in (
         "ExecStart=/usr/bin/homekhelper-buildd %i",
@@ -186,20 +186,36 @@ def check_optional_builder_deployment() -> None:
     installer = (ROOT / "packaging/install-debian.sh").read_text()
     if "homekhelper-buildd@.service" not in installer or "homekhelper-buildd" not in installer:
         raise RuntimeError("Debian installation must include the generation deployment worker")
-    if (ROOT / "crates/homekhelper-daemon/src/plugin_builder.rs").exists():
-        raise RuntimeError("remote plugin builds must stay disabled until their output trust is verifiable")
+    plugin_builder = ROOT / "crates/homekhelper-daemon/src/plugin_builder.rs"
+    if not plugin_builder.is_file():
+        raise RuntimeError("the daemon must include its authenticated local plugin build client")
+    builder_client = plugin_builder.read_text()
+    if "verify_response_artifact" not in builder_client or "BuilderAttestation" not in builder_client:
+        raise RuntimeError("the daemon must validate local builder output before staging")
 
     api = (ROOT / "crates/homekhelper-api/src/lib.rs").read_text()
     for required in (
-        '"install_available": false',
-        "Remote plugin builds are disabled until generated artifacts can be independently verified",
+        '"install_available": configured',
+        '"configured": configured',
+        "GitHub-verified plugin build service",
     ):
         if required not in api:
-            raise RuntimeError(f"plugin update API must fail closed: {required}")
+            raise RuntimeError(f"plugin update API status must reflect the configured verifier: {required}")
 
     generation_worker = (ROOT / "tools/homekhelper-buildd/src/main.rs").read_text()
     if 'OsStr::new("verify")' not in generation_worker:
         raise RuntimeError("generation worker must ask corec to verify payload digests before install")
+    if 'OsStr::new("verify-plugin-releases")' not in generation_worker:
+        raise RuntimeError("generation worker must verify plugin release digests before install/update")
+
+    corec = (ROOT / "tools/corec/src/main.rs").read_text()
+    for required in (
+        "https://api.github.com/repos/{repository}/releases/tags/{release_tag}",
+        "GitHub release asset digest does not match the pinned plugin payload",
+        "downloaded plugin asset does not match GitHub's published SHA-256 digest",
+    ):
+        if required not in corec:
+            raise RuntimeError(f"corec must enforce GitHub release digest verification: {required}")
 
 def check_privileged_systemd() -> None:
     parser = configparser.ConfigParser(interpolation=None)
@@ -749,10 +765,24 @@ def check_verified_debian_release_path() -> None:
     for expected in (
         "--version VERSION",
         'online_installer="$script_directory/install-from-url.sh"',
-        "btrfs-progs python3",
+        "btrfs-progs ca-certificates curl python3",
+        "https://raw.githubusercontent.com/DrapNard/HomeKhelper/v$version/packaging",
+        "install-from-url.sh install-verified-debian.sh github-release-download.py verify-release.sh release-inputs.sh",
     ):
         if expected not in bootstrap:
             raise RuntimeError(f"Debian bootstrap is missing: {expected}")
+    release_workflow = (ROOT / ".github/workflows/release-linux.yml").read_text()
+    for expected in (
+        'tags:\n      - "v*"',
+        "ubuntu-24.04-arm",
+        "tools/release_package.sh",
+        "packaging/verify-release.sh",
+        "gh release create",
+        "gh release upload",
+        "gh release edit",
+    ):
+        if expected not in release_workflow:
+            raise RuntimeError(f"Linux GitHub release workflow is incomplete: {expected}")
     digest_position = verifier.index('[[ $actual_sha256 == "$expected_sha256" ]]')
     list_position = verifier.index("tar --list --file")
     extract_position = verifier.index("tar --extract --file")

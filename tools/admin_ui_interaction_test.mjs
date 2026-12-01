@@ -2656,12 +2656,22 @@ assert.ok(sharedStackFlow.length > 0, 'shared Compose reconciliation flow is pre
 assert.ok(sharedStackFlow.includes('shared_scope: migration.shared_scope'));
 assert.ok(sharedStackFlow.includes("'copy_managed_volume'"));
 assert.ok(sharedStackFlow.includes("'rollback_managed_volume_copy'"));
-assert.ok(sharedStackFlow.includes("'stop', {\n          id: consumer.id,"));
+assert.ok(
+  sharedStackFlow.includes(
+    "'stop', {\n          ...runtimeTargetInput(consumer.id, consumerAction.runtimeName),",
+  ),
+);
 assert.ok(sharedStackFlow.includes('expected_runtime_id: consumerAction.expectedRuntimeId'));
-assert.ok(sharedStackFlow.includes("'start', {\n        id: item.id,"));
+assert.ok(
+  sharedStackFlow.includes(
+    "'start', {\n        ...runtimeTargetInput(item.id, item.nextRuntimeName || item.runtimeName),",
+  ),
+);
 assert.ok(sharedStackFlow.includes("expected_runtime_state: 'stopped'"));
 assert.ok(
-  sharedStackFlow.indexOf("'stop', {\n          id: consumer.id,") <
+  sharedStackFlow.indexOf(
+    "'stop', {\n          ...runtimeTargetInput(consumer.id, consumerAction.runtimeName),",
+  ) <
     sharedStackFlow.indexOf("'copy_managed_volume'") &&
     sharedStackFlow.indexOf("'copy_managed_volume'") <
       sharedStackFlow.indexOf('updateCatalogWorkloadWithRollback('),

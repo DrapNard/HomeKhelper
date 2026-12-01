@@ -39,6 +39,11 @@ pub const MAX_HOST_TEXT_WRITE_BYTES: usize = 512 * 1024;
 /// Maximum UTF-8 file returned by the privileged host filesystem reader. The 128 KiB content
 /// limit leaves room for worst-case JSON escaping inside the helper's 1 MiB response frame.
 pub const MAX_HOST_TEXT_READ_BYTES: usize = 128 * 1024;
+/// A Caddy internal root certificate is public trust material, but keep its helper transfer
+/// narrowly bounded to one PEM certificate rather than reusing the generic host-file limit.
+pub const MAX_CADDY_ROOT_CERTIFICATE_BYTES: usize = 16 * 1024;
+pub const CADDY_ROOT_CERTIFICATE_PATH: &str =
+    "/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt";
 /// Maximum time the privileged helper waits for one reviewed OpenVSCode runtime command.
 pub const OPENVSCODE_HELPER_ACTION_TIMEOUT: Duration = Duration::from_secs(120);
 /// The daemon's typed socket deadline exceeds the helper command deadline so it can receive a
@@ -1876,6 +1881,9 @@ pub enum PrivilegedRequest {
     ApplyCaddy {
         publications: Vec<CaddyPublication>,
     },
+    /// Return only Caddy's public internal root certificate from its fixed Debian data path. The
+    /// helper never accepts a certificate path and never returns a CA private key.
+    GetCaddyRootCertificate,
     /// Replace only HomeKhelper-owned inbound HTTPS accept rules. The helper uses fixed
     /// iptables arguments and restores the prior managed set if an update fails.
     ApplyExternalFirewall {
@@ -2352,6 +2360,9 @@ pub enum PrivilegedResponse {
     HostFilesystemText {
         content: String,
         bytes: usize,
+    },
+    CaddyRootCertificate {
+        pem: String,
     },
     HostFilesystemWritten {
         bytes: usize,
@@ -3119,6 +3130,14 @@ pub fn handle_request(
         PrivilegedRequest::ApplyCaddy { publications } => {
             match apply_caddy(publications, paths, actions) {
                 Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::GetCaddyRootCertificate => {
+            match read_caddy_root_certificate(Path::new(CADDY_ROOT_CERTIFICATE_PATH)) {
+                Ok(pem) => PrivilegedResponse::CaddyRootCertificate { pem },
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
                 },
@@ -5201,18 +5220,8 @@ fn validate_container_request_with_new_id_and_confirmation(
         {
             Ok(())
         }
-        ContainerAction::PurgeManagedVolumes
-            if image.is_none()
-                && devices.is_empty()
-                && ports.is_empty()
-                && !volumes.is_empty()
-                && validate_container_volumes(volumes).is_ok()
-                && network.is_none()
-                && new_id.is_none()
-                && confirmation
-                    .is_some_and(|value| value == format!("PURGE MANAGED VOLUMES {id}")) =>
-        {
-            Ok(())
+        ContainerAction::PurgeManagedVolumes => {
+            bail!("managed-volume purge requires the receipt-based request protocol")
         }
         ContainerAction::SetManagedVolumeCompression
             if image.is_none()
@@ -6658,6 +6667,89 @@ fn render_caddy(publications: &[CaddyPublication]) -> String {
         ));
     }
     output
+}
+
+/// Read Caddy's public internal root certificate through the same pinned-directory,
+/// no-follow host-file reader used by the privileged files provider. The caller cannot select a
+/// path; the request dispatcher supplies only `CADDY_ROOT_CERTIFICATE_PATH`.
+fn read_caddy_root_certificate(path: &Path) -> Result<String> {
+    let pem = hostfs::read_text(path)?;
+    validate_caddy_root_certificate(&pem)?;
+    Ok(pem)
+}
+
+fn validate_caddy_root_certificate(pem: &str) -> Result<()> {
+    use base64::Engine as _;
+
+    if pem.len() > MAX_CADDY_ROOT_CERTIFICATE_BYTES {
+        bail!("Caddy root certificate exceeds its transfer limit")
+    }
+    let normalized = pem.trim_end_matches(|character| matches!(character, '\r' | '\n'));
+    let mut lines = normalized.lines();
+    if lines.next() != Some("-----BEGIN CERTIFICATE-----") {
+        bail!("Caddy root file is not a public PEM certificate")
+    }
+    let mut encoded = String::new();
+    let mut end_found = false;
+    while let Some(line) = lines.next() {
+        if line == "-----END CERTIFICATE-----" {
+            end_found = true;
+            break;
+        }
+        if line.is_empty()
+            || line.len() > 64
+            || !line
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            bail!("Caddy root certificate contains invalid PEM data")
+        }
+        encoded.push_str(line);
+    }
+    if !end_found || lines.next().is_some() || encoded.is_empty() {
+        bail!("Caddy root file must contain exactly one PEM certificate")
+    }
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .context("Caddy root certificate has invalid base64 data")?;
+    if der.len() < 64
+        || der.len() > MAX_CADDY_ROOT_CERTIFICATE_BYTES
+        || der[0] != 0x30
+        || !der_sequence_length_matches(&der)
+    {
+        bail!("Caddy root certificate DER size is invalid")
+    }
+    Ok(())
+}
+
+fn der_sequence_length_matches(der: &[u8]) -> bool {
+    if der.first() != Some(&0x30) || der.len() < 2 {
+        return false;
+    }
+    let first_length = der[1];
+    let (header_length, content_length) = if first_length & 0x80 == 0 {
+        (2, usize::from(first_length))
+    } else {
+        let length_bytes = usize::from(first_length & 0x7f);
+        if length_bytes == 0 || length_bytes > 4 || der.len() < 2 + length_bytes {
+            return false;
+        }
+        if der[2] == 0 {
+            return false;
+        }
+        let content_length = der[2..2 + length_bytes]
+            .iter()
+            .fold(0usize, |length, byte| {
+                length
+                    .saturating_mul(256)
+                    .saturating_add(usize::from(*byte))
+            });
+        if content_length < 128 {
+            return false;
+        }
+        (2 + length_bytes, content_length)
+    };
+    header_length.checked_add(content_length) == Some(der.len())
 }
 
 fn verify_traefik_static(publications: &[CaddyPublication], paths: &HelperPaths) -> Result<()> {
@@ -9614,7 +9706,8 @@ mod tests {
                 None,
                 Some("PURGE MANAGED VOLUMES jellyfin"),
             )
-            .is_ok()
+            .is_err(),
+            "legacy container-action purges must use the durable receipt protocol"
         );
         assert!(
             validate_container_request_with_confirmation(
@@ -9628,7 +9721,7 @@ mod tests {
                 Some("PURGE MANAGED VOLUMES jellyfin"),
             )
             .is_err(),
-            "an empty purge must not recursively delete the workload volume root"
+            "legacy container-action purges are rejected even with an exact confirmation"
         );
         for confirmation in [None, Some("PURGE MANAGED VOLUMES other"), Some("purge")] {
             assert!(

@@ -183,6 +183,11 @@ enum Command {
     Inspect {
         generation: PathBuf,
     },
+    /// Verify every plugin payload in an install candidate against its pinned public GitHub
+    /// release asset and the SHA-256 digest returned by GitHub's Releases API.
+    VerifyPluginReleases {
+        generation: PathBuf,
+    },
     /// Verify payload digests and target compatibility without installing anything.
     Verify {
         generation: PathBuf,
@@ -312,7 +317,7 @@ struct GenerationManifest {
     signature: Option<String>,
 }
 
-const REGISTRY_FORMAT_VERSION: u32 = 2;
+const REGISTRY_FORMAT_VERSION: u32 = 3;
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REGISTRY_PACKAGES: usize = 10_000;
 const MAX_PLUGIN_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -344,6 +349,8 @@ struct PluginRegistryPackage {
     source_manifest_path: String,
     source_manifest_sha256: String,
     source_payload_path: String,
+    source_release_tag: String,
+    source_release_asset: String,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -374,6 +381,10 @@ struct ExternalPluginSource {
     /// Source tree paths at `source_commit`, independent from the registry's staged paths.
     source_manifest_path: String,
     source_payload_path: String,
+    /// Exact public GitHub release containing the executable plugin payload.
+    source_release_tag: String,
+    /// Asset whose GitHub API digest must match the executable payload bytes.
+    source_release_asset: String,
     /// Filled by the catalog publisher from GitHub's immutable source files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_manifest_sha256: Option<String>,
@@ -612,6 +623,8 @@ fn validate_registry_index(registry: &PluginRegistryUnsigned, now_unix: u64) -> 
         validate_github_commit(&package.source_commit)?;
         validate_registry_path(&package.source_manifest_path)?;
         validate_registry_path(&package.source_payload_path)?;
+        validate_github_release_tag(&package.source_release_tag)?;
+        validate_github_release_asset_name(&package.source_release_asset)?;
         if !identities.insert((package.id.as_str(), package.version.as_str()))
             || !valid_digest(&package.manifest_sha256)
             || !valid_digest(&package.payload_sha256)
@@ -644,6 +657,32 @@ fn validate_github_repository(value: &str) -> Result<()> {
 fn validate_github_commit(value: &str) -> Result<()> {
     if value.len() != 40 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         bail!("plugin source commit must be a full 40-character Git commit SHA")
+    }
+    Ok(())
+}
+
+fn validate_github_release_tag(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        bail!("plugin release tag must be a bounded simple GitHub release tag")
+    }
+    Ok(())
+}
+
+fn validate_github_release_asset_name(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 255
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.chars().any(char::is_control)
+    {
+        bail!("plugin release asset name is invalid")
     }
     Ok(())
 }
@@ -1016,6 +1055,123 @@ async fn verify_public_github_commit(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct GithubReleaseMetadata {
+    tag_name: String,
+    assets: Vec<GithubReleaseAssetMetadata>,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseAssetMetadata {
+    name: String,
+    digest: Option<String>,
+    size: u64,
+    browser_download_url: String,
+}
+
+fn github_release_asset_metadata(
+    release: &GithubReleaseMetadata,
+    repository: &str,
+    expected_tag: &str,
+    expected_asset: &str,
+    expected_sha256: &str,
+) -> Result<(Url, u64)> {
+    validate_github_repository(repository)?;
+    validate_github_release_tag(expected_tag)?;
+    validate_github_release_asset_name(expected_asset)?;
+    if !valid_digest(expected_sha256) || release.tag_name != expected_tag {
+        bail!("GitHub release identity or expected payload digest is invalid")
+    }
+    let mut assets = release
+        .assets
+        .iter()
+        .filter(|asset| asset.name == expected_asset);
+    let asset = assets
+        .next()
+        .context("GitHub release is missing the pinned plugin asset")?;
+    if assets.next().is_some() {
+        bail!("GitHub release contains duplicate assets with the pinned name")
+    }
+    let api_digest = asset
+        .digest
+        .as_deref()
+        .and_then(|value| value.strip_prefix("sha256:"))
+        .context("GitHub release API did not publish a SHA-256 asset digest")?;
+    if !valid_digest(api_digest) || api_digest != expected_sha256 {
+        bail!("GitHub release asset digest does not match the pinned plugin payload")
+    }
+    let download = Url::parse(&asset.browser_download_url)
+        .context("parse GitHub release asset download URL")?;
+    let expected_path = format!("/{repository}/releases/download/{expected_tag}/{expected_asset}");
+    if download.scheme() != "https"
+        || download.host_str() != Some("github.com")
+        || download.path() != expected_path
+        || !download.username().is_empty()
+        || download.password().is_some()
+        || download.query().is_some()
+        || download.fragment().is_some()
+    {
+        bail!("GitHub release asset URL is not a canonical HTTPS download")
+    }
+    Ok((download, asset.size))
+}
+
+async fn fetch_github_release_asset(
+    client: &reqwest::Client,
+    repository: &str,
+    release_tag: &str,
+    asset_name: &str,
+    expected_sha256: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    validate_github_repository(repository)?;
+    validate_github_release_tag(release_tag)?;
+    validate_github_release_asset_name(asset_name)?;
+    let response = client
+        .get(format!(
+            "https://api.github.com/repos/{repository}/releases/tags/{release_tag}"
+        ))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .context("query GitHub release asset metadata")?;
+    let release: GithubReleaseMetadata =
+        serde_json::from_slice(&response_bytes_bounded(response, 4 * 1024 * 1024).await?)
+            .context("parse GitHub release asset metadata")?;
+    let (download_url, asset_size) = github_release_asset_metadata(
+        &release,
+        repository,
+        release_tag,
+        asset_name,
+        expected_sha256,
+    )?;
+    if asset_size == 0 || asset_size > max_bytes as u64 {
+        bail!("GitHub release plugin asset exceeds its size limit")
+    }
+    let download_client = reqwest::Client::builder()
+        .user_agent(concat!("HomeKhelper/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()?;
+    let response = download_client
+        .get(download_url)
+        .send()
+        .await
+        .context("download GitHub release plugin asset")?;
+    let final_host = response.url().host_str().unwrap_or_default();
+    if !response.url().scheme().eq("https")
+        || !(final_host == "github.com" || final_host.ends_with(".githubusercontent.com"))
+    {
+        bail!("GitHub release asset redirected outside GitHub's HTTPS asset hosts")
+    }
+    let bytes = response_bytes_bounded(response, max_bytes).await?;
+    if bytes.len() as u64 != asset_size || hex(&Sha256::digest(&bytes)) != expected_sha256 {
+        bail!("downloaded plugin asset does not match GitHub's published SHA-256 digest")
+    }
+    Ok(bytes)
+}
+
 async fn fetch_github_source_file(
     client: &reqwest::Client,
     repository: &str,
@@ -1068,6 +1224,8 @@ async fn verify_github_plugin_source(
             .eq_ignore_ascii_case(&package.source_commit)
         || source.source_manifest_path != package.source_manifest_path
         || source.source_payload_path != package.source_payload_path
+        || source.source_release_tag != package.source_release_tag
+        || source.source_release_asset != package.source_release_asset
         || source.source_manifest_sha256.as_deref() != Some(package.source_manifest_sha256.as_str())
         || source.source_payload_sha256.as_deref() != Some(package.payload_sha256.as_str())
         || source.payload.to_string_lossy() != package.source_payload_path
@@ -1093,11 +1251,21 @@ async fn verify_github_plugin_source(
         usize::try_from(MAX_PLUGIN_PAYLOAD_BYTES).unwrap_or(usize::MAX),
     )
     .await?;
+    let release_payload = fetch_github_release_asset(
+        client,
+        &package.source_repository,
+        &package.source_release_tag,
+        &package.source_release_asset,
+        &package.payload_sha256,
+        usize::try_from(MAX_PLUGIN_PAYLOAD_BYTES).unwrap_or(usize::MAX),
+    )
+    .await?;
     if hex(&Sha256::digest(manifest_bytes)) != package.manifest_sha256
         || hex(&Sha256::digest(payload_bytes)) != package.payload_sha256
         || payload_bytes != github_payload
+        || payload_bytes != release_payload
     {
-        bail!("registry plugin files do not match the pinned GitHub source commit")
+        bail!("registry plugin files do not match the pinned GitHub source and release asset")
     }
     Ok(())
 }
@@ -1715,6 +1883,83 @@ fn digest_file(path: &Path, maximum_size: u64) -> Result<(u64, String)> {
     Ok((size, hex(&digest.finalize())))
 }
 
+async fn verify_generation_plugin_releases(generation: &Path) -> Result<()> {
+    verify_generation_contents(generation, false).context("verify generation payload hashes")?;
+    let plugins_root = generation.join("plugins");
+    let metadata = fs::symlink_metadata(&plugins_root).context("inspect generation plugins")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("generation plugins path must be a real directory")
+    }
+    let mut manifests = fs::read_dir(&plugins_root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    manifests.sort();
+    let client = github_source_client()?;
+    let mut verified = 0usize;
+    for manifest_path in manifests {
+        if manifest_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("json")
+        {
+            continue;
+        }
+        let manifest_metadata = fs::symlink_metadata(&manifest_path)?;
+        if !manifest_metadata.is_file()
+            || manifest_metadata.file_type().is_symlink()
+            || manifest_metadata.len() == 0
+            || manifest_metadata.len() > MAX_PLUGIN_MANIFEST_BYTES as u64
+        {
+            bail!("generation plugin manifest is not a bounded regular file")
+        }
+        let manifest_bytes = fs::read(&manifest_path)?;
+        let source: ExternalPluginSource = serde_json::from_slice(&manifest_bytes)
+            .context("parse installed plugin source provenance")?;
+        validate_publish_source(&source)?;
+        let payload_path = safe_plugin_payload(&manifest_path, &source.payload)?;
+        let payload_bytes = fs::read(&payload_path).context("read generation plugin payload")?;
+        let (payload_size_bytes, payload_sha256) =
+            digest_file(&payload_path, MAX_PLUGIN_PAYLOAD_BYTES)?;
+        let source_manifest_sha256 = source
+            .source_manifest_sha256
+            .clone()
+            .context("plugin does not pin the source manifest SHA-256")?;
+        let source_payload_sha256 = source
+            .source_payload_sha256
+            .clone()
+            .context("plugin does not pin the source payload SHA-256")?;
+        if payload_sha256 != source_payload_sha256 {
+            bail!("plugin generation payload differs from its pinned source payload SHA-256")
+        }
+        let package = PluginRegistryPackage {
+            id: source.id.clone(),
+            version: source.version.clone(),
+            manifest_path: format!("plugins/{}.json", source.id),
+            manifest_sha256: hex(&Sha256::digest(&manifest_bytes)),
+            payload_path: source.payload.to_string_lossy().into_owned(),
+            payload_sha256: payload_sha256.clone(),
+            payload_size_bytes,
+            source_repository: source.source_repository.clone(),
+            source_commit: source.source_commit.clone(),
+            source_manifest_path: source.source_manifest_path.clone(),
+            source_manifest_sha256,
+            source_payload_path: source.source_payload_path.clone(),
+            source_release_tag: source.source_release_tag.clone(),
+            source_release_asset: source.source_release_asset.clone(),
+        };
+        verify_github_plugin_source(&client, &package, &manifest_bytes, &payload_bytes)
+            .await
+            .with_context(|| {
+                format!("verify GitHub release provenance for plugin {}", source.id)
+            })?;
+        verified += 1;
+    }
+    if verified == 0 {
+        bail!("generation contains no plugin manifests to verify")
+    }
+    Ok(())
+}
+
 fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
     if source.format_version != 1 || source.plugin_api_version != EXTERNAL_PLUGIN_API_VERSION {
         bail!("unsupported external plugin manifest format")
@@ -1729,6 +1974,8 @@ fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
     validate_github_commit(&source.source_commit)?;
     validate_registry_path(&source.source_manifest_path)?;
     validate_registry_path(&source.source_payload_path)?;
+    validate_github_release_tag(&source.source_release_tag)?;
+    validate_github_release_asset_name(&source.source_release_asset)?;
     if source.payload.as_os_str().is_empty()
         || source.source_manifest_path == source.source_payload_path
     {
@@ -1990,6 +2237,20 @@ async fn publish_plugin_registry_async(
         if fs::read(&payload_source)? != github_payload {
             bail!("local plugin payload differs from the exact pinned GitHub source file")
         }
+        let released_payload = fetch_github_release_asset(
+            &github,
+            &source.source_repository,
+            &source.source_release_tag,
+            &source.source_release_asset,
+            &payload_sha256,
+            usize::try_from(MAX_PLUGIN_PAYLOAD_BYTES).unwrap_or(usize::MAX),
+        )
+        .await?;
+        if fs::read(&payload_source)? != released_payload {
+            bail!(
+                "local plugin payload differs from the GitHub release asset whose API digest was checked"
+            )
+        }
         let package_root = format!("packages/{}/{}/", source.id, source.version);
         let payload_path = format!("{package_root}payload");
         let manifest_path = format!("{package_root}plugin.json");
@@ -2020,6 +2281,8 @@ async fn publish_plugin_registry_async(
             source_manifest_path: source.source_manifest_path.clone(),
             source_manifest_sha256: hex(&Sha256::digest(&source_manifest_bytes)),
             source_payload_path: source.source_payload_path.clone(),
+            source_release_tag: source.source_release_tag.clone(),
+            source_release_asset: source.source_release_asset.clone(),
         };
         dependency_sources.insert((source.id.clone(), source.version.clone()), source.clone());
         packages.insert(
@@ -4601,6 +4864,13 @@ fn main() -> Result<()> {
             println!("imported verified base generation {generation_id}");
         }
         Command::Inspect { generation } => println!("{}", fs::read_to_string(generation)?),
+        Command::VerifyPluginReleases { generation } => {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(verify_generation_plugin_releases(&generation))?;
+            println!("verified GitHub release assets for generation plugins");
+        }
         Command::Verify {
             generation,
             installed_root,
@@ -4754,6 +5024,8 @@ mod tests {
             source_commit: "a".repeat(40),
             source_manifest_path: "plugin.json".into(),
             source_payload_path: "plugin.wasm".into(),
+            source_release_tag: "v1.2.3".into(),
+            source_release_asset: "plugin.wasm".into(),
             source_manifest_sha256: None,
             source_payload_sha256: None,
             export: Some("run".into()),
@@ -4787,6 +5059,8 @@ mod tests {
             source_manifest_path: "plugin.json".into(),
             source_manifest_sha256: "c".repeat(64),
             source_payload_path: "plugin.wasm".into(),
+            source_release_tag: "v1.2.3".into(),
+            source_release_asset: "plugin.wasm".into(),
         };
         let requirement = semver::VersionReq::parse("*").unwrap();
         let packages = vec![package("1.2.3+blue"), package("1.2.3+green")];
@@ -4835,6 +5109,57 @@ mod tests {
     }
 
     #[test]
+    fn github_release_asset_requires_exact_public_api_digest_and_download_identity() {
+        let payload = b"verified wasm bytes";
+        let digest = hex(&Sha256::digest(payload));
+        let release = GithubReleaseMetadata {
+            tag_name: "v1.2.3".into(),
+            assets: vec![GithubReleaseAssetMetadata {
+                name: "plugin.wasm".into(),
+                digest: Some(format!("sha256:{digest}")),
+                size: payload.len() as u64,
+                browser_download_url:
+                    "https://github.com/example-owner/example-plugin/releases/download/v1.2.3/plugin.wasm"
+                        .into(),
+            }],
+        };
+        let (url, size) = github_release_asset_metadata(
+            &release,
+            "example-owner/example-plugin",
+            "v1.2.3",
+            "plugin.wasm",
+            &digest,
+        )
+        .unwrap();
+        assert_eq!(url.host_str(), Some("github.com"));
+        assert_eq!(size, payload.len() as u64);
+
+        assert!(
+            github_release_asset_metadata(
+                &release,
+                "example-owner/example-plugin",
+                "v1.2.3",
+                "plugin.wasm",
+                &"0".repeat(64),
+            )
+            .is_err()
+        );
+
+        let mut tampered_url = release;
+        tampered_url.assets[0].browser_download_url = "https://attacker.example/plugin.wasm".into();
+        assert!(
+            github_release_asset_metadata(
+                &tampered_url,
+                "example-owner/example-plugin",
+                "v1.2.3",
+                "plugin.wasm",
+                &digest,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn plugin_catalog_metadata_is_unsigned_but_digest_bound() {
         let now = registry_now_unix().unwrap();
         let package = PluginRegistryPackage {
@@ -4850,6 +5175,8 @@ mod tests {
             source_manifest_path: "plugin.json".into(),
             source_manifest_sha256: "d".repeat(64),
             source_payload_path: "plugin.wasm".into(),
+            source_release_tag: "v1.2.3".into(),
+            source_release_asset: "plugin.wasm".into(),
         };
         let catalog = PluginRegistryUnsigned {
             format_version: REGISTRY_FORMAT_VERSION,
@@ -5087,6 +5414,8 @@ mod tests {
             source_manifest_path: "plugin.json".into(),
             source_manifest_sha256: "c".repeat(64),
             source_payload_path: "plugin.wasm".into(),
+            source_release_tag: "v1.2.3".into(),
+            source_release_asset: "plugin.wasm".into(),
         };
         let registry = PluginRegistryUnsigned {
             format_version: REGISTRY_FORMAT_VERSION,
@@ -5272,6 +5601,8 @@ mod tests {
             source_manifest_path: "plugin.json".into(),
             source_manifest_sha256: "c".repeat(64),
             source_payload_path: "plugin.wasm".into(),
+            source_release_tag: "v1.2.3".into(),
+            source_release_asset: "plugin.wasm".into(),
         };
         let unsigned = PluginRegistryUnsigned {
             format_version: REGISTRY_FORMAT_VERSION,
@@ -6033,6 +6364,8 @@ mod tests {
                 source_commit: "a".repeat(40),
                 source_manifest_path: "plugin.json".into(),
                 source_payload_path: "example.wasm".into(),
+                source_release_tag: "v1.2.3".into(),
+                source_release_asset: "example.wasm".into(),
                 source_manifest_sha256: None,
                 source_payload_sha256: None,
                 export: Some("run".into()),
@@ -6115,6 +6448,8 @@ mod tests {
                 source_commit: "a".repeat(40),
                 source_manifest_path: "plugin.json".into(),
                 source_payload_path: "example.wasm".into(),
+                source_release_tag: "v1.2.3".into(),
+                source_release_asset: "example.wasm".into(),
                 source_manifest_sha256: None,
                 source_payload_sha256: None,
                 export: Some("run".into()),

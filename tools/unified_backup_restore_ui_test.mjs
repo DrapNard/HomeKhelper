@@ -39,6 +39,9 @@ class Element {
   focus() {
     this.focused = true;
   }
+  requestSubmit() {
+    return this.onsubmit?.({ preventDefault() {} });
+  }
 }
 
 function descendants(node) {
@@ -133,6 +136,20 @@ const context = vm.createContext({
     }
     if (plugin === 'backup.core' && operation === 'recover_restore_staging') {
       return { staging_removed: true };
+    }
+    if (plugin === 'backup.smb' && operation === 'list_restore_staging') {
+      return [
+        {
+          restore_id: '01234567-89ab-4def-8123-456789abcdef',
+          version: '00000000000000000001',
+          destination: input.destination,
+          staging_present: true,
+          destination_present: false,
+        },
+      ];
+    }
+    if (plugin === 'backup.smb' && operation === 'discard_restore_staging') {
+      return { discarded: true, destination_preserved: true };
     }
     if (plugin === unavailableProvider && operation === 'list') {
       throw new Error('USB drive is disconnected');
@@ -252,7 +269,41 @@ for (const provider of pluginIds) {
   );
 }
 
-const restoreForms = descendants(root).filter((element) => element.tagName === 'form');
+const recoveryForm = descendants(root).find(
+  (element) => element.tagName === 'form' && element.className === 'manager-form',
+);
+assert.ok(recoveryForm, 'SMB plan exposes interrupted restore recovery');
+const recoveryInput = descendants(recoveryForm).find((element) => element.tagName === 'input');
+recoveryInput.value = 'files/recovered-smb';
+await recoveryForm.onsubmit({ preventDefault() {} });
+assert.ok(
+  calls.some(
+    (call) =>
+      call.plugin === 'backup.smb' &&
+      call.operation === 'list_restore_staging' &&
+      call.input.destination === 'files/recovered-smb',
+  ),
+  'SMB recovery inspection is scoped to the entered Files destination',
+);
+const smbCleanup = descendants(root).find(
+  (element) => element.tagName === 'button' && element.textContent === 'Clean up staging',
+);
+promptResponse =
+  'DISCARD SMB RESTORE plan-2 01234567-89ab-4def-8123-456789abcdef files/recovered-smb';
+await smbCleanup.onclick();
+assert.ok(
+  calls.some(
+    (call) =>
+      call.plugin === 'backup.smb' &&
+      call.operation === 'discard_restore_staging' &&
+      call.input.confirmation === promptResponse,
+  ),
+  'SMB recovery cleanup sends exact confirmation for only the recorded staging folder',
+);
+
+const restoreForms = descendants(root).filter(
+  (element) => element.tagName === 'form' && element.className.includes('backup-restore-form'),
+);
 assert.equal(restoreForms.length, pluginIds.length);
 const localDestination = descendants(restoreForms[0]).find(
   (element) => element.tagName === 'input',
@@ -390,9 +441,9 @@ const restoreFailureScan = descendants(root).find(
   (element) => element.tagName === 'button' && element.textContent === 'Scan available versions',
 );
 await restoreFailureScan.onclick();
-const smbRestoreForm = descendants(root).filter((element) => element.tagName === 'form')[
-  pluginIds.indexOf('backup.smb')
-];
+const smbRestoreForm = descendants(root).filter(
+  (element) => element.tagName === 'form' && element.className.includes('backup-restore-form'),
+)[pluginIds.indexOf('backup.smb')];
 const smbRestoreDestination = descendants(smbRestoreForm).find(
   (element) => element.tagName === 'input',
 );

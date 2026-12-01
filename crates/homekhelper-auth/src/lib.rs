@@ -686,6 +686,9 @@ impl AuthService {
     /// earlier codes; raw codes are returned once and never persisted.
     pub fn issue_browser_recovery_code(&self, username: &str) -> Result<(String, u64)> {
         let user = self.load_user_by_username(username)?.user;
+        if !user.enabled {
+            bail!("cannot issue browser recovery credentials for a disabled user")
+        }
         let now = now_unix()?;
         let expires_at_unix = now + BROWSER_RECOVERY_CODE_LIFETIME.as_secs();
         let token = random_token()?;
@@ -2293,6 +2296,34 @@ mod tests {
         assert!(
             auth.recover_password_with_browser_code("admin", &code, "another recovery password")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn disabled_user_cannot_be_issued_an_unusable_browser_recovery_code() {
+        let auth = service();
+        auth.create_user(
+            "disabled",
+            "Disabled",
+            "correct horse battery staple",
+            false,
+        )
+        .unwrap();
+        auth.update_user(
+            "disabled",
+            UserUpdate {
+                enabled: Some(false),
+                ..UserUpdate::default()
+            },
+        )
+        .unwrap();
+
+        assert!(auth.issue_browser_recovery_code("disabled").is_err());
+        assert!(
+            auth.state
+                .list(BROWSER_RECOVERY_CODES_NAMESPACE)
+                .unwrap()
+                .is_empty()
         );
     }
 

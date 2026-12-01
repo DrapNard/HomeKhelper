@@ -15,13 +15,15 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   web shell. Disabled optional providers are absent from the registry.
 - **Done:** disposable Debian 13 baseline covers installation, browser UI, ACLs, SMB/NFS,
   WebDAV, Caddy, VPN DNS and WireGuard planning. It never formats a disk by default.
-- **Done for the current single-node candidate:** signed installation, daemon health, and boot-time
+- **Done for the recorded single-node acceptance candidates:** installation, daemon health, and boot-time
   installer recovery passed on Debian 13; the recovery service was verified both while an install
-  lock was held and after it was released. See the exact-candidate evidence in
-  [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
-- **Partial:** full release qualification remains. Podman and Docker both passed the signed
+  lock was held and after it was released. Those installer runs used temporary test signatures
+  and predate the current GitHub-digest trust path; they are historical test evidence, not release
+  provenance. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+- **Partial:** full release qualification remains. Podman and Docker both passed the recorded
   single-node runtime gates. The public Docker Hub catalog now installs a digest-pinned app with
-  Podman under the tested ACL flow, and Btrfs generation rollback passed on the signed candidate.
+  Podman under the tested ACL flow, and Btrfs generation rollback passed on an earlier acceptance
+  candidate.
   Compose now coordinates private and shared volume migrations across a whole stack in source and
   targeted rollback fixtures. The latest signed Debian 13 Btrfs candidate also passed the two-service
   Podman migration browser gate, including injected copy failure, rollback and a successful retry,
@@ -83,8 +85,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   declared payload digests verified.
 - Lazy Wasmi runtime with bounded module size, memory and fuel; ambient WASI/imports rejected and
   host capabilities explicit.
-- Immutable signed generation manifests, payload digests, platform checks, staged activation,
-  health gate and rollback tests.
+- Generation format v3 manifests with SHA-256 payload-integrity checks, platform validation,
+  staged activation, health gate and rollback. V3 has no external generation-signing authority.
+  Existing v2 generations are accepted only from the protected managed root for local rollback
+  compatibility; imported v2 bundles are not accepted as new artifacts.
 
 ### Remaining
 
@@ -106,16 +110,15 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   bounded state get/set/delete imports already supplied by the SDK and runtime. The component SDK
   also wraps bounded logging and typed JSON state. More generated guest host bindings and broader
   package/runtime coverage remain.
-- **Partial:** signed package registry, dependency solver and deterministic generation manifests
-  are implemented. A resource-capped optional remote builder client exists, and Linux diagnostics
-  now check the optional service's loopback health/capacity. A signed registry-to-builder-to-signed-
-  generation install path now has focused vertical coverage. Source archives are re-created and
-  checked after local and remote extraction before compilation; fixtures detect archive divergence.
-  The installed Debian worker has a dedicated VM gate for API request → signed package build →
-  `homekhelper-buildd` systemd job → generation activation; it passed on candidate `d5cc1ff`.
-  Re-run it on the current signed candidate. Production remote builder deployment and
-  cross-host hermetic reproducibility still require a separate SSH builder host, endpoint and
-  trust configuration.
+- **Partial:** the catalog format and resolver now bind each package to a public GitHub repository,
+  full commit SHA, source paths and SHA-256 payload hashes. Fetch/build code checks the exact source
+  files against that commit; an official public plugin catalog and package set have not yet been
+  published. The generation builder emits hash-only v3 manifests. The remote builder reports
+  bounded build-input/output hashes, which the daemon rechecks; these hashes detect content mismatch
+  but do not independently prove a builder's identity. Earlier signed-candidate VM runs are useful
+  regression evidence only and do not qualify the current unsigned-generation/GitHub-digest flow.
+  Deployment of a public catalog, current-source VM qualification and cross-host hermetic
+  reproducibility remain.
 - **Done:** signed, bounded state migrations run transactionally during activation; Btrfs rollback
   restores both generation and migrated state after a failed health gate.
 

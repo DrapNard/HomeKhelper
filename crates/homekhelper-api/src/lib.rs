@@ -29,7 +29,7 @@ use homekhelper_oidc_provider::{
 use homekhelper_plugin_api::{
     FileOpenAccess, FileOpenTarget, InvocationAuthorizationDecision,
     InvocationAuthorizationRequest, InvocationAuthorizer, InvocationContext,
-    MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, PluginOperationScheduleRequest,
+    MAX_INVOCATION_AUTHORIZATION_REQUESTS, OperationKind, Plugin, PluginOperationScheduleRequest,
     ScheduledPluginOperation, ScheduledPluginOperationStatus, TrustedPolicyContext, UiContribution,
 };
 use homekhelper_webauthn::PasskeyService;
@@ -114,7 +114,7 @@ pub trait GenerationJobController: Send + Sync {
         _plugin_id: &str,
         _version_requirement: &str,
     ) -> anyhow::Result<GenerationJobStatus> {
-        anyhow::bail!("trusted plugin builder is not configured")
+        anyhow::bail!("verified plugin build service is not configured")
     }
     async fn remove_plugin(
         &self,
@@ -5414,10 +5414,16 @@ async fn plugin_builder_status(State(state): State<ApiState>, headers: HeaderMap
     if let Err(response) = authorize(&state, &headers, "generations", "generation.manage").await {
         return response.into_response();
     }
+    let configured = state
+        .generation_jobs
+        .as_ref()
+        .is_some_and(|controller| controller.plugin_builder_configured());
     Json(serde_json::json!({
-        "configured": false,
-        "install_available": false,
-        "reason": "Remote plugin builds are disabled until generated artifacts can be independently verified against a GitHub Release digest or reproduced locally."
+        "configured": configured,
+        "install_available": configured,
+        "reason": if configured { serde_json::Value::Null } else {
+            serde_json::Value::String("Configure the local GitHub-verified plugin build service to install plugins.".into())
+        }
     })).into_response()
 }
 
@@ -5459,7 +5465,7 @@ async fn install_plugin_from_builder(
     if !controller.plugin_builder_configured() {
         return ApiErrorResponse::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "trusted plugin builder is not configured",
+            "verified plugin build service is not configured",
         )
         .into_response();
     }
@@ -5481,7 +5487,7 @@ async fn install_plugin_from_builder(
             let _ = record_operation_outcome(&state, &subject, &resource, "plugin.install", false);
             ApiErrorResponse::new(
                 StatusCode::BAD_GATEWAY,
-                "trusted builder could not produce an installable generation",
+                "plugin build service could not produce a verified generation",
             )
             .into_response()
         }
@@ -5539,7 +5545,7 @@ async fn remove_plugin_from_builder(
     if !jobs.plugin_builder_configured() {
         return ApiErrorResponse::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "trusted plugin builder is not configured",
+            "verified plugin build service is not configured",
         )
         .into_response();
     }
@@ -5557,7 +5563,7 @@ async fn remove_plugin_from_builder(
             let _ = record_operation_outcome(&state, &subject, &resource, "plugin.remove", false);
             ApiErrorResponse::new(
                 StatusCode::BAD_GATEWAY,
-                "trusted builder could not produce a safe removal generation",
+                "plugin build service could not produce a safe removal generation",
             )
             .into_response()
         }
@@ -5842,6 +5848,22 @@ async fn plugin_invoke(
         return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid operation input")
             .into_response();
     }
+    if matches!(
+        plugin_id.as_str(),
+        "containers.docker" | "containers.podman"
+    ) && operation_id == "purge_managed_volumes"
+        && !input
+            .get("request_id")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| uuid::Uuid::parse_str(value).ok())
+            .is_some_and(|request_id| !request_id.is_nil())
+    {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "managed-volume purge requires a stable, non-nil request_id",
+        )
+        .into_response();
+    }
     let resource = match plugin.operation_resource(&operation_id, &input) {
         Ok(resource) => resource,
         Err(_) => {
@@ -5860,6 +5882,32 @@ async fn plugin_invoke(
         action: operation.capability.clone(),
         allowed: true,
     }];
+    let additional_requirements =
+        match additional_plugin_operation_acl_requirements(&plugin_id, &operation_id, &input) {
+            Ok(requirements) => requirements,
+            Err(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::BAD_REQUEST,
+                    "managed-volume purge must identify a valid app",
+                )
+                .into_response();
+            }
+        };
+    for (app_resource, app_action) in additional_requirements {
+        match authorize_mutating(&state, &headers, &app_resource, &app_action).await {
+            Ok(app_subject) if app_subject.id == subject.id => {
+                final_authorization_checks.push((app_resource, app_action));
+            }
+            Ok(_) => {
+                return ApiErrorResponse::new(
+                    StatusCode::FORBIDDEN,
+                    "application permission belongs to a different session",
+                )
+                .into_response();
+            }
+            Err(error) => return error.into_response(),
+        }
+    }
     if plugin_id == "nodes.core" && operation_id == "map_remote_user" {
         let target_user_id = input
             .get("target_user_id")
@@ -6150,10 +6198,44 @@ async fn plugin_invoke(
             }
         }
     }
-    match plugin
-        .invoke_with_context(&operation_id, input, context)
-        .await
+    let invocation_result = if matches!(
+        plugin_id.as_str(),
+        "containers.docker" | "containers.podman"
+    ) && operation_id == "purge_managed_volumes"
     {
+        match invoke_durable_managed_volume_purge(
+            &state,
+            plugin.as_ref(),
+            &plugin_id,
+            &operation_id,
+            input,
+            context,
+            subject.id,
+        )
+        .await
+        {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                tracing::warn!(plugin = %plugin_id, error = %error, "managed-volume purge is pending recovery or helper acknowledgement");
+                if audit_plugin_operation {
+                    let audit_action =
+                        plugin_operation_audit_action(&plugin_id, &operation.capability);
+                    let _ =
+                        record_operation_outcome(&state, &subject, &resource, audit_action, false);
+                }
+                return ApiErrorResponse::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "managed-volume purge is recoverable; retry with the same request ID",
+                )
+                .into_response();
+            }
+        }
+    } else {
+        plugin
+            .invoke_with_context(&operation_id, input, context)
+            .await
+    };
+    match invocation_result {
         Ok(value) if audit_plugin_operation => {
             let audit_action = plugin_operation_audit_action(&plugin_id, &operation.capability);
             match record_operation_outcome(&state, &subject, &resource, audit_action, true) {
@@ -6184,6 +6266,147 @@ struct RetireCatalogVolumeRequest {
     request_id: uuid::Uuid,
     expected_entry: serde_json::Value,
     confirmation: String,
+}
+
+const MANAGED_VOLUME_PURGE_API_NAMESPACE: &str = "api.managed_volume_purge_requests";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ManagedVolumePurgeApiJournal {
+    request_id: uuid::Uuid,
+    actor_id: uuid::Uuid,
+    runtime_plugin: String,
+    input_sha256: String,
+    phase: String,
+    response: Option<serde_json::Value>,
+}
+
+async fn invoke_durable_managed_volume_purge(
+    state: &ApiState,
+    plugin: &dyn Plugin,
+    plugin_id: &str,
+    operation_id: &str,
+    input: serde_json::Value,
+    context: InvocationContext,
+    actor_id: uuid::Uuid,
+) -> anyhow::Result<serde_json::Value> {
+    let request_id: uuid::Uuid = serde_json::from_value(
+        input
+            .get("request_id")
+            .cloned()
+            .context("durable purge request_id is required")?,
+    )?;
+    anyhow::ensure!(!request_id.is_nil(), "purge request ID must not be nil");
+    let input_sha256 = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&input)?));
+    let key = request_id.to_string();
+    let mut journal = match state
+        .core
+        .state
+        .get(MANAGED_VOLUME_PURGE_API_NAMESPACE, &key)?
+    {
+        Some(value) => {
+            let journal: ManagedVolumePurgeApiJournal = serde_json::from_str(&value)
+                .context("managed-volume purge recovery record is invalid")?;
+            anyhow::ensure!(
+                journal.request_id == request_id
+                    && journal.actor_id == actor_id
+                    && journal.runtime_plugin == plugin_id
+                    && journal.input_sha256 == input_sha256,
+                "purge request ID is already bound to another actor or volume request"
+            );
+            journal
+        }
+        None => {
+            let journal = ManagedVolumePurgeApiJournal {
+                request_id,
+                actor_id,
+                runtime_plugin: plugin_id.to_owned(),
+                input_sha256,
+                phase: "prepared".into(),
+                response: None,
+            };
+            state.core.state.put(
+                MANAGED_VOLUME_PURGE_API_NAMESPACE,
+                &key,
+                &serde_json::to_string(&journal)?,
+            )?;
+            journal
+        }
+    };
+    if journal.phase == "complete" {
+        return journal
+            .response
+            .context("completed purge journal is missing its helper receipt");
+    }
+    if journal.phase == "prepared" {
+        let response = plugin
+            .invoke_with_context(operation_id, input, context)
+            .await?;
+        let receipt = response
+            .get("receipt")
+            .context("container helper returned no durable purge receipt")?;
+        anyhow::ensure!(
+            receipt
+                .get("request_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(request_id.to_string().as_str()),
+            "container helper receipt belongs to a different purge request"
+        );
+        anyhow::ensure!(
+            receipt
+                .get("receipt_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                .is_some(),
+            "container helper receipt has no valid receipt ID"
+        );
+        journal.response = Some(response);
+        journal.phase = "receipt_persisted".into();
+        state.core.state.put(
+            MANAGED_VOLUME_PURGE_API_NAMESPACE,
+            &key,
+            &serde_json::to_string(&journal)?,
+        )?;
+    }
+    anyhow::ensure!(
+        journal.phase == "receipt_persisted",
+        "managed-volume purge recovery phase is invalid"
+    );
+    let receipt_id = journal
+        .response
+        .as_ref()
+        .and_then(|response| response.get("receipt"))
+        .and_then(|receipt| receipt.get("receipt_id"))
+        .and_then(serde_json::Value::as_str)
+        .context("persisted helper receipt has no receipt ID")?;
+    let receipt_id = uuid::Uuid::parse_str(receipt_id)?;
+    let runtime = state
+        .core
+        .plugins
+        .get(plugin_id)
+        .context("container runtime provider is unavailable for receipt acknowledgement")?;
+    let acknowledgement = runtime
+        .invoke(
+            "acknowledge_managed_volume_purge",
+            serde_json::json!({"request_id":request_id,"receipt_id":receipt_id}),
+        )
+        .await?;
+    anyhow::ensure!(
+        acknowledgement
+            .get("acknowledged")
+            .and_then(serde_json::Value::as_str)
+            == Some(request_id.to_string().as_str()),
+        "container helper did not confirm purge receipt acknowledgement"
+    );
+    journal.phase = "complete".into();
+    state.core.state.put(
+        MANAGED_VOLUME_PURGE_API_NAMESPACE,
+        &key,
+        &serde_json::to_string(&journal)?,
+    )?;
+    journal
+        .response
+        .context("completed purge journal is missing its helper receipt")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -6363,9 +6586,6 @@ async fn retire_catalog_volume(
                     &request.expected_entry,
                 ) =>
             {
-                if journal.phase == "complete" {
-                    return Json(serde_json::json!({"request_id":request.request_id,"phase":journal.phase,"entry":journal.updated_entry})).into_response();
-                }
                 Some(journal)
             }
             _ => {
@@ -6395,6 +6615,14 @@ async fn retire_catalog_volume(
         if let Err(error) = authorize_mutating(&state, &headers, &resource, "storage.manage").await
         {
             return error.into_response();
+        }
+        if journal.phase == "complete" {
+            return Json(serde_json::json!({
+                "request_id": request.request_id,
+                "phase": journal.phase,
+                "entry": journal.updated_entry
+            }))
+            .into_response();
         }
     }
 
@@ -6701,6 +6929,49 @@ fn should_audit_plugin_operation(
     kind: &OperationKind,
 ) -> bool {
     matches!(kind, OperationKind::Command) || (plugin_id == "files.host" && operation_id == "list")
+}
+
+fn additional_plugin_operation_acl_requirements(
+    plugin_id: &str,
+    operation_id: &str,
+    input: &serde_json::Value,
+) -> anyhow::Result<Vec<(String, String)>> {
+    if matches!(plugin_id, "containers.docker" | "containers.podman")
+        && operation_id == "purge_managed_volumes"
+    {
+        let app_id = input
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| valid_app_route_id(id))
+            .context("managed-volume purge must identify a valid app")?;
+        let volumes = input
+            .get("volumes")
+            .and_then(serde_json::Value::as_array)
+            .filter(|volumes| !volumes.is_empty())
+            .context("managed-volume purge must identify declared volumes")?;
+        let mut requirements = vec![(format!("app:{app_id}"), "app.manage".into())];
+        for volume in volumes {
+            let name = volume
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| valid_app_route_id(name))
+                .context("managed-volume purge contains an invalid volume name")?;
+            let scope = volume
+                .get("shared_scope")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(app_id);
+            anyhow::ensure!(
+                valid_app_route_id(scope),
+                "managed-volume purge contains an invalid volume scope"
+            );
+            requirements.push((
+                format!("storage:workload-volume/{scope}/{name}"),
+                "storage.manage".into(),
+            ));
+        }
+        return Ok(requirements);
+    }
+    Ok(Vec::new())
 }
 
 fn plugin_operation_audit_action<'a>(plugin_id: &str, capability: &'a str) -> &'a str {
@@ -7861,6 +8132,8 @@ pub fn operation_requires_administrator_elevation(
             ))
         || (plugin_id == "storage.luks" && operation_id != "status")
         || (plugin_id == "storage.apfs" && input.get("id").is_some())
+        || (matches!(plugin_id, "containers.docker" | "containers.podman")
+            && operation_id == "purge_managed_volumes")
         || (plugin_id == "containers.apple"
             && input
                 .get("volumes")
@@ -10612,6 +10885,69 @@ mod tests {
         assert!(journal.can_resume_catalog_commit(&updated_entry));
         journal.phase = "complete".into();
         assert!(!journal.can_resume_catalog_commit(&updated_entry));
+    }
+
+    #[test]
+    fn generic_managed_volume_purge_also_requires_app_management_acl() {
+        assert_eq!(
+            additional_plugin_operation_acl_requirements(
+                "containers.docker",
+                "purge_managed_volumes",
+                &serde_json::json!({"id":"media-app","volumes":[{"name":"config"}]}),
+            )
+            .unwrap(),
+            vec![
+                ("app:media-app".into(), "app.manage".into()),
+                (
+                    "storage:workload-volume/media-app/config".into(),
+                    "storage.manage".into(),
+                ),
+            ]
+        );
+        assert_eq!(
+            additional_plugin_operation_acl_requirements(
+                "containers.podman",
+                "purge_managed_volumes",
+                &serde_json::json!({"id":"media-app","volumes":[{"name":"config"}]}),
+            )
+            .unwrap(),
+            vec![
+                ("app:media-app".into(), "app.manage".into()),
+                (
+                    "storage:workload-volume/media-app/config".into(),
+                    "storage.manage".into(),
+                ),
+            ]
+        );
+        assert!(
+            additional_plugin_operation_acl_requirements(
+                "containers.docker",
+                "purge_managed_volumes",
+                &serde_json::json!({"id":"../etc"}),
+            )
+            .is_err()
+        );
+        assert!(
+            additional_plugin_operation_acl_requirements(
+                "containers.docker",
+                "list",
+                &serde_json::json!({}),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        for plugin in ["containers.docker", "containers.podman"] {
+            assert!(operation_requires_administrator_elevation(
+                plugin,
+                "purge_managed_volumes",
+                &serde_json::json!({"id":"media-app"}),
+            ));
+            assert!(!operation_requires_administrator_elevation(
+                plugin,
+                "list",
+                &serde_json::json!({}),
+            ));
+        }
     }
 
     #[test]

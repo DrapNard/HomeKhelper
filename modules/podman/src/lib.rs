@@ -1047,7 +1047,7 @@ impl Plugin for PodmanPlugin {
             (
                 "purge_managed_volumes",
                 "Permanently delete managed data",
-                "Permanently delete helper-managed volumes only after the Podman container has been removed. This cannot be undone.",
+                "Permanently delete helper-managed volumes only after the Podman container has been removed. This cannot be undone; use a stable request ID so retries recover the same helper receipt.",
                 OperationKind::Command,
                 "containers.manage",
             ),
@@ -1091,7 +1091,7 @@ impl Plugin for PodmanPlugin {
                 } else if matches!(id, "ensure_network" | "remove_network" | "logs" | "inspect") {
                     serde_json::json!({"id": "media-private"})
                 } else if id == "purge_managed_volumes" {
-                    serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"})
+                    serde_json::json!({"id":"jellyfin","request_id":"00000000-0000-4000-8000-000000000001","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"})
                 } else if id == "set_managed_volume_compression" {
                     serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","btrfs_compression":"zstd"}],"confirmation":"SET MANAGED VOLUME COMPRESSION jellyfin/config zstd"})
                 } else if id == "recompress_managed_volume" {
@@ -1599,48 +1599,42 @@ impl PodmanPlugin {
                 .await
             }
             "purge_managed_volumes" => {
-                if let Some(request_id) = input.get("request_id") {
-                    if runtime_name
-                        .as_deref()
-                        .is_some_and(|name| Some(name) != id.as_deref())
-                    {
-                        bail!(
-                            "receipted managed-volume retirement does not support a custom runtime name"
-                        )
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        bail!(
-                            "helper-receipted managed-volume retirement is unavailable on macOS Podman"
-                        )
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        let request_id: uuid::Uuid = serde_json::from_value(request_id.clone())?;
-                        let container = id
-                            .as_deref()
-                            .ok_or_else(|| anyhow!("container id is required"))?;
-                        let confirmation = confirmation
-                            .as_deref()
-                            .ok_or_else(|| anyhow!("purge confirmation is required"))?;
-                        return self
-                            .purge_managed_volumes_with_receipt(
-                                request_id,
-                                container,
-                                volumes,
-                                confirmation,
-                            )
-                            .await;
-                    }
+                let request_id: uuid::Uuid = serde_json::from_value(
+                    input
+                        .get("request_id")
+                        .cloned()
+                        .ok_or_else(|| anyhow!("durable purge request_id is required"))?,
+                )?;
+                if runtime_name
+                    .as_deref()
+                    .is_some_and(|name| Some(name) != id.as_deref())
+                {
+                    bail!(
+                        "receipted managed-volume retirement does not support a custom runtime name"
+                    )
                 }
-                self.call_runtime_with_confirmation(
-                    ContainerAction::PurgeManagedVolumes,
-                    id,
-                    runtime_name,
-                    volumes,
-                    confirmation,
-                )
-                .await
+                #[cfg(target_os = "macos")]
+                {
+                    bail!(
+                        "helper-receipted managed-volume retirement is unavailable on macOS Podman"
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let container = id
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("container id is required"))?;
+                    let confirmation = confirmation
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("purge confirmation is required"))?;
+                    self.purge_managed_volumes_with_receipt(
+                        request_id,
+                        container,
+                        volumes,
+                        confirmation,
+                    )
+                    .await
+                }
             }
             "set_managed_volume_compression" => {
                 self.call_runtime_with_confirmation(
@@ -2163,36 +2157,49 @@ mod tests {
             stream.read_to_end(&mut bytes).await.unwrap();
             let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
             match request {
-                PrivilegedRequest::Container {
+                PrivilegedRequest::PurgeManagedVolumes {
                     runtime: ContainerRuntime::Podman,
-                    action: ContainerAction::PurgeManagedVolumes,
-                    id: Some(id),
+                    request_id,
+                    container: id,
                     volumes,
-                    confirmation: Some(confirmation),
-                    ..
+                    confirmation,
                 } => {
                     assert_eq!(id, "media-app");
+                    assert_eq!(
+                        request_id,
+                        uuid::Uuid::parse_str("7d036cc7-c4cf-4374-ac05-14bb299cd532").unwrap()
+                    );
                     assert_eq!(confirmation, "PURGE MANAGED VOLUMES media-app");
                     assert_eq!(volumes.len(), 1);
                     assert_eq!(volumes[0].name, "data");
                     assert_eq!(volumes[0].storage_root.as_deref(), Some("archive-ssd"));
+                    stream
+                        .write_all(&serde_json::to_vec(&PrivilegedResponse::ManagedVolumesPurged {
+                            receipt: homekhelper_privileged::ManagedVolumePurgeReceipt {
+                                request_id,
+                                receipt_id: uuid::Uuid::parse_str("a0dc992d-a852-48f1-b493-9f8c7210d679").unwrap(),
+                                runtime: ContainerRuntime::Podman,
+                                container: "media-app".into(),
+                                complete: true,
+                                volumes: vec![homekhelper_privileged::ManagedVolumePurgeReceiptEntry {
+                                    name: "data".into(), mount_path: "/data".into(), shared_scope: None,
+                                    storage_root: Some("archive-ssd".into()), subvolume_uuid: None,
+                                    device: 1, inode: 2,
+                                    state: homekhelper_privileged::ManagedVolumePurgeState::Removed,
+                                }],
+                            },
+                        }).unwrap())
+                        .await
+                        .unwrap();
                 }
                 other => panic!("unexpected privileged request: {other:?}"),
             }
-            stream
-                .write_all(
-                    &serde_json::to_vec(&PrivilegedResponse::Containers {
-                        output: String::new(),
-                    })
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
         });
 
         let plugin = PodmanPlugin::new(&socket);
         let input = serde_json::json!({
             "id":"media-app",
+            "request_id":"7d036cc7-c4cf-4374-ac05-14bb299cd532",
             "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
             "confirmation":"PURGE MANAGED VOLUMES media-app"
         });
@@ -2211,10 +2218,28 @@ mod tests {
                 .await
                 .is_err()
         );
-        plugin
+        let legacy = serde_json::json!({
+            "id":"media-app",
+            "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
+            "confirmation":"PURGE MANAGED VOLUMES media-app"
+        });
+        let legacy_error = plugin
+            .invoke_with_context("purge_managed_volumes", legacy, invocation_context(true))
+            .await
+            .unwrap_err();
+        assert!(
+            legacy_error
+                .to_string()
+                .contains("durable purge request_id is required")
+        );
+        let result = plugin
             .invoke_with_context("purge_managed_volumes", input, invocation_context(true))
             .await
             .unwrap();
+        assert_eq!(
+            result["receipt"]["request_id"],
+            "7d036cc7-c4cf-4374-ac05-14bb299cd532"
+        );
         helper.await.unwrap();
         std::fs::remove_file(socket).unwrap();
     }

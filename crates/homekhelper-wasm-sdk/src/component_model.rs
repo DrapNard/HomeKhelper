@@ -13,6 +13,7 @@ wit_bindgen::generate!({
 use crate::ui::{
     BadgeTone, Component, ComponentTreeError, FormFieldType, StackDirection, TextTone,
 };
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use homekhelper::guest::host as wit_host;
@@ -22,6 +23,87 @@ use homekhelper::guest::ui as wit;
 pub use homekhelper::guest::host::AuthorizationError as HostAuthorizationError;
 /// Result errors returned by the callback-scoped component plugin-state interface.
 pub use homekhelper::guest::host::PluginStateError as HostStateError;
+
+/// A JSON-compatible scalar supported by the stable WIT v3 operation input contract.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OperationInputScalar {
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(String),
+}
+
+/// A button/form operation value representable by WIT v3: one scalar or a flat scalar list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OperationInputValue {
+    Scalar(OperationInputScalar),
+    Values(Vec<OperationInputScalar>),
+}
+
+/// One named field in a WIT v3 operation input object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OperationInputField {
+    pub name: String,
+    pub value: OperationInputValue,
+}
+
+/// Build a bounded JSON object that is guaranteed to fit the WIT v3 button input shape.
+///
+/// This prevents accidental nested objects/arrays and values the WIT mapping cannot represent.
+/// Runtime operation schemas and authorization remain authoritative after the host call.
+pub fn operation_input(
+    fields: impl IntoIterator<Item = OperationInputField>,
+) -> Result<serde_json::Value, ComponentTreeError> {
+    let mut object = serde_json::Map::new();
+    let mut names = BTreeSet::new();
+    for field in fields {
+        if !valid_name(&field.name, 128) || !names.insert(field.name.clone()) || object.len() >= 64
+        {
+            return Err(ComponentTreeError::InvalidTree);
+        }
+        let value = match field.value {
+            OperationInputValue::Scalar(scalar) => operation_input_scalar(scalar)?,
+            OperationInputValue::Values(values) if values.len() <= 32 => serde_json::Value::Array(
+                values
+                    .into_iter()
+                    .map(operation_input_scalar)
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            OperationInputValue::Values(_) => return Err(ComponentTreeError::InvalidTree),
+        };
+        object.insert(field.name, value);
+    }
+    Ok(serde_json::Value::Object(object))
+}
+
+fn operation_input_scalar(
+    value: OperationInputScalar,
+) -> Result<serde_json::Value, ComponentTreeError> {
+    use serde_json::Value;
+    Ok(match value {
+        OperationInputScalar::Null => Value::Null,
+        OperationInputScalar::Boolean(value) => Value::Bool(value),
+        OperationInputScalar::Number(value)
+            if value.is_finite()
+                && (value.fract() != 0.0 || value.abs() <= 9_007_199_254_740_991.0) =>
+        {
+            Value::Number(
+                serde_json::Number::from_f64(value).ok_or(ComponentTreeError::InvalidTree)?,
+            )
+        }
+        OperationInputScalar::Number(_) => return Err(ComponentTreeError::InvalidTree),
+        OperationInputScalar::Text(value) if value.len() <= 2048 => Value::String(value),
+        OperationInputScalar::Text(_) => return Err(ComponentTreeError::InvalidTree),
+    })
+}
+
+fn valid_name(value: &str, maximum: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= maximum
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
 
 /// Errors returned by the component guest's bounded diagnostic host call.
 pub type HostLogError = crate::HostLogError;
@@ -541,14 +623,6 @@ fn input_number(value: &serde_json::Number) -> Result<f64, ComponentTreeError> {
     Ok(number)
 }
 
-fn valid_name(value: &str, maximum: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= maximum
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::{string::String, vec};
@@ -558,7 +632,123 @@ mod tests {
         StackDirection, TextTone,
     };
 
-    use super::{build_component_tree, input_number, wit};
+    use super::{
+        OperationInputField, OperationInputScalar, OperationInputValue, build_component_tree,
+        input_number, operation_input, wit,
+    };
+
+    #[test]
+    fn typed_operation_input_covers_the_wit_v3_scalar_and_flat_list_contract() {
+        let input = operation_input([
+            OperationInputField {
+                name: String::from("enabled"),
+                value: OperationInputValue::Scalar(OperationInputScalar::Boolean(true)),
+            },
+            OperationInputField {
+                name: String::from("empty"),
+                value: OperationInputValue::Scalar(OperationInputScalar::Null),
+            },
+            OperationInputField {
+                name: String::from("name"),
+                value: OperationInputValue::Scalar(OperationInputScalar::Text(String::from(
+                    "photos",
+                ))),
+            },
+            OperationInputField {
+                name: String::from("ratio"),
+                value: OperationInputValue::Scalar(OperationInputScalar::Number(1.25)),
+            },
+            OperationInputField {
+                name: String::from("values"),
+                value: OperationInputValue::Values(vec![
+                    OperationInputScalar::Text(String::from("one")),
+                    OperationInputScalar::Number(2.0),
+                    OperationInputScalar::Boolean(false),
+                    OperationInputScalar::Null,
+                ]),
+            },
+        ])
+        .expect("all v3 WIT input variants are representable");
+        assert_eq!(
+            input,
+            serde_json::json!({
+                "enabled": true,
+                "empty": null,
+                "name": "photos",
+                "ratio": 1.25,
+                "values": ["one", 2.0, false, null],
+            })
+        );
+
+        let button = Component::Button {
+            label: String::from("Open"),
+            operation: String::from("files.open"),
+            input,
+        };
+        let tree = build_component_tree(&button).expect("typed input converts to WIT nodes");
+        let wit::ComponentNode::Button(button) = &tree.nodes[tree.root as usize] else {
+            panic!("expected a WIT button node")
+        };
+        assert_eq!(button.input.len(), 5);
+        let value_for = |name| {
+            &button
+                .input
+                .iter()
+                .find(|field| field.name == name)
+                .expect("WIT input contains the named field")
+                .value
+        };
+        assert!(matches!(
+            value_for("enabled"),
+            wit::InputValue::Scalar(wit::InputScalar::Checkbox(true))
+        ));
+        assert!(matches!(
+            value_for("empty"),
+            wit::InputValue::Scalar(wit::InputScalar::NullValue)
+        ));
+        assert!(matches!(
+            value_for("values"),
+            wit::InputValue::Values(values) if values.len() == 4
+        ));
+    }
+
+    #[test]
+    fn typed_operation_input_rejects_shapes_and_values_outside_the_wit_v3_contract() {
+        let duplicate = [
+            OperationInputField {
+                name: String::from("same"),
+                value: OperationInputValue::Scalar(OperationInputScalar::Null),
+            },
+            OperationInputField {
+                name: String::from("same"),
+                value: OperationInputValue::Scalar(OperationInputScalar::Null),
+            },
+        ];
+        assert!(matches!(
+            operation_input(duplicate),
+            Err(ComponentTreeError::InvalidTree)
+        ));
+        assert!(matches!(
+            operation_input([OperationInputField {
+                name: String::from("too_many"),
+                value: OperationInputValue::Values(
+                    (0..=32)
+                        .map(|index| OperationInputScalar::Boolean(index % 2 == 0))
+                        .collect()
+                ),
+            }]),
+            Err(ComponentTreeError::InvalidTree)
+        ));
+        assert!(matches!(
+            operation_input([OperationInputField {
+                name: String::from("unsafe_integer"),
+                value: OperationInputValue::Scalar(OperationInputScalar::Number(
+                    9_007_199_254_740_992.0,
+                )),
+            }]),
+            Err(ComponentTreeError::InvalidTree)
+        ));
+    }
 
     #[test]
     fn builder_flattens_children_and_assigns_only_valid_indices() {

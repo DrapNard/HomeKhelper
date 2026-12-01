@@ -3,6 +3,7 @@ mod compose_recovery;
 mod external_exposure;
 mod openvscode;
 mod openvscode_gateway;
+mod plugin_builder;
 mod scheduler_dispatch;
 
 use anyhow::{Context, Result};
@@ -135,6 +136,7 @@ use openvscode::{
     ManagedOpenVsCodeWorkspaceStore, OpenVsCodeSessions, UnixSocketOpenVsCodeProvider,
 };
 use openvscode_gateway::{OpenVsCodeGateway, OpenVsCodeGatewaySessions};
+use plugin_builder::PluginBuilderClient;
 use sha2::Digest;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileTypeExt;
@@ -258,6 +260,22 @@ struct ExternalPluginManifest {
     version: String,
     kind: ExternalPluginKind,
     payload: PathBuf,
+    #[serde(default)]
+    source_repository: Option<String>,
+    #[serde(default)]
+    source_commit: Option<String>,
+    #[serde(default)]
+    source_manifest_path: Option<String>,
+    #[serde(default)]
+    source_manifest_sha256: Option<String>,
+    #[serde(default)]
+    source_payload_path: Option<String>,
+    #[serde(default)]
+    source_payload_sha256: Option<String>,
+    #[serde(default)]
+    source_release_tag: Option<String>,
+    #[serde(default)]
+    source_release_asset: Option<String>,
     #[serde(default)]
     export: Option<String>,
     /// Optional flat WASM operation ABI version. Omitted values preserve the legacy v1 contract.
@@ -479,7 +497,6 @@ fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Result<V
 
 /// Verify that a signed plugin-removal artifact is precisely the active immutable generation
 /// with only the requested plugin manifest and payload removed.
-#[cfg(test)]
 fn validate_plugin_removal_generation(
     base: &VerifiedGeneration,
     plugin_id: &str,
@@ -551,7 +568,6 @@ fn validate_plugin_removal_generation(
 /// trusted builder response to the operation the administrator actually requested. In particular,
 /// a validly authenticated response must not silently
 /// omit another active plugin or satisfy a selector with a different package version.
-#[cfg(test)]
 fn validate_plugin_install_generation(
     base: Option<&VerifiedGeneration>,
     plugin_id: &str,
@@ -590,7 +606,15 @@ fn validate_plugin_install_generation(
     };
     let candidate_paths = generation_plugin_manifest_paths(&candidate)?;
     let mut candidate_ids = BTreeSet::new();
+    let mut existing_ids = BTreeSet::new();
+    let mut candidate_plugins = BTreeMap::new();
     let mut selected_version = None;
+    if let Some(base) = base {
+        for path in generation_plugin_manifest_paths(base)? {
+            let plugin = read_external_plugin_manifest(&base.directory.join(path))?;
+            existing_ids.insert(plugin.id);
+        }
+    }
     for path in &candidate_paths {
         let plugin = read_external_plugin_manifest(&candidate.directory.join(path))?;
         if plugin.id == plugin_id {
@@ -599,10 +623,81 @@ fn validate_plugin_install_generation(
                     .context("selected plugin version is invalid")?,
             );
         }
+        candidate_plugins.insert(
+            plugin.id.clone(),
+            (plugin.version.clone(), plugin.dependencies.clone()),
+        );
         candidate_ids.insert(plugin.id);
+    }
+    let dependency_closure = plugin_dependency_closure(plugin_id, &candidate_plugins)?;
+    let allowed_plugin_ids = dependency_closure
+        .iter()
+        .cloned()
+        .chain(std::iter::once(plugin_id.to_owned()))
+        .collect::<BTreeSet<_>>();
+    if candidate_ids
+        .iter()
+        .any(|id| !existing_ids.contains(id) && !allowed_plugin_ids.contains(id))
+    {
+        anyhow::bail!("plugin builder added an unrequested plugin to the generation")
     }
     let selected_version =
         selected_version.context("builder generation omitted the requested plugin")?;
+    let selected_manifest_path = candidate_paths
+        .iter()
+        .find(|path| {
+            read_external_plugin_manifest(&candidate.directory.join(path))
+                .is_ok_and(|manifest| manifest.id == plugin_id)
+        })
+        .context("requested plugin manifest is missing")?;
+    let selected_manifest =
+        read_external_plugin_manifest(&candidate.directory.join(selected_manifest_path))?;
+    let is_sha256 = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    if selected_manifest
+        .source_repository
+        .as_deref()
+        .is_none_or(str::is_empty)
+        || selected_manifest
+            .source_manifest_path
+            .as_deref()
+            .is_none_or(str::is_empty)
+        || selected_manifest
+            .source_payload_path
+            .as_deref()
+            .is_none_or(str::is_empty)
+        || selected_manifest
+            .source_commit
+            .as_deref()
+            .is_none_or(|value| {
+                value.len() != 40
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            })
+        || selected_manifest
+            .source_manifest_sha256
+            .as_deref()
+            .is_none_or(|value| !is_sha256(value))
+        || selected_manifest
+            .source_payload_sha256
+            .as_deref()
+            .is_none_or(|value| !is_sha256(value))
+        || selected_manifest
+            .source_release_tag
+            .as_deref()
+            .is_none_or(str::is_empty)
+        || selected_manifest
+            .source_release_asset
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        anyhow::bail!("requested plugin manifest lacks pinned GitHub release provenance")
+    }
     if !requirement.matches(&selected_version) {
         anyhow::bail!(
             "builder generation selected plugin version {selected_version}, which does not satisfy {requirement}"
@@ -610,17 +705,78 @@ fn validate_plugin_install_generation(
     }
 
     if let Some(base) = base {
+        let mut allowed_changed_paths = BTreeSet::new();
         for path in generation_plugin_manifest_paths(base)? {
-            let plugin = read_external_plugin_manifest(&base.directory.join(path))?;
-            if plugin.id != plugin_id && !candidate_ids.contains(&plugin.id) {
+            let plugin = read_external_plugin_manifest(&base.directory.join(&path))?;
+            if allowed_plugin_ids.contains(&plugin.id) {
+                allowed_changed_paths.insert(path);
+                allowed_changed_paths.insert(plugin.payload.to_string_lossy().into_owned());
+            } else if !candidate_ids.contains(&plugin.id) {
                 anyhow::bail!(
                     "builder generation omitted active plugin {} while installing {plugin_id}",
                     plugin.id
                 )
             }
         }
+        allowed_changed_paths.insert(selected_manifest_path.clone());
+        allowed_changed_paths.insert(selected_manifest.payload.to_string_lossy().into_owned());
+        for path in &candidate_paths {
+            let plugin = read_external_plugin_manifest(&candidate.directory.join(path))?;
+            if dependency_closure.contains(&plugin.id) {
+                allowed_changed_paths.insert(path.clone());
+                allowed_changed_paths.insert(plugin.payload.to_string_lossy().into_owned());
+            }
+        }
+        let base_hashes = &base.manifest.unsigned.payload_sha256;
+        let candidate_hashes = &candidate.manifest.unsigned.payload_sha256;
+        let all_paths = base_hashes
+            .keys()
+            .chain(candidate_hashes.keys())
+            .collect::<BTreeSet<_>>();
+        for path in all_paths {
+            if !allowed_changed_paths.contains(path.as_str())
+                && base_hashes.get(path) != candidate_hashes.get(path)
+            {
+                anyhow::bail!("plugin builder changed unrelated generation payload {path}")
+            }
+        }
     }
     Ok(())
+}
+
+fn plugin_dependency_closure(
+    plugin_id: &str,
+    plugins: &BTreeMap<String, (String, BTreeMap<String, String>)>,
+) -> Result<BTreeSet<String>> {
+    let mut pending = plugins
+        .get(plugin_id)
+        .context("requested plugin is missing from dependency resolution")?
+        .1
+        .iter()
+        .map(|(id, requirement)| (id.clone(), requirement.clone()))
+        .collect::<Vec<_>>();
+    let mut closure = BTreeSet::new();
+    while let Some((dependency_id, requirement)) = pending.pop() {
+        let (version, dependencies) = plugins
+            .get(&dependency_id)
+            .with_context(|| format!("plugin dependency {dependency_id} is missing"))?;
+        let version = semver::Version::parse(version)
+            .with_context(|| format!("plugin dependency {dependency_id} has an invalid version"))?;
+        let requirement = semver::VersionReq::parse(&requirement).with_context(|| {
+            format!("plugin {plugin_id} has an invalid dependency range for {dependency_id}")
+        })?;
+        if !requirement.matches(&version) {
+            anyhow::bail!("plugin dependency {dependency_id} does not satisfy {requirement}")
+        }
+        if closure.insert(dependency_id.clone()) {
+            pending.extend(
+                dependencies
+                    .iter()
+                    .map(|(id, requirement)| (id.clone(), requirement.clone())),
+            );
+        }
+    }
+    Ok(closure)
 }
 
 fn external_plugin_is_enabled(core: &Core, id: &str) -> Result<bool> {
@@ -1180,6 +1336,7 @@ struct UnixSocketGenerationJobController {
     socket: PathBuf,
     base_generation_id: Option<uuid::Uuid>,
     base_generation: Option<Arc<VerifiedGeneration>>,
+    plugin_builder: Option<PluginBuilderClient>,
     generation_mutation_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     install_locks: tokio::sync::Mutex<
@@ -1207,6 +1364,7 @@ impl UnixSocketGenerationJobController {
             socket: socket.into(),
             base_generation_id: None,
             base_generation: None,
+            plugin_builder: None,
             generation_mutation_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             install_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1216,6 +1374,11 @@ impl UnixSocketGenerationJobController {
     fn with_active_generation(mut self, generation: Arc<VerifiedGeneration>) -> Self {
         self.base_generation_id = Some(generation.manifest.unsigned.id);
         self.base_generation = Some(generation);
+        self
+    }
+
+    fn with_plugin_builder(mut self, builder: PluginBuilderClient) -> Self {
+        self.plugin_builder = Some(builder);
         self
     }
 
@@ -1585,28 +1748,206 @@ impl GenerationJobController for UnixSocketGenerationJobController {
     }
 
     fn plugin_builder_configured(&self) -> bool {
-        false
+        self.plugin_builder.is_some()
     }
 
     async fn install_plugin(
         &self,
-        _raw_job_id: &str,
-        _plugin_id: &str,
-        _version_requirement: &str,
+        raw_job_id: &str,
+        plugin_id: &str,
+        version_requirement: &str,
     ) -> Result<GenerationJobStatus> {
-        anyhow::bail!(
-            "remote plugin installation is disabled until release digests or independent builds can verify its output"
+        let _mutation_guard = self.generation_mutation_lock.lock().await;
+        let id = uuid::Uuid::parse_str(raw_job_id).context("invalid plugin installation job ID")?;
+        self.valid_result_directory()?;
+        self.ensure_private_inbox()?;
+        let requirement = semver::VersionReq::parse(version_requirement)
+            .context("invalid plugin version requirement")?
+            .to_string();
+        let base_id = self
+            .base_generation_id
+            .context("plugin installation requires an active base generation")?;
+        let job_path = self.job_path(id);
+        let mut job = if job_path.exists() {
+            let job = self.read_job(id)?;
+            if job.plugin_operation.as_deref() != Some("install")
+                || job.plugin_id.as_deref() != Some(plugin_id)
+                || job.version_requirement.as_deref() != Some(requirement.as_str())
+            {
+                anyhow::bail!("job ID is already bound to another plugin operation")
+            }
+            job
+        } else {
+            let job = GenerationJobFile {
+                format_version: GENERATION_JOB_FORMAT_VERSION,
+                activate: true,
+                plugin_operation: Some("install".into()),
+                plugin_id: Some(plugin_id.to_owned()),
+                version_requirement: Some(requirement.clone()),
+                builder_base_generation_id: Some(base_id),
+                builder_base_generation_pinned: true,
+                state: Some("building".into()),
+                generation_id: None,
+                message: None,
+            };
+            self.persist_job(id, &job)?;
+            job
+        };
+        if job.builder_base_generation_id != Some(base_id) {
+            anyhow::bail!("plugin install job is bound to a stale base generation")
+        }
+        let current_status = self.status(id, &job);
+        if matches!(current_status.state.as_str(), "completed" | "installing") {
+            return Ok(current_status);
+        }
+        let builder = self
+            .plugin_builder
+            .as_ref()
+            .context("verified local plugin builder is not configured")?;
+        let staged = self
+            .inbox
+            .join(id.to_string())
+            .join("generation/generation.json");
+        if !staged.is_file() {
+            job.state = Some("building".into());
+            job.message = None;
+            self.persist_job(id, &job)?;
+            let (generation_id, files) = match builder
+                .install(plugin_id, &requirement, Some(base_id), id)
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    self.update_job(
+                        id,
+                        "failed",
+                        None,
+                        Some("GitHub-verified plugin build failed; retry the job or inspect the server log.".into()),
+                    )?;
+                    return Err(error);
+                }
+            };
+            if job
+                .generation_id
+                .is_some_and(|previous| previous != generation_id)
+            {
+                anyhow::bail!("retry returned a different generation for the same plugin job")
+            }
+            job.generation_id = Some(generation_id);
+            job.state = Some("staging".into());
+            self.persist_job(id, &job)?;
+            self.stage(raw_job_id, files).await?;
+        }
+        let generation_id = self.staged_generation_id(id)?;
+        if job
+            .generation_id
+            .is_some_and(|expected| expected != generation_id)
+        {
+            anyhow::bail!("staged plugin generation differs from its builder response")
+        }
+        job.generation_id = Some(generation_id);
+        let staged_directory = self.inbox.join(id.to_string()).join("generation");
+        validate_plugin_install_generation(
+            self.base_generation.as_deref(),
+            plugin_id,
+            &requirement,
+            generation_id,
+            &staged_directory,
         )
+        .context("verify plugin candidate preserves the base and requested plugin")?;
+        job.state = Some("staged".into());
+        self.persist_job(id, &job)?;
+        self.start_generation_job(id).await
     }
 
     async fn remove_plugin(
         &self,
-        _raw_job_id: &str,
-        _plugin_id: &str,
+        raw_job_id: &str,
+        plugin_id: &str,
     ) -> Result<GenerationJobStatus> {
-        anyhow::bail!(
-            "remote plugin removal is disabled until release digests or independent builds can verify its output"
-        )
+        let _mutation_guard = self.generation_mutation_lock.lock().await;
+        let id = uuid::Uuid::parse_str(raw_job_id).context("invalid plugin removal job ID")?;
+        self.valid_result_directory()?;
+        self.ensure_private_inbox()?;
+        let base_id = self
+            .base_generation_id
+            .context("plugin removal requires an active base generation")?;
+        let job_path = self.job_path(id);
+        let mut job = if job_path.exists() {
+            let job = self.read_job(id)?;
+            if job.plugin_operation.as_deref() != Some("remove")
+                || job.plugin_id.as_deref() != Some(plugin_id)
+            {
+                anyhow::bail!("job ID is already bound to another plugin operation")
+            }
+            job
+        } else {
+            let job = GenerationJobFile {
+                format_version: GENERATION_JOB_FORMAT_VERSION,
+                activate: true,
+                plugin_operation: Some("remove".into()),
+                plugin_id: Some(plugin_id.to_owned()),
+                version_requirement: None,
+                builder_base_generation_id: Some(base_id),
+                builder_base_generation_pinned: true,
+                state: Some("building".into()),
+                generation_id: None,
+                message: None,
+            };
+            self.persist_job(id, &job)?;
+            job
+        };
+        if job.builder_base_generation_id != Some(base_id) {
+            anyhow::bail!("plugin removal job is bound to a stale base generation")
+        }
+        let current_status = self.status(id, &job);
+        if matches!(current_status.state.as_str(), "completed" | "installing") {
+            return Ok(current_status);
+        }
+        let builder = self
+            .plugin_builder
+            .as_ref()
+            .context("verified local plugin builder is not configured")?;
+        let staged = self
+            .inbox
+            .join(id.to_string())
+            .join("generation/generation.json");
+        if !staged.is_file() {
+            job.state = Some("building".into());
+            job.message = None;
+            self.persist_job(id, &job)?;
+            let (generation_id, files) = builder.remove(plugin_id, base_id, id).await?;
+            if job
+                .generation_id
+                .is_some_and(|previous| previous != generation_id)
+            {
+                anyhow::bail!("retry returned a different generation for the same removal job")
+            }
+            job.generation_id = Some(generation_id);
+            job.state = Some("staging".into());
+            self.persist_job(id, &job)?;
+            self.stage(raw_job_id, files).await?;
+        }
+        let generation_id = self.staged_generation_id(id)?;
+        if job
+            .generation_id
+            .is_some_and(|expected| expected != generation_id)
+        {
+            anyhow::bail!("staged removal generation differs from its builder response")
+        }
+        job.generation_id = Some(generation_id);
+        let staged_directory = self.inbox.join(id.to_string()).join("generation");
+        validate_plugin_removal_generation(
+            self.base_generation
+                .as_deref()
+                .context("active base generation is unavailable")?,
+            plugin_id,
+            generation_id,
+            &staged_directory,
+        )?;
+        job.state = Some("staged".into());
+        self.persist_job(id, &job)?;
+        self.start_generation_job(id).await
     }
 
     async fn create(&self, activate: bool) -> Result<GenerationJobStatus> {
@@ -2631,9 +2972,23 @@ async fn main() -> Result<()> {
             config.nodes_transport_ca_certificate.as_deref(),
         )?));
     }
+    let plugin_builder = match (
+        config.plugin_builder_url.as_deref(),
+        config.plugin_builder_token_file.as_deref(),
+    ) {
+        (Some(endpoint), Some(token_file)) => Some(PluginBuilderClient::new(
+            endpoint,
+            token_file,
+            config.plugin_builder_ca_certificate.as_deref(),
+        )?),
+        _ => None,
+    };
     if let Some(helper_socket) = config.privileged_socket.as_ref() {
         let mut controller =
             UnixSocketGenerationJobController::new(&config.state_path, helper_socket);
+        if let Some(builder) = plugin_builder {
+            controller = controller.with_plugin_builder(builder);
+        }
         if let Some(generation) = active_generation {
             controller = controller.with_active_generation(generation);
         }
@@ -3093,6 +3448,22 @@ mod tests {
         signing_key: &SigningKey,
         plugins: &[(&str, &str)],
     ) -> VerifiedGeneration {
+        generation_fixture_with_dependencies(
+            directory,
+            generation_id,
+            signing_key,
+            plugins,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn generation_fixture_with_dependencies(
+        directory: &Path,
+        generation_id: uuid::Uuid,
+        signing_key: &SigningKey,
+        plugins: &[(&str, &str)],
+        dependencies: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> VerifiedGeneration {
         fs::create_dir_all(directory.join("plugins/payloads")).unwrap();
         let mut payload_sha256 = BTreeMap::new();
         for (id, payload) in plugins {
@@ -3107,7 +3478,15 @@ mod tests {
                 "kind": "wasm",
                 "payload": payload_path,
                 "export": "run",
-                "dependencies": {},
+                "source_repository": "example/plugins",
+                "source_commit": "0123456789abcdef0123456789abcdef01234567",
+                "source_manifest_path": "plugin.json",
+                "source_manifest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "source_payload_path": "plugin.wasm",
+                "source_payload_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                "source_release_tag": "v1.0.0",
+                "source_release_asset": "plugin.wasm",
+                "dependencies": dependencies.get(*id).cloned().unwrap_or_default(),
             });
             let manifest_bytes = serde_json::to_vec(&plugin_manifest).unwrap();
             fs::write(directory.join(&manifest_path), &manifest_bytes).unwrap();
@@ -3340,6 +3719,96 @@ mod tests {
                 "^2",
                 candidate.manifest.unsigned.id,
                 &candidate.directory,
+            )
+            .is_err()
+        );
+
+        let unexpected_plugin = generation_fixture(
+            &root.join("unexpected-plugin"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.notify", "notify-v2"),
+                ("example.files", "files-v1"),
+                ("example.injected", "injected-v1"),
+            ],
+        );
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                unexpected_plugin.manifest.unsigned.id,
+                &unexpected_plugin.directory,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn plugin_install_allows_only_the_verified_transitive_dependency_closure() {
+        let root = temporary_root();
+        let signing_key = SigningKey::from_bytes(&[43; 32]);
+        let base = generation_fixture(
+            &root.join("base"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[("example.files", "files-v1")],
+        );
+        let dependencies = BTreeMap::from([
+            (
+                "example.notify".to_owned(),
+                BTreeMap::from([("example.provider".to_owned(), "^1".to_owned())]),
+            ),
+            (
+                "example.provider".to_owned(),
+                BTreeMap::from([("example.transitive".to_owned(), "^1".to_owned())]),
+            ),
+        ]);
+        let candidate = generation_fixture_with_dependencies(
+            &root.join("candidate"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.files", "files-v1"),
+                ("example.notify", "notify-v1"),
+                ("example.provider", "provider-v1"),
+                ("example.transitive", "transitive-v1"),
+            ],
+            &dependencies,
+        );
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                candidate.manifest.unsigned.id,
+                &candidate.directory,
+            )
+            .is_ok()
+        );
+
+        let injected = generation_fixture_with_dependencies(
+            &root.join("injected"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.files", "files-v1"),
+                ("example.notify", "notify-v1"),
+                ("example.provider", "provider-v1"),
+                ("example.transitive", "transitive-v1"),
+                ("example.injected", "injected-v1"),
+            ],
+            &dependencies,
+        );
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                injected.manifest.unsigned.id,
+                &injected.directory,
             )
             .is_err()
         );
@@ -3641,7 +4110,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_install_retry_stays_disabled_until_its_output_can_be_verified() {
+    async fn plugin_install_retry_rejects_a_stale_base_generation() {
         let root = temporary_root();
         fs::create_dir_all(&root).unwrap();
         let old_base = uuid::Uuid::new_v4();
@@ -3675,11 +4144,7 @@ mod tests {
             Ok(_) => panic!("stale base generation must reject a plugin install retry"),
             Err(error) => error,
         };
-        assert!(
-            error
-                .to_string()
-                .contains("remote plugin installation is disabled")
-        );
+        assert!(error.to_string().contains("stale base generation"));
         let recovered = controller.read_job(id).unwrap();
         assert_eq!(recovered.builder_base_generation_id, Some(old_base));
         assert_eq!(recovered.state.as_deref(), Some("failed"));

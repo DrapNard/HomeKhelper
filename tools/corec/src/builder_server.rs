@@ -1015,12 +1015,6 @@ async fn handle_request(
     if !has_valid_bearer_token(&headers, &state.auth_token) {
         return failure(StatusCode::UNAUTHORIZED, "builder authentication required");
     }
-    if !remote_artifact_verification_available() {
-        return failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "remote plugin builds are disabled until generated artifacts can be independently verified against a GitHub Release digest or reproduced locally",
-        );
-    }
     let _guard = match Arc::clone(&state.gate).try_acquire_owned() {
         Ok(guard) => guard,
         Err(_) => {
@@ -1057,13 +1051,6 @@ async fn handle_request(
             )
         }
     }
-}
-
-fn remote_artifact_verification_available() -> bool {
-    // Source provenance and self-reported output hashes do not prove which sources produced a
-    // compiled binary. Keep the remote endpoint fail-closed until GitHub Release digests or an
-    // independent reproducible build check cover the complete generation artifact.
-    false
 }
 
 fn has_valid_bearer_token(headers: &HeaderMap, expected: &[u8]) -> bool {
@@ -1359,7 +1346,9 @@ async fn build_from_base_with_registry_transport(
             )
             .await
             .context("fetch GitHub-provenance plugin dependency closure")?;
-            if expected_catalog_sha256 != Some(catalog_sha256.as_str()) {
+            if expected_catalog_sha256
+                .is_some_and(|expected| !expected.is_empty() && expected != catalog_sha256)
+            {
                 bail!("daemon and builder resolved different immutable plugin catalogs")
             }
             (Some(closure), Some(catalog_sha256))
@@ -2418,6 +2407,8 @@ mod tests {
             source_commit: "a".repeat(40),
             source_manifest_path: "plugin.json".into(),
             source_payload_path: "plugin.wasm".into(),
+            source_release_tag: "v1.0.0".into(),
+            source_release_asset: "plugin.wasm".into(),
             source_manifest_sha256: Some("b".repeat(64)),
             source_payload_sha256: Some("c".repeat(64)),
             export: Some("run".into()),

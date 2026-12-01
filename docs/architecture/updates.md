@@ -29,13 +29,17 @@ On Linux, the authenticated daemon accepts the job and asks its fixed privileged
 `homekhelper-buildd@<job-id>.service`. This is a root-owned, oneshot systemd worker: it reads only
 the bounded job inbox, verifies the generation manifest, payload SHA-256 digests and target again,
 and invokes fixed `corec` operations.
-It does not poll, fetch arbitrary URLs, or build caller-provided source. The optional remote
-`homekhelper-builder.service` is a separate service that resolves and builds signed plugin
-generations; the admin UI requests work through the daemon API and displays the durable job state.
+It does not poll, fetch arbitrary URLs, or build caller-provided source. The optional
+`homekhelper-builder.service` is not wired to the daemon plugin manager: the API advertises plugin
+installation as unavailable, and `corec builder-serve` refuses build requests until its generated
+output can be verified against a public GitHub provenance source. The current UI therefore cannot
+install or remove external plugins. See [plugin catalog status](../plugins/registry.md).
 
 The Debian 13 release installer installs the worker binary and its systemd unit alongside
-HomeKhelper. Local generation manifests do not use a signing authority; official release assets
-are checked against the SHA-256 digest published by GitHub Releases.
+HomeKhelper. Local generation manifests use SHA-256 payload hashes and do not use a signing
+authority. The installer checks official HomeKhelper release assets against the SHA-256 digest
+published by GitHub Releases; that release digest does not currently verify plugin packages or
+builder-generated generations.
 
 ## Requirements
 

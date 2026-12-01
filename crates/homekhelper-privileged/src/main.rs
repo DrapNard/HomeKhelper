@@ -17472,6 +17472,9 @@ fn main() -> Result<()> {
                 | PrivilegedResponse::ManagedStateBackupSnapshotReleased { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
+                response @ PrivilegedResponse::CaddyRootCertificate { .. } => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
                 PrivilegedResponse::PowerScheduled { action } => {
                     println!("{}", serde_json::to_string(&action)?);
                 }

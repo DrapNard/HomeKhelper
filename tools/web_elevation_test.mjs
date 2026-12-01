@@ -323,7 +323,7 @@ assert.ok(
     pluginBuilderUi.includes("updatePlugin.addEventListener('change'") &&
     pluginBuilderUi.includes('pluginId.value = updatePlugin.value') &&
     pluginBuilderUi.includes('installedPluginIds.has(installRequest.plugin_id)'),
-  'the plugin builder UI must let administrators request a signed update for an installed plugin',
+  'the plugin builder UI must let administrators request an update for an installed plugin',
 );
 assert.ok(
   pluginBuilderUi.includes('Remove an installed plugin') &&
@@ -332,21 +332,18 @@ assert.ok(
     pluginBuilderUi.includes('REMOVE PLUGIN ${pluginIdToRemove}') &&
     pluginBuilderUi.includes('candidate.dependencies.includes(plugin.id)') &&
     pluginBuilderUi.includes('The active and previous generations remain available for rollback.'),
-  'plugin removal UI must require confirmation, respect dependencies and use the signed-generation flow',
+  'plugin removal UI must require confirmation, respect dependencies and preserve rollback generations',
 );
 assert.ok(
   !pluginBuilderUi.includes('private_key') && !pluginBuilderUi.includes('signing_key'),
   'plugin installation UI must never collect private or generation-signing material',
 );
 assert.ok(
-  pluginBuilderUi.includes('function renderPluginBuilderTrust(') &&
-    pluginBuilderUi.includes("/api/v1/generations/plugin-builder/trust'") &&
-    pluginBuilderUi.includes("method: 'DELETE'") &&
-    pluginBuilderUi.includes("crypto.subtle.digest('SHA-256'") &&
-    pluginBuilderUi.includes('Confirm SHA-256 fingerprint') &&
-    pluginBuilderUi.includes('activeCount <= 1') &&
-    pluginBuilderUi.includes('public_key_base64: keyInput.value.trim()'),
-  'builder trust UI must confirm public-key fingerprints, support revocation and protect the last active key',
+  pluginBuilderUi.includes('pinned public GitHub source and Release asset digest') &&
+    pluginBuilderUi.includes('GitHub-verified local plugin build service') &&
+    !pluginBuilderUi.includes('renderPluginBuilderTrust') &&
+    !pluginBuilderUi.includes('/api/v1/generations/plugin-builder/trust'),
+  'plugin installation UI must describe GitHub digest verification without a separate signing-key authority',
 );
 assert.ok(
   generationJobUi.includes("json('/api/v1/generations/jobs')") &&
@@ -359,7 +356,7 @@ assert.ok(
     generationManagementUi.includes('watchGenerationJobStatus(root, progress, job.id)') &&
     generationManagementUi.includes("started.state === 'completed'") &&
     generationManagementUi.includes('checking its health status.'),
-  'manual signed system deployments must report pending health checks and refresh while the settings view is open',
+  'manual generation deployments must report pending health checks and refresh while the settings view is open',
 );
 assert.ok(
   generationManagementUi.includes('refreshGenerationJobsAfterSubmission(') &&
@@ -1367,6 +1364,24 @@ for (const [plugin, operation, input] of [
   ['storage.apfs', 'create', { id: 'workload' }],
   ['storage.apfs', 'delete', { id: 'workload' }],
   ['containers.apple', 'create', { volumes: [{ apfs: { id: 'workload' } }] }],
+  [
+    'containers.docker',
+    'purge_managed_volumes',
+    {
+      id: 'media-app',
+      volumes: [{ name: 'config', mount_path: '/config' }],
+      confirmation: 'PURGE MANAGED VOLUMES media-app',
+    },
+  ],
+  [
+    'containers.podman',
+    'purge_managed_volumes',
+    {
+      id: 'media-app',
+      volumes: [{ name: 'config', mount_path: '/config' }],
+      confirmation: 'PURGE MANAGED VOLUMES media-app',
+    },
+  ],
   ['storage.format', 'format', { device: 'test-only' }],
 ]) {
   const protectedOperation = fixture();

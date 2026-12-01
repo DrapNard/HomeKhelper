@@ -102,10 +102,9 @@ pub struct Config {
     /// Optional WebAuthn relying-party configuration. Passkeys are unavailable unless all three
     /// values are configured, keeping the dependency and ceremony state dormant by default.
     pub webauthn: Option<WebauthnSettings>,
-    /// Optional HTTPS endpoint for an operator-managed plugin builder. Its response signing key
-    /// is pinned locally; browsers can submit only plugin identifiers and SemVer requirements.
+    /// Optional HTTPS endpoint for the local GitHub-verified plugin build service. Browser
+    /// requests contain only plugin identifiers and SemVer requirements.
     pub plugin_builder_url: Option<String>,
-    pub plugin_builder_public_key: Option<PathBuf>,
     /// Private bearer credential file required for all plugin builder requests.
     pub plugin_builder_token_file: Option<PathBuf>,
     /// Optional private CA used only to authenticate the configured plugin builder.
@@ -205,7 +204,6 @@ impl Default for Config {
             oidc_provider: None,
             webauthn: None,
             plugin_builder_url: None,
-            plugin_builder_public_key: None,
             plugin_builder_token_file: None,
             plugin_builder_ca_certificate: None,
         }
@@ -372,10 +370,6 @@ impl Config {
         config.plugin_builder_url = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_URL")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        config.plugin_builder_public_key = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from);
         config.plugin_builder_token_file = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE")
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -651,10 +645,9 @@ fn validate_security(config: &Config) -> Result<()> {
     }
     match (
         config.plugin_builder_url.as_deref(),
-        config.plugin_builder_public_key.as_ref(),
         config.plugin_builder_token_file.as_ref(),
     ) {
-        (Some(url), Some(public_key), Some(token_file)) => {
+        (Some(url), Some(token_file)) => {
             let url = url::Url::parse(url)
                 .context("HOMEKHELPER_PLUGIN_BUILDER_URL must be a valid HTTPS URL")?;
             if url.scheme() != "https"
@@ -668,24 +661,21 @@ fn validate_security(config: &Config) -> Result<()> {
                     "HOMEKHELPER_PLUGIN_BUILDER_URL must be HTTPS without credentials, query, or fragment"
                 )
             }
-            if !public_key.is_absolute() {
-                bail!("HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY must be an absolute path")
-            }
             if !token_file.is_absolute() {
                 bail!("HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be an absolute path")
             }
         }
-        (None, None, None) => {
+        (None, None) => {
             if config.plugin_builder_ca_certificate.is_some() {
                 bail!("HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE requires a configured builder")
             }
         }
         _ => bail!(
-            "HOMEKHELPER_PLUGIN_BUILDER_URL, HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY, and HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be configured together"
+            "HOMEKHELPER_PLUGIN_BUILDER_URL and HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be configured together"
         ),
     }
     if config.plugin_builder_url.is_some() && config.privileged_socket.is_none() {
-        bail!("plugin builder installs require HOMEKHELPER_PRIVILEGED_SOCKET")
+        bail!("plugin builds require HOMEKHELPER_PRIVILEGED_SOCKET")
     }
     if let Some(certificate) = &config.plugin_builder_ca_certificate
         && !certificate.is_absolute()
@@ -954,7 +944,6 @@ mod tests {
             oidc_provider: None,
             webauthn: None,
             plugin_builder_url: None,
-            plugin_builder_public_key: None,
             plugin_builder_token_file: None,
             plugin_builder_ca_certificate: None,
         };
@@ -1007,7 +996,6 @@ mod tests {
             oidc_provider: None,
             webauthn: None,
             plugin_builder_url: None,
-            plugin_builder_public_key: None,
             plugin_builder_token_file: None,
             plugin_builder_ca_certificate: None,
         };
@@ -1409,7 +1397,6 @@ mod tests {
     fn plugin_builder_requires_local_pinning_and_https() {
         let mut config = Config {
             plugin_builder_url: Some("https://builder.example/api/v1/plugins/build".into()),
-            plugin_builder_public_key: Some(PathBuf::from("/etc/homekhelper/builder.pub")),
             plugin_builder_token_file: Some(PathBuf::from("/etc/homekhelper/builder.token")),
             privileged_socket: Some(PathBuf::from("/run/homekhelper/privileged.sock")),
             backup_app_volume_snapshots: false,

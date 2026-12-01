@@ -235,6 +235,12 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
         }
 
         run_corec(cli, [OsStr::new("verify"), staging.as_os_str()])?;
+        if requires_plugin_release_verification(job.plugin_operation.as_deref()) {
+            run_corec(
+                cli,
+                [OsStr::new("verify-plugin-releases"), staging.as_os_str()],
+            )?;
+        }
         run_corec(
             cli,
             [
@@ -258,6 +264,10 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
             "job failed and staging cleanup also failed: {cleanup_error:#}"
         )),
     }
+}
+
+fn requires_plugin_release_verification(operation: Option<&str>) -> bool {
+    matches!(operation, Some("install" | "update"))
 }
 
 /// Reuse the job's private staging name after an interrupted worker. A previous worker may have
@@ -517,7 +527,7 @@ fn read_job(inbox: &Path, id: Uuid) -> Result<BuildJob> {
         bail!("unsupported build job format")
     }
     let plugin_operation_metadata_is_valid = match job.plugin_operation.as_deref() {
-        Some("install") => job.plugin_id.is_some() && job.version_requirement.is_some(),
+        Some("install" | "update") => job.plugin_id.is_some() && job.version_requirement.is_some(),
         Some("remove") => job.plugin_id.is_some() && job.version_requirement.is_none(),
         Some(_) => false,
         None => true,
@@ -533,7 +543,7 @@ fn read_job(inbox: &Path, id: Uuid) -> Result<BuildJob> {
     }) || job
         .plugin_operation
         .as_deref()
-        .is_some_and(|operation| !matches!(operation, "install" | "remove"))
+        .is_some_and(|operation| !matches!(operation, "install" | "update" | "remove"))
         || !plugin_operation_metadata_is_valid
         || job
             .message
@@ -799,6 +809,14 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--label", "homekhelperd.service"])
         );
+    }
+
+    #[test]
+    fn plugin_release_provenance_is_required_for_install_and_update_only() {
+        assert!(requires_plugin_release_verification(Some("install")));
+        assert!(requires_plugin_release_verification(Some("update")));
+        assert!(!requires_plugin_release_verification(Some("remove")));
+        assert!(!requires_plugin_release_verification(None));
     }
 
     #[cfg(unix)]

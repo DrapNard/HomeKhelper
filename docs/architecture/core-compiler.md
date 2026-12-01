@@ -9,8 +9,8 @@ Its purpose is to hide build complexity from users.
 `corec` can:
 
 -   resolve module and plugin versions;
--   fetch signed plugin packages or a complete dependency closure from one registry snapshot;
--   verify signed plugin-registry snapshots and plugin package hashes;
+-   fetch plugin packages from a catalog that binds them to exact public GitHub source commits;
+-   verify package bytes and compare source manifests and payloads with the declared GitHub commit;
 -   hash every generation payload using SHA-256;
 -   validate platform compatibility;
 -   generate bindings;
@@ -43,10 +43,12 @@ virtualization = false
 
 Normal users should instead use `homectl` or the web UI.
 
-For advanced local builds, `corec registry-fetch-closure` verifies one signed registry snapshot,
-resolves compatible plugin versions, checks the dependency graph and package digests, and
-atomically publishes the complete closure before `corec build` assembles a generation. The server
-package includes the `corec` binary; its CLI exposes this subcommand directly.
+For advanced local builds, `corec registry-fetch-closure` validates a catalog snapshot and the
+exact GitHub source commit and payload for each selected plugin. It resolves compatible versions,
+checks the dependency graph and package hashes, and atomically publishes the complete closure
+before `corec build` assembles a generation. The catalog format is implemented, but an official
+public plugin catalog and package set have not yet been published. The server package includes the
+`corec` binary; its CLI exposes this subcommand directly.
 
 ## User experience
 
@@ -94,12 +96,16 @@ The server receives a verified generation artifact rather than requiring
 a complete Rust toolchain.
 
 `corec build --reproducible` derives the generation UUID from the source digest, target,
-and sorted payload digests. With the same inputs, the hash-only generation manifest is byte-identical.
-The immutable root-owned generation directory and its payload digests are rechecked on installation
-and activation. Release distribution trust is handled separately by the GitHub-published asset
-digest. This does not make compiler outputs reproducible by
-itself; builders still need pinned toolchains, hermetic dependency inputs, and independent
-artifact comparison. Source digesting opens each file relative to pinned workspace and parent
+and sorted payload digests. With the same inputs, the hash-only generation v3 manifest is
+byte-identical. Its SHA-256 entries detect payload changes relative to the manifest; they do not
+authenticate who produced the manifest. The immutable root-owned generation directory and its
+payload digests are rechecked on installation and activation. Existing v2 generations are accepted
+only inside the protected managed root for local rollback compatibility; imported v2 bundles are
+not accepted as new artifacts. For Debian system packages, the online installer checks the release
+archive against GitHub's HTTPS Releases API asset digest before extraction. No HomeKhelper release
+signing authority is used. This does not make compiler outputs reproducible by itself; builders
+still need pinned toolchains, hermetic dependency inputs, and independent artifact comparison.
+Source digesting opens each file relative to pinned workspace and parent
 directory descriptors, rejects symlinked parent/final components and filesystem-boundary changes,
 checks regular-file type and size, and rejects a file whose size changes during the read. A Linux
 `make reproducibility-check` run produced byte-identical optimized `homekhelperd` and `corec`
@@ -109,19 +115,14 @@ snapshot guarantee.
 
 ## Optional remote-builder deployment
 
-Linux packages the remote builder service but leaves it disabled. To deploy one on a dedicated
-build host, use `sudo packaging/homekhelper-builder-setup.sh server` with a signed baseline, the
-generation signing key, and trusted registry public keys. The root-owned signing key and the
-separate response signer are encrypted with the host's `systemd-creds` key; only root-owned
-ciphertext remains in `/etc/credstore.encrypted`. systemd passes the decrypted keys through its
-private runtime credential directory to the service. The service runs as `homekhelper-builder`,
-has bounded CPU/memory/task use, accepts one build request at a time, and binds to
-`127.0.0.1:9444`; the operator places an HTTPS reverse proxy with an explicit client allowlist in
-front of it. The client setup is a separate opt-in command and verifies signed responses before a
-generation reaches installation. Full credentials, rollback, and proxy steps are in
-[`packaging/README.md`](../../packaging/README.md#optional-remote-plugin-builder). The signed
-Debian setup/rollback gate is `make builder-setup-vm-e2e`; it is included in the Linux V0
-acceptance run. None of these steps are run by the default installer.
+Linux packages an optional remote builder service and leaves it disabled by default. It builds
+from catalog packages whose source commit and bytes are checked against GitHub, and returns bounded
+input/output hashes that the daemon independently checks before installation. Hashes detect
+content mismatches; without a signing authority they do not prove the remote builder's identity.
+The official plugin catalog is not yet published, and the remote builder deployment path still
+needs current-source qualification. The Debian installer does not enable or deploy a remote builder.
+See [`packaging/README.md`](../../packaging/README.md#optional-remote-plugin-builder) for the
+operator-managed service boundary and current setup notes.
 
 ## Generations
 

@@ -735,11 +735,11 @@ impl Plugin for DockerPlugin {
             PluginOperation {
                 id: "purge_managed_volumes".into(),
                 title: "Permanently delete managed data".into(),
-                description: "Permanently delete helper-managed volumes only after the Docker container has been removed. This cannot be undone."
+                description: "Permanently delete helper-managed volumes only after the Docker container has been removed. This cannot be undone; use a stable request ID so retries recover the same helper receipt."
                     .into(),
                 kind: OperationKind::Command,
                 capability: "containers.manage".into(),
-                input_example: serde_json::json!({"id":"jellyfin","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"}),
+                input_example: serde_json::json!({"id":"jellyfin","request_id":"00000000-0000-4000-8000-000000000001","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"}),
             },
             PluginOperation {
                 id: "set_managed_volume_compression".into(),
@@ -1257,35 +1257,27 @@ impl DockerPlugin {
                 .await
             }
             "purge_managed_volumes" => {
-                if let Some(request_id) = input.get("request_id") {
-                    if runtime_name
-                        .as_deref()
-                        .is_some_and(|name| Some(name) != id.as_deref())
-                    {
-                        bail!(
-                            "runtime_name is not supported by receipt-based managed-volume purge yet"
-                        )
-                    }
-                    let request_id: uuid::Uuid = serde_json::from_value(request_id.clone())?;
-                    let container = id
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("container id is required"))?;
-                    let confirmation = confirmation
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("purge confirmation is required"))?;
-                    return self
-                        .purge_managed_volumes_with_receipt(
-                            request_id,
-                            container,
-                            volumes,
-                            confirmation,
-                        )
-                        .await;
+                let request_id: uuid::Uuid = serde_json::from_value(
+                    input
+                        .get("request_id")
+                        .cloned()
+                        .ok_or_else(|| anyhow!("durable purge request_id is required"))?,
+                )?;
+                if runtime_name
+                    .as_deref()
+                    .is_some_and(|name| Some(name) != id.as_deref())
+                {
+                    bail!("runtime_name is not supported by receipt-based managed-volume purge yet")
                 }
-                self.call_runtime_with_confirmation(
-                    ContainerAction::PurgeManagedVolumes,
-                    id,
-                    runtime_name.clone(),
+                let container = id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("container id is required"))?;
+                let confirmation = confirmation
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("purge confirmation is required"))?;
+                self.purge_managed_volumes_with_receipt(
+                    request_id,
+                    container,
                     volumes,
                     confirmation,
                 )
@@ -1789,36 +1781,49 @@ mod tests {
             stream.read_to_end(&mut bytes).await.unwrap();
             let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
             match request {
-                PrivilegedRequest::Container {
+                PrivilegedRequest::PurgeManagedVolumes {
                     runtime: ContainerRuntime::Docker,
-                    action: ContainerAction::PurgeManagedVolumes,
-                    id: Some(id),
+                    request_id,
+                    container: id,
                     volumes,
-                    confirmation: Some(confirmation),
-                    ..
+                    confirmation,
                 } => {
                     assert_eq!(id, "media-app");
+                    assert_eq!(
+                        request_id,
+                        uuid::Uuid::parse_str("4b3b25ac-88c7-4a0f-877f-17da5a2aab47").unwrap()
+                    );
                     assert_eq!(confirmation, "PURGE MANAGED VOLUMES media-app");
                     assert_eq!(volumes.len(), 1);
                     assert_eq!(volumes[0].name, "data");
                     assert_eq!(volumes[0].storage_root.as_deref(), Some("archive-ssd"));
+                    stream
+                        .write_all(&serde_json::to_vec(&PrivilegedResponse::ManagedVolumesPurged {
+                            receipt: homekhelper_privileged::ManagedVolumePurgeReceipt {
+                                request_id,
+                                receipt_id: uuid::Uuid::parse_str("964b7731-908a-40b5-956f-7c5aa41e1338").unwrap(),
+                                runtime: ContainerRuntime::Docker,
+                                container: "media-app".into(),
+                                complete: true,
+                                volumes: vec![homekhelper_privileged::ManagedVolumePurgeReceiptEntry {
+                                    name: "data".into(), mount_path: "/data".into(), shared_scope: None,
+                                    storage_root: Some("archive-ssd".into()), subvolume_uuid: None,
+                                    device: 1, inode: 2,
+                                    state: homekhelper_privileged::ManagedVolumePurgeState::Removed,
+                                }],
+                            },
+                        }).unwrap())
+                        .await
+                        .unwrap();
                 }
                 other => panic!("unexpected privileged request: {other:?}"),
             }
-            stream
-                .write_all(
-                    &serde_json::to_vec(&PrivilegedResponse::Containers {
-                        output: String::new(),
-                    })
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
         });
 
         let plugin = DockerPlugin::new(&socket);
         let input = serde_json::json!({
             "id":"media-app",
+            "request_id":"4b3b25ac-88c7-4a0f-877f-17da5a2aab47",
             "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
             "confirmation":"PURGE MANAGED VOLUMES media-app"
         });
@@ -1837,10 +1842,28 @@ mod tests {
                 .await
                 .is_err()
         );
-        plugin
+        let legacy = serde_json::json!({
+            "id":"media-app",
+            "volumes":[{"name":"data","mount_path":"/data","storage_root":"archive-ssd"}],
+            "confirmation":"PURGE MANAGED VOLUMES media-app"
+        });
+        let legacy_error = plugin
+            .invoke_with_context("purge_managed_volumes", legacy, invocation_context(true))
+            .await
+            .unwrap_err();
+        assert!(
+            legacy_error
+                .to_string()
+                .contains("durable purge request_id is required")
+        );
+        let result = plugin
             .invoke_with_context("purge_managed_volumes", input, invocation_context(true))
             .await
             .unwrap();
+        assert_eq!(
+            result["receipt"]["request_id"],
+            "4b3b25ac-88c7-4a0f-877f-17da5a2aab47"
+        );
         helper.await.unwrap();
         std::fs::remove_file(socket).unwrap();
     }

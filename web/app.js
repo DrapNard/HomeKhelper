@@ -2176,7 +2176,7 @@ function rememberPendingPluginInstall(job) {
     return true;
   } catch {
     // Browser storage can be disabled by privacy settings or quota. It must not block a
-    // server-side signed-generation request; the daemon remains the source of job status.
+    // server-side generation request; the daemon remains the source of job status.
     return false;
   }
 }
@@ -2206,7 +2206,7 @@ async function retryPluginGenerationJob(root, job, retryButton) {
   if (!job?.plugin_id || !['install', 'remove'].includes(job.plugin_operation)) return;
 
   retryButton.disabled = true;
-  const requiresFreshJob = /stale base generation|different signed generation/i.test(
+  const requiresFreshJob = /stale base generation|different active generation/i.test(
     job.message || '',
   );
   const jobId = requiresFreshJob ? crypto.randomUUID() : job.id;
@@ -2357,11 +2357,11 @@ function renderGenerationJobs(root, jobs) {
   const heading = document.createElement('div');
   heading.className = 'section-title';
   const title = document.createElement('h2');
-  title.textContent = 'Signed generation updates';
+  title.textContent = 'Generation updates';
   const intro = document.createElement('p');
   intro.className = 'access-intro';
   intro.textContent =
-    'Import a signed generation folder. HomeKhelper copies it into protected staging, verifies every signature and payload hash, then activates it only when requested.';
+    'Import a generation folder. HomeKhelper copies it into protected staging and verifies every payload hash before activation.';
   heading.append(title);
   root.append(heading, intro);
   renderPluginBuilderInstall(root);
@@ -2403,11 +2403,11 @@ function renderGenerationJobs(root, jobs) {
   input.multiple = true;
   input.setAttribute('webkitdirectory', '');
   input.setAttribute('directory', '');
-  input.setAttribute('aria-label', 'Signed generation folder');
-  const upload = settingsLaunchButton('Import signed generation', async () => {
+  input.setAttribute('aria-label', 'Generation folder');
+  const upload = settingsLaunchButton('Import generation', async () => {
     const selected = [...(input.files || [])];
     if (!selected.length) {
-      toast('Choose a signed generation folder first.');
+      toast('Choose a generation folder first.');
       return;
     }
     const total = selected.reduce((sum, file) => sum + file.size, 0);
@@ -2441,15 +2441,15 @@ function renderGenerationJobs(root, jobs) {
       });
       toast(
         started.state === 'completed'
-          ? 'Signed generation deployment completed.'
-          : `Signed generation deployment ${started.state || 'started'}; checking its health status.`,
+          ? 'Generation deployment completed.'
+          : `Generation deployment ${started.state || 'started'}; checking its health status.`,
       );
       await refreshGenerationJobsAfterSubmission(
         root,
         'The deployment was accepted, but its status could not be refreshed.',
       );
     } catch (error) {
-      toast(errorMessage(error, 'Signed generation deployment failed.'));
+      toast(errorMessage(error, 'Generation deployment failed.'));
       try {
         renderGenerationJobs(root, await json('/api/v1/generations/jobs'));
       } catch {
@@ -2483,7 +2483,7 @@ function renderGenerationJobs(root, jobs) {
       const progress = document.createElement('span');
       progress.className = 'muted-copy';
       progress.setAttribute('role', 'status');
-      progress.textContent = 'Waiting for signed deployment and health verification…';
+      progress.textContent = 'Waiting for deployment and health verification…';
       details.append(progress);
       watchGenerationJobStatus(root, progress, job.id);
     } else if (job.plugin_operation && isActiveGenerationJob(job)) {
@@ -2515,13 +2515,13 @@ function renderGenerationJobs(root, jobs) {
     }
     if (job.plugin_operation && job.state === 'failed') {
       const retry = settingsLaunchButton(
-        /stale base generation|different signed generation/i.test(job.message || '')
+        /stale base generation|different active generation/i.test(job.message || '')
           ? 'Rebuild from current generation'
           : 'Retry plugin operation',
         () => retryPluginGenerationJob(root, job, retry),
       );
       retry.setAttribute('aria-label', `Retry ${job.plugin_operation} for ${job.plugin_id}`);
-      retry.title = /stale base generation|different signed generation/i.test(job.message || '')
+      retry.title = /stale base generation|different active generation/i.test(job.message || '')
         ? 'Create a new job based on the current active generation.'
         : 'Retry this persisted plugin job using the same request ID.';
       row.append(retry);
@@ -2546,7 +2546,7 @@ function renderPluginBuilderInstall(root) {
   const description = document.createElement('p');
   description.className = 'access-intro';
   description.textContent =
-    'Plugin installation is temporarily unavailable while HomeKhelper adds independent verification for generated artifacts.';
+    'Plugin packages are checked against their pinned public GitHub source and Release asset digest before installation.';
   const state = document.createElement('p');
   state.className = 'muted-copy';
   state.textContent = 'Checking plugin installation…';
@@ -2557,7 +2557,7 @@ function renderPluginBuilderInstall(root) {
     .then(async (builder) => {
       if (!builder.configured) {
         state.textContent =
-          'Remote plugin installation is disabled until generated artifacts can be independently verified against a GitHub Release digest or reproduced locally.';
+          'Remote installation is unavailable until a GitHub-verified local plugin build service is configured.';
         return;
       }
       const installedPlugins = await json('/api/v1/plugins/external');
@@ -2663,7 +2663,7 @@ function renderPluginBuilderInstall(root) {
         const removeDescription = document.createElement('p');
         removeDescription.className = 'muted-copy';
         removeDescription.textContent =
-          'Removal builds a new signed generation. The active and previous generations remain available for rollback.';
+          'Removal builds a new generation. The active and previous generations remain available for rollback.';
         const removeLabel = document.createElement('label');
         removeLabel.textContent = 'Plugin';
         const removePlugin = document.createElement('select');
@@ -2712,7 +2712,7 @@ function renderPluginBuilderInstall(root) {
           if (!pluginIdToRemove || !removal.reportValidity()) return;
           if (
             !window.confirm(
-              `Remove ${pluginIdToRemove} from the next signed generation? The current generation remains available for rollback.`,
+              `Remove ${pluginIdToRemove} from the next generation? The current generation remains available for rollback.`,
             )
           )
             return;
@@ -8496,8 +8496,8 @@ async function renderAppsManager(root) {
       update.hidden = !installed;
       const managedVolumes = entry.package?.deployment?.volumes || [];
       const retirementRetryPrefix = `homekhelper.volume-retirement.${entry.id}.`;
-      const pendingRetirementNames = Array.from({ length: sessionStorage.length }, (_, index) =>
-        sessionStorage.key(index),
+      const pendingRetirementNames = Array.from({ length: localStorage.length }, (_, index) =>
+        localStorage.key(index),
       )
         .filter((key) => key?.startsWith(retirementRetryPrefix))
         .map((key) => key.slice(retirementRetryPrefix.length));
@@ -8534,18 +8534,18 @@ async function renderAppsManager(root) {
             const retryKey = `${retirementRetryPrefix}${volumeName}`;
             let retry = null;
             try {
-              retry = JSON.parse(sessionStorage.getItem(retryKey) || 'null');
+              retry = JSON.parse(localStorage.getItem(retryKey) || 'null');
             } catch {
-              retry = null;
+              throw new Error('The saved retirement retry record is unreadable; data was not changed.');
             }
             const currentVolume = currentEntry.package?.deployment?.volumes?.find(
               (volume) => volume.name === volumeName,
             );
             if (!currentVolume && !retry?.expected_entry)
               throw new Error('This volume declaration has already changed.');
-            const requestId = retry?.request_id || crypto.randomUUID();
+            const requestId = retry?.request_id || newManagedVolumePurgeRequestId();
             const expectedEntry = retry?.expected_entry || currentEntry;
-            sessionStorage.setItem(
+            localStorage.setItem(
               retryKey,
               JSON.stringify({ request_id: requestId, expected_entry: expectedEntry }),
             );
@@ -8564,7 +8564,7 @@ async function renderAppsManager(root) {
                 }),
               },
             );
-            sessionStorage.removeItem(retryKey);
+            localStorage.removeItem(retryKey);
           }
           toast(`Managed data retired for ${entry.name}.`);
           await renderAppsManager(root);
@@ -9818,16 +9818,59 @@ async function renderStackManagementEditor(root, stack, catalog, runtimeOperatio
   root.append(editor);
 }
 
-// Purge one declared managed volume per helper request. Besides making progress visible, this
-// keeps each privileged operation small and lets a confirmed retry recover cleanly if the helper
-// removed a volume but its response was lost: purging an already absent declared path is safe.
-async function purgeDeclaredManagedVolumes(runtimePlugin, workloads, invoke = pluginOperation) {
+function newManagedVolumePurgeRequestId() {
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  if (typeof crypto?.getRandomValues === 'function') crypto.getRandomValues(bytes);
+  else for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, '0'));
+  return `${hex.slice(0, 4).join('')}-${hex.slice(4, 6).join('')}-${hex.slice(6, 8).join('')}-${hex.slice(8, 10).join('')}-${hex.slice(10).join('')}`;
+}
+
+// Persist the helper request ID before the first destructive call. The same receipt is recovered
+// after a lost response or page reload; a fresh ID is created only after the previous purge was
+// confirmed and its retry record removed.
+async function purgeDeclaredManagedVolumes(
+  runtimePlugin,
+  workloads,
+  invoke = pluginOperation,
+  storage = localStorage,
+) {
   const completed = [];
   for (const workload of workloads) {
     for (const volume of workload.volumes) {
       const label = `${workload.id}:${volume.name}`;
+      const requestKey = `homekhelper.managed-volume-purge.v1.${runtimePlugin}.${encodeURIComponent(workload.id)}.${encodeURIComponent(volume.shared_scope || '-')}.${encodeURIComponent(volume.name)}`;
+      const binding = JSON.stringify({
+        runtime: runtimePlugin,
+        id: workload.id,
+        stack_id: workload.stack_id || null,
+        volume,
+      });
+      let saved;
+      try {
+        saved = JSON.parse(storage.getItem(requestKey) || 'null');
+      } catch {
+        throw new Error(`Could not read the pending purge record for ${label}; data was not changed.`);
+      }
+      if (saved && (saved.binding !== binding || typeof saved.request_id !== 'string')) {
+        throw new Error(
+          `A prior purge for ${label} is bound to a different declaration. Inspect recovery state before retrying.`,
+        );
+      }
+      const requestId = saved?.request_id || newManagedVolumePurgeRequestId();
+      if (!saved) {
+        try {
+          storage.setItem(requestKey, JSON.stringify({ request_id: requestId, binding }));
+        } catch {
+          throw new Error(`Could not persist a recovery ID for ${label}; data was not changed.`);
+        }
+      }
       const request = {
         id: workload.id,
+        request_id: requestId,
         volumes: [volume],
         confirmation: `PURGE MANAGED VOLUMES ${workload.id}`,
       };
@@ -9835,19 +9878,34 @@ async function purgeDeclaredManagedVolumes(runtimePlugin, workloads, invoke = pl
         request.stack_id = workload.stack_id;
         request.stack_confirmation = `PURGE STACK DATA ${workload.stack_id}`;
       }
+      let result;
       try {
-        await invoke(runtimePlugin, 'purge_managed_volumes', request);
+        result = await invoke(runtimePlugin, 'purge_managed_volumes', request);
       } catch (firstError) {
         try {
-          // The privileged operation is path-confined and idempotent for a declared path that
-          // is already absent. Re-read through the helper once to resolve response-loss cases.
-          await invoke(runtimePlugin, 'purge_managed_volumes', request);
+          result = await invoke(runtimePlugin, 'purge_managed_volumes', request);
         } catch (retryError) {
           retryError.completedManagedVolumes = completed.slice();
           retryError.failedManagedVolume = label;
           retryError.cause ??= firstError;
           throw retryError;
         }
+      }
+      if (result?.receipt?.request_id !== requestId) {
+        const error = new Error(`The helper receipt for ${label} did not match its saved request ID.`);
+        error.completedManagedVolumes = completed.slice();
+        error.failedManagedVolume = label;
+        throw error;
+      }
+      try {
+        storage.removeItem(requestKey);
+      } catch {
+        const error = new Error(
+          `The purge for ${label} completed, but its retry record could not be cleared. Retry with the same request ID.`,
+        );
+        error.completedManagedVolumes = completed.slice();
+        error.failedManagedVolume = label;
+        throw error;
       }
       completed.push(label);
     }
@@ -16679,6 +16737,8 @@ async function pluginOperation(pluginId, operation, input, options = {}) {
     input.devices.length > 0;
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
+    (['containers.docker', 'containers.podman'].includes(pluginId) &&
+      operation === 'purge_managed_volumes') ||
     (pluginId === 'storage.raid' && ['create_array', 'assemble_array'].includes(operation)) ||
     (pluginId === 'storage.core' &&
       [
@@ -18370,6 +18430,118 @@ async function renderUnifiedBackupRestoreWorkspace(
                 : 'available';
           planDetail.textContent = `${provider.label} · ${planAvailability} · ${versions.length} version(s)`;
           planSection.append(planTitle, planDetail);
+          if (provider.id === 'backup.smb') {
+            const recovery = document.createElement('section');
+            recovery.className = 'backup-recovery-section';
+            const recoveryTitle = document.createElement('h5');
+            recoveryTitle.textContent = 'Interrupted restores';
+            const recoveryHelp = document.createElement('p');
+            recoveryHelp.className = 'hint';
+            recoveryHelp.textContent =
+              'Inspect only the Files destination you enter. Cleanup removes a receipt-owned partial folder; a published destination is always preserved.';
+            const recoveryForm = document.createElement('form');
+            recoveryForm.className = 'manager-form';
+            const recoveryDestinationLabel = document.createElement('label');
+            recoveryDestinationLabel.className = 'ui-field';
+            recoveryDestinationLabel.append(document.createTextNode('Files destination'));
+            const recoveryDestination = document.createElement('input');
+            recoveryDestination.className = 'ui-field-control';
+            recoveryDestination.required = true;
+            recoveryDestination.maxLength = 512;
+            recoveryDestination.placeholder = 'files/restored-documents';
+            recoveryDestinationLabel.append(recoveryDestination);
+            const inspectRecovery = ui.button('Inspect', { variant: 'ghost', type: 'submit' });
+            recoveryForm.append(recoveryDestinationLabel, inspectRecovery);
+            const recoveryStatus = document.createElement('p');
+            recoveryStatus.className = 'hint';
+            recoveryStatus.setAttribute('role', 'status');
+            recoveryStatus.setAttribute('aria-live', 'polite');
+            const recoveryAttempts = document.createElement('div');
+            recoveryAttempts.className = 'backup-recovery-list';
+            recoveryForm.onsubmit = async (event) => {
+              event.preventDefault();
+              const target = recoveryDestination.value.trim();
+              if (!target.startsWith('files/') || !validSftpRestoreDestination(target)) {
+                recoveryStatus.textContent =
+                  'Enter a normalized Files destination such as files/restored-documents.';
+                recoveryDestination.focus();
+                return;
+              }
+              inspectRecovery.disabled = true;
+              recoveryStatus.textContent = 'Inspecting owned SMB restore attempts…';
+              recoveryAttempts.replaceChildren();
+              try {
+                const attempts = await pluginOperation('backup.smb', 'list_restore_staging', {
+                  id: plan.id,
+                  destination: target,
+                });
+                if (!Array.isArray(attempts))
+                  throw new Error('SMB restore recovery returned an invalid inventory.');
+                for (const attempt of attempts) {
+                  if (
+                    attempt.destination !== target ||
+                    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+                      attempt.restore_id,
+                    )
+                  ) {
+                    throw new Error('SMB restore recovery returned an invalid ownership record.');
+                  }
+                  const attemptCard = ui.card([], { className: 'backup-recovery-attempt' });
+                  const attemptTitle = document.createElement('strong');
+                  attemptTitle.textContent = `Version ${attempt.version}`;
+                  const attemptDetail = document.createElement('p');
+                  attemptDetail.className = 'hint';
+                  attemptDetail.textContent = `${attempt.staging_present ? 'partial staging remains' : 'staging is absent'} · ${attempt.destination_present ? 'published destination exists and will be preserved' : 'destination is not published'}`;
+                  const cleanup = ui.button('Clean up staging', { variant: 'danger' });
+                  cleanup.onclick = async () => {
+                    const confirmation = `DISCARD SMB RESTORE ${plan.id} ${attempt.restore_id} ${target}`;
+                    const typed = window.prompt(
+                      `Remove only this receipt-owned temporary restore? Any published destination remains untouched. Type the exact phrase to continue:\n\n${confirmation}`,
+                    );
+                    if (typed !== confirmation) return;
+                    cleanup.disabled = true;
+                    recoveryStatus.textContent = 'Removing only the recorded SMB staging folder…';
+                    try {
+                      await pluginOperation('backup.smb', 'discard_restore_staging', {
+                        id: plan.id,
+                        destination: target,
+                        restore_id: attempt.restore_id,
+                        confirmation,
+                      });
+                      toast('Interrupted SMB restore staging cleaned up');
+                      await recoveryForm.requestSubmit();
+                    } catch (error) {
+                      recoveryStatus.textContent = errorMessage(
+                        error,
+                        'SMB restore staging could not be cleaned up.',
+                      );
+                      cleanup.disabled = false;
+                    }
+                  };
+                  attemptCard.append(attemptTitle, attemptDetail, cleanup);
+                  recoveryAttempts.append(attemptCard);
+                }
+                recoveryStatus.textContent = attempts.length
+                  ? `${attempts.length} owned restore attempt(s) found.`
+                  : 'No interrupted SMB restore is recorded for this destination.';
+              } catch (error) {
+                recoveryStatus.textContent = errorMessage(
+                  error,
+                  'SMB restore recovery could not be inspected.',
+                );
+              } finally {
+                inspectRecovery.disabled = false;
+              }
+            };
+            recovery.append(
+              recoveryTitle,
+              recoveryHelp,
+              recoveryForm,
+              recoveryStatus,
+              recoveryAttempts,
+            );
+            planSection.append(recovery);
+          }
           if (!versions.length) {
             const none = document.createElement('p');
             none.className = 'hint';
