@@ -844,7 +844,9 @@ kbd {
   font-size: 12px;
 }
 .account-dialog {
-  width: min(360px, calc(100vw - 32px));
+  width: min(460px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
   padding: 20px;
 }
 .account-card {
@@ -872,6 +874,55 @@ kbd {
   margin-top: 3px;
   color: var(--muted);
   font-size: 13px;
+}
+.account-consents {
+  border-top: 1px solid var(--border);
+  margin: 0 0 18px;
+  padding-top: 16px;
+}
+.account-consents h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.account-consents > div:first-child p {
+  margin: 5px 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.account-consent-list {
+  display: grid;
+  max-height: min(38vh, 320px);
+  gap: 8px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.account-consent-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--surface), transparent 18%);
+}
+.account-consent-row strong,
+.account-consent-row span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.account-consent-row span {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.account-consent-row button {
+  white-space: nowrap;
+}
+.account-consents [role='status'] {
+  color: var(--muted);
+  font-size: 12px;
 }
 .command-help {
   border-top: 1px solid var(--border);

@@ -106,12 +106,16 @@ and only Authorization Code with PKCE S256. The token endpoint accepts the stand
 through the administrator-only `/api/v1/oidc/provider/clients` API. Users grant or revoke a
 client's scopes through CSRF-protected consent endpoints, and both consent and authorization are
 checked against the central ACL resources `oidc:client:<id>` (`oidc.consent.grant`,
-`oidc.consent.revoke`, and `oidc.authorize`).
+`oidc.consent.revoke`, and `oidc.authorize`). The signed-in account menu lists only that user's
+granted clients and scopes and offers a revoke action. Listing is guarded by the central
+`oidc:provider` / `oidc.consent.list` permission; revocation still requires the per-client ACL and
+the browser's session-bound CSRF token.
 
 V0 supports only `openid` and `profile`, public clients, ten-minute non-refreshable tokens, and
 one-time two-minute authorization codes. Deleting a client atomically deletes pending codes and
 consent. This is a deliberately narrow foundation: client credentials, dynamic registration,
-refresh tokens, token introspection, federation and a full consent UI are not claimed yet.
+refresh tokens, token introspection, federation, and a first-party interactive consent-approval
+screen are not claimed yet.
 
 ## Bootstrap
 

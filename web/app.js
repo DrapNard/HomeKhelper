@@ -537,6 +537,70 @@ function openAccountMenu() {
     ? 'Administrator account'
     : 'HomeKhelper account';
   document.querySelector('#account-dialog').showModal();
+  void renderAccountOidcConsents();
+}
+async function renderAccountOidcConsents() {
+  const section = document.querySelector('#account-oidc-consents');
+  const list = document.querySelector('#account-oidc-consent-list');
+  section.hidden = true;
+  list.replaceChildren();
+  if (!currentSubject) return;
+  try {
+    const consents = await json('/api/v1/oidc/provider/consents');
+    section.hidden = false;
+    if (!consents.length) {
+      const empty = document.createElement('p');
+      empty.className = 'hint';
+      empty.setAttribute('role', 'status');
+      empty.textContent = 'No connected apps have access to your HomeKhelper account.';
+      list.append(empty);
+      return;
+    }
+    for (const consent of consents) {
+      const row = document.createElement('div');
+      row.className = 'account-consent-row';
+      const details = document.createElement('div');
+      const name = document.createElement('strong');
+      name.textContent = consent.client?.name || consent.client?.id || 'Connected app';
+      const scopes = document.createElement('span');
+      scopes.textContent = `Access: ${(consent.scopes || []).join(', ')}`;
+      details.append(name, scopes);
+      const revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.className = 'link-button';
+      revoke.textContent = 'Revoke';
+      revoke.setAttribute(
+        'aria-label',
+        `Revoke HomeKhelper account access for ${name.textContent}`,
+      );
+      revoke.onclick = async () => {
+        revoke.disabled = true;
+        try {
+          await json(`/api/v1/oidc/provider/consents/${encodeURIComponent(consent.client.id)}`, {
+            method: 'DELETE',
+          });
+          toast(`Access for ${name.textContent} was revoked.`);
+          await renderAccountOidcConsents();
+        } catch (error) {
+          revoke.disabled = false;
+          toast(errorMessage(error, 'Could not revoke connected app access.'));
+        }
+      };
+      row.append(details, revoke);
+      list.append(row);
+    }
+  } catch (error) {
+    if (error.status === 404) return;
+    section.hidden = false;
+    const message = document.createElement('p');
+    message.className = 'hint';
+    message.setAttribute('role', 'status');
+    message.textContent =
+      error.status === 403
+        ? 'Your account is not permitted to view connected app access.'
+        : errorMessage(error, 'Could not load connected app access.');
+    list.append(message);
+  }
 }
 function renderNav() {
   const root = document.querySelector('#nav');

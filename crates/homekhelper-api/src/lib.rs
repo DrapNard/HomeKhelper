@@ -3087,6 +3087,28 @@ async fn grant_oidc_provider_consent(
     }
 }
 
+async fn list_oidc_provider_consents(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    let subject = match authorize(&state, &headers, "oidc:provider", "oidc.consent.list").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let Some(provider) = &state.oidc_provider else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "OIDC provider is not configured")
+            .into_response();
+    };
+    match provider.service.consents_for_subject(&subject) {
+        Ok(consents) => Json(consents).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not load OIDC account consents",
+        )
+        .into_response(),
+    }
+}
+
 async fn revoke_oidc_provider_consent(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -8846,7 +8868,7 @@ pub fn router(state: ApiState) -> Router {
         )
         .route(
             "/api/v1/oidc/provider/consents",
-            post(grant_oidc_provider_consent),
+            get(list_oidc_provider_consents).post(grant_oidc_provider_consent),
         )
         .route(
             "/api/v1/oidc/provider/consents/{client_id}",
@@ -15877,6 +15899,19 @@ mod tests {
             .status(),
             StatusCode::NO_CONTENT
         );
+        let listed = list_oidc_provider_consents(State(state.clone()), headers.clone()).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(listed.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["client"]["id"], "files-client");
+        assert_eq!(listed[0]["scopes"], serde_json::json!(["openid"]));
+        let anonymous = list_oidc_provider_consents(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
         let authorization = oidc_provider_authorize(
             State(state.clone()),
             headers,

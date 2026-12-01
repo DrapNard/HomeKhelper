@@ -43,6 +43,13 @@ pub struct RegisteredClient {
     pub allowed_scopes: BTreeSet<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct UserConsent {
+    pub client: RegisteredClient,
+    pub scopes: BTreeSet<String>,
+    pub updated_at_unix: u64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct RegisterClient {
     pub id: String,
@@ -258,6 +265,34 @@ impl OidcProviderService {
     pub fn revoke_consent(&self, subject: &Subject, client_id: &str) -> Result<()> {
         self.state
             .delete(CONSENTS, &consent_key(subject.id, client_id))
+    }
+
+    /// Return only the authenticated subject's own consent records. Callers must still enforce
+    /// central API authorization before exposing this personal account data.
+    pub fn consents_for_subject(&self, subject: &Subject) -> Result<Vec<UserConsent>> {
+        if !subject_is_usable(subject) {
+            bail!("OIDC consent listing requires an authenticated local user")
+        }
+        let prefix = format!("{}:", subject.id);
+        let mut consents = Vec::new();
+        for (key, value) in self.state.list(CONSENTS)? {
+            let Some(client_id) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let client = self.client(client_id)?;
+            let consent: Consent = serde_json::from_str(&value)?;
+            validate_scopes(&consent.scopes)?;
+            if !consent.scopes.is_subset(&client.allowed_scopes) {
+                bail!("stored OIDC consent exceeds the client's allowed scopes")
+            }
+            consents.push(UserConsent {
+                client,
+                scopes: consent.scopes,
+                updated_at_unix: consent.updated_at_unix,
+            });
+        }
+        consents.sort_by(|left, right| left.client.name.cmp(&right.client.name));
+        Ok(consents)
     }
 
     pub fn authorize(
@@ -628,6 +663,15 @@ mod tests {
             capabilities: Default::default(),
         }
     }
+    fn subject_with_id(id: Uuid) -> Subject {
+        Subject {
+            id,
+            username: "invalid".into(),
+            groups: Default::default(),
+            roles: Default::default(),
+            capabilities: Default::default(),
+        }
+    }
     fn client(s: &OidcProviderService) {
         s.register_client(RegisterClient {
             id: "client".into(),
@@ -636,6 +680,37 @@ mod tests {
             allowed_scopes: BTreeSet::from(["openid".into(), "profile".into()]),
         })
         .unwrap();
+    }
+    #[test]
+    fn consent_listing_is_scoped_to_one_subject_and_returns_client_details() {
+        let s = service();
+        client(&s);
+        s.register_client(RegisterClient {
+            id: "second-client".into(),
+            name: "Second Client".into(),
+            redirect_uris: BTreeSet::from(["https://second.example/callback".into()]),
+            allowed_scopes: BTreeSet::from(["openid".into()]),
+        })
+        .unwrap();
+        let alice = subject();
+        let bob = subject();
+        s.grant_consent(&alice, "client", BTreeSet::from(["openid".into()]))
+            .unwrap();
+        s.grant_consent(&alice, "second-client", BTreeSet::from(["openid".into()]))
+            .unwrap();
+        s.grant_consent(&bob, "client", BTreeSet::from(["profile".into()]))
+            .unwrap();
+
+        let alice_consents = s.consents_for_subject(&alice).unwrap();
+        assert_eq!(alice_consents.len(), 2);
+        assert_eq!(alice_consents[0].client.name, "Client");
+        assert_eq!(alice_consents[0].scopes, BTreeSet::from(["openid".into()]));
+        assert_eq!(alice_consents[1].client.id, "second-client");
+        assert_eq!(s.consents_for_subject(&bob).unwrap().len(), 1);
+        assert!(
+            s.consents_for_subject(&subject_with_id(Uuid::nil()))
+                .is_err()
+        );
     }
     fn request() -> AuthorizationRequest {
         AuthorizationRequest {
