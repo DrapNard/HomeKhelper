@@ -1,5 +1,3 @@
-# HomeKhelper
-
 <p align="center">
   <img src="assets/branding/social/homekhelper-social.svg" alt="HomeKhelper — Your home infrastructure, in bloom." width="100%" />
 </p>
