@@ -40,6 +40,24 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`.
 - No production release key or update channel was used; the signing key was ephemeral and test-only.
 
+## Local OIDC consent management — `4060fbc` — 2026-12-01
+
+- The signed-in account dialog now lists its own connected OIDC clients and approved scopes and
+  supports revocation. The API derives the subject from the authenticated session, filters consent
+  records server-side, checks `oidc.consent.list`, and retains the existing per-client ACL and CSRF
+  checks for revocation. The optional section stays hidden if the provider is disabled.
+- Six provider tests (including Alice/Bob isolation), the focused API consent/PKCE test, the new UI
+  test for listing/revocation/disabled provider/no session, JS syntax, Prettier, rustfmt, docs-check
+  and `git diff --check` pass. These focused checks ran with Rust limited to one logical CPU. This
+  commit is pushed; it was not included in the `d9e07f6` installer VM artifact above.
+
+## OpenVSCode acceptance status
+
+- Edit/save remains unverified. The available Debian VM fixture is from an older run; its logs show
+  the workbench loaded, but the browser harness failed to detect the editor's iframe/worker WebSocket
+  before an edit could be exercised. No complete current signed candidate plus pinned offline image
+  fixture was available, so no VM, downloads, or product changes were attempted in this pass.
+
 ## Debian diagnostics and share rollback hardening — `b1c8f42` — 2026-12-01
 
 - Installed diagnostics now require `homekhelper-installer-recovery.service`; a negative test
