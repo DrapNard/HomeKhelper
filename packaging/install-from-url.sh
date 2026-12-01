@@ -7,26 +7,34 @@ fail() { printf 'HomeKhelper online installer: %s\n' "$1" >&2; exit 1; }
 usage() {
     cat <<'USAGE'
 Usage: sudo packaging/install-from-url.sh --version VERSION [--enable]
+       packaging/install-from-url.sh --version VERSION --verify-only
 
 Downloads the target-specific archive from the public DrapNard/HomeKhelper GitHub Release.
 The archive SHA-256 must match the digest returned by GitHub's HTTPS Releases API before
 the archive is staged or extracted. No release signing key or token is used.
+--verify-only downloads and verifies the archive without requiring root or installing anything.
 USAGE
 }
 
 version=''
 enable_services=false
+verify_only=false
 while (($#)); do
     case "$1" in
         --version) (($# >= 2)) || fail '--version requires a version'; version=$2; shift 2 ;;
         --enable) enable_services=true; shift ;;
+        --verify-only) verify_only=true; shift ;;
         --help) usage; exit 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
 done
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] \
     || { usage >&2; fail 'provide a version such as 1.2.3'; }
-[[ $EUID -eq 0 ]] || fail 'run this installer as root'
+[[ $verify_only == false || $enable_services == false ]] \
+    || fail '--verify-only cannot be combined with --enable'
+if [[ $verify_only == false && $EUID -ne 0 ]]; then
+    fail 'run this installer as root'
+fi
 command -v python3 >/dev/null 2>&1 || fail 'python3 is required to check GitHub release metadata'
 
 case "$(uname -m)" in
@@ -57,4 +65,5 @@ expected_sha256=$("$release_fetcher" "$version" "$target" "$archive") \
 [[ $expected_sha256 =~ ^[0-9a-f]{64}$ ]] || fail 'GitHub release verifier returned an invalid digest'
 install_arguments=(--archive "$archive" --expected-sha256 "$expected_sha256")
 [[ $enable_services == false ]] || install_arguments+=(--enable)
+[[ $verify_only == false ]] || install_arguments+=(--verify-only)
 "$verified_installer" "${install_arguments[@]}"

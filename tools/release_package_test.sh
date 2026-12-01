@@ -53,6 +53,15 @@ cp -- "$root_directory/packaging/reverse-proxy/nginx/homekhelper-builder.conf" \
 cp -- "$root_directory"/packaging/systemd/*.service "$fixture/packaging/systemd/"
 cp -- "$root_directory"/packaging/systemd/*.socket "$fixture/packaging/systemd/"
 cp -- "$root_directory"/packaging/systemd/*.mount "$fixture/packaging/systemd/"
+# Replace the fixture's installer with a sentinel so this test can prove that the local
+# verification-only path never crosses into a system-install action.
+cat > "$fixture/packaging/install-debian.sh" <<'SENTINEL'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+: "${HOMEKHELPER_TEST_INSTALL_MARKER:?}"
+printf '%s\n' 'installer unexpectedly invoked' > "$HOMEKHELPER_TEST_INSTALL_MARKER"
+SENTINEL
+chmod 0755 "$fixture/packaging/install-debian.sh"
 for binary in homekhelperd homekhelper-privileged homekhelper-webdav \
     homekhelper-generation-resolver homekhelper-buildd \
     homekhelper-wasm-component-worker homectl corec; do
@@ -73,6 +82,57 @@ git -C "$fixture" tag -a v1.2.3 -m 'HomeKhelper v1.2.3'
 cmp --silent -- "$temporary_directory/first.tar" "$temporary_directory/second.tar"
 tar --extract --file "$temporary_directory/first.tar" --directory "$extraction_directory"
 readonly extracted_package="$extraction_directory/homekhelper-1.2.3-linux-x86_64"
+
+# Exercise the actual online-installer -> verified-installer handoff without a public release,
+# root privileges, or system mutation. The fake fetcher only supplies local bytes and the digest;
+# independent downloader tests cover the HTTPS/GitHub API behaviour.
+readonly online_installer="$temporary_directory/online-installer"
+readonly installer_marker="$temporary_directory/installer-was-invoked"
+readonly online_bad_archive="$temporary_directory/homekhelper-v1.2.3-linux-x86_64-tampered.tar"
+online_expected_digest=$(sha256sum -- "$temporary_directory/first.tar")
+online_expected_digest=${online_expected_digest%% *}
+mkdir -- "$online_installer"
+cp -- "$extracted_package/packaging/install-from-url.sh" \
+    "$extracted_package/packaging/install-verified-debian.sh" \
+    "$extracted_package/packaging/verify-release.sh" \
+    "$extracted_package/packaging/release-inputs.sh" \
+    "$online_installer/"
+cat > "$online_installer/github-release-download.py" <<'FETCHER'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ $# -eq 3 ]]
+cp -- "$HOMEKHELPER_TEST_RELEASE_ARCHIVE" "$3"
+printf '%s\n' "$HOMEKHELPER_TEST_EXPECTED_SHA256"
+FETCHER
+chmod 0755 "$online_installer/install-from-url.sh" \
+    "$online_installer/install-verified-debian.sh" \
+    "$online_installer/verify-release.sh" \
+    "$online_installer/github-release-download.py"
+export HOMEKHELPER_TEST_INSTALL_MARKER="$installer_marker"
+export HOMEKHELPER_TEST_RELEASE_ARCHIVE="$temporary_directory/first.tar"
+export HOMEKHELPER_TEST_EXPECTED_SHA256="$online_expected_digest"
+"$online_installer/install-from-url.sh" --version 1.2.3 --verify-only \
+    > "$temporary_directory/online-verify.out"
+grep --fixed-strings --quiet 'verification-only; no installation performed' \
+    "$temporary_directory/online-verify.out"
+[[ ! -e $installer_marker ]]
+cp -- "$temporary_directory/first.tar" "$online_bad_archive"
+printf x >> "$online_bad_archive"
+export HOMEKHELPER_TEST_RELEASE_ARCHIVE="$online_bad_archive"
+if "$online_installer/install-from-url.sh" --version 1.2.3 --verify-only \
+    > "$temporary_directory/online-tampered.out" 2>&1; then
+    printf '%s\n' 'online verification-only accepted an archive whose bytes differ from GitHub digest' >&2
+    exit 1
+fi
+grep --fixed-strings --quiet 'release archive SHA-256 does not match expected digest' \
+    "$temporary_directory/online-tampered.out"
+[[ ! -e $installer_marker ]]
+if "$online_installer/install-from-url.sh" --version 1.2.3 --verify-only --enable \
+    > /dev/null 2>&1; then
+    printf '%s\n' 'online verification-only accepted the service-enable flag' >&2
+    exit 1
+fi
+[[ ! -e $installer_marker ]]
 verify_archive() {
     local archive=$1 destination=$2 verifier=${3:-$extracted_package/packaging/verify-release.sh}
     local digest canonical_directory canonical_archive

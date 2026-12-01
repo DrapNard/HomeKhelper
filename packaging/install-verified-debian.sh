@@ -10,7 +10,7 @@ usage() {
     help=$(cat <<'EOF'
 Usage: sudo packaging/install-verified-debian.sh \
   --archive RELEASE.tar --expected-sha256 SHA256 [--enable] \
-  [--allow-unsupported-filesystem]
+  [--allow-unsupported-filesystem] [--verify-only]
 
 For online installs, the expected digest is obtained from the fixed GitHub Releases API over HTTPS.
 For offline installs, obtain the expected digest independently and verify it before proceeding.
@@ -18,6 +18,8 @@ The archive is checked before extraction.
 The verified package must contain a Debian or Fedora installer. Fedora support requires a release
 that includes a reviewed SELinux policy; until then this installer fails closed under enforcing SELinux.
 The filesystem override is only for disposable integration tests and development systems.
+--verify-only validates and extracts the release in a private temporary directory, then exits
+without checking the host distribution or invoking its installer. It does not require root.
 EOF
     )
     if [[ $status == 0 ]]; then printf '%s\n' "$help"; else printf '%s\n' "$help" >&2; fi
@@ -28,18 +30,26 @@ archive=''
 expected_sha256=''
 enable_services=false
 allow_unsupported_filesystem=false
+verify_only=false
 while (($#)); do
     case "$1" in
         --archive) (($# >= 2)) || fail '--archive requires a file'; archive=$2; shift 2 ;;
         --expected-sha256) (($# >= 2)) || fail '--expected-sha256 requires a SHA-256 digest'; expected_sha256=$2; shift 2 ;;
         --enable) enable_services=true; shift ;;
         --allow-unsupported-filesystem) allow_unsupported_filesystem=true; shift ;;
+        --verify-only) verify_only=true; shift ;;
         --help) usage 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
 done
 
-[[ $EUID -eq 0 ]] || fail 'run this installer as root'
+if [[ $verify_only == true ]]; then
+    [[ $enable_services == false ]] || fail '--verify-only cannot be combined with --enable'
+    [[ $allow_unsupported_filesystem == false ]] \
+        || fail '--verify-only cannot be combined with --allow-unsupported-filesystem'
+elif [[ $EUID -ne 0 ]]; then
+    fail 'run this installer as root'
+fi
 [[ -n $archive && $expected_sha256 =~ ^[0-9a-f]{64}$ ]] || usage
 [[ -f $archive && ! -L $archive ]] || fail "release archive must be a regular non-symlink file: $archive"
 
@@ -81,6 +91,11 @@ package_root=$("$verify_helper" \
     "$work_directory/$archive_basename" \
     "$expected_sha256" \
     "$work_directory/extracted")
+if [[ $verify_only == true ]]; then
+    printf 'verified release archive %s (verification-only; no installation performed)\n' \
+        "$archive_basename"
+    exit 0
+fi
 if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
