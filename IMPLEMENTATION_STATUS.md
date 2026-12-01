@@ -23,8 +23,22 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - Active plugin install/update jobs now resume polling from server job records when browser storage
   is empty or unavailable. The focused recovery UI test passes. The web elevation harness was
   updated to model runtime aliases and passes, along with `node --check web/app.js` and Prettier.
-- These source changes are pushed, but the latest signed Debian VM candidate has not yet been
-  rebuilt to cover the new bootstrap command and alias import together.
+- The source changes are pushed and included in signed candidate `d9e07f6`, which passed the
+  installer transaction gate below. The bootstrap command itself remains covered by its focused
+  packaging test; it was not run against a production release channel or key.
+
+## Exact-HEAD Debian installer transaction gate — `d9e07f6` — 2026-12-01
+
+- The ephemeral signed candidate built from exact HEAD `d9e07f6` passed install, same-payload
+  upgrade, health and diagnostics, tampered-archive rejection without mutation, failed-upgrade
+  rollback, and interrupted-update recovery in a disposable Debian 13 VM. Archive SHA-256:
+  `a697db339eb7afc5de2a6e4054184393490f98306614539f0487d448cecd4303`; manifest SHA-256:
+  `a86c67610867bd6bd8f43b797e5e30df94192ebcdb484e97988885122adba9d0`.
+- The guest used ext4 for this installer-transaction lane; SnapshotFS correctly reported Btrfs
+  unsupported there. This does not requalify Btrfs. QEMU stopped cleanly, SSH port 2295 closed,
+  overlay passed `qemu-img check` before deletion, and the Debian base image SHA-256 was unchanged:
+  `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`.
+- No production release key or update channel was used; the signing key was ephemeral and test-only.
 
 ## Debian diagnostics and share rollback hardening — `b1c8f42` — 2026-12-01
 
