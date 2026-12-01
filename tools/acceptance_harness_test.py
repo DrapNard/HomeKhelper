@@ -72,8 +72,6 @@ TAILNET_GATE = (Path(__file__).parent / "tailnet_vm_e2e.sh").read_text()
 STORAGE_FORMAT_GATE = (Path(__file__).parent / "storage_format_vm_e2e.sh").read_text()
 BACKUP_S3_GATE = (Path(__file__).parent / "backup_s3_garage_vm_e2e.sh").read_text()
 TRAEFIK_GATE = (Path(__file__).parent / "traefik_vm_e2e.sh").read_text()
-BUILDER_SETUP_VM_GATE = (Path(__file__).parent / "builder_setup_vm_e2e.sh").read_text()
-BUILDER_SERVICE_INSTALL_GATE = (Path(__file__).parent / "builder_service_install_fixture.py").read_text()
 PRIVILEGED_LIBRARY = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/lib.rs").read_text()
 PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
 PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
@@ -81,6 +79,9 @@ API_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-api/src/lib.rs").r
 PRIVILEGED_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/main.rs").read_text()
 DAEMON_MAIN_SOURCE = (
     Path(__file__).parents[1] / "crates/homekhelper-daemon/src/main.rs"
+).read_text()
+PLUGIN_BUILDER_SOURCE = (
+    Path(__file__).parents[1] / "crates/homekhelper-daemon/src/plugin_builder.rs"
 ).read_text()
 OPENVSCODE_DAEMON_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-daemon/src/openvscode.rs").read_text()
 KEYCLOAK_UI_GATE = (Path(__file__).parent / "oidc_keycloak_vm_e2e.py").read_text()
@@ -1626,68 +1627,11 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertNotIn('actions.validate_traefik(&temporary)', apply_body)
         self.assertIn('"check-config"', PRIVILEGED_SOURCE)
 
-    def test_optional_builder_bootstrap_gate_is_candidate_bound_and_guest_scoped(self) -> None:
-        for expected in (
-            "HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E",
-            "HOMEKHELPER_SIGNED_CANDIDATE_DIR",
-            "target/debug/corec",
-            "installed-artifacts.sha256",
-            "packaging/homekhelper-builder-setup.sh",
-            'git -C "$project_root" archive --format=tar "$candidate_commit" web',
-            'sha256sum --check --status',
-            '(cd -- "$root" && /usr/bin/corec build',
-            "[[ -f $root/web/index.html",
-            "builder setup rollback",
-            "injected builder activation failure",
-            "systemd-created StateDirectory behind",
-            "127.0.0.1:9444",
-            "/healthz",
-        ):
-            with self.subTest(expected=expected):
-                self.assertIn(expected, BUILDER_SETUP_VM_GATE)
-        self.assertIn("make builder-setup-vm-e2e", SOURCE)
-        self.assertIn("HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E=1", SOURCE)
-        self.assertIn("builder-setup-vm-e2e:", (Path(__file__).parents[1] / "Makefile").read_text())
-
-    def test_real_builder_service_plugin_install_gate_is_loopback_https_and_signed(self) -> None:
-        for expected in (
-            '"builder-serve"',
-            '"registry-publish"',
-            '"/api/v1/generations/plugins/install"',
-            '"https://127.0.0.1:',
-            '"--registry-ca-certificate"',
-            '"verify"',
-            "cached response on replay",
-            '"127.0.0.1"',
-        ):
-            with self.subTest(expected=expected):
-                self.assertIn(expected, BUILDER_SERVICE_INSTALL_GATE)
-        makefile = (Path(__file__).parents[1] / "Makefile").read_text()
-        self.assertIn("plugin-builder-service-e2e:", makefile)
-        self.assertIn("taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build", makefile)
-
-    def test_signed_plugin_buildd_activation_is_part_of_linux_v0_acceptance(self) -> None:
-        gate = "make plugin-buildd-activation-vm-e2e"
-        self.assertIn(gate, SOURCE)
-        setup_index = SOURCE.index("make builder-setup-vm-e2e")
-        plugin_index = SOURCE.index(gate)
-        admin_index = SOURCE.index("run bootstrap_acceptance_administrator", plugin_index)
-        self.assertLess(setup_index, plugin_index)
-        self.assertLess(plugin_index, admin_index)
-        invocation = SOURCE[setup_index:admin_index]
-        for expected in (
-            'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"',
-            'HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT"',
-            'HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port"',
-        ):
-            self.assertIn(expected, invocation)
-
-    def test_remote_plugin_install_is_disabled_until_output_verification_is_available(self) -> None:
-        self.assertIn('"install_available": false', API_SOURCE)
-        self.assertIn(
-            "Remote plugin builds are disabled until generated artifacts can be independently verified",
-            API_SOURCE,
-        )
+    def test_remote_plugin_install_requires_a_configured_github_verified_builder(self) -> None:
+        self.assertIn('"install_available": configured', API_SOURCE)
+        self.assertIn("verified plugin build service is not configured", API_SOURCE)
+        self.assertIn("verify_github_release_provenance", PLUGIN_BUILDER_SOURCE)
+        self.assertIn("GitHub Release asset differs from the verified plugin payload", PLUGIN_BUILDER_SOURCE)
         self.assertIn(
             "expected_generation_id.is_nil()\n        || base.is_some_and(|base| "
             "base.manifest.unsigned.id == expected_generation_id)",

@@ -53,12 +53,12 @@ bound to `status.refresh`, and a select/checkbox form bound to `settings.update`
 ignored end-to-end fixture checks that these operation IDs, defaults, and field metadata survive
 generated WIT bindings and typed-tree conversion as data-only UI. Component guests select
 `export: "run-ui"` and
-`invocation_abi_version: 3` in the signed manifest. Existing ABI v2 component plugins keep using
+`invocation_abi_version: 3` in the plugin manifest. Existing ABI v2 component plugins keep using
 the JSON-string `run` export. This SDK feature supplies guest bindings and a source example; it does
 not package or sign the component artifact, which remains the generation builder's responsibility.
 
 The component WIT host interface also exposes typed `state_get`, `state_set`, and `state_delete`
-calls when the signed manifest grants `plugin.state`. The SDK's `component_model` module provides
+calls when the plugin manifest declares `plugin.state`. The SDK's `component_model` module provides
 matching Rust helpers and typed errors, including `state_get_json`/`state_set_json` for bounded
 serde records, plus `log` through the generated host binding when `logging` is granted. The
 component SDK's `has_capability` helper fails closed on incompatible host versions and malformed
@@ -99,12 +99,12 @@ dependencies in the local cache, and the worker's optional Wasmtime feature.
 The generic plugin page exposes a bounded text `payload` field for this adapter. Its request is
 still a JSON object (`{"payload":"..."}`), and the plugin may return any JSON value. Plugins that
 need structured forms should declare operation schemas through the plugin API rather than rely on
-this generic adapter. Set `invocation_abi_version` to `2` in the signed plugin manifest to opt in.
+this generic adapter. Set `invocation_abi_version` to `2` in the plugin manifest to opt in.
 Omitting it preserves the legacy no-input ABI, so existing v1 guests keep their previous behavior.
 
 Capability IDs are stable within guest API v1: `1` is `PluginState`, `2` is `Notifications`, and
 `3` is `Logging`. Core-WASM ABI v2 and component-model ABI v2/v3 plugins may use bounded plugin
-state when the signed manifest grants `plugin.state`. State is isolated by plugin ID, operation ID,
+state when the plugin manifest grants `plugin.state`. State is isolated by plugin ID, operation ID,
 and authenticated HomeKhelper user ID;
 keys are 1–128 ASCII letters, digits, `.`, `_`, or `-`, values are UTF-8 strings up to 4096 bytes,
 and each plugin/user pair is limited to 64 entries and 32 KiB of value data. Each plugin is also
@@ -140,7 +140,7 @@ JSON operation input to HomeKhelper resources before guest dispatch:
 
 The API resolves each JSON Pointer from the validated request, bounds the resulting resource and
 action, and checks it through the central authorizer before invoking the guest. Missing or non-string
-targets fail closed. Bindings are part of the signed plugin manifest; they do not create host
+targets fail closed. Bindings are part of the plugin manifest; they do not create host
 imports or let the guest issue new authorization checks. A WASM plugin still needs the ordinary
 `plugin.run` permission, and all declared resource permissions must also be allowed.
 
@@ -190,8 +190,9 @@ working.
 
 The worker code applies per-invocation fuel, memory, table (at most two for the guest and
 canonical-ABI adapters), instance (at most three for the guest and generated adapters), component-handle, host-call fuel,
-input, output, and frame limits. Component bytes remain covered by the signed generation
-manifest before they are passed over the private Unix socket. The focused feature-gated unit suite
+input, output, and frame limits. Component bytes remain covered by SHA-256 digests in the
+generation manifest before they are passed over the private Unix socket. Those hashes detect
+changes but do not authenticate the publisher. The focused feature-gated unit suite
 is not runnable from this host's current offline dependency cache because `addr2line 0.26.1` is
 absent. The separate Debian 13 systemd VM E2E has passed daemon-to-worker API calls, rejection of
 oversized input, unknown capability and excessive memory, followed by a successful invocation.
@@ -230,8 +231,8 @@ Unsupported or over-budget schemas fail generation. Without the flag, valid nest
 remain available to non-form plugin clients.
 
 Put the generated schema in the plugin manifest's `input_schema` field. It is allowed only with
-invocation ABI v2. The schema is signed with the generation, checked during generation assembly,
-loaded by the daemon from that signed manifest, and enforced before API resource resolution or guest
+invocation ABI v2. The schema is included in the hash-only generation, checked during generation assembly,
+loaded by the daemon from that manifest, and enforced before API resource resolution or guest
 invocation. Calls made directly through the WASM adapter receive the same validation. The existing
 `corec schema-rust` command remains available when a plugin already has a JSON Schema document.
 The checked-in [generated input fixture](../../crates/homekhelper-wasm-sdk/src/generated_operation_input.rs)

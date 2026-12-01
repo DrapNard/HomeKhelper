@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Exercise signed native/WASM generation plugins through a real daemon API.
 
-Set HOMEKHELPER_RUN_PLUGIN_REMOVAL_E2E=1 to additionally exercise removal using
-a loopback HTTPS builder and fake privileged helper. That opt-in stage requires
-root inside a disposable Linux VM because production trust pins and worker receipts
-are required to be root-owned.
+Plugin removal through the current hash-only remote-builder protocol does not yet
+have a real-daemon E2E fixture. The retired signed-builder fixture is intentionally
+not run because its separate builder signing authority is no longer supported.
 """
 
 from __future__ import annotations
@@ -321,17 +320,6 @@ def main() -> None:
             if process.returncode not in (0, -15):
                 diagnostics = process.stderr.read().decode(errors="replace")[-2000:]
                 raise RuntimeError(f"generation test daemon exited unexpectedly: {diagnostics}")
-        if os.environ.get("HOMEKHELPER_RUN_PLUGIN_REMOVAL_E2E") == "1":
-            from plugin_removal_builder_fixture import run_plugin_removal_e2e
-
-            run_plugin_removal_e2e(
-                daemon=DAEMON,
-                generation_root=generation_root,
-                base_generation_id=manifest["id"],
-                signing_key=signing_key,
-                plugin_id="generation.wasm",
-                protected_plugin_id="generation.native",
-            )
     print("Signed native/WASM generation plugin API E2E passed.")
 
 

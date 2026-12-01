@@ -29,17 +29,26 @@ On Linux, the authenticated daemon accepts the job and asks its fixed privileged
 `homekhelper-buildd@<job-id>.service`. This is a root-owned, oneshot systemd worker: it reads only
 the bounded job inbox, verifies the generation manifest, payload SHA-256 digests and target again,
 and invokes fixed `corec` operations.
-It does not poll, fetch arbitrary URLs, or build caller-provided source. The optional
-`homekhelper-builder.service` is not wired to the daemon plugin manager: the API advertises plugin
-installation as unavailable, and `corec builder-serve` refuses build requests until its generated
-output can be verified against a public GitHub provenance source. The current UI therefore cannot
-install or remove external plugins. See [plugin catalog status](../plugins/registry.md).
+It does not poll or accept caller-provided source archives or commands. The optional
+`homekhelper-builder.service` can be explicitly configured with a full-commit GitHub catalog URL.
+The API exposes plugin install/remove only when a local HTTPS builder client is configured. For
+install/update, the daemon's plugin-builder client checks each plugin manifest, source commit, and
+downloaded GitHub Release asset against the SHA-256 digest published by GitHub before it stages the
+returned generation. Separately, an administrator explicitly refreshes the catalog snapshot: the
+root setup tool fetches the immutable GitHub catalog URL and validates each source manifest, source
+payload, and Release API asset digest before writing a root-owned private snapshot and its SHA-256
+pin. The privileged generation worker has no network access; it independently checks every added
+or changed plugin against that snapshot and permits unchanged plugins only when their manifest and
+payload bytes match the active generation exactly. Removal is restricted to the requested plugin.
+Generic core-generation installs are currently refused unless all payloads are byte-identical to
+the active generation; root-side verification of core release artifacts is not implemented yet.
+The builder response and generation manifests use hashes, not an external generation-signing
+authority. See [plugin catalog status](../plugins/registry.md).
 
-The Debian 13 release installer installs the worker binary and its systemd unit alongside
-HomeKhelper. Local generation manifests use SHA-256 payload hashes and do not use a signing
-authority. The installer checks official HomeKhelper release assets against the SHA-256 digest
-published by GitHub Releases; that release digest does not currently verify plugin packages or
-builder-generated generations.
+The Debian 13 release installer checks HomeKhelper release archives against the SHA-256 digest
+published by GitHub Releases. Plugin artifacts are separately checked against their own GitHub
+Release assets during the plugin install pipeline. This binds bytes to the configured public
+GitHub source and release; it does not certify that source code is safe.
 
 ## Requirements
 

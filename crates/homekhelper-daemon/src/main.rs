@@ -495,7 +495,7 @@ fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Result<V
         .collect())
 }
 
-/// Verify that a signed plugin-removal artifact is precisely the active immutable generation
+/// Verify that a hash-only plugin-removal artifact is precisely the active immutable generation
 /// with only the requested plugin manifest and payload removed.
 fn validate_plugin_removal_generation(
     base: &VerifiedGeneration,
@@ -1812,8 +1812,21 @@ impl GenerationJobController for UnixSocketGenerationJobController {
             job.state = Some("building".into());
             job.message = None;
             self.persist_job(id, &job)?;
+            let base_generation = self
+                .base_generation
+                .as_deref()
+                .context("active base generation is unavailable")?;
+            if base_generation.manifest.unsigned.id != base_id {
+                anyhow::bail!("active base generation differs from the plugin install request")
+            }
             let (generation_id, files) = match builder
-                .install(plugin_id, &requirement, Some(base_id), id)
+                .install(
+                    plugin_id,
+                    &requirement,
+                    Some(base_id),
+                    Some(&base_generation.directory),
+                    id,
+                )
                 .await
             {
                 Ok(result) => result,
@@ -2974,10 +2987,12 @@ async fn main() -> Result<()> {
     }
     let plugin_builder = match (
         config.plugin_builder_url.as_deref(),
+        config.plugin_builder_catalog_url.as_deref(),
         config.plugin_builder_token_file.as_deref(),
     ) {
-        (Some(endpoint), Some(token_file)) => Some(PluginBuilderClient::new(
+        (Some(endpoint), Some(catalog_url), Some(token_file)) => Some(PluginBuilderClient::new(
             endpoint,
+            catalog_url,
             token_file,
             config.plugin_builder_ca_certificate.as_deref(),
         )?),

@@ -58,23 +58,23 @@ local CLI path is separate from the server's plugin manager.
 
 ## Server installation and release digests
 
-The HomeKhelper UI currently **does not install, update or remove external plugins**. The API
-reports installation unavailable, the daemon controller is not wired to a plugin builder, and
-`corec builder-serve` returns HTTP 503 for build requests. The server-side installation path stays
-disabled because the old remote builder could return generated payloads whose hashes were supplied
-by that same builder. Checking those self-reported hashes is not enough to prove the generated
-plugin payload matches the public source package.
+The server API and UI can install, update and remove external plugins when the local builder
+client is configured. Before staging a returned generation, the daemon's plugin-builder client
+checks each plugin manifest and source commit against public GitHub, then checks the corresponding
+GitHub Release asset against the SHA-256 digest returned by GitHub's Releases API and the payload
+bytes in the generation. The privileged `homekhelper-buildd` worker verifies the generation's
+payload hashes and target before installation; it does not fetch plugin URLs. The browser cannot
+supply a trusted digest, source URL, shell command, or generation key.
 
-The Debian installer does verify the HomeKhelper release archive against the SHA-256 digest
-advertised by the GitHub Releases API. That digest does not cover plugin registry entries or
-builder-generated generations. No official plugin catalog or plugin package release assets are
-published in this repository yet, so the installer digest cannot safely enable plugin installs.
+This path deliberately has no release-signing authority: the catalog is unsigned, and generation
+manifests are hash-only. The configured catalog URL pins immutable raw GitHub content at a full
+commit SHA. The catalog publisher itself checks source files and Release bytes before publishing
+entries. HTTPS and GitHub's API establish where those bytes came from; they do not prove that the
+plugin author or code is safe. Administrators must choose a catalog they trust, and plugin
+capabilities remain subject to HomeKhelper's central policy.
 
-To enable the UI path, a future implementation must obtain catalog and payload bytes from a
-defined public GitHub provenance source, verify the published asset digest before parsing, bind the
-selected plugin and complete dependency closure to exact source commits and payload hashes, verify
-the resulting generation against the active base, and only then hand it to the existing
-health-gated activation/rollback worker. It must not restore the retired external signing-key
-authority or accept a digest supplied by the browser. Until that implementation and a real public
-catalog exist, the server must keep installation disabled rather than advertise an unusable
-marketplace.
+No public plugin catalog is currently published by this repository, so a fresh HomeKhelper
+installation cannot yet complete a live public plugin installation. An operator can exercise the
+pipeline with a catalog published from their own public GitHub repository and a local builder
+configured by `packaging/homekhelper-builder-setup.sh`. This limitation is distinct from the
+Debian HomeKhelper release archive: its GitHub Release digest verifies that archive only.

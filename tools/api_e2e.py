@@ -676,7 +676,7 @@ def main() -> int:
             )
             with request(opener, "/api/v1/plugins/external", csrf=restored["csrf_token"]) as response:
                 if json.load(response) != []:
-                    raise RuntimeError("daemon without a signed generation exposed external plugins")
+                    raise RuntimeError("daemon exposed plugins without an installed external-plugin generation")
             with request(opener, "/api/v1/ui/contributions", csrf=restored["csrf_token"]) as response:
                 contributions = json.load(response)
                 if any(plugin_id == "vpn.tailnet" for plugin_id, _ in contributions):

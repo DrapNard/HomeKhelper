@@ -112,10 +112,6 @@ if [[ "$1" == --format && "$2" == %u:%g:%a ]]; then
             printf '%s\n' "${TEST_BUILDER_TOKEN_METADATA:-991:991:600}"
             exit 0
             ;;
-        */builder-response.pub)
-            printf '%s\n' "${TEST_BUILDER_KEY_METADATA:-0:0:644}"
-            exit 0
-            ;;
         */builder-ca.pem)
             printf '%s\n' "${TEST_BUILDER_CA_METADATA:-0:0:644}"
             exit 0
@@ -314,13 +310,11 @@ install -d "$diagnostics_root/etc/homekhelper"
 builder_directory="$diagnostics_root/etc/homekhelper"
 cat > "$builder_directory/builder-client.env" <<'EOF'
 HOMEKHELPER_PLUGIN_BUILDER_URL=https://builder.example
-HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub
+HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL=https://raw.githubusercontent.com/owner/repo/0123456789abcdef0123456789abcdef01234567/catalog/index.json
 HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token
 EOF
 printf '%s\n' 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq' > "$builder_directory/builder.token"
-printf '%s\n' 'test-only builder response key' > "$builder_directory/builder-response.pub"
 chmod 0600 "$builder_directory/builder-client.env" "$builder_directory/builder.token"
-chmod 0644 "$builder_directory/builder-response.pub"
 HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" \
     > "$temporary_directory/builder-client.out" 2>&1
@@ -329,7 +323,7 @@ grep -Fxq 'optional remote builder client: configured (credential metadata verif
 for sensitive_value in \
     'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq' \
     'https://builder.example' \
-    '/etc/homekhelper/builder-response.pub' \
+    'https://raw.githubusercontent.com/owner/repo/0123456789abcdef0123456789abcdef01234567/catalog/index.json' \
     '/etc/homekhelper/builder.token'; do
     if grep --fixed-strings --quiet -- "$sensitive_value" \
         "$temporary_directory/builder-client.out"; then

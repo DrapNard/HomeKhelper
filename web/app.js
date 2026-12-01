@@ -2465,7 +2465,7 @@ function renderGenerationJobs(root, jobs) {
     root.append(
       ui.emptyState(
         'No generation deployments have been submitted.',
-        'A verified signed artifact will appear here after it is staged.',
+        'A verified generation artifact will appear here after it is staged.',
       ),
     );
     return;

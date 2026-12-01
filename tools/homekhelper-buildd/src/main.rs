@@ -54,6 +54,12 @@ struct Cli {
     unit: String,
     #[arg(long, default_value = "http://127.0.0.1:9080/api/v1/health")]
     health_url: String,
+    /// Root-pinned immutable plugin catalog URL, loaded from the root-owned client setup file.
+    #[arg(long, env = "HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL")]
+    plugin_catalog_url: Option<String>,
+    /// Digest for the root-owned offline plugin catalog snapshot.
+    #[arg(long, env = "HOMEKHELPER_PLUGIN_BUILDER_CATALOG_SHA256")]
+    plugin_catalog_sha256: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -235,11 +241,71 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
         }
 
         run_corec(cli, [OsStr::new("verify"), staging.as_os_str()])?;
-        if requires_plugin_release_verification(job.plugin_operation.as_deref()) {
-            run_corec(
+        match job.plugin_operation.as_deref() {
+            Some("install" | "update") => {
+                let catalog_url = cli
+                    .plugin_catalog_url
+                    .as_deref()
+                    .context("root-pinned plugin catalog URL is not configured")?;
+                let catalog_sha256 = cli
+                    .plugin_catalog_sha256
+                    .as_deref()
+                    .context("root-pinned plugin catalog digest is not configured")?;
+                let base_generation_id = job
+                    .builder_base_generation_id
+                    .context("plugin install job has no pinned base generation")?
+                    .to_string();
+                run_corec(
+                    cli,
+                    [
+                        OsStr::new("verify-plugin-releases"),
+                        staging.as_os_str(),
+                        OsStr::new("--catalog-snapshot"),
+                        OsStr::new("/etc/homekhelper/builder-catalog.snapshot.json"),
+                        OsStr::new("--catalog-url"),
+                        OsStr::new(catalog_url),
+                        OsStr::new("--catalog-sha256"),
+                        OsStr::new(catalog_sha256),
+                        OsStr::new("--base-generation-root"),
+                        cli.generation_root.as_os_str(),
+                        OsStr::new("--base-generation-id"),
+                        OsStr::new(&base_generation_id),
+                    ],
+                )?;
+            }
+            Some("remove") => {
+                let plugin_id = job
+                    .plugin_id
+                    .as_deref()
+                    .context("removal job has no plugin ID")?;
+                let base_generation_id = job
+                    .builder_base_generation_id
+                    .context("plugin removal job has no pinned base generation")?
+                    .to_string();
+                run_corec(
+                    cli,
+                    [
+                        OsStr::new("verify-plugin-removal"),
+                        staging.as_os_str(),
+                        OsStr::new("--root"),
+                        cli.generation_root.as_os_str(),
+                        OsStr::new("--plugin-id"),
+                        OsStr::new(plugin_id),
+                        OsStr::new("--base-generation-id"),
+                        OsStr::new(&base_generation_id),
+                    ],
+                )?;
+            }
+            None => run_corec(
                 cli,
-                [OsStr::new("verify-plugin-releases"), staging.as_os_str()],
-            )?;
+                [
+                    OsStr::new("verify-no-core-changes"),
+                    staging.as_os_str(),
+                    OsStr::new("--root"),
+                    cli.generation_root.as_os_str(),
+                ],
+            )?,
+            Some(_) => bail!("unsupported generation job operation"),
         }
         run_corec(
             cli,
@@ -264,10 +330,6 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
             "job failed and staging cleanup also failed: {cleanup_error:#}"
         )),
     }
-}
-
-fn requires_plugin_release_verification(operation: Option<&str>) -> bool {
-    matches!(operation, Some("install" | "update"))
 }
 
 /// Reuse the job's private staging name after an interrupted worker. A previous worker may have
@@ -809,14 +871,6 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--label", "homekhelperd.service"])
         );
-    }
-
-    #[test]
-    fn plugin_release_provenance_is_required_for_install_and_update_only() {
-        assert!(requires_plugin_release_verification(Some("install")));
-        assert!(requires_plugin_release_verification(Some("update")));
-        assert!(!requires_plugin_release_verification(Some("remove")));
-        assert!(!requires_plugin_release_verification(None));
     }
 
     #[cfg(unix)]

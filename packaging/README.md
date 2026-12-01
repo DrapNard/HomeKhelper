@@ -177,150 +177,103 @@ The privileged helper runs with the host device namespace visible so its typed s
 can verify block-device identity, mount filesystems, and manage encrypted volumes. Keep its Unix
 socket restricted to the `homekhelper` group and do not add a general command-execution operation.
 
-## Optional remote plugin builder
+## Optional plugin builder service
 
-The Linux release installs `homekhelper-builder.service` but leaves it disabled. The daemon has
-an optional `EnvironmentFile` which is absent by default, so a normal install neither starts a
-builder nor contacts one. The builder runs as the separate `homekhelper-builder` account, has a
-single request slot, and binds only to loopback port 9444. Its systemd unit also grants no Linux
-capabilities and caps the service at one CPU, 4 GiB of memory, and 64 tasks; operators can tune
-those ceilings with a reviewed systemd drop-in on a dedicated build host.
+The Linux release installs `homekhelper-builder.service` disabled. When configured, it runs as the
+separate `homekhelper-builder` account, accepts one request at a time, and binds only to loopback
+port 9444. Its systemd unit has no Linux capabilities and is limited to one CPU, 4 GiB of memory,
+and 64 tasks. HomeKhelper's administration UI enables plugin install and removal only when the
+client is configured.
 
-To explicitly configure a builder host, prepare a signed baseline generation, its private
-generation key, and at least one trusted registry public key. Private generation keys must already
-be root-owned with mode `0600` or tighter. Run:
+The builder uses a catalog URL served by `raw.githubusercontent.com` that pins a full Git commit
+SHA. Each plugin package also pins its public source commit and release asset. `corec` verifies the
+catalog entries and source files while publishing or fetching packages. Before staging a returned
+generation, the daemon's plugin-builder client independently verifies the plugin source commit,
+GitHub Release asset and its published SHA-256 digest. The privileged generation worker then
+checks the candidate's generation ID, target, manifest and payload hashes before installation; it
+does not fetch plugin URLs. The catalog is unsigned by design; there is no external signing-key
+authority. The
+catalog owner and GitHub repository still need to be trusted, and digest verification does not
+establish that a plugin is benign.
+
+A public catalog is not currently published by this repository. Until one is published, plugin
+installation remains unavailable on a fresh install. A catalog maintainer can prepare a
+hash-only generation to use as the builder's baseline and then configure the service:
 
 ```bash
 sudo packaging/homekhelper-builder-setup.sh server \
-  --registry-url https://registry.example.net/index.json \
-  --registry-key /root/keys/registry.pub \
-  --generation-key /root/keys/generation.key \
-  --base-generation /srv/homekhelper/signed-baseline
+  --catalog-url https://raw.githubusercontent.com/OWNER/REPOSITORY/FULL_40_CHARACTER_COMMIT/catalog/index.json \
+  --base-generation /srv/homekhelper/baseline
 ```
 
-For a private HTTPS registry, add `--registry-ca-certificate /root/keys/registry-ca.pem`. This
-optional CA is trusted only by the builder's registry client. It must be a root-owned regular PEM
-file, not a symlink, at most 1 MiB, and not writable by group or other users. Normal TLS hostname
-and certificate-chain checks remain enabled. The separate client `--ca-certificate` option trusts
-the HTTPS endpoint in front of the builder.
+The baseline must be a readable generation directory for this Linux target; `corec verify` checks
+its payload hashes and target before `corec builder-import-base` puts a copy in the root-protected
+builder cache. `--registry-ca-certificate /root/registry-ca.pem` is available only for a
+self-hosted catalog endpoint; the production GitHub catalog uses normal HTTPS certificate
+verification. The command creates a random bearer token, enables the service only after the
+baseline import and configuration succeed, and prints the path from which to transfer the token.
+No generation key, registry public key, response key, `systemd-creds` key, or signature is created.
 
-The command derives the generation public key from the supplied root-owned private key, then
-verifies that it authenticates the baseline before importing it. It encrypts the generation key
-and a distinct Ed25519 response-signing key with the host credential key from `systemd-creds`,
-and stores only root-owned mode-`0600` ciphertext in `/etc/credstore.encrypted`. The systemd unit
-loads those encrypted credentials into its service-private runtime credential directory; the
-builder reads them from there while running. The temporary response private key is kept in a
-root-only setup directory and removed after provisioning. No private signing key is stored as a
-plaintext service-owned file, passed in command arguments, or returned by diagnostics. The setup
-also creates a random bearer token and enables `homekhelper-builder.service` only after the signed
-baseline has been verified and imported. It prints the response public-key path and the private
-token path to transfer securely to client hosts. Preserve the root-owned credential ciphertext and
-systemd host credential key for recovery; use an operator-managed signing-key rotation before
-replacing either signer.
-
-Pause or resume the optional builder service without discarding its credentials, request cache or
-imported base generations:
+Disable or re-enable the configured service without removing its token, request cache, or imported
+baseline:
 
 ```bash
 sudo packaging/homekhelper-builder-setup.sh server-disable
 sudo packaging/homekhelper-builder-setup.sh server-enable
 ```
 
-`server-disable` stops and disables the service while preserving its configuration and state.
-`server-enable` validates the managed key ownership/modes, starts the service, and requires its
-loopback health endpoint to report `ready`. It refuses unsafe credentials before activating the
-unit. Debian package upgrades preserve the builder state and restart the unit only when it was
-active before the upgrade. Keep the optional service disabled when the host is not serving builds.
+`server-enable` validates the exact managed configuration and waits for the loopback health
+endpoint to report `ready`. `/healthz` reports bounded response-cache use and free bytes on the
+builder state filesystem; the service refuses requests when its reserved headroom is low. This
+protects its own staging and cache from starting on an already constrained filesystem, but does
+not reserve space from unrelated processes.
 
-The loopback `/healthz` response reports cache use and free bytes on the builder state filesystem.
-The service refuses new build requests below its minimum headroom reserve (two maximum-size
-responses plus 256 MiB); health returns `low_disk` and HTTP 503 there. This protects the bounded
-response cache and staging workflow from starting with an already constrained filesystem, but does
-not reserve disk space against unrelated processes. Run the builder on a host with separately
-monitored storage capacity. The Debian package check also parses the shipped unit with
-`systemd-analyze verify` inside an isolated temporary root; it does not activate a host service.
+For remote access, place an operator-managed HTTPS reverse proxy in front of loopback port 9444
+with a valid certificate, strict route to `/api/v1/plugins/build`, explicit client allowlist, and
+request limits. The Nginx example at `packaging/reverse-proxy/nginx/homekhelper-builder.conf`
+denies clients until its reserved documentation address is replaced. Do not expose port 9444
+directly or pass client-supplied identity headers through the proxy. The client uses HTTPS with
+redirects disabled, TLS hostname verification, optional private-CA trust, and a random bearer token.
 
-The builder process itself is plain HTTP on loopback only. For remote access, configure the
-operator's HTTPS reverse proxy with a valid certificate, exact client address allowlist, request
-rate limit and a strict route to `/api/v1/plugins/build`. A hardened Nginx example is included at
-`packaging/reverse-proxy/nginx/homekhelper-builder.conf`; it denies all clients until its reserved
-documentation address is replaced. The example accepts only `POST`, bounds request rate and
-concurrent connections per client, and keeps the body limit small because builds are selected by
-signed package metadata rather than source uploads. Do not expose port 9444 directly or forward
-client-supplied identity headers. The daemon uses HTTPS with redirects disabled, optional private-CA
-pinning, constant-time bearer-token authentication, and Ed25519 verification of each returned generation
-before it reaches the install pipeline. This transport token is independent of the signed request
-and response data.
-
-On each HomeKhelper client, copy the bearer token and response public key over a trusted channel,
-then configure the daemon explicitly:
+On a HomeKhelper client, transfer the bearer token through a trusted channel and configure the
+HTTPS endpoint together with the same immutable catalog commit configured on the builder:
 
 ```bash
 sudo packaging/homekhelper-builder-setup.sh client \
   --endpoint https://builder.example.net/api/v1/plugins/build \
-  --token-file /root/transfer/builder.auth.token \
-  --response-public-key /root/transfer/response.pub
+  --catalog-url https://raw.githubusercontent.com/OWNER/REPOSITORY/FULL_COMMIT/catalog/index.json \
+  --token-file /root/transfer/builder.auth.token
 ```
 
-Pass `--ca-certificate /path/to/private-ca.pem` when the HTTPS endpoint uses an operator private
-CA. This writes the daemon-owned token copy and root-owned public trust anchor, then restarts only
-`homekhelperd.service`. The server and client setup commands are separate, so the builder may run
-on a dedicated build host. `homekhelper-diagnostics.sh` reports whether the optional service is
-active and whether the client is configured; it never prints endpoints, keys or credentials.
+`--ca-certificate /path/to/private-ca.pem` is optional for an operator-managed private CA. The
+daemon fetches this exact immutable catalog from `raw.githubusercontent.com`, sends its SHA-256 to
+the builder, and rejects a different catalog digest. Before staging, it verifies every returned
+plugin against the matching catalog entry, the pinned source commit, and the SHA-256 digest and
+bytes of the GitHub Release asset. The privileged worker remains offline and independently checks
+the generation's payload hashes and target before installation. No response public key or separate
+artifact-signing authority is used.
 
-To remove a client configuration created by this setup flow, run
-`sudo packaging/homekhelper-builder-setup.sh client-remove`. It accepts only the exact managed
-configuration shape and expected ownership/modes, stages the config and credentials under a
-root-only temporary directory, and restarts the daemon without builder settings. If the restart
-fails, it restores the staged files and retries the daemon with the original configuration. If
-automatic recovery also fails, it leaves the root-only staging directory in place and prints its
-path for manual recovery.
+Remove a configured client with `sudo packaging/homekhelper-builder-setup.sh client-remove`. The
+command accepts only its exact managed configuration, moves credentials to a root-only temporary
+directory, restarts the daemon without builder access, and restores the configuration if that
+restart fails. A legacy client configuration with the retired response public-key field can also
+be removed through this command; that key is not used by current HomeKhelper.
 
-The required environment values are:
+The builder reads these server-side environment values from its root-owned service environment
+file:
 
 ```text
-HOMEKHELPER_BUILDER_REGISTRY_URL=https://registry.example.net/index.json
-HOMEKHELPER_BUILDER_REGISTRY_PUBLIC_KEYS=/etc/homekhelper-builder/registry.pub
+HOMEKHELPER_BUILDER_REGISTRY_URL=https://raw.githubusercontent.com/OWNER/REPOSITORY/FULL_COMMIT/catalog/index.json
 HOMEKHELPER_BUILDER_AUTH_TOKEN_FILE=/etc/homekhelper-builder/auth.token
+HOMEKHELPER_BUILDER_BOOTSTRAP_BASE_GENERATION_ID=<verified-baseline-generation-id>
 ```
 
-The signing-key paths are supplied by `LoadCredentialEncrypted=` in the systemd unit, not by the
-environment file. The ciphertext lives in `/etc/credstore.encrypted` as two root-owned mode-`0600`
-files. `systemd-creds` must be available; setup initializes the host credential key if needed and
-fails closed if it cannot encrypt the signing keys. On the first `server-enable` after upgrading
-an older builder installation, the setup command encrypts its legacy signing keys, removes any old
-environment overrides, reloads and restarts the service, and removes the plaintext files only
-after the service reports healthy. If startup fails, the plaintext files remain for recovery and
-the encrypted credentials remain available for a retry. New setups never create plaintext key
-files.
-
-Provision the matching daemon credential separately, for example
-`HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token`. Both files must contain
-the same random 43-character base64url token, have no group/other permissions, and be owned by
-the service account that reads each file. The token is never passed on the command line or logged.
-
-Multiple registry public-key paths are comma-separated. An optional
-`HOMEKHELPER_BUILDER_BOOTSTRAP_BASE_GENERATION_ID` names the imported baseline used when a
-daemon has not yet selected a generation.
-
-The builder never accepts source archives or arbitrary commands. An operator imports an exact
-signed base generation into its local cache:
-
-```bash
-sudo -u homekhelper-builder corec builder-import-base /path/to/generation \
-  --base-cache /var/cache/homekhelper-builder/bases \
-  --trusted-public-key /etc/homekhelper-builder/generation.pub
-```
-
-The base must match the builder target and use the generation key that signs new outputs.
-Install/update requests resolve only through the fixed signed registry configured on the server;
-removal uses the existing v2 protocol. The service stores completed response bytes in a private
-SQLite request cache, so an identical `(operation, request_id)` retry returns the original signed
-response and a reused ID with different fields is rejected. Builders are target-specific, and
-uncached bases must be imported explicitly before they can be used. To serve an initial install
-request whose `base_generation_id` is null, set
-`HOMEKHELPER_BUILDER_BOOTSTRAP_BASE_GENERATION_ID` to an imported baseline ID. The response still
-binds the null base requested by the daemon; the server uses only the configured baseline payload.
+The base must match the builder target. The service never accepts source archives, shell
+commands, registry keys, or signing keys from a caller. Install/update requests use the configured
+catalog and complete dependency closure; removal uses the current typed protocol. Completed
+responses are stored in a private SQLite request cache so an identical request ID can safely replay
+the original response, while a reused ID with different fields is rejected. Builders remain
+target-specific. The current public catalog is a prerequisite for a live plugin install test.
 
 For Samba, an administrator must add the following explicit include to the `[global]` section of
 the reviewed `/etc/samba/smb.conf` before enabling HomeKhelper share application:

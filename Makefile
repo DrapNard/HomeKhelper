@@ -1,4 +1,4 @@
-.PHONY: check test security-audit api-e2e plugins-generation-e2e plugin-builder-service-e2e vm-provision install-vm-e2e verified-install-vm-e2e verified-install-aarch64-qemu-e2e verified-install-candidate-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e storage-roots-vm-e2e storage-mount-vm-e2e storage-migration-vm-e2e storage-migration-ui-vm-e2e podman-compose-migration-ui-vm-e2e compose-startup-recovery-vm-e2e snapshot-quiescence-vm-e2e snapshot-quiescence-vm-e2e-static container-removal-ui-vm-e2e luks-vm-e2e luks-boot-unlock-vm-e2e luks-recovery-browser-vm-e2e generation-vm-e2e buildd-vm-e2e buildd-activation-vm-e2e builder-setup-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e docker-hub-store-browser-vm-e2e openvscode-vm-e2e wasm-component-vm-e2e webdav-vm-e2e shares-vm-e2e shares-browser-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e backup-removable-vm-e2e backup-s3-garage-vm-e2e ui-vm-e2e ui-candidate-vm-e2e sftp-workspace-ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e traefik-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check reproducibility-check release-preflight linux-ci-local
+.PHONY: check test security-audit api-e2e plugins-generation-e2e vm-provision install-vm-e2e verified-install-vm-e2e verified-install-aarch64-qemu-e2e verified-install-candidate-vm-e2e btrfs-vm-e2e container-btrfs-vm-e2e storage-roots-vm-e2e storage-mount-vm-e2e storage-migration-vm-e2e storage-migration-ui-vm-e2e podman-compose-migration-ui-vm-e2e compose-startup-recovery-vm-e2e snapshot-quiescence-vm-e2e snapshot-quiescence-vm-e2e-static container-removal-ui-vm-e2e luks-vm-e2e luks-boot-unlock-vm-e2e luks-recovery-browser-vm-e2e generation-vm-e2e buildd-vm-e2e buildd-activation-vm-e2e release-upgrade-vm-e2e tpm-vm-e2e tpm-host-e2e policy-vm-e2e tailnet-vm-e2e docker-vm-e2e docker-hub-store-browser-vm-e2e openvscode-vm-e2e wasm-component-vm-e2e webdav-vm-e2e shares-vm-e2e shares-browser-vm-e2e secrets-vm-e2e sftp-vm-e2e backup-smb-vm-e2e backup-removable-vm-e2e backup-s3-garage-vm-e2e ui-vm-e2e ui-candidate-vm-e2e sftp-workspace-ui-vm-e2e keycloak-oidc-vm-e2e kanidm-oidc-vm-e2e authentik-oidc-vm-e2e authentik-oidc-fixture-check passkey-vm-e2e recovery-vm-e2e nodes-three-vm-e2e traefik-vm-e2e linux-v0-acceptance vm-e2e run daemon ui generation perf format format-check packaging-check docs-check reproducibility-check release-preflight linux-ci-local
 format:
 	cargo fmt --all
 	npm exec prettier -- --write "web/**/*.{js,css,html}"
@@ -178,15 +178,6 @@ buildd-vm-e2e:
 buildd-activation-vm-e2e:
 	HOMEKHELPER_RUN_BUILDD_ACTIVATION_VM_E2E=1 tools/buildd_activation_vm_e2e.sh
 
-# Join the real plugin-install API and corec builder fixture to the installed systemd buildd
-# worker, signed-generation activation, daemon health gate, and persisted completed job receipt.
-plugin-buildd-activation-vm-e2e:
-	HOMEKHELPER_RUN_PLUGIN_BUILDD_ACTIVATION_E2E=1 tools/plugin_builder_activation_vm_e2e.sh
-
-# Exercise the signed optional builder server bootstrap and activation rollback in Debian.
-builder-setup-vm-e2e:
-	HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E=1 tools/builder_setup_vm_e2e.sh
-
 # This is intentionally an alias rather than a second test: the generation VM gate transfers a
 # digest-verified, source-free release archive, activates an earlier signed generation, then
 # proves a candidate recovery rollback on Btrfs.
@@ -293,10 +284,6 @@ plugins-generation-e2e:
 	cargo build -p corec
 	python3 tools/plugins_generation_e2e.py
 
-# Run as root in an isolated Linux guest: exercise the real corec service and daemon client on loopback.
-plugin-builder-service-e2e:
-	nice -n 19 taskset -c 2 env CARGO_BUILD_JOBS=1 cargo build --locked -p homekhelperd -p corec
-	nice -n 19 taskset -c 2 python3 tools/builder_service_install_e2e.py
 
 run daemon:
 	cargo run -p homekhelperd

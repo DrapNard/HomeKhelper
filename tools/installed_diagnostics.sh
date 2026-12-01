@@ -176,12 +176,11 @@ verify_builder_client_install() {
     local directory="${root%/}/etc/homekhelper"
     local client_config="$directory/builder-client.env"
     local token_file="$directory/builder.token"
-    local response_key="$directory/builder-response.pub"
     local ca_certificate="$directory/builder-ca.pem"
     local service_uid service_gid path
 
     if [[ ! -e $client_config && ! -L $client_config ]]; then
-        for path in "$token_file" "$response_key" "$ca_certificate"; do
+        for path in "$token_file" "$ca_certificate"; do
             [[ ! -e $path && ! -L $path ]] \
                 || fail 'remote builder credential files exist without builder-client.env; inspect /etc/homekhelper'
         done
@@ -218,11 +217,6 @@ if token.endswith(b"\n"):
     token = token[:-1]
 raise SystemExit(0 if re.fullmatch(rb"[A-Za-z0-9_-]{43}", token) else 1)
 PY
-    [[ -f $response_key && ! -L $response_key ]] \
-        || fail 'remote builder response key is missing or unsafe'
-    [[ $(stat --format '%u:%g:%a' "$response_key") == 0:0:644 ]] \
-        || fail 'remote builder response key must be root-owned mode 0644'
-
     if grep -Fqx 'HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE=/etc/homekhelper/builder-ca.pem' \
         "$client_config"; then
         [[ -f $ca_certificate && ! -L $ca_certificate ]] \
@@ -235,8 +229,23 @@ PY
 
     grep -Eq '^HOMEKHELPER_PLUGIN_BUILDER_URL=https://[^[:space:]]+$' "$client_config" \
         || fail 'remote builder URL is missing or is not HTTPS'
-    grep -Fqx 'HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY=/etc/homekhelper/builder-response.pub' \
-        "$client_config" || fail 'remote builder response key path is invalid'
+    grep -Eq '^HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL=https://raw\.githubusercontent\.com/[^[:space:]]+$' \
+        "$client_config" || fail 'remote builder catalog URL is missing or is not immutable GitHub raw content'
+    python3 - "$client_config" <<'PY' \
+        || fail 'remote builder catalog URL must pin a full GitHub commit'
+from pathlib import Path
+import re
+import sys
+
+values = Path(sys.argv[1]).read_text().splitlines()
+matches = [line.partition("=")[2] for line in values
+           if line.startswith("HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL=")]
+if len(matches) != 1:
+    raise SystemExit(1)
+path = matches[0].removeprefix("https://raw.githubusercontent.com/")
+parts = path.split("/")
+raise SystemExit(0 if len(parts) >= 4 and re.fullmatch(r"[A-Fa-f0-9]{40}", parts[2]) else 1)
+PY
     grep -Fqx 'HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token' \
         "$client_config" || fail 'remote builder token path is invalid'
     printf '%s\n' 'optional remote builder client: configured (credential metadata verified)'

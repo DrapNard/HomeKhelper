@@ -30,7 +30,7 @@ struct Cli {
 enum Command {
     Status,
     Plugins,
-    /// Enable or disable an externally packaged plugin from the active signed generation.
+    /// Enable or disable an externally packaged plugin from the active generation.
     Plugin {
         #[command(subcommand)]
         command: PluginCommand,

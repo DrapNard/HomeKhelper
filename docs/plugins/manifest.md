@@ -2,8 +2,8 @@
 
 Every plugin package contains a manifest.
 
-See [Signed plugin registry](registry.md) for the signed registry snapshot and the
-`corec registry-fetch` transport workflow.
+See [Plugin catalogs and installation](registry.md) for the hash-only catalog format and the
+`corec registry-fetch-closure` workflow.
 
 Illustrative format:
 
@@ -54,8 +54,9 @@ system = [
 
 `corec build --plugin plugin.json` currently accepts a deliberately small JSON source manifest.
 `corec` copies only this manifest's explicitly selected regular-file payload into the generation,
-rewrites `payload` to its generation-relative location, and signs both files. The daemon refuses
-an extension unless its manifest and payload appear in that signed payload map.
+rewrites `payload` to its generation-relative location, and records SHA-256 digests in the
+generation manifest. The daemon refuses an extension unless its manifest and payload appear in
+that hash-verified payload map.
 
 ```json
 {
@@ -83,7 +84,7 @@ an extension unless its manifest and payload appear in that signed payload map.
 ```
 
 `dependencies` is optional and maps plugin ids to SemVer version requirements. Every declared
-dependency must be included in the same signed generation at a matching version. The generation
+dependency must be included in the same hash-only generation at a matching version. The generation
 builder rejects missing, incompatible, self-referential, or cyclic dependencies and writes plugin
 manifests in dependency-first order. The daemon repeats those checks before registration, loads
 dependencies before dependents, and refuses to enable a dependent while one of its dependencies
@@ -94,7 +95,7 @@ manifests without `dependencies` remain valid.
 `invocation_abi_version: 2` for core-WASM, or version `2`/`3` for a component-model WIT plugin.
 The typed WIT UI export uses the same bounded JSON operation input. The supported schema subset is a closed root object with primitive
 properties (`string`, `boolean`, `integer`, `number`) and arrays of primitive values. The
-generation builder checks the schema before signing it; the daemon rechecks it, then validates each
+generation builder checks the schema before hashing the generation; the daemon rechecks it, then validates each
 request before resource resolution and guest execution. Unsupported JSON Schema features fail
 closed. Use `corec schema-rust --manifest plugin.json --output src/generated_input.rs` to generate
 matching serde types for the guest. Schema validation checks structure and primitive types only;
@@ -143,8 +144,8 @@ identifiers). The core validates the package version before it calls any plugin 
 
 For `native`, `export`, `invocation_abi_version`, `capabilities`, `fuel`, and
 `max_memory_bytes` are forbidden. Native
-payloads additionally require the stable HomeKhelper C ABI descriptor and must match the signed
-manifest's id, name, and version. See the [native SDK guide](native-sdk.md) and checked-in C header
+payloads additionally require the stable HomeKhelper C ABI descriptor and must match the
+generation manifest's id, name, and version. See the [native SDK guide](native-sdk.md) and checked-in C header
 for the exact v1 layout and callback ownership rules. For `wasm`, `export` is required; only the explicit
 `plugin.state`, `notifications`, and `logging` capability names are accepted. `plugin.state` is
 available to core-WASM ABI v2+ modules as a bounded UTF-8 key/value store scoped to the plugin and
@@ -152,7 +153,7 @@ authenticated user; component-model and legacy ABI v1 packages that request it a
 `logging` only enables bounded diagnostic messages. These grants do not enable WASI, raw filesystem,
 network, process, clock, or secret access.
 
-A WASM package may declare a bounded `ui` array in its signed `plugin.json`. The currently
+A WASM package may declare a bounded `ui` array in its `plugin.json`. The currently
 supported declarations are `page`, `workspace_page`, and `widget`; routes are local paths, and
 labels, identifiers, and the serialized metadata have strict size limits. The daemon discovers
 these declarations with the generation manifest and validates them before registration. They are
@@ -186,7 +187,7 @@ and output through guest memory; it requires the `memory`, `alloc(i32) -> i32`, 
 `(i32, i32) -> i64` operation exports described in the [WASM SDK guide](wasm-sdk.md). Hosts reject
 unknown versions before registering the plugin. Keep the field omitted for existing v1 guests.
 
-An administrator can unload or reload an extension already present in the active signed generation:
+An administrator can unload or reload an extension already present in the active generation:
 
 ```bash
 homectl --token "$HOMEKHELPER_API_TOKEN" plugin disable example.notify
@@ -204,24 +205,22 @@ A native plugin package may resemble:
 
 ``` text
 plugin/
-├── plugin.toml
+├── plugin.json
 ├── backend/
 │   └── libplugin.so
 ├── ui/
 │   └── plugin-ui.wasm
-├── migrations/
-└── signatures/
+└── migrations/
 ```
 
 A WASM plugin may resemble:
 
 ``` text
 plugin/
-├── plugin.toml
+├── plugin.json
 ├── backend.wasm
 ├── frontend.wasm
-├── migrations/
-└── signatures/
+└── migrations/
 ```
 
 ## Registries
@@ -234,5 +233,5 @@ HomeKhelper should support:
 -   local paths;
 -   source repositories.
 
-Registry metadata must include cryptographic hashes and signing
-information.
+Catalog metadata must include cryptographic hashes and immutable source provenance. HomeKhelper
+does not require a plugin-signing key or external signature authority.

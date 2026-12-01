@@ -123,8 +123,9 @@ modules may explicitly opt in to Windows, while Linux/macOS-only providers remai
 than exposing unusable UI or actions.
 
 These foundations are not a production-support claim: `corec` now bundles explicitly declared
-native/WASM payloads into signed generations and the daemon verifies then registers them through
-their constrained runtimes. The Debian 13 installer and all three share providers have isolated
+native/WASM payloads into hash-only generations and the daemon verifies then registers them through
+their constrained runtimes. SHA-256 checks detect payload changes but do not authenticate a publisher;
+plugin downloads are tied to the configured catalog and public GitHub release flow. The Debian 13 installer and all three share providers have isolated
 VM coverage, but broader provider failure-mode coverage and real supported Linux/macOS
 integration coverage remain required before a stable release.
 

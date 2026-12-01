@@ -102,13 +102,10 @@ Plugins may depend on:
 
 Dependency solving is performed automatically.
 
-## Trust levels
+## Trust and provenance
 
-The UI should distinguish at least:
-
--   Official / verified;
--   Community signed;
--   Unsigned.
-
-Unsigned native plugins should be rejected by default in normal security
-mode.
+HomeKhelper does not use a plugin-signing authority. The configured catalog pins plugin packages
+to immutable public GitHub source commits and release asset SHA-256 digests. This verifies byte
+provenance through GitHub but does not establish that the code is safe or independently reviewed.
+Native plugins are trusted code with the daemon's process privileges; WASM plugins remain limited
+to their declared host capabilities and runtime bounds.

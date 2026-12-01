@@ -105,6 +105,9 @@ pub struct Config {
     /// Optional HTTPS endpoint for the local GitHub-verified plugin build service. Browser
     /// requests contain only plugin identifiers and SemVer requirements.
     pub plugin_builder_url: Option<String>,
+    /// Immutable raw.githubusercontent.com catalog URL independently fetched by this daemon.
+    /// The catalog digest is sent to the builder and every returned plugin must match its entries.
+    pub plugin_builder_catalog_url: Option<String>,
     /// Private bearer credential file required for all plugin builder requests.
     pub plugin_builder_token_file: Option<PathBuf>,
     /// Optional private CA used only to authenticate the configured plugin builder.
@@ -204,6 +207,7 @@ impl Default for Config {
             oidc_provider: None,
             webauthn: None,
             plugin_builder_url: None,
+            plugin_builder_catalog_url: None,
             plugin_builder_token_file: None,
             plugin_builder_ca_certificate: None,
         }
@@ -368,6 +372,9 @@ impl Config {
         config.oidc_provider = oidc_provider_from_environment()?;
         config.webauthn = webauthn_from_environment()?;
         config.plugin_builder_url = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        config.plugin_builder_catalog_url = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL")
             .ok()
             .filter(|value| !value.trim().is_empty());
         config.plugin_builder_token_file = std::env::var("HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE")
@@ -645,9 +652,10 @@ fn validate_security(config: &Config) -> Result<()> {
     }
     match (
         config.plugin_builder_url.as_deref(),
+        config.plugin_builder_catalog_url.as_deref(),
         config.plugin_builder_token_file.as_ref(),
     ) {
-        (Some(url), Some(token_file)) => {
+        (Some(url), Some(catalog_url), Some(token_file)) => {
             let url = url::Url::parse(url)
                 .context("HOMEKHELPER_PLUGIN_BUILDER_URL must be a valid HTTPS URL")?;
             if url.scheme() != "https"
@@ -664,14 +672,15 @@ fn validate_security(config: &Config) -> Result<()> {
             if !token_file.is_absolute() {
                 bail!("HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be an absolute path")
             }
+            validate_plugin_builder_catalog_url(catalog_url)?;
         }
-        (None, None) => {
+        (None, None, None) => {
             if config.plugin_builder_ca_certificate.is_some() {
                 bail!("HOMEKHELPER_PLUGIN_BUILDER_CA_CERTIFICATE requires a configured builder")
             }
         }
         _ => bail!(
-            "HOMEKHELPER_PLUGIN_BUILDER_URL and HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be configured together"
+            "HOMEKHELPER_PLUGIN_BUILDER_URL, HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL, and HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE must be configured together"
         ),
     }
     if config.plugin_builder_url.is_some() && config.privileged_socket.is_none() {
@@ -858,6 +867,52 @@ fn validate_security(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn validate_plugin_builder_catalog_url(value: &str) -> Result<()> {
+    let url = url::Url::parse(value)
+        .context("HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL must be a valid immutable GitHub URL")?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("raw.githubusercontent.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.path().is_ascii()
+        || !url
+            .path()
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.'))
+    {
+        bail!(
+            "plugin catalog URL must be HTTPS raw.githubusercontent.com content pinned to a full commit"
+        )
+    }
+    let components = url
+        .path()
+        .trim_start_matches('/')
+        .split('/')
+        .collect::<Vec<_>>();
+    let valid_owner_or_repository = |component: &str| {
+        !component.is_empty()
+            && component.len() <= 100
+            && component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    if components.len() < 4
+        || !valid_owner_or_repository(components[0])
+        || !valid_owner_or_repository(components[1])
+        || components[2].len() != 40
+        || !components[2].bytes().all(|byte| byte.is_ascii_hexdigit())
+        || components[3..]
+            .iter()
+            .any(|component| component.is_empty() || matches!(*component, "." | ".."))
+    {
+        bail!("plugin catalog URL must pin an immutable full GitHub commit SHA")
+    }
+    Ok(())
+}
+
 fn linux_only_runtimes_requested(config: &Config) -> bool {
     config.docker_runtime
         || config.zfs_runtime
@@ -944,6 +999,7 @@ mod tests {
             oidc_provider: None,
             webauthn: None,
             plugin_builder_url: None,
+            plugin_builder_catalog_url: None,
             plugin_builder_token_file: None,
             plugin_builder_ca_certificate: None,
         };
@@ -996,6 +1052,7 @@ mod tests {
             oidc_provider: None,
             webauthn: None,
             plugin_builder_url: None,
+            plugin_builder_catalog_url: None,
             plugin_builder_token_file: None,
             plugin_builder_ca_certificate: None,
         };
@@ -1397,6 +1454,7 @@ mod tests {
     fn plugin_builder_requires_local_pinning_and_https() {
         let mut config = Config {
             plugin_builder_url: Some("https://builder.example/api/v1/plugins/build".into()),
+            plugin_builder_catalog_url: Some("https://raw.githubusercontent.com/owner/repo/0123456789abcdef0123456789abcdef01234567/catalog/index.json".into()),
             plugin_builder_token_file: Some(PathBuf::from("/etc/homekhelper/builder.token")),
             privileged_socket: Some(PathBuf::from("/run/homekhelper/privileged.sock")),
             backup_app_volume_snapshots: false,
@@ -1417,6 +1475,14 @@ mod tests {
         config.plugin_builder_url = Some("https://builder.example/build?token=secret".into());
         assert!(validate_security(&config).is_err());
         config.plugin_builder_url = None;
+        assert!(validate_security(&config).is_err());
+
+        config.plugin_builder_url = Some("https://builder.example/api/v1/plugins/build".into());
+        config.plugin_builder_catalog_url =
+            Some("https://raw.githubusercontent.com/owner/repo/main/catalog/index.json".into());
+        assert!(validate_security(&config).is_err());
+        config.plugin_builder_catalog_url =
+            Some("https://github.com/owner/repo/releases/latest".into());
         assert!(validate_security(&config).is_err());
     }
 }

@@ -256,15 +256,7 @@ if [[ -f "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" ]]; then
 fi
 run env HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 make recovery-vm-e2e
 run env HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e
-run env HOMEKHELPER_RUN_BUILDER_SETUP_VM_E2E=1 \
-    HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
-    HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" \
-    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
-    make builder-setup-vm-e2e
-run env HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
-    HOMEKHELPER_VM_ROOT="$HOMEKHELPER_VM_ROOT" \
-    HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
-    make plugin-buildd-activation-vm-e2e
+# Hash-only plugin builder setup/install E2E is not yet ported; see the Linux V0 acceptance matrix.
 run bootstrap_acceptance_administrator
 run make policy-vm-e2e
 run make api-e2e

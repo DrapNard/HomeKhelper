@@ -187,6 +187,45 @@ enum Command {
     /// release asset and the SHA-256 digest returned by GitHub's Releases API.
     VerifyPluginReleases {
         generation: PathBuf,
+        /// Root-owned raw catalog bytes validated by an explicit administrator refresh.
+        #[arg(long)]
+        catalog_snapshot: Option<PathBuf>,
+        /// Immutable raw.githubusercontent.com URL that was pinned when the snapshot was fetched.
+        #[arg(long)]
+        catalog_url: Option<String>,
+        /// SHA-256 pin for the exact snapshot bytes, stored in the root-owned service environment.
+        #[arg(long)]
+        catalog_sha256: Option<String>,
+        /// Root generation store containing the active base generation for unchanged-plugin reuse.
+        #[arg(long)]
+        base_generation_root: Option<PathBuf>,
+        /// Active base generation ID; required together with `base_generation_root`.
+        #[arg(long)]
+        base_generation_id: Option<Uuid>,
+    },
+    /// Fetch and validate an immutable GitHub catalog and all source manifest/release metadata,
+    /// then write the exact catalog bytes for root-owned offline use by homekhelper-buildd.
+    VerifyPluginCatalog {
+        #[arg(long)]
+        index_url: String,
+        #[arg(long)]
+        snapshot: PathBuf,
+    },
+    /// Fail closed for non-plugin deployments unless every payload is byte-identical to current.
+    VerifyNoCoreChanges {
+        generation: PathBuf,
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
+        root: PathBuf,
+    },
+    /// Verify a plugin-removal candidate changes only the requested plugin files.
+    VerifyPluginRemoval {
+        generation: PathBuf,
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
+        root: PathBuf,
+        #[arg(long)]
+        plugin_id: String,
+        #[arg(long)]
+        base_generation_id: Uuid,
     },
     /// Verify payload digests and target compatibility without installing anything.
     Verify {
@@ -1152,7 +1191,19 @@ async fn fetch_github_release_asset(
         .user_agent(concat!("HomeKhelper/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(90))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            let host = url.host_str().unwrap_or_default();
+            let github_https_host = url.scheme() == "https"
+                && (host == "github.com"
+                    || host == "githubusercontent.com"
+                    || host.ends_with(".githubusercontent.com"));
+            if github_https_host && url.username().is_empty() && url.password().is_none() {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .build()?;
     let response = download_client
         .get(download_url)
@@ -1956,6 +2007,424 @@ async fn verify_generation_plugin_releases(generation: &Path) -> Result<()> {
     }
     if verified == 0 {
         bail!("generation contains no plugin manifests to verify")
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct PluginGenerationSnapshot {
+    manifest_path: String,
+    payload_path: String,
+    manifest_bytes: Vec<u8>,
+    payload_bytes: Vec<u8>,
+}
+
+async fn fetch_and_verify_plugin_catalog_snapshot(index_url: &str, output: &Path) -> Result<()> {
+    let index_url = validate_registry_url(index_url, false)?;
+    if output.parent().is_none() || !output.is_absolute() {
+        bail!("plugin catalog snapshot output must be an absolute path")
+    }
+    let client = github_source_client()?;
+    let response = client
+        .get(index_url.clone())
+        .send()
+        .await
+        .context("fetch immutable plugin catalog for root snapshot")?;
+    if response.url() != &index_url || !response.status().is_success() {
+        bail!("plugin catalog snapshot must come from its exact pinned GitHub URL")
+    }
+    let bytes = response_bytes_bounded(response, MAX_REGISTRY_BYTES).await?;
+    let catalog = verify_plugin_catalog(&bytes, registry_now_unix()?)?;
+    verify_catalog_sources_and_release_metadata(&client, &catalog).await?;
+
+    let parent = output.parent().context("catalog snapshot has no parent")?;
+    let parent_metadata =
+        fs::symlink_metadata(parent).context("inspect catalog snapshot directory")?;
+    if !parent_metadata.is_dir() || parent_metadata.file_type().is_symlink() {
+        bail!("catalog snapshot parent must be a real directory")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if parent_metadata.uid() != 0 || parent_metadata.mode() & 0o022 != 0 {
+            bail!("catalog snapshot directory must be root-owned and not group/world writable")
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(output)
+        .context("create new root catalog snapshot")?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    sync_directory(parent)?;
+    Ok(())
+}
+
+async fn verify_catalog_sources_and_release_metadata(
+    client: &reqwest::Client,
+    catalog: &PluginRegistryUnsigned,
+) -> Result<()> {
+    for package in &catalog.packages {
+        verify_public_github_commit(client, &package.source_repository, &package.source_commit)
+            .await
+            .with_context(|| {
+                format!(
+                    "verify GitHub source commit for {} {}",
+                    package.id, package.version
+                )
+            })?;
+        let source_bytes = fetch_github_source_file(
+            client,
+            &package.source_repository,
+            &package.source_commit,
+            &package.source_manifest_path,
+            &package.source_manifest_sha256,
+            MAX_PLUGIN_MANIFEST_BYTES,
+        )
+        .await?;
+        let source: ExternalPluginSource = serde_json::from_slice(&source_bytes)
+            .context("parse source manifest from pinned GitHub commit")?;
+        validate_publish_source(&source)?;
+        if source.id != package.id
+            || source.version != package.version
+            || source.source_repository != package.source_repository
+            || !source
+                .source_commit
+                .eq_ignore_ascii_case(&package.source_commit)
+            || source.source_manifest_path != package.source_manifest_path
+            || source.source_payload_path != package.source_payload_path
+            || source.source_release_tag != package.source_release_tag
+            || source.source_release_asset != package.source_release_asset
+            || source
+                .source_manifest_sha256
+                .as_deref()
+                .is_some_and(|digest| digest != package.source_manifest_sha256)
+            || source
+                .source_payload_sha256
+                .as_deref()
+                .is_some_and(|digest| digest != package.payload_sha256)
+        {
+            bail!(
+                "catalog package {} {} does not match its pinned GitHub source manifest",
+                package.id,
+                package.version
+            )
+        }
+        // Tie the catalog payload digest to the exact source file at the immutable GitHub commit
+        // as well as to the Release API asset digest checked below.
+        fetch_github_source_file(
+            client,
+            &package.source_repository,
+            &package.source_commit,
+            &package.source_payload_path,
+            &package.payload_sha256,
+            usize::try_from(MAX_PLUGIN_PAYLOAD_BYTES).unwrap_or(usize::MAX),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "verify source payload for {} {} at its pinned GitHub commit",
+                package.id, package.version
+            )
+        })?;
+        let mut packaged_source = source;
+        packaged_source.payload = PathBuf::from(&package.payload_path);
+        packaged_source.source_manifest_sha256 = Some(package.source_manifest_sha256.clone());
+        packaged_source.source_payload_sha256 = Some(package.payload_sha256.clone());
+        let packaged_manifest = serde_json::to_vec_pretty(&packaged_source)?;
+        if hex(&Sha256::digest(&packaged_manifest)) != package.manifest_sha256 {
+            bail!("catalog package manifest digest does not match its verified source metadata")
+        }
+
+        let response = client
+            .get(format!(
+                "https://api.github.com/repos/{}/releases/tags/{}",
+                package.source_repository, package.source_release_tag
+            ))
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+            .context("query GitHub Release metadata while pinning plugin catalog")?;
+        let release: GithubReleaseMetadata =
+            serde_json::from_slice(&response_bytes_bounded(response, 4 * 1024 * 1024).await?)
+                .context("parse GitHub Release metadata while pinning plugin catalog")?;
+        let (_, asset_size) = github_release_asset_metadata(
+            &release,
+            &package.source_repository,
+            &package.source_release_tag,
+            &package.source_release_asset,
+            &package.payload_sha256,
+        )?;
+        if asset_size != package.payload_size_bytes {
+            bail!("GitHub Release asset size differs from the pinned catalog package")
+        }
+    }
+    Ok(())
+}
+
+fn verify_generation_plugins_against_catalog_snapshot(
+    generation: &Path,
+    snapshot_path: &Path,
+    catalog_url: &str,
+    expected_catalog_sha256: &str,
+    base_generation_root: &Path,
+    base_generation_id: Uuid,
+) -> Result<()> {
+    validate_registry_url(catalog_url, false)?;
+    if !valid_digest(expected_catalog_sha256) {
+        bail!("root-pinned plugin catalog SHA-256 is invalid")
+    }
+    let snapshot_metadata = fs::symlink_metadata(snapshot_path)
+        .context("inspect root-owned plugin catalog snapshot")?;
+    if !snapshot_path.is_absolute()
+        || !snapshot_metadata.is_file()
+        || snapshot_metadata.file_type().is_symlink()
+        || snapshot_metadata.len() == 0
+        || snapshot_metadata.len() > MAX_REGISTRY_BYTES as u64
+    {
+        bail!("root-owned plugin catalog snapshot is not a bounded regular file")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if snapshot_metadata.uid() != 0 || snapshot_metadata.mode() & 0o077 != 0 {
+            bail!("plugin catalog snapshot must be root-owned and private")
+        }
+    }
+    let snapshot_bytes =
+        fs::read(snapshot_path).context("read root-owned plugin catalog snapshot")?;
+    if hex(&Sha256::digest(&snapshot_bytes)) != expected_catalog_sha256 {
+        bail!("root-owned plugin catalog snapshot differs from its configured SHA-256 pin")
+    }
+    let catalog = verify_plugin_catalog(&snapshot_bytes, registry_now_unix()?)?;
+    let base_path = base_generation_root.join(base_generation_id.to_string());
+    verify_generation_for_runtime(base_generation_root, &base_path)
+        .context("verify active base generation for plugin provenance")?;
+    let base_manifest = verify_generation_contents(&base_path, true)?;
+    let base_plugins = generation_plugin_snapshots(&base_path, &base_manifest)?;
+    let candidate_id = verify_artifact(generation)
+        .context("verify candidate generation hashes before plugin provenance")?;
+    let candidate_manifest = verify_generation_contents(generation, false)?;
+    if candidate_manifest.unsigned.id != candidate_id {
+        bail!("candidate generation identity changed during plugin provenance verification")
+    }
+    let candidate_plugins = generation_plugin_snapshots(generation, &candidate_manifest)?;
+    if candidate_plugins.is_empty() {
+        bail!("plugin generation contains no external plugin manifests")
+    }
+    let base_core_payloads = base_manifest
+        .unsigned
+        .payload_sha256
+        .iter()
+        .filter(|(path, _)| !path.starts_with("plugins/"))
+        .collect::<BTreeMap<_, _>>();
+    let candidate_core_payloads = candidate_manifest
+        .unsigned
+        .payload_sha256
+        .iter()
+        .filter(|(path, _)| !path.starts_with("plugins/"))
+        .collect::<BTreeMap<_, _>>();
+    if base_core_payloads != candidate_core_payloads {
+        bail!("plugin install candidate changed non-plugin generation payloads")
+    }
+    if base_plugins
+        .keys()
+        .any(|plugin_id| !candidate_plugins.contains_key(plugin_id))
+    {
+        bail!("plugin install candidate removed an unrelated plugin")
+    }
+    for (plugin_id, candidate) in &candidate_plugins {
+        if base_plugins
+            .get(plugin_id)
+            .is_some_and(|base| is_exact_plugin_snapshot(base, candidate))
+        {
+            continue;
+        }
+        verify_plugin_snapshot_against_catalog(candidate, &catalog)?;
+    }
+    Ok(())
+}
+
+fn verify_generation_has_no_core_changes(generation: &Path, root: &Path) -> Result<()> {
+    let candidate_id = verify_artifact(generation)?;
+    let candidate = verify_generation_contents(generation, false)?;
+    if candidate.unsigned.id != candidate_id {
+        bail!("candidate generation identity changed during no-change verification")
+    }
+    let current_id = read_pointer(root, "current")?.context("no active generation is available")?;
+    let current_path = root.join(current_id.to_string());
+    verify_generation_for_runtime(root, &current_path)
+        .context("verify active generation for non-plugin deployment")?;
+    let current = verify_generation_contents(&current_path, true)?;
+    if candidate.unsigned.payload_sha256 != current.unsigned.payload_sha256 {
+        bail!(
+            "core update installation is disabled until a root-pinned GitHub release verifier exists"
+        )
+    }
+    Ok(())
+}
+
+fn verify_plugin_removal_candidate(
+    generation: &Path,
+    root: &Path,
+    plugin_id: &str,
+    base_generation_id: Uuid,
+) -> Result<()> {
+    validate_plugin_id(plugin_id)?;
+    let candidate_id = verify_artifact(generation)?;
+    let candidate_manifest = verify_generation_contents(generation, false)?;
+    if candidate_manifest.unsigned.id != candidate_id {
+        bail!("candidate generation identity changed during plugin removal verification")
+    }
+    let base_path = root.join(base_generation_id.to_string());
+    verify_generation_for_runtime(root, &base_path)
+        .context("verify active base generation for plugin removal")?;
+    let base_manifest = verify_generation_contents(&base_path, true)?;
+    let base_plugins = generation_plugin_snapshots(&base_path, &base_manifest)?;
+    let removed = base_plugins
+        .get(plugin_id)
+        .context("requested plugin is absent from the active base generation")?;
+    let candidate_plugins = generation_plugin_snapshots(generation, &candidate_manifest)?;
+    if candidate_plugins.contains_key(plugin_id) {
+        bail!("plugin removal candidate retained the requested plugin")
+    }
+    if base_plugins
+        .keys()
+        .filter(|id| id.as_str() != plugin_id)
+        .any(|id| {
+            !candidate_plugins
+                .get(id)
+                .is_some_and(|candidate| is_exact_plugin_snapshot(&base_plugins[id], candidate))
+        })
+        || candidate_plugins
+            .keys()
+            .any(|id| !base_plugins.contains_key(id))
+    {
+        bail!("plugin removal candidate changed an unrelated plugin")
+    }
+    let manifest_relative = Path::new(&removed.manifest_path);
+    let payload_relative = manifest_relative
+        .parent()
+        .context("plugin manifest has no parent")?
+        .join(&removed.payload_path)
+        .to_string_lossy()
+        .into_owned();
+    let mut expected = base_manifest.unsigned.payload_sha256.clone();
+    if expected.remove(&removed.manifest_path).is_none()
+        || expected.remove(&payload_relative).is_none()
+        || expected != candidate_manifest.unsigned.payload_sha256
+    {
+        bail!("plugin removal candidate changed payloads beyond the requested plugin")
+    }
+    Ok(())
+}
+
+fn generation_plugin_snapshots(
+    generation: &Path,
+    manifest: &GenerationManifest,
+) -> Result<BTreeMap<String, PluginGenerationSnapshot>> {
+    let mut snapshots = BTreeMap::new();
+    for relative in manifest.unsigned.payload_sha256.keys() {
+        if !relative.starts_with("plugins/")
+            || !relative.ends_with(".json")
+            || relative.starts_with("plugins/payloads/")
+        {
+            continue;
+        }
+        let manifest_path = generation.join(relative);
+        let metadata = fs::symlink_metadata(&manifest_path).context("inspect plugin manifest")?;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.len() == 0
+            || metadata.len() > MAX_PLUGIN_MANIFEST_BYTES as u64
+        {
+            bail!("plugin manifest is not a bounded regular file")
+        }
+        let manifest_bytes = fs::read(&manifest_path)?;
+        let source: ExternalPluginSource =
+            serde_json::from_slice(&manifest_bytes).context("parse plugin generation manifest")?;
+        validate_publish_source(&source)?;
+        let expected_manifest_path = format!("plugins/{}.json", source.id);
+        if relative != &expected_manifest_path {
+            bail!("plugin manifest path does not match its declared identity")
+        }
+        let payload_path = safe_plugin_payload(&manifest_path, &source.payload)?;
+        let payload_metadata = fs::symlink_metadata(&payload_path)?;
+        if !payload_metadata.is_file() || payload_metadata.file_type().is_symlink() {
+            bail!("plugin payload is not a regular file")
+        }
+        let (payload_size, payload_sha256) = digest_file(&payload_path, MAX_PLUGIN_PAYLOAD_BYTES)?;
+        if source.source_payload_sha256.as_deref() != Some(payload_sha256.as_str())
+            || source
+                .source_manifest_sha256
+                .as_deref()
+                .is_none_or(|digest| !valid_digest(digest))
+        {
+            bail!("plugin manifest source hashes do not match its payload")
+        }
+        let payload_bytes = fs::read(&payload_path)?;
+        if payload_bytes.len() as u64 != payload_size {
+            bail!("plugin payload changed while the provenance snapshot was read")
+        }
+        let snapshot = PluginGenerationSnapshot {
+            manifest_path: relative.clone(),
+            payload_path: source.payload.to_string_lossy().into_owned(),
+            manifest_bytes,
+            payload_bytes,
+        };
+        if snapshots.insert(source.id.clone(), snapshot).is_some() {
+            bail!("generation contains duplicate external plugin identities")
+        }
+    }
+    Ok(snapshots)
+}
+
+fn is_exact_plugin_snapshot(
+    base: &PluginGenerationSnapshot,
+    candidate: &PluginGenerationSnapshot,
+) -> bool {
+    base.manifest_path == candidate.manifest_path
+        && base.payload_path == candidate.payload_path
+        && base.manifest_bytes == candidate.manifest_bytes
+        && base.payload_bytes == candidate.payload_bytes
+}
+
+fn verify_plugin_snapshot_against_catalog(
+    candidate: &PluginGenerationSnapshot,
+    catalog: &PluginRegistryUnsigned,
+) -> Result<()> {
+    let source: ExternalPluginSource = serde_json::from_slice(&candidate.manifest_bytes)?;
+    let package = catalog
+        .packages
+        .iter()
+        .find(|package| package.id == source.id && package.version == source.version)
+        .context("new or changed plugin is absent from the root-pinned catalog")?;
+    if package.source_repository != source.source_repository
+        || !package
+            .source_commit
+            .eq_ignore_ascii_case(&source.source_commit)
+        || package.source_manifest_path != source.source_manifest_path
+        || source.source_manifest_sha256.as_deref() != Some(package.source_manifest_sha256.as_str())
+        || package.source_payload_path != source.source_payload_path
+        || source.source_payload_sha256.as_deref() != Some(package.payload_sha256.as_str())
+        || package.source_release_tag != source.source_release_tag
+        || package.source_release_asset != source.source_release_asset
+        || package.payload_size_bytes != candidate.payload_bytes.len() as u64
+        || package.payload_sha256 != hex(&Sha256::digest(&candidate.payload_bytes))
+    {
+        bail!("new or changed plugin differs from its root-pinned GitHub catalog package")
+    }
+    let mut packaged_source = source;
+    packaged_source.payload = PathBuf::from(&package.payload_path);
+    let packaged_manifest = serde_json::to_vec_pretty(&packaged_source)?;
+    if hex(&Sha256::digest(&packaged_manifest)) != package.manifest_sha256 {
+        bail!("new or changed plugin manifest differs from the root-pinned catalog manifest")
     }
     Ok(())
 }
@@ -4864,12 +5333,72 @@ fn main() -> Result<()> {
             println!("imported verified base generation {generation_id}");
         }
         Command::Inspect { generation } => println!("{}", fs::read_to_string(generation)?),
-        Command::VerifyPluginReleases { generation } => {
+        Command::VerifyPluginReleases {
+            generation,
+            catalog_snapshot,
+            catalog_url,
+            catalog_sha256,
+            base_generation_root,
+            base_generation_id,
+        } => {
+            match (
+                catalog_snapshot,
+                catalog_url,
+                catalog_sha256,
+                base_generation_root,
+                base_generation_id,
+            ) {
+                (Some(snapshot), Some(url), Some(digest), Some(root), Some(base_id)) => {
+                    verify_generation_plugins_against_catalog_snapshot(
+                        &generation,
+                        &snapshot,
+                        &url,
+                        &digest,
+                        &root,
+                        base_id,
+                    )?;
+                    println!("verified plugin generation against the root-pinned catalog");
+                }
+                (None, None, None, None, None) => {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(verify_generation_plugin_releases(&generation))?;
+                    println!("verified GitHub release assets for generation plugins");
+                }
+                _ => bail!(
+                    "offline plugin verification requires all catalog and base-generation arguments"
+                ),
+            }
+        }
+        Command::VerifyPluginCatalog {
+            index_url,
+            snapshot,
+        } => {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(verify_generation_plugin_releases(&generation))?;
-            println!("verified GitHub release assets for generation plugins");
+                .block_on(fetch_and_verify_plugin_catalog_snapshot(
+                    &index_url, &snapshot,
+                ))?;
+            println!(
+                "verified GitHub plugin catalog and release metadata into a root-pinnable snapshot"
+            );
+        }
+        Command::VerifyNoCoreChanges { generation, root } => {
+            verify_generation_has_no_core_changes(&generation, &root)?;
+            println!(
+                "verified non-plugin generation payloads are unchanged from active generation"
+            );
+        }
+        Command::VerifyPluginRemoval {
+            generation,
+            root,
+            plugin_id,
+            base_generation_id,
+        } => {
+            verify_plugin_removal_candidate(&generation, &root, &plugin_id, base_generation_id)?;
+            println!("verified plugin removal preserves every unrelated generation payload");
         }
         Command::Verify {
             generation,
@@ -5042,6 +5571,62 @@ mod tests {
                 .collect(),
             ui: Vec::new(),
         }
+    }
+
+    #[test]
+    fn offline_plugin_verification_binds_added_plugins_to_root_pinned_release_digest() {
+        let payload = b"verified release asset bytes".to_vec();
+        let mut source = plugin_source("demo.plugin", "1.2.3", &[]);
+        source.source_manifest_sha256 = Some("a".repeat(64));
+        source.source_payload_sha256 = Some(hex(&Sha256::digest(&payload)));
+        let generation_manifest = serde_json::to_vec(&source).unwrap();
+        let candidate = PluginGenerationSnapshot {
+            manifest_path: "plugins/demo.plugin.json".into(),
+            payload_path: source.payload.to_string_lossy().into_owned(),
+            manifest_bytes: generation_manifest,
+            payload_bytes: payload.clone(),
+        };
+
+        let mut package_source = source.clone();
+        package_source.payload = PathBuf::from("packages/demo.plugin/1.2.3/payload");
+        let package_manifest = serde_json::to_vec_pretty(&package_source).unwrap();
+        let package = PluginRegistryPackage {
+            id: source.id.clone(),
+            version: source.version.clone(),
+            manifest_path: "packages/demo.plugin/1.2.3/plugin.json".into(),
+            manifest_sha256: hex(&Sha256::digest(&package_manifest)),
+            payload_path: package_source.payload.to_string_lossy().into_owned(),
+            payload_sha256: source.source_payload_sha256.clone().unwrap(),
+            payload_size_bytes: payload.len() as u64,
+            source_repository: source.source_repository.clone(),
+            source_commit: source.source_commit.clone(),
+            source_manifest_path: source.source_manifest_path.clone(),
+            source_manifest_sha256: source.source_manifest_sha256.clone().unwrap(),
+            source_payload_path: source.source_payload_path.clone(),
+            source_release_tag: source.source_release_tag.clone(),
+            source_release_asset: source.source_release_asset.clone(),
+        };
+        let catalog = PluginRegistryUnsigned {
+            format_version: REGISTRY_FORMAT_VERSION,
+            generated_at_unix: 1,
+            expires_at_unix: u64::MAX,
+            packages: vec![package],
+        };
+        assert!(verify_plugin_snapshot_against_catalog(&candidate, &catalog).is_ok());
+
+        let mut tampered = candidate.clone();
+        tampered.payload_bytes.push(b'!');
+        assert!(verify_plugin_snapshot_against_catalog(&tampered, &catalog).is_err());
+        let mut changed_source = source;
+        changed_source.source_release_asset = "attacker.wasm".into();
+        let tampered_manifest = serde_json::to_vec(&changed_source).unwrap();
+        let tampered = PluginGenerationSnapshot {
+            manifest_path: "plugins/demo.plugin.json".into(),
+            payload_path: changed_source.payload.to_string_lossy().into_owned(),
+            manifest_bytes: tampered_manifest,
+            payload_bytes: payload,
+        };
+        assert!(verify_plugin_snapshot_against_catalog(&tampered, &catalog).is_err());
     }
 
     #[test]

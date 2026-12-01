@@ -173,6 +173,7 @@ def check_optional_builder_deployment() -> None:
     worker = (ROOT / "packaging/systemd/homekhelper-buildd@.service").read_text()
     for required in (
         "ExecStart=/usr/bin/homekhelper-buildd %i",
+        "EnvironmentFile=-/etc/homekhelper/builder-client.env",
         "User=root",
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
@@ -205,17 +206,75 @@ def check_optional_builder_deployment() -> None:
     generation_worker = (ROOT / "tools/homekhelper-buildd/src/main.rs").read_text()
     if 'OsStr::new("verify")' not in generation_worker:
         raise RuntimeError("generation worker must ask corec to verify payload digests before install")
-    if 'OsStr::new("verify-plugin-releases")' not in generation_worker:
-        raise RuntimeError("generation worker must verify plugin release digests before install/update")
+    for required in (
+        'OsStr::new("verify-plugin-releases")',
+        'OsStr::new("--catalog-snapshot")',
+        'OsStr::new("--base-generation-root")',
+        "HOMEKHELPER_PLUGIN_BUILDER_CATALOG_SHA256",
+    ):
+        if required not in generation_worker:
+            raise RuntimeError(f"root generation worker must independently check plugin provenance: {required}")
+    plugin_client = (ROOT / "crates/homekhelper-daemon/src/plugin_builder.rs").read_text()
+    for required in (
+        "verify_github_release_provenance",
+        "fetch_plugin_catalog",
+        "catalog_sha256: &catalog.sha256",
+        "client-pinned catalog entry",
+        "https://api.github.com/repos/{}/releases/tags/{}",
+        "GitHub Release asset digest, tag, or size does not match the plugin manifest",
+    ):
+        if required not in plugin_client:
+            raise RuntimeError(f"daemon must independently verify plugin release provenance: {required}")
 
     corec = (ROOT / "tools/corec/src/main.rs").read_text()
     for required in (
         "https://api.github.com/repos/{repository}/releases/tags/{release_tag}",
         "GitHub release asset digest does not match the pinned plugin payload",
         "downloaded plugin asset does not match GitHub's published SHA-256 digest",
+        "fetch_and_verify_plugin_catalog_snapshot",
+        "verify_generation_plugins_against_catalog_snapshot",
+        "source payload for {} {} at its pinned GitHub commit",
     ):
         if required not in corec:
             raise RuntimeError(f"corec must enforce GitHub release digest verification: {required}")
+
+    setup = (ROOT / "packaging/homekhelper-builder-setup.sh").read_text()
+    for required in (
+        "--catalog-url IMMUTABLE_GITHUB_CATALOG_URL",
+        "--base-generation DIRECTORY",
+        "corec builder-import-base \"$base_generation\"",
+        "HOMEKHELPER_BUILDER_REGISTRY_URL=$catalog_url",
+        "HOMEKHELPER_BUILDER_BOOTSTRAP_BASE_GENERATION_ID=$base_id",
+        "HOMEKHELPER_PLUGIN_BUILDER_TOKEN_FILE=/etc/homekhelper/builder.token",
+    ):
+        if required not in setup:
+            raise RuntimeError(f"builder provisioning must match the hash-only setup contract: {required}")
+    for retired in (
+        "--generation-key",
+        "--registry-key",
+        "--response-public-key",
+        "--trusted-public-key",
+        "systemd-creds",
+    ):
+        if retired in setup:
+            raise RuntimeError(f"builder provisioning must not require signing authority material: {retired}")
+    client_setup = setup.split("    client)\n", 1)[1].split("    client-remove)\n", 1)[0]
+    if "HOMEKHELPER_PLUGIN_BUILDER_PUBLIC_KEY" in client_setup:
+        raise RuntimeError("new builder clients must not configure the retired response-signing key")
+    for required in (
+        "--catalog-url) (($# >= 2)) || usage; catalog_url=$2; shift 2 ;;",
+        "validate_catalog_url \"$catalog_url\"",
+        "HOMEKHELPER_PLUGIN_BUILDER_CATALOG_URL=$catalog_url",
+        "HOMEKHELPER_PLUGIN_BUILDER_CATALOG_SHA256=$catalog_sha256",
+        "builder-catalog.snapshot.json",
+        "client-refresh-catalog)",
+    ):
+        if required not in client_setup:
+            raise RuntimeError(f"plugin builder client must pin the same immutable catalog: {required}")
+
+    builder_unit = (ROOT / "packaging/systemd/homekhelper-builder.service").read_text()
+    if "LoadCredential" in builder_unit or "SIGNING_KEY" in builder_unit:
+        raise RuntimeError("hash-only builder unit must not load generation or response signing keys")
 
 def check_privileged_systemd() -> None:
     parser = configparser.ConfigParser(interpolation=None)

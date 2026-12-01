@@ -59,17 +59,17 @@ build and stage the package with:
 ```
 
 This creates `examples/native-rust-v4/dist/` containing `plugin.json` and the shared library named
-by its `payload` field. Treat native output as trusted code: review and sign the package through the
-normal `corec` generation flow before installing it. The generated library alone is not an
-installable or sandboxed plugin.
+by its `payload` field. Treat native output as trusted code: review it and publish it through a
+catalogued public GitHub release before installation. The generated library alone is not an
+installable or sandboxed plugin. Hashes verify byte identity; they do not prove who published it.
 
 On Linux, run `tools/native_rust_v4_signed_daemon_test.sh` to build the library and exercise daemon
-registration from a temporary signed generation, including policy authorization, operation
-invocation, and lifecycle shutdown. The test uses a temporary directory and does not install a
-system service.
+registration from a temporary generation, including policy authorization, operation invocation,
+and lifecycle shutdown. The test uses a temporary directory and does not install a system service;
+its legacy fixture signature is not part of the current hash-only release path.
 
 Build the plugin crate as a `cdylib`. The macro exports the same v1 symbols as the C header, so
-the host's existing signed-generation verification and native loader apply unchanged.
+the host's generation-hash verification and native loader apply unchanged.
 
 ## ABI contract
 
@@ -87,10 +87,11 @@ the host's existing signed-generation verification and native loader apply uncha
 - Never pass Rust `String`, `Vec`, trait objects, `Result`, Rust enums, allocator-owned pointers, or
   panic/unwind state across the C boundary.
 
-The daemon checks the plugin descriptor against the signed generation manifest before lifecycle
-callbacks run. The plugin payload must be signed and its digest must match the manifest. A signed
-plugin is still trusted native code with the daemon's process privileges; signatures establish
-publisher identity and payload integrity, not isolation.
+The daemon checks the plugin descriptor against the hash-only generation manifest before lifecycle
+callbacks run. The plugin payload digest must match the manifest and its configured GitHub release
+provenance must pass before staging. Hashes establish payload integrity relative to that manifest;
+they do not authenticate a publisher or sandbox trusted native code, which runs with the daemon's
+process privileges.
 
 The header is exercised by the native-loader integration test: the test compiles a C shared library
 against the checked-in header, verifies it through the trusted digest path, runs its lifecycle, and
@@ -207,7 +208,7 @@ unsandboxed.
 
 ## V4 operations and central resource authorization
 
-Callable native operations are declared in the signed external plugin manifest using the typed
+Callable native operations are declared in the external plugin manifest using the typed
 `NativePluginOperationContract` shape. `primary_resource` binds one JSON Pointer string to a
 resource prefix and must use the operation's declared capability. Each
 `authorization_requirements` entry binds another input field to a resource/action pair. HomeKhelper
@@ -215,10 +216,10 @@ validates every field and evaluates the checks through the same central authoriz
 boundary before invoking native code. Manifests are bounded to 128 operations and 64 nested checks
 per operation; resource and action values are bounded to 512 and 128 bytes.
 
-Each signed operation may include `host_capabilities`, a bounded list of optional callback services
+Each operation may include `host_capabilities`, a bounded list of optional callback services
 (`log` and `unix_time`). An omitted or empty list grants neither service. The V3 host table always
 includes the immutable authorization decisions, while optional function pointers are present only
-when the signed operation contract requests that capability and the central authorizer allows it
+when the operation contract requests that capability and the central authorizer allows it
 for `plugin:<plugin-id>` with action `plugin.host.log` or `plugin.host.unix_time`. A policy denial
 withholds only that optional service; a policy-provider error rejects the invocation. Plugins must
 check the capability bit before use; Rust's `NativePluginHostApiV3` reports support and returns an
@@ -234,7 +235,7 @@ valid only until the operation callback returns, and it cannot issue a new polic
 SQLite. The API runs trusted native invocation callbacks on a bounded blocking worker, so native
 work does not block the single-thread daemon reactor.
 
-An older V1–V3 library can still be loaded for lifecycle-only use, but a signed manifest that
+An older V1–V3 library can still be loaded for lifecycle-only use, but a manifest that
 declares callable operations requires V4 and is rejected otherwise. The Linux API integration test
 loads the V4 C fixture, proves a nested ACL deny returns before the C callback, then permits the
 nested resource and verifies that the callback observes the prepared allow decision and denies an
