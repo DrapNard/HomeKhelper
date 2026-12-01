@@ -2255,12 +2255,23 @@ dialog form {
   font-size: 12px;
 }
 .file-pathbar input {
-  width: 100%;
+  flex: 1 1 14rem;
+  min-width: 8rem;
+  width: auto;
+  min-height: 44px;
   border: 0;
   padding: 9px 11px;
   background: transparent;
   color: inherit;
   font: inherit;
+}
+.file-pathbar .file-path-go {
+  flex: 0 0 auto;
+  min-height: 44px;
+  margin-left: auto;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
 }
 main.file-mode > header {
   margin-bottom: 10px;

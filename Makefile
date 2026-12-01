@@ -31,6 +31,7 @@ check:
 	node tools/podman_compose_migration_orchestration_test.mjs
 	node tools/compose_migration_cleanup_test.mjs
 	node tools/file_upload_destination_ui_test.mjs
+	node tools/file_breadcrumb_ui_test.mjs
 	node tools/file_context_menu_mobile_ui_test.mjs
 	node tools/app_catalog_import_ui_test.mjs
 	node tools/managed_volume_purge_ui_test.mjs

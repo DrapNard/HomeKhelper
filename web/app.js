@@ -2461,9 +2461,10 @@ function renderCoreReleaseRefresh(root) {
             `/api/v1/generations/jobs/${encodeURIComponent(job.id)}/start`,
             { method: 'POST' },
           );
-          status.textContent = started.state === 'completed'
-            ? `Generation ${prepared.job.generation_id} installed${job.activate ? ' and activated' : ''}.`
-            : `Generation deployment is ${started.state || 'running'}; HomeKhelper will verify it${job.activate ? ' and activate it with the health gate' : ''}.`;
+          status.textContent =
+            started.state === 'completed'
+              ? `Generation ${prepared.job.generation_id} installed${job.activate ? ' and activated' : ''}.`
+              : `Generation deployment is ${started.state || 'running'}; HomeKhelper will verify it${job.activate ? ' and activate it with the health gate' : ''}.`;
           button.hidden = true;
         } catch (error) {
           status.className = 'ui-alert ui-alert--danger';
@@ -6235,17 +6236,28 @@ function fileBreadcrumb(root, path) {
   input.value = path;
   input.placeholder = 'Type a folder path…';
   input.setAttribute('aria-label', 'Managed folder path');
-  input.onkeydown = (event) => {
-    if (event.key !== 'Enter') return;
+  const navigate = () => {
     const target = input.value.trim().replace(/^\/+|\/+$/g, '');
     if (target.split('/').some((part) => part === '..')) {
+      input.setAttribute('aria-invalid', 'true');
       toast('Parent-directory paths are not allowed.');
+      input.focus();
       return;
     }
+    input.removeAttribute('aria-invalid');
     fileBrowserPath = target;
     renderFileBrowser(root).catch((error) => renderPluginError(root, error));
   };
-  nav.append(input);
+  input.onkeydown = (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    navigate();
+  };
+  const go = ui.button('Go', { variant: 'ghost' });
+  go.classList.add('file-path-go');
+  go.setAttribute('aria-label', 'Open managed folder path');
+  go.onclick = navigate;
+  nav.append(input, go);
   return nav;
 }
 
@@ -9114,6 +9126,7 @@ async function runStackLifecycle(
   const runtimePlugin = runtimePluginId(stack.runtime);
   const changed = new Set();
   const attempted = new Set();
+  let ordered = [];
   try {
     if (!['start', 'stop', 'restart'].includes(action)) {
       throw new Error('Unsupported stack lifecycle action.');
@@ -9153,7 +9166,7 @@ async function runStackLifecycle(
       }
       return { id, runtime_name: runtimeNameForDeployment(deployment), dependencies, state: null };
     });
-    const ordered = orderComposeItemsByDependencies(workloads, (item) =>
+    ordered = orderComposeItemsByDependencies(workloads, (item) =>
       item.dependencies.map(({ service }) => service),
     );
     for (const workload of ordered) {
@@ -13450,8 +13463,7 @@ function renderComposeProxyFields(item) {
     for (const field of fields) field.hidden = !enabled.checked;
     upstreamPort.required = enabled.checked;
     hostname.querySelector('input').required = enabled.checked;
-    vpnBind.hidden =
-      !enabled.checked || (exposure.value === 'external' && !ipv6);
+    vpnBind.hidden = !enabled.checked || (exposure.value === 'external' && !ipv6);
     vpnBind.querySelector('input').required =
       enabled.checked && (exposure.value !== 'external' || ipv6);
     externalBind.hidden = !enabled.checked || exposure.value === 'vpn' || ipv6;
@@ -18916,7 +18928,9 @@ async function renderUnifiedBackupRestoreWorkspace(
                       typeof entry.path !== 'string' ||
                       !entry.path ||
                       entry.path.startsWith('/') ||
-                      entry.path.split('/').some((part) => !part || part === '.' || part === '..') ||
+                      entry.path
+                        .split('/')
+                        .some((part) => !part || part === '.' || part === '..') ||
                       !['file', 'directory'].includes(entry.kind)
                     ) {
                       throw new Error('Backup provider returned an unsafe manifest path.');

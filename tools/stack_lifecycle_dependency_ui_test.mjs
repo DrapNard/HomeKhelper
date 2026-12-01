@@ -53,6 +53,22 @@ function lifecycleFixture({
     runtimePluginId: (runtime) => `containers.${runtime}`,
     parseRuntimeContainerNames: (result) => result.names,
     parseRuntimeContainerState: (result, id) => result.states[id],
+    runtimeNameForDeployment: (deployment) =>
+      typeof deployment?.runtime_name === 'string' ? deployment.runtime_name : null,
+    runtimeTargetInput: (id, runtimeName = null) => ({
+      id,
+      ...(runtimeName ? { runtime_name: runtimeName } : {}),
+    }),
+    runtimeContainerIdentityForWorkload: (result, id, runtimeName = null) =>
+      result.names.includes(runtimeName || id) ? { workload_id: id } : null,
+    stackLifecycleStartWorkloadIds: (action, workloads) => {
+      if (action === 'restart') {
+        return workloads
+          .filter((workload) => workload.state === 'running')
+          .map((workload) => workload.id);
+      }
+      return action === 'start' ? workloads.map((workload) => workload.id) : [];
+    },
     composeDependencyDefinitions: (deployment) => {
       const ids = deployment?.depends_on || [];
       const conditions = new Map(

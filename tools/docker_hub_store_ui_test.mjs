@@ -228,6 +228,12 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
     document: { createElement: (tagName) => new ElementStub(tagName) },
     visiblePluginIds: new Set(),
     runtimePluginId: (runtime) => `containers.${runtime}`,
+    runtimeNameForDeployment: (deployment) =>
+      typeof deployment?.runtime_name === 'string' ? deployment.runtime_name : null,
+    runtimeTargetInput: (id, runtimeName = null) => ({
+      id,
+      ...(runtimeName ? { runtime_name: runtimeName } : {}),
+    }),
     composeDependencyDefinitions: () => [],
     applyCatalogDeploymentProxy: async () => {},
     managerTextField: (_label, name, value) => {
