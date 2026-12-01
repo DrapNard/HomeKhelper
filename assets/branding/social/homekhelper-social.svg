@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-labelledby="title description">
+  <title id="title">HomeKhelper</title>
+  <desc id="description">Modular home infrastructure, in bloom.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#171821"/>
+      <stop offset="1" stop-color="#252638"/>
+    </linearGradient>
+    <linearGradient id="bloom" gradientUnits="userSpaceOnUse" x1="110" y1="145" x2="410" y2="445">
+      <stop stop-color="#A5CAFA"/>
+      <stop offset=".5" stop-color="#B9AFF5"/>
+      <stop offset="1" stop-color="#D8B4F4"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#7FDCC8" stop-opacity=".24"/>
+      <stop offset="1" stop-color="#7FDCC8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1280" height="640" rx="36" fill="url(#background)"/>
+  <circle cx="1100" cy="520" r="360" fill="url(#glow)"/>
+  <g transform="translate(260 320) scale(2.6)" fill="url(#bloom)">
+    <path d="M -8 -8 V -38 Q -8 -51 5 -51 H 18 Q 31 -51 31 -38 V -23 Q 31 -8 16 -8 Z"/>
+    <path d="M 8 -8 H 38 Q 51 -8 51 5 V 18 Q 51 31 38 31 H 23 Q 8 31 8 16 Z"/>
+    <path d="M 8 8 V 38 Q 8 51 -5 51 H -18 Q -31 51 -31 38 V 23 Q -31 8 -16 8 Z"/>
+    <path d="M -8 8 H -38 Q -51 8 -51 -5 V -18 Q -51 -31 -38 -31 H -23 Q -8 -31 -8 -16 Z"/>
+  </g>
+  <text x="490" y="285" fill="#F2F1FA" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="76" font-weight="650" letter-spacing="-3">HomeKhelper</text>
+  <text x="496" y="354" fill="#B9AFF5" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="28" font-weight="550">Your home infrastructure, in bloom.</text>
+  <text x="496" y="420" fill="#B7B7C7" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="22">A modular, open-source home-server platform.</text>
+</svg>

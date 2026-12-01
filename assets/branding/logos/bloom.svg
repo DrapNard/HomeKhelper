@@ -1,0 +1,20 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 140 140"
+  role="img"
+  aria-label="HomeKhelper Bloom"
+>
+  <defs>
+    <linearGradient id="bloom-gradient" gradientUnits="userSpaceOnUse" x1="19" y1="19" x2="121" y2="121">
+      <stop offset="0%" stop-color="#A5CAFA" />
+      <stop offset="50%" stop-color="#B9AFF5" />
+      <stop offset="100%" stop-color="#D8B4F4" />
+    </linearGradient>
+  </defs>
+  <g transform="translate(70 70)" fill="url(#bloom-gradient)">
+    <path id="petal-0" d="M -8 -8 V -38 Q -8 -51 5 -51 H 18 Q 31 -51 31 -38 V -23 Q 31 -8 16 -8 Z" />
+    <path id="petal-1" d="M 8 -8 H 38 Q 51 -8 51 5 V 18 Q 51 31 38 31 H 23 Q 8 31 8 16 Z" />
+    <path id="petal-2" d="M 8 8 V 38 Q 8 51 -5 51 H -18 Q -31 51 -31 38 V 23 Q -31 8 -16 8 Z" />
+    <path id="petal-3" d="M -8 8 H -38 Q -51 8 -51 -5 V -18 Q -51 -31 -38 -31 H -23 Q -8 -31 -8 -16 Z" />
+  </g>
+</svg>

@@ -12,7 +12,7 @@
     <div class="shell">
       <aside class="sidebar">
         <div class="brand">
-          <div class="brand-mark">H</div>
+          <span class="brand-mark" data-bloom-mark aria-hidden="true"></span>
           <span>HomeKhelper</span>
         </div>
         <button
@@ -64,7 +64,8 @@
         <div id="dashboard-content">
           <section class="hero">
             <div>
-              <span class="status-dot"></span><strong id="server-status">Connecting…</strong>
+              <span class="server-bloom" data-bloom-status aria-hidden="true"></span
+              ><strong id="server-status">Connecting…</strong>
               <p id="server-meta">HomeKhelper daemon</p>
             </div>
             <button id="refresh" class="soft-button">Refresh</button>

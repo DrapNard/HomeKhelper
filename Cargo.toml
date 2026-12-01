@@ -88,7 +88,7 @@ edition = "2024"
 license = "AGPL-3.0-or-later"
 rust-version = "1.97"
 authors = ["HomeKhelper contributors"]
-repository = "https://github.com/HomeKhelper/HomeKhelper"
+repository = "https://github.com/DrapNard/HomeKhelper"
 
 [workspace.dependencies]
 anyhow = "1"

@@ -7,6 +7,7 @@ import vm from 'node:vm';
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
+const favicon = readFileSync(new URL('../web/favicon.svg', import.meta.url), 'utf8');
 
 const attributes = (element) =>
   Object.fromEntries(
@@ -65,6 +66,17 @@ assert.match(
   'touching a file row does not select page text',
 );
 assert.ok(app.includes('if (invokerToRestore?.isConnected) invokerToRestore.focus();'));
+assert.ok(html.includes('data-bloom-mark'), 'the shell exposes a HomeKhelper Bloom mark');
+assert.ok(html.includes('data-bloom-status'), 'the server status has a Bloom indicator');
+assert.ok(app.includes('function createBloom('), 'Bloom is built as a reusable inline SVG');
+assert.ok(app.includes('`${instanceId}-gradient`'), 'inline Bloom instances use unique gradient IDs');
+assert.ok(app.includes("setServerBloomState('loading')"));
+assert.ok(app.includes("setServerBloomState('online')"));
+assert.ok(app.includes("setServerBloomState('offline')"));
+assert.match(favicon, /<linearGradient\b/);
+assert.equal([...favicon.matchAll(/<path\b/g)].length, 4, 'the official Bloom has four separate petals');
+assert.match(css, /\.bloom--loading\s+\.bloom-rotor[\s\S]*?@keyframes bloom-rotate/);
+assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.bloom-symbol[\s\S]*?animation: none !important/);
 assert.ok(app.includes("menu.setAttribute('aria-label', `Actions for ${entry.name}`);"));
 assert.ok(app.includes('nameLabel.append(name);') && app.includes('contentLabel.append(content);'));
 assert.match(

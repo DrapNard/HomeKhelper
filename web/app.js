@@ -44,6 +44,119 @@ function icon(name, label = '') {
   return node;
 }
 
+let bloomInstance = 0;
+function createBloom({ state = 'idle', label = '', progress } = {}) {
+  const namespace = 'http://www.w3.org/2000/svg';
+  const instanceId = `homekhelper-bloom-${++bloomInstance}`;
+  const progressValue = Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : null;
+  const svg = document.createElementNS(namespace, 'svg');
+  svg.classList.add('bloom-symbol', `bloom--${state}`);
+  svg.setAttribute('viewBox', '0 0 140 140');
+  svg.setAttribute('focusable', 'false');
+  if (label) {
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', label);
+  } else {
+    svg.setAttribute('aria-hidden', 'true');
+  }
+  if (progressValue !== null) {
+    svg.classList.remove(`bloom--${state}`);
+    svg.classList.add('bloom--progress');
+    svg.setAttribute('role', 'progressbar');
+    svg.setAttribute('aria-label', label || 'Operation progress');
+    svg.setAttribute('aria-valuemin', '0');
+    svg.setAttribute('aria-valuemax', '100');
+    svg.setAttribute('aria-valuenow', String(progressValue));
+    svg.style.setProperty('--bloom-progress', `${progressValue}%`);
+  }
+
+  const definitions = document.createElementNS(namespace, 'defs');
+  const gradient = document.createElementNS(namespace, 'linearGradient');
+  gradient.id = `${instanceId}-gradient`;
+  gradient.setAttribute('gradientUnits', 'userSpaceOnUse');
+  gradient.setAttribute('x1', '19');
+  gradient.setAttribute('y1', '19');
+  gradient.setAttribute('x2', '121');
+  gradient.setAttribute('y2', '121');
+  for (const [offset, color] of [
+    ['0%', 'var(--bloom-start)'],
+    ['50%', 'var(--bloom-middle)'],
+    ['100%', 'var(--bloom-end)'],
+  ]) {
+    const stop = document.createElementNS(namespace, 'stop');
+    stop.setAttribute('offset', offset);
+    stop.style.stopColor = color;
+    gradient.append(stop);
+  }
+  definitions.append(gradient);
+  svg.append(definitions);
+
+  const center = document.createElementNS(namespace, 'g');
+  center.setAttribute('transform', 'translate(70 70)');
+  const rotor = document.createElementNS(namespace, 'g');
+  rotor.classList.add('bloom-rotor');
+  rotor.setAttribute('fill', `url(#${gradient.id})`);
+  const petals = [
+    'M -8 -8 V -38 Q -8 -51 5 -51 H 18 Q 31 -51 31 -38 V -23 Q 31 -8 16 -8 Z',
+    'M 8 -8 H 38 Q 51 -8 51 5 V 18 Q 51 31 38 31 H 23 Q 8 31 8 16 Z',
+    'M 8 8 V 38 Q 8 51 -5 51 H -18 Q -31 51 -31 38 V 23 Q -31 8 -16 8 Z',
+    'M -8 8 H -38 Q -51 8 -51 -5 V -18 Q -51 -31 -38 -31 H -23 Q -8 -31 -8 -16 Z',
+  ];
+  for (const [index, pathData] of petals.entries()) {
+    const petal = document.createElementNS(namespace, 'path');
+    petal.id = `${instanceId}-petal-${index}`;
+    petal.classList.add('bloom-petal', `bloom-petal--${index}`);
+    petal.setAttribute('d', pathData);
+    if (progressValue !== null) {
+      const progressInPetal = Math.min(1, Math.max(0, (progressValue - index * 25) / 25));
+      petal.style.opacity = String(0.2 + progressInPetal * 0.8);
+    }
+    rotor.append(petal);
+  }
+  center.append(rotor);
+  svg.append(center);
+  return svg;
+}
+
+function hydrateBlooms() {
+  document.querySelectorAll('[data-bloom-mark]').forEach((root) => {
+    root.replaceChildren(createBloom());
+  });
+  document.querySelectorAll('[data-bloom-status]').forEach((root) => {
+    const state = root.dataset.state || 'loading';
+    const bloom = createBloom({ state });
+    bloom.dataset.state = state;
+    root.replaceChildren(bloom);
+  });
+}
+
+function setServerBloomState(state) {
+  const bloom = document.querySelector('[data-bloom-status] .bloom-symbol');
+  if (!bloom) return;
+  const previousState = bloom.dataset.state || 'idle';
+  const nextState = state === 'loading' && previousState === 'error' ? 'retry' : state;
+  bloom.setAttribute('class', `bloom-symbol bloom--${nextState}`);
+  bloom.dataset.state = nextState;
+  if (nextState === 'retry') {
+    clearTimeout(setServerBloomState.retryTimer);
+    setServerBloomState.retryTimer = setTimeout(() => {
+      if (bloom.isConnected) {
+        bloom.setAttribute('class', 'bloom-symbol bloom--loading');
+        bloom.dataset.state = 'loading';
+      }
+    }, 750);
+  }
+  if (state === 'success') {
+    clearTimeout(setServerBloomState.successTimer);
+    setServerBloomState.successTimer = setTimeout(() => {
+      if (bloom.isConnected) {
+        bloom.setAttribute('class', 'bloom-symbol bloom--idle');
+        bloom.dataset.state = 'idle';
+      }
+    }, 1100);
+  }
+}
+
 function hydrateStaticIcons() {
   document.querySelectorAll('[data-icon]').forEach((node) => {
     node.replaceChildren(icon(node.dataset.icon));
@@ -900,6 +1013,7 @@ async function dashboardApps() {
 }
 
 async function refresh() {
+  setServerBloomState('loading');
   try {
     const [health, plugins, performance, ui, apps, editorStatus] = await Promise.all([
       json('/api/v1/health'),
@@ -915,6 +1029,7 @@ async function refresh() {
     finishPluginVisibilityReady();
     installedApps = apps.filter((app) => app.enabled);
     latestDashboard = { health, plugins, performance };
+    setServerBloomState('online');
     document.querySelector('#server-status').textContent = 'Server online';
     document.querySelector('#server-meta').textContent =
       `${health.platform.os} · ${health.platform.architecture} · ${plugins.length} plugin${plugins.length === 1 ? '' : 's'}`;
@@ -923,6 +1038,7 @@ async function refresh() {
     renderPluginTools();
   } catch (e) {
     if (visiblePluginIds === null) finishPluginVisibilityReady();
+    setServerBloomState('offline');
     document.querySelector('#server-status').textContent = 'Daemon unavailable';
     document.querySelector('#server-meta').textContent = e.message;
     const message = document.createElement('div');
@@ -2430,10 +2546,10 @@ function renderPluginBuilderInstall(root) {
   const description = document.createElement('p');
   description.className = 'access-intro';
   description.textContent =
-    'Request a plugin generation from the server-configured trusted builder. HomeKhelper verifies the builder response and signed generation before activation.';
+    'Plugin installation is temporarily unavailable while HomeKhelper adds independent verification for generated artifacts.';
   const state = document.createElement('p');
   state.className = 'muted-copy';
-  state.textContent = 'Checking trusted builder…';
+  state.textContent = 'Checking plugin installation…';
   section.append(heading, description, state);
   root.append(section);
 
@@ -2441,7 +2557,7 @@ function renderPluginBuilderInstall(root) {
     .then(async (builder) => {
       if (!builder.configured) {
         state.textContent =
-          'Plugin installation is unavailable until an administrator configures a trusted builder on the server.';
+          'Remote plugin installation is disabled until generated artifacts can be independently verified against a GitHub Release digest or reproduced locally.';
         return;
       }
       const installedPlugins = await json('/api/v1/plugins/external');
@@ -2449,7 +2565,6 @@ function renderPluginBuilderInstall(root) {
         throw new Error('The installed plugin inventory is malformed.');
       }
       state.remove();
-      renderPluginBuilderTrust(root, builder.trusted_keys || []);
       const form = document.createElement('form');
       form.className = 'settings-form';
       const updateLabel = document.createElement('label');
@@ -2635,182 +2750,9 @@ function renderPluginBuilderInstall(root) {
     .catch((error) => {
       state.textContent = errorMessage(
         error,
-        'The trusted builder or installed plugin inventory is unavailable.',
+        'Plugin installation is unavailable while generated artifacts lack independent verification.',
       );
     });
-}
-
-function renderPluginBuilderTrust(root, trustedKeys) {
-  const card = ui.card([], { className: 'settings-section' });
-  const heading = document.createElement('h3');
-  heading.textContent = 'Builder signing keys';
-  const intro = document.createElement('p');
-  intro.className = 'access-intro';
-  intro.textContent =
-    'Manage the public keys allowed to sign plugin build responses. Add a replacement key before revoking the old one to keep rotation available.';
-  const list = document.createElement('div');
-  list.className = 'plugin-trust-list';
-  const renderKeys = (keys) => {
-    list.replaceChildren();
-    const activeCount = keys.filter((key) => key.active).length;
-    if (!keys.length) {
-      const empty = document.createElement('p');
-      empty.className = 'muted-copy';
-      empty.textContent = 'No trusted signing keys are available.';
-      list.append(empty);
-      return;
-    }
-    for (const key of keys) {
-      const row = document.createElement('div');
-      row.className = 'plugin-trust-row';
-      const details = document.createElement('div');
-      const label = document.createElement('strong');
-      label.textContent = key.label;
-      const fingerprint = document.createElement('code');
-      fingerprint.textContent = key.fingerprint;
-      const state = document.createElement('span');
-      state.className = key.active ? 'status-pill status-pill--success' : 'status-pill';
-      state.textContent = key.active ? 'Active' : 'Revoked';
-      details.append(label, state, fingerprint);
-      row.append(details);
-      if (key.active) {
-        const revoke = settingsLaunchButton('Revoke', async () => {
-          if (activeCount <= 1) return;
-          if (
-            !window.confirm(
-              `Revoke the builder signing key “${key.label}”? New responses signed by it will be rejected.`,
-            )
-          )
-            return;
-          revoke.disabled = true;
-          try {
-            await json(
-              `/api/v1/generations/plugin-builder/trust/${encodeURIComponent(key.fingerprint)}`,
-              {
-                method: 'DELETE',
-              },
-            );
-            const latest = await json('/api/v1/generations/plugin-builder');
-            renderKeys(latest.trusted_keys || []);
-            toast('Builder signing key revoked.');
-          } catch (error) {
-            toast(errorMessage(error, 'Could not revoke the builder signing key.'));
-            revoke.disabled = false;
-          }
-        });
-        revoke.classList.add('ui-button--danger');
-        revoke.disabled = activeCount <= 1;
-        revoke.title =
-          activeCount <= 1
-            ? 'At least one active signing key is required.'
-            : 'Revoke this public signing key';
-        row.append(revoke);
-      }
-      list.append(row);
-    }
-  };
-  renderKeys(trustedKeys);
-
-  const form = document.createElement('form');
-  form.className = 'settings-form plugin-trust-form';
-  const title = document.createElement('h4');
-  title.textContent = 'Add a public key';
-  const labelField = document.createElement('label');
-  labelField.textContent = 'Key label';
-  const labelInput = document.createElement('input');
-  labelInput.className = 'ui-field-control';
-  labelInput.required = true;
-  labelInput.maxLength = 64;
-  labelInput.autocomplete = 'off';
-  labelInput.placeholder = 'Builder key 2026';
-  labelField.append(labelInput);
-  const keyField = document.createElement('label');
-  keyField.textContent = 'Ed25519 public key (Base64)';
-  const keyInput = document.createElement('textarea');
-  keyInput.className = 'ui-field-control';
-  keyInput.required = true;
-  keyInput.maxLength = 128;
-  keyInput.rows = 2;
-  keyInput.spellcheck = false;
-  keyInput.autocomplete = 'off';
-  keyInput.placeholder = 'Public key only';
-  keyField.append(keyInput);
-  const expected = document.createElement('p');
-  expected.className = 'muted-copy';
-  expected.textContent = 'Enter a public key to calculate its SHA-256 fingerprint.';
-  const confirmationField = document.createElement('label');
-  confirmationField.textContent = 'Confirm SHA-256 fingerprint';
-  const confirmation = document.createElement('input');
-  confirmation.className = 'ui-field-control';
-  confirmation.required = true;
-  confirmation.maxLength = 64;
-  confirmation.pattern = '[a-f0-9]{64}';
-  confirmation.autocomplete = 'off';
-  confirmation.spellcheck = false;
-  confirmation.placeholder = 'Type the 64-character fingerprint shown above';
-  confirmationField.append(confirmation);
-  const status = document.createElement('p');
-  status.className = 'muted-copy';
-  status.setAttribute('role', 'status');
-  let calculatedFingerprint = '';
-  let fingerprintRequest = 0;
-  keyInput.addEventListener('input', async () => {
-    const requestId = ++fingerprintRequest;
-    calculatedFingerprint = '';
-    confirmation.value = '';
-    try {
-      const binary = atob(keyInput.value.trim());
-      if (binary.length !== 32) throw new Error('Expected a 32-byte Ed25519 public key.');
-      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-      if (requestId !== fingerprintRequest) return;
-      calculatedFingerprint = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(
-        '',
-      );
-      expected.textContent = `SHA-256: ${calculatedFingerprint}`;
-    } catch {
-      expected.textContent = 'Enter a valid Base64-encoded 32-byte Ed25519 public key.';
-    }
-  });
-  const add = document.createElement('button');
-  add.type = 'submit';
-  add.className = 'ui-button ui-button--primary';
-  add.textContent = 'Add trusted key';
-  form.append(title, labelField, keyField, expected, confirmationField, status, add);
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    if (!form.reportValidity()) return;
-    if (!calculatedFingerprint || confirmation.value.trim() !== calculatedFingerprint) {
-      toast('The fingerprint confirmation must exactly match the calculated SHA-256 value.');
-      return;
-    }
-    add.disabled = true;
-    status.textContent = 'Adding public signing key…';
-    try {
-      await json('/api/v1/generations/plugin-builder/trust', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          label: labelInput.value.trim(),
-          public_key_base64: keyInput.value.trim(),
-          fingerprint_confirmation: confirmation.value.trim(),
-        }),
-      });
-      const latest = await json('/api/v1/generations/plugin-builder');
-      renderKeys(latest.trusted_keys || []);
-      form.reset();
-      calculatedFingerprint = '';
-      expected.textContent = 'Enter a public key to calculate its SHA-256 fingerprint.';
-      status.textContent = '';
-      toast('Public signing key added. Both active keys remain trusted during rotation.');
-    } catch (error) {
-      status.textContent = errorMessage(error, 'Could not add the public signing key.');
-    } finally {
-      add.disabled = false;
-    }
-  });
-  card.append(heading, intro, list, form);
-  root.append(card);
 }
 
 async function renderServerApps(root) {
@@ -4827,6 +4769,7 @@ function errorMessage(reason, fallback) {
 applyTheme();
 applySidebarState();
 hydrateStaticIcons();
+hydrateBlooms();
 document.querySelectorAll('.login-error').forEach((node) => node.setAttribute('role', 'alert'));
 document.querySelector('#sidebar-collapse').onclick = () => {
   prefs.sidebarCollapsed = !prefs.sidebarCollapsed;
