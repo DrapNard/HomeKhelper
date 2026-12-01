@@ -91,13 +91,15 @@ class GithubReleaseDownloadTests(unittest.TestCase):
             self.assertEqual(urlsplit(calls[0]).hostname, "api.github.com")
             self.assertEqual(urlsplit(calls[1]).hostname, "github.com")
 
-    def test_mismatching_download_digest_leaves_no_archive(self):
+    def test_mismatching_download_digest_does_not_replace_archive(self):
         opener, _calls = self.opener_for(payload=b"x" * len(self.archive))
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / self.filename
+            previous_contents = b"previous trusted release payload"
+            output.write_bytes(previous_contents)
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 MODULE.download_release(self.version, self.target, output, opener)
-            self.assertFalse(output.exists())
+            self.assertEqual(output.read_bytes(), previous_contents)
             self.assertFalse(output.with_name(output.name + ".part").exists())
 
     def test_wrong_repository_url_is_rejected_before_download(self):

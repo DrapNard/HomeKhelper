@@ -187,6 +187,44 @@ def check_optional_builder_deployment() -> None:
     installer = (ROOT / "packaging/install-debian.sh").read_text()
     if "homekhelper-buildd@.service" not in installer or "homekhelper-buildd" not in installer:
         raise RuntimeError("Debian installation must include the generation deployment worker")
+    release_verifier = (ROOT / "packaging/verify-release.sh").read_text()
+    for unit_name, target in (
+        ("homekhelper-core-release-refresh@.service", "linux-x86_64"),
+        ("homekhelper-core-release-refresh-arm64@.service", "linux-aarch64"),
+    ):
+        unit = (ROOT / "packaging/systemd" / unit_name).read_text()
+        for required in (
+            f"ExecStart=/usr/bin/corec refresh-core-release --tag %i --target {target}",
+            "ProtectSystem=strict",
+            "ReadWritePaths=/etc/homekhelper",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        ):
+            if required not in unit:
+                raise RuntimeError(f"{unit_name} is missing the fixed release-refresh boundary: {required}")
+        if "IPAddressDeny=" in unit or "IPAddressAllow=" in unit:
+            raise RuntimeError(f"{unit_name} must allow the fixed GitHub HTTPS refresh request")
+        if unit_name not in installer or unit_name not in release_verifier:
+            raise RuntimeError(f"release refresh unit {unit_name} must be installed and packaged")
+    for unit_name, target in (
+        ("homekhelper-core-release-prepare@.service", "linux-x86_64"),
+        ("homekhelper-core-release-prepare-arm64@.service", "linux-aarch64"),
+    ):
+        unit = (ROOT / "packaging/systemd" / unit_name).read_text()
+        for required in (
+            "prepare-core-release",
+            target,
+            "ProtectSystem=strict",
+            "CapabilityBoundingSet=",
+            "ReadWritePaths=/var/lib/homekhelper-privileged/core-release-prepared",
+            "ReadOnlyPaths=/var/lib/homekhelper-generations /etc/homekhelper/core-release.snapshot.json",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        ):
+            if required not in unit:
+                raise RuntimeError(f"{unit_name} is missing the fixed release-preparation boundary: {required}")
+        if "/var/lib/homekhelper/build-inbox" in unit:
+            raise RuntimeError(f"{unit_name} must not write into the daemon-owned build inbox")
+        if unit_name not in installer or unit_name not in release_verifier:
+            raise RuntimeError(f"release preparation unit {unit_name} must be installed and packaged")
     plugin_builder = ROOT / "crates/homekhelper-daemon/src/plugin_builder.rs"
     if not plugin_builder.is_file():
         raise RuntimeError("the daemon must include its authenticated local plugin build client")
@@ -836,12 +874,26 @@ def check_verified_debian_release_path() -> None:
         "ubuntu-24.04-arm",
         "tools/release_package.sh",
         "packaging/verify-release.sh",
+        'cmp --silent "$payload_manifest" "$package_root/CORE-PAYLOADS.json"',
+        'sha256sum --check --strict "$(basename "$payload_checksum")"',
         "gh release create",
         "gh release upload",
         "gh release edit",
     ):
         if expected not in release_workflow:
             raise RuntimeError(f"Linux GitHub release workflow is incomplete: {expected}")
+    sidecar_check = release_workflow.index(
+        'cmp --silent "$payload_manifest" "$package_root/CORE-PAYLOADS.json"'
+    )
+    artifact_upload = release_workflow.index("actions/upload-artifact@")
+    publish_digest_check = release_workflow.index(
+        'sha256sum --check --strict "$(basename "$payload_checksum")"'
+    )
+    release_creation = release_workflow.index("gh release create")
+    if not sidecar_check < artifact_upload or not publish_digest_check < release_creation:
+        raise RuntimeError("release manifest and digests must validate before artifact/release publication")
+    if 'sha256sum -- "$(basename "$payload_manifest")"' not in release_workflow:
+        raise RuntimeError("release workflow must emit the core manifest checksum beside the archive")
     digest_position = verifier.index('[[ $actual_sha256 == "$expected_sha256" ]]')
     list_position = verifier.index("tar --list --file")
     extract_position = verifier.index("tar --extract --file")

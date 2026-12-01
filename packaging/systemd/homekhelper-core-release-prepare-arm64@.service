@@ -1,0 +1,37 @@
+[Unit]
+Description=Prepare root-pinned HomeKhelper core release %i for aarch64
+Documentation=https://github.com/DrapNard/HomeKhelper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=/run/homekhelper/core-release-prepare/%i.env
+ExecStart=/usr/bin/corec prepare-core-release --tag=${HOMEKHELPER_CORE_RELEASE_TAG} --target=linux-aarch64 --root=/var/lib/homekhelper-generations --snapshot=/etc/homekhelper/core-release.snapshot.json --output=/var/lib/homekhelper-privileged/core-release-prepared/%i/generation
+TimeoutStartSec=8min
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadOnlyPaths=/var/lib/homekhelper-generations /etc/homekhelper/core-release.snapshot.json
+ReadWritePaths=/var/lib/homekhelper-privileged/core-release-prepared
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap

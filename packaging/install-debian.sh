@@ -261,6 +261,10 @@ fi
 managed_units=(homekhelperd.service homekhelper-privileged.service homekhelper-webdav.service \
     mnt-homekhelper-storage.mount \
     homekhelper-buildd@.service homekhelper-builder.service \
+    homekhelper-core-release-refresh@.service \
+    homekhelper-core-release-refresh-arm64@.service \
+    homekhelper-core-release-prepare@.service \
+    homekhelper-core-release-prepare-arm64@.service \
     homekhelper-installer-recovery.service \
     homekhelper-openvpn@.service homekhelper-openvpn-client@.service \
     homekhelper-luks-boot@.service)
@@ -360,6 +364,11 @@ else
     install --directory --owner root --group root --mode 0700 "$privileged_state_directory"
     validate_root_0700_directory "$privileged_state_directory" true
 fi
+# Core release candidates stay root-only outside the daemon-writable build inbox. The isolated
+# network-enabled preparer can write only here; the offline buildd later consumes by fixed UUID.
+install --directory --owner root --group root --mode 0700 \
+    "$privileged_state_directory/core-release-prepared"
+validate_root_0700_directory "$privileged_state_directory/core-release-prepared" true
 # Root worker receipts live outside daemon-writable state and immutable generations. The
 # daemon can read this root-owned directory but cannot modify it.
 install --directory --owner root --group root --mode 0755 /var/lib/homekhelper-build-results
@@ -735,6 +744,10 @@ systemd-analyze verify "$unit_directory/homekhelperd.service" \
     "$unit_directory/homekhelper-privileged.service" \
     "$unit_directory/homekhelper-installer-recovery.service" \
     "$unit_directory/homekhelper-buildd@.service" \
+    "$unit_directory/homekhelper-core-release-refresh@.service" \
+    "$unit_directory/homekhelper-core-release-refresh-arm64@.service" \
+    "$unit_directory/homekhelper-core-release-prepare@.service" \
+    "$unit_directory/homekhelper-core-release-prepare-arm64@.service" \
     "$unit_directory/homekhelper-builder.service" \
     "$unit_directory/homekhelper-webdav.service" \
     "$unit_directory/mnt-homekhelper-storage.mount" \

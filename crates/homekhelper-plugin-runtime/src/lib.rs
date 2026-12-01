@@ -146,23 +146,29 @@ enum NativeOperationTable {
     V4(ValidatedNativePluginOperationsV4),
 }
 
-/// Verifies a native plugin before it is loaded. The core supplies a verifier backed by
-/// a trusted signed generation manifest; this crate never enables unsigned code by default.
+/// Verifies a native plugin before it is loaded. The core supplies a verifier backed by the
+/// generation's verified payload digest inventory; this crate never loads an arbitrary library.
 pub trait NativePluginVerifier: Send + Sync {
     fn verify(&self, path: &Path) -> Result<()>;
 }
 
 #[derive(Default)]
-pub struct RejectUnsignedNativePlugins;
+pub struct RejectUnverifiedNativePlugins;
 
-impl NativePluginVerifier for RejectUnsignedNativePlugins {
+impl NativePluginVerifier for RejectUnverifiedNativePlugins {
     fn verify(&self, _: &Path) -> Result<()> {
-        bail!("unsigned native plugins are disabled")
+        bail!("native plugins without a trusted generation digest are disabled")
     }
 }
 
-/// A verifier for payloads already authenticated by a signed generation manifest.
-/// Signature-chain verification remains the generation manager's responsibility.
+/// Compatibility name for callers that previously described digest-unverified plugins as
+/// "unsigned". This verifier does not require a plugin signing key; it rejects code outside a
+/// trusted generation payload inventory.
+pub type RejectUnsignedNativePlugins = RejectUnverifiedNativePlugins;
+
+/// A verifier for payloads already admitted to a verified generation's SHA-256 inventory.
+/// The plugin installation pipeline establishes GitHub release provenance before creating that
+/// generation; the loader only accepts the exact canonical payload path and digest.
 pub struct TrustedDigestVerifier {
     digests: BTreeMap<PathBuf, String>,
 }
@@ -261,7 +267,7 @@ fn transition_native_plugin_lifecycle(
     }
 }
 
-/// Adapts a signed native operation contract to the normal plugin API. The C plugin sees only
+/// Adapts a generation-bound native operation contract to the normal plugin API. The C plugin sees only
 /// immutable decisions produced by the API's Authorizer; it cannot call into the database or
 /// assert a decision itself.
 pub struct NativePluginAdapter {
@@ -482,7 +488,7 @@ impl LoadedNativePlugin {
         })
     }
 
-    /// Initialize the trusted plugin once after signature/digest and ABI validation.
+    /// Initialize the trusted plugin once after generation digest and ABI validation.
     pub fn init(&self) -> Result<()> {
         run_native_plugin_lifecycle(
             NativePluginLifecyclePhase::Initialize,
@@ -701,7 +707,7 @@ impl Plugin for NativePluginAdapter {
             bail!("native plugin JSON input exceeds the ABI limit")
         }
         let decisions = context.authorized_decisions();
-        // A signed manifest may request optional host services, but the request itself is not
+        // A generation-bound manifest may request optional host services, but the request itself is not
         // an ACL grant. Ask the same central authorizer used for the operation before exposing
         // each service pointer to native code. A denial simply withholds that optional service;
         // an unavailable policy provider aborts the invocation.
@@ -920,9 +926,9 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_native_plugins_are_refused_by_default() {
+    fn native_plugins_without_generation_provenance_are_refused_by_default() {
         assert!(
-            RejectUnsignedNativePlugins
+            RejectUnverifiedNativePlugins
                 .verify(Path::new("plugin.so"))
                 .is_err()
         );

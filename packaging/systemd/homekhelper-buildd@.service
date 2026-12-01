@@ -23,8 +23,9 @@ TimeoutStartSec=15min
 Restart=on-abnormal
 RestartSec=3s
 
-# The worker has no network client and runs only fixed corec subcommands. Its only mutable
-# surfaces are the untrusted inbox (read), root-owned generation store, and systemd runtime state.
+# The worker has no network client and runs only fixed corec subcommands. Inputs are read from the
+# daemon-owned inbox or the fixed root-only core-release candidate directory; mutation is limited
+# to root-owned generation/state paths and systemd runtime state.
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

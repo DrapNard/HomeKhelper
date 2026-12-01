@@ -10,7 +10,7 @@ operation export ABI.
 | `homekhelper.host_api_version` | `() -> i32` | Returns guest contract version `1`. |
 | `homekhelper.capability_granted` | `(i32) -> i32` | Returns `1` only for a recognized capability granted to this invocation. |
 | `homekhelper.invocation_abi_version` | `() -> i32` | Returns the bounded JSON operation ABI version `2`. |
-| `homekhelper.log` | `(level, pointer, length: i32) -> i32` | Writes one UTF-8 diagnostic message only when the signed `logging` grant is present. |
+| `homekhelper.log` | `(level, pointer, length: i32) -> i32` | Writes one UTF-8 diagnostic message only when the invocation's `logging` capability is granted. |
 | `homekhelper.state_get` | `(key_ptr, key_len, value_ptr, value_capacity: i32) -> i32` | Reads one user-private plugin value. Returns its byte length, `-2` when absent, `-3` when the caller buffer is too small, or a negative error code. |
 | `homekhelper.state_set` | `(key_ptr, key_len, value_ptr, value_len: i32) -> i32` | Writes one UTF-8 value for the current user and plugin. Returns `0` on success, `-2` on quota exhaustion, or another negative error code. |
 | `homekhelper.state_delete` | `(key_ptr, key_len: i32) -> i32` | Deletes one value for the current user and plugin; missing keys succeed as a no-op. |
@@ -55,7 +55,7 @@ generated WIT bindings and typed-tree conversion as data-only UI. Component gues
 `export: "run-ui"` and
 `invocation_abi_version: 3` in the plugin manifest. Existing ABI v2 component plugins keep using
 the JSON-string `run` export. This SDK feature supplies guest bindings and a source example; it does
-not package or sign the component artifact, which remains the generation builder's responsibility.
+not package the component artifact, which remains the generation builder's responsibility.
 
 The component WIT host interface also exposes typed `state_get`, `state_set`, and `state_delete`
 calls when the plugin manifest declares `plugin.state`. The SDK's `component_model` module provides
@@ -82,8 +82,8 @@ cargo check --offline -p homekhelper-wasm-sdk --target wasm32-unknown-unknown \
 ```
 
 The second command compiles the guest example for WASM; it is not a component packaging step. A
-release pipeline must still package the resulting guest with the component tooling and signed
-manifest.
+release pipeline must still package the resulting guest with the component tooling and its
+generation-bound manifest.
 
 To exercise the complete typed WIT call path, including componentization and the worker's real
 `run-ui` instantiation, run:
@@ -125,11 +125,11 @@ JSON and serialization failures explicitly. This is convenient persistent plugin
 secret store or a substitute for the per-plugin/user namespace enforced by the host.
 
 Logging is bounded: messages must be non-empty UTF-8, at most 4096 bytes, and contain no control
-characters; the host rechecks the signed per-invocation grant before reading guest memory. The host
+characters; the host rechecks the per-invocation capability grant before reading guest memory. The host
 exposes no filesystem, network, subprocess, clock, randomness, or secret imports, and capability
 discovery does not authorize a later service operation.
 
-Signed WASM plugin manifests may declare `authorization_requirements` to bind string fields in the
+WASM plugin manifests may declare `authorization_requirements` to bind string fields in the
 JSON operation input to HomeKhelper resources before guest dispatch:
 
 ```json

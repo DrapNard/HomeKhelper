@@ -1,9 +1,9 @@
 //! Narrow, service-manager-invoked generation deployment worker.
 //!
 //! `homekhelper-buildd` deliberately does not fetch URLs, compile arbitrary source, or execute
-//! caller-provided commands. A job identifies one directory in a bounded inbox. The worker copies
-//! it into a root-owned staging directory, asks `corec` to verify/install it, and optionally uses
-//! corec's existing transactional platform activation path.
+//! caller-provided commands. A job identifies one directory in a bounded inbox, or a fixed
+//! root-owned candidate created by the isolated GitHub release preparer. The worker copies it into
+//! root-owned staging, asks `corec` to hash-verify/install it, and optionally activates it.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -132,6 +132,12 @@ struct BuildJob {
     /// Activation is an explicit administrator choice; installation alone leaves `current`
     /// untouched.
     activate: bool,
+    /// Root-pinned GitHub release requested by the administrator. The candidate itself is
+    /// staged in the private job inbox and independently verified by corec before install.
+    #[serde(default)]
+    core_release_tag: Option<String>,
+    #[serde(default)]
+    core_release_prepared: bool,
     #[serde(default)]
     plugin_id: Option<String>,
     #[serde(default)]
@@ -221,10 +227,16 @@ fn acquire_generation_lock(generation_root: &Path) -> Result<fs::File> {
 
 fn process_job(cli: &Cli) -> Result<Uuid> {
     let job = read_job(&cli.inbox, cli.job_id)?;
-    let source = cli
-        .inbox
-        .join(cli.job_id.to_string())
-        .join(ARTIFACT_DIRECTORY);
+    let prepared_release = job.core_release_prepared.then(|| {
+        PathBuf::from("/var/lib/homekhelper-privileged/core-release-prepared")
+            .join(cli.job_id.to_string())
+            .join(ARTIFACT_DIRECTORY)
+    });
+    let source = prepared_release.clone().unwrap_or_else(|| {
+        cli.inbox
+            .join(cli.job_id.to_string())
+            .join(ARTIFACT_DIRECTORY)
+    });
     let staging_parent = cli.generation_root.join(".buildd-staging");
     let staging = staging_parent.join(cli.job_id.to_string());
     fs::create_dir_all(&staging_parent).context("create build staging parent")?;
@@ -324,14 +336,50 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
         Ok(generation_id)
     })();
     let cleanup = remove_job_staging(&staging);
-    match (result, cleanup) {
-        (Ok(generation_id), Ok(())) => Ok(generation_id),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(_), Err(error)) => Err(error).context("remove completed job staging directory"),
-        (Err(error), Err(cleanup_error)) => Err(error).context(format!(
+    let release_cleanup = if result.is_ok() {
+        if let Some(candidate) = prepared_release.as_deref() {
+            remove_prepared_release_candidate(candidate)
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
+    match (result, cleanup, release_cleanup) {
+        (Ok(generation_id), Ok(()), Ok(())) => Ok(generation_id),
+        (Err(error), Ok(()), Ok(())) => Err(error),
+        (Ok(_), Err(error), _) => Err(error).context("remove completed job staging directory"),
+        (Ok(_), Ok(()), Err(error)) => {
+            Err(error).context("remove completed root-pinned core release candidate")
+        }
+        (Err(error), Err(cleanup_error), _) => Err(error).context(format!(
             "job failed and staging cleanup also failed: {cleanup_error:#}"
         )),
+        (Err(error), Ok(()), Err(cleanup_error)) => Err(error).context(format!(
+            "job failed and core release candidate cleanup also failed: {cleanup_error:#}"
+        )),
     }
+}
+
+fn remove_prepared_release_candidate(candidate: &Path) -> Result<()> {
+    let expected_root = Path::new("/var/lib/homekhelper-privileged/core-release-prepared");
+    let job_directory = candidate
+        .parent()
+        .context("prepared release candidate has no job directory")?;
+    let parent = job_directory
+        .parent()
+        .context("prepared release job has no parent")?;
+    if parent != expected_root {
+        bail!("prepared release candidate is outside its fixed root-owned directory")
+    }
+    for path in [parent, job_directory, candidate] {
+        let metadata =
+            fs::symlink_metadata(path).context("inspect prepared release cleanup path")?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.uid() != 0 {
+            bail!("prepared release cleanup path is not a root-owned real directory")
+        }
+    }
+    fs::remove_dir_all(job_directory).context("remove root-owned prepared release job")
 }
 
 /// Reuse the job's private staging name after an interrupted worker. A previous worker may have
@@ -609,6 +657,15 @@ fn read_job(inbox: &Path, id: Uuid) -> Result<BuildJob> {
         .as_deref()
         .is_some_and(|operation| !matches!(operation, "install" | "update" | "remove"))
         || !plugin_operation_metadata_is_valid
+        || job.core_release_tag.as_ref().is_some_and(|tag| {
+            let version = tag.strip_prefix('v').unwrap_or_default();
+            tag.len() > 128 || version.contains('+') || semver::Version::parse(version).is_err()
+        })
+        || (job.core_release_prepared
+            && (job.core_release_tag.is_none()
+                || job.generation_id.is_none()
+                || job.plugin_operation.is_some()))
+        || (job.core_release_tag.is_some() != job.core_release_prepared)
         || job
             .message
             .as_ref()

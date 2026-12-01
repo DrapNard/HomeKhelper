@@ -185,6 +185,16 @@ actual_core_payloads=$(cat -- "$package_root/CORE-PAYLOADS.json")
 [[ -f $package_root/packaging/systemd/homekhelper-buildd@.service \
     && ! -L $package_root/packaging/systemd/homekhelper-buildd@.service ]] \
     || fail 'signed-generation deployment worker unit is missing from the release package'
+for refresh_unit in homekhelper-core-release-refresh@.service homekhelper-core-release-refresh-arm64@.service; do
+    [[ -f $package_root/packaging/systemd/$refresh_unit \
+        && ! -L $package_root/packaging/systemd/$refresh_unit ]] \
+        || fail "isolated core release refresh unit is missing from the release package: $refresh_unit"
+done
+for prepare_unit in homekhelper-core-release-prepare@.service homekhelper-core-release-prepare-arm64@.service; do
+    [[ -f $package_root/packaging/systemd/$prepare_unit \
+        && ! -L $package_root/packaging/systemd/$prepare_unit ]] \
+        || fail "isolated core release preparation unit is missing from the release package: $prepare_unit"
+done
 [[ -f $package_root/packaging/systemd/homekhelper-builder.service \
     && ! -L $package_root/packaging/systemd/homekhelper-builder.service ]] \
     || fail 'remote plugin-builder service unit is missing from the release package'

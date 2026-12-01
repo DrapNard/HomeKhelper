@@ -200,11 +200,14 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
         PrivilegedResponse::TpmCredential { .. } => {
             bail!("privileged share helper returned an unexpected TPM response")
         }
-        PrivilegedResponse::CaddyRootCertificate { .. } => {
-            bail!("privileged share helper returned an unexpected reverse-proxy response")
-        }
         PrivilegedResponse::GenerationJobStarted { .. } => {
             bail!("privileged share helper returned an unexpected generation response")
+        }
+        PrivilegedResponse::CoreReleaseRefreshed { .. } => {
+            bail!("privileged share helper returned an unexpected core release response")
+        }
+        PrivilegedResponse::CoreReleaseCandidatePrepared { .. } => {
+            bail!("privileged share helper returned an unexpected core release candidate response")
         }
         PrivilegedResponse::Rejected { message } => {
             bail!("privileged share apply rejected: {message}")

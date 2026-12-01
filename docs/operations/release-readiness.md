@@ -161,11 +161,11 @@ guest-created loop device, and verifies provision, unlock after reboot, key rota
 rotation, revocation, and refusal to unlock after revocation. It removes its temporary VM on
 success and preserves it for diagnosis on failure.
 
-For a generation-capable release, also run the signed Btrfs activation/rollback test with its
-exact signed candidate and explicit virtual disk selection. Obtain the candidate digest from the
-release record independently of the candidate directory; the gate verifies the candidate signature,
-all packaged payload digests, and this pinned archive digest before checking the VM or mutating any
-guest state:
+For a generation-capable release, also run the Btrfs activation/rollback test with its exact
+candidate and explicit virtual disk selection. Obtain the candidate archive digest from the release
+record independently of the candidate directory; the gate checks that pinned digest and packaged
+payload hashes before checking the VM or mutating any guest state. The environment variable below
+retains a legacy `SIGNED` name, but the current gate does not require or verify an artifact signature:
 
 ```bash
 HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/signed-candidate \
@@ -177,25 +177,35 @@ make release-upgrade-vm-e2e
 ```
 
 This gate uses the candidate's exact `corec`, release daemon, and web assets to assemble synthetic
-hash-verified generations; it does not rebuild the workspace. It transfers only those generated immutable
-payloads and the candidate digest in a gzip-compressed archive with a separate SHA-256 sidecar. The
-VM rejects a deliberately tampered received archive before extraction. It confirms that source
-code does not reach the guest, then activates a generation and verifies
-that a candidate failing its health gate restores both Btrfs state and the earlier generation. Keep
-the candidate digest and gate output with the release record; production upgrades must use a
-recorded artifact, never an arbitrary checkout. The gate formats only its separately attached,
+hash-verified generations; it does not rebuild the workspace. It transfers only those generated
+immutable payloads and the candidate digest in a gzip-compressed archive with a separate SHA-256
+sidecar. The VM rejects a deliberately tampered received archive before extraction. It confirms
+that source code does not reach the guest, then activates a generation and verifies that a candidate
+failing its health gate restores both Btrfs state and the earlier generation. Keep the candidate
+digest and gate output with the release record; production upgrades must use an exact recorded
+artifact, never an arbitrary checkout. The gate formats only its separately attached,
 standalone `btrfs-test.qcow2` when the guest reports that disk is blank and unmounted; an existing
 filesystem signature is accepted only when it is already Btrfs. The test disk is never selected
 from a host device path.
 
 ## Installation and incident diagnostics
 
-Before changing a production host, verify the artifact signature and manifest using the trusted
-public key. Do not install an artifact that fails verification:
+Before a production host is changed, the online Debian installer obtains the expected archive
+SHA-256 from the public HomeKhelper GitHub Release API over HTTPS and rejects a mismatch before
+extraction. No HomeKhelper artifact-signing key or external signature authority is used. A public
+release asset must exist first; none is published yet. For a generation directory received from a
+builder, `corec verify` checks its format, platform and payload hashes:
 
 ```bash
 corec verify /path/to/generation
 ```
+
+Generation v3 payload hashes establish consistency with the generation manifest, not who produced
+it. Existing v2 generations are only accepted from the protected managed generation root for local
+rollback compatibility; a v2 bundle cannot be imported as a new artifact. The GitHub archive digest
+does not authenticate plugin catalogs or remote builder identity. The catalog format can bind
+packages to exact GitHub repository commits, but the official catalog and plugin package set have
+not been published and plugin installation is not yet a production-supported path.
 
 After installation, run the installed read-only diagnostic check first. It verifies installed
 binary and systemd-unit digests against the root-owned inventory written by the installer, then

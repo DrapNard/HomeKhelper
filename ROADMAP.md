@@ -3,6 +3,15 @@
 HomeKhelper is **pre-alpha**. This document reports implementation reality, not product promises.
 A feature is only marked done when it has the intended security boundary and automated coverage.
 
+**Current artifact trust model (2026-12-01):** generation v3 manifests are hash-only; there is no
+HomeKhelper signing authority for generations or release packages. The Debian installer verifies a
+public GitHub Release archive against the SHA-256 digest returned by GitHub's HTTPS Releases API.
+No public HomeKhelper release or official plugin catalog is published yet. References below to
+“signed candidates” describe historical disposable test artifacts produced under the former
+acceptance-signature setup; they are evidence for those old test runs, not a requirement or trust
+mechanism for current builds. Protocol signatures such as OIDC tokens and node enrollment are
+separate from artifact signing.
+
 Status: **Done** = implemented and tested; **Partial** = useful foundation but an essential
 vertical path is absent; **Planned** = agreed direction, not implemented.
 
@@ -25,10 +34,11 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   Podman under the tested ACL flow, and Btrfs generation rollback passed on an earlier acceptance
   candidate.
   Compose now coordinates private and shared volume migrations across a whole stack in source and
-  targeted rollback fixtures. The latest signed Debian 13 Btrfs candidate also passed the two-service
+  targeted rollback fixtures. An earlier Debian 13 Btrfs acceptance candidate passed the two-service
   Podman migration browser gate, including injected copy failure, rollback and a successful retry,
-  plus the authenticated candidate UI suite. Remaining work is release-wide qualification and a
-  production update trust root/channel. OpenVSCode and distributed-node work are outside this focus.
+  plus the authenticated candidate UI suite. Remaining work is release-wide qualification on the
+  current source and publication of the first public GitHub release asset. OpenVSCode and
+  distributed-node work are outside this focus.
 
 ## Phase 1 — identity, policy and secrets
 
@@ -69,7 +79,7 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   throttling and session/token revocation. API/auth/UI tests cover the flow, including fail-closed
   audit errors; an isolated current-source HTTPS Chromium run now verifies wrong-code rejection,
   session revocation, code replay and replacement-password sign-in. A complete authenticated run
-  against the signed Debian release VM remains.
+  against a Debian candidate built with the current digest-based release flow remains.
 - **Done:** the administrator-configurable host step-up policy sets a 30–900 second lifetime and
   optional required passkey verification. Elevated plugin mutations and host-file access use this
   policy; device grants are app/plan/user/session scoped and cannot outlive its configured TTL.
@@ -153,7 +163,7 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   a UUID-bound rollback receipt, retained source data, and separately confirmed source retirement.
   Source-only contracts cover canonical non-nil UUID receipts, rollback ordering after a failed app
   replacement, a lost copy response without guessing a destructive receipt, and the typed retirement
-  request. The exact signed candidate `9b07edc` passed the full disposable Debian Btrfs migration
+  request. The historical acceptance candidate `9b07edc` passed the full disposable Debian Btrfs migration
   gate using real Podman 5.4.2: data and metadata preservation, ACL/xattrs, compression, UUID-bound
   receipt, active-workload and stale-receipt refusal, receipt-bound rollback, separately confirmed
   source retirement, recovery after helper interruption, and cleanup. No image pull ran; the
@@ -161,7 +171,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   default and now supports an explicit Podman runtime. Application-level multi-container migration
   coordination passed on signed candidate `d4ea9b4` in a disposable Debian guest with two real
   Podman services and Btrfs volumes, including lost-response rollback and a subsequent successful
-  migration. Changes committed after that candidate still need qualification as one signed artifact.
+  migration. Changes committed after that candidate still need qualification together on one exact
+  release candidate; the old candidate's temporary signature is historical test evidence only.
 - **Partial:** Btrfs production-host/rescue coverage beyond the disposable VM. The updated orphan-
   snapshot cleanup gate passed in a disposable Debian 13 guest on 2026-11-17, including nested-
   subvolume refusal; this does not replace production-host or rescue-media validation.
@@ -267,8 +278,8 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   exposing a password field; retry/error states have UI coverage. The browser gate now provisions
   and rotates a SecretStore-backed account, rejects an absent Unix identity while preserving its
   plan, and exercises enable/disable/removal. The live Chromium flow against provisioned Samba
-  passed on the signed Debian candidate recorded on 2026-11-26; this later source state still needs
-  its own signed-candidate release run. If old-secret deletion fails after rotation, the UI now
+  passed on the acceptance candidate recorded on 2026-11-26; this later source state still needs
+  its own candidate run under the current digest-based release flow. If old-secret deletion fails after rotation, the UI now
   warns and identifies the previous SecretStore key that still needs cleanup.
 - **Partial:** SMB backup publication now syncs staged directories bottom-up and the destination
   parent before retention; failures skip retention, with ordering and failure-injection tests.
@@ -381,7 +392,13 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
   disposable Debian 13 guests, separate QCOW2 Btrfs devices and loopback-bound QEMU sockets;
   it neither changes host routes/DNS/firewall nor exposes a public listener.
 
-## Phase 7 — V0 release gates
+## Phase 7 — Debian single-node V0 release gates
+
+This phase is scoped to one Debian 13 host with Btrfs-managed storage. The three-node laboratory,
+cross-host failover, macOS, Fedora, and SFTP are outside this release gate and remain separate
+follow-up work. Artifact integrity for this release path comes from the public GitHub Release
+SHA-256 digest over HTTPS; no external artifact-signing authority is required. The first public
+release asset and VM qualification of that exact digest-based install path are still pending.
 
 V0 needs all of the following:
 
@@ -396,35 +413,39 @@ V0 needs all of the following:
 6. Production installation, diagnostics, backup/restore runbooks and security review of every
    root-helper operation.
 7. End-to-end UI accessibility/mobile verification for normal users and administrators.
-8. The explicit [Linux V0 acceptance laboratory](docs/operations/linux-v0-acceptance.md),
-   including the three-node topology, on the exact candidate artifact. Optional providers must
-   have their own passing row or remain excluded/experimental.
+8. The Debian single-node installation and recovery paths, tested against the exact release archive
+   whose SHA-256 digest is published by GitHub. Optional providers must have their own passing row
+   or remain excluded/experimental. The three-node topology in the [Linux V0 acceptance
+   laboratory](docs/operations/linux-v0-acceptance.md) is not required for this single-node gate.
 
 ## Release operations
 
 ### Done
 
 - `make docs-check` validates the public operational documentation and release preflight inputs.
-- A release-readiness runbook records required clean-tree, signature, package, recovery and
-  performance checks before publishing an artifact.
+- A release-readiness runbook records clean-tree, GitHub release-digest, package-integrity,
+  recovery and performance checks before publishing an artifact; it does not require an external
+  artifact-signing authority.
 - `tools/linux_ci_local.sh --plan` lists the Linux CI checks available locally and explicitly marks
   independent GitHub runner and ARM64 evidence as unverified. The script pins work to one CPU;
   the complete script has not been run on this worktree.
-- The native ARM64 attestation gate now refuses dirty sources, builds two independent extractions
-  offline with the pinned toolchain, compares executable hashes and signs/verifies provenance.
-  Fixture tests pass, but this x86_64 host has no ARM64 Linux target or linker; a native ARM64
-  builder and a second independent host are still required for real evidence.
+- The native ARM64 build-manifest gate refuses dirty sources, builds two independent extractions
+  offline with the pinned toolchain and compares executable hashes. It is an integrity/reproducibility
+  check, not signed builder provenance. Fixture tests pass, but this x86_64 host has no ARM64 Linux
+  target or linker; a native ARM64 builder and a second independent host are still required for real
+  evidence.
 - Source-only activation tests cover an unexpected generation pointer and journal write failure
   after snapshot; they do not replace the Btrfs crash/rollback VM gate.
 
 ### Remaining
 
 - Run the full release preflight and performance budget on each supported release artifact.
-- **Partial:** the Btrfs generation VM gate now transfers and verifies a source-free signed
-  release archive before proving activation and rollback. It passed for the current signed Debian
-  candidate `b66837f`, including a health-check rollback and systemd recovery after interrupted
-  activation. Run it for the recorded prior release artifact and candidate digest as part of an
-  actual release sign-off.
+- **Partial:** the Btrfs generation VM gate transfers a source-free candidate archive, checks its
+  SHA-256 and payload hashes, then proves activation and rollback. The historical run on candidate
+  `b66837f` used a temporary acceptance signature before the current hash-only model; it passed
+  health-check rollback and systemd recovery after interrupted activation, but does not qualify
+  the current release flow. Re-run on the exact current release archive, record its GitHub-published
+  digest, and retain the result with the release record before sign-off.
 
 ## macOS implementation and cross-platform acceptance
 
@@ -435,8 +456,9 @@ Verified on the macOS test host, 2026-10-05:
 
 - Protected launchd installation: unprivileged daemon, root-owned executable/generation parents,
   private state directory and UID-authenticated privileged helper socket.
-- Real browser-session API flow (cookie/CSRF) through the helper and buildd installs a signed
-  generation. A modified payload is rejected without a completion receipt.
+- The historical real browser-session API flow (cookie/CSRF) through the helper and buildd
+  installed a signed acceptance generation. A modified payload was rejected without a completion
+  receipt; this 2026-10-05 evidence predates the current hash-only generation format.
 - Explicit encrypted-vault selection supports unattended services without a login Keychain;
   16 SecretStore tests pass on macOS. Keychain remains the interactive default. The fallback's
   local encryption key is not hardware-bound; actual Keychain integration needs separate evidence.
@@ -458,10 +480,11 @@ Remaining before claiming Linux/macOS parity:
 - Add managed-volume migration and other runtime adapters. APFS provisioning is exercised for
   Apple Container, but APFS volumes are not Btrfs subvolumes: do not claim unsupported
   compression or snapshot rollback.
-- Live signed launchd activation, failure rollback and recovery health gates pass. The
-  forced-failure fixture is a separately signed candidate based on `/usr/bin/false`, while the
-  recovery daemon continues to use its normal loopback health endpoint; SQLite integrity is
-  checked after rollback. Passing an intentionally dead health URL is not treated as evidence.
+- Historical signed launchd activation, failure rollback and recovery health gates passed on
+  2026-10-05. The forced-failure fixture was a separately signed acceptance candidate based on
+  `/usr/bin/false`; this is not the current generation trust model. The recovery daemon used its
+  normal loopback health endpoint and SQLite integrity was checked after rollback. Passing an
+  intentionally dead health URL is not treated as evidence.
 - Complete macOS runtime/share/VPN/DNS/proxy provider acceptance and UI end-to-end coverage.
   Portable compilation or inventory alone is not evidence of mutation/lifecycle parity.
 

@@ -11,9 +11,10 @@ use application_proxy::NodeApplicationProxy;
 use ed25519_dalek::VerifyingKey;
 use external_exposure::CoreExternalExposureIntegration;
 use homekhelper_api::{
-    ApiState, ExternalPluginController, ExternalPluginStatus, GenerationArtifactFile,
-    GenerationJobController, GenerationJobStatus, OidcApiConfiguration,
-    OidcProviderApiConfiguration, OpenVsCodeApiController, PasskeyApiConfiguration, router,
+    ApiState, CoreReleaseRefreshResult, ExternalPluginController, ExternalPluginStatus,
+    GenerationArtifactFile, GenerationJobController, GenerationJobStatus, OidcApiConfiguration,
+    OidcProviderApiConfiguration, OpenVsCodeApiController, PasskeyApiConfiguration,
+    PluginCatalogSnapshot, router,
 };
 use homekhelper_auth::HostAccessPolicy;
 #[cfg(target_os = "linux")]
@@ -296,7 +297,7 @@ struct ExternalPluginManifest {
     /// a V4 native callback with the bounded decision table.
     #[serde(default)]
     operations: Vec<NativePluginOperationContract>,
-    /// Signed resource ACL bindings resolved from WASM operation input before guest dispatch.
+    /// Generation-bound resource ACL bindings resolved from WASM operation input before guest dispatch.
     #[serde(default)]
     authorization_requirements: Vec<WasmPluginResourceBinding>,
     /// Optional data-only workspace/page/widget declarations. These are part of the generation
@@ -589,11 +590,19 @@ fn validate_plugin_install_generation(
     }
     let manifest: GenerationManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
     if manifest.unsigned.id != expected_generation_id
-        || !matches!(manifest.unsigned.format_version, 2 | 3)
+        || manifest.unsigned.format_version != 3
         || manifest.unsigned.target_os != std::env::consts::OS
         || manifest.unsigned.target_arch != std::env::consts::ARCH
+        || manifest.signature.is_some()
+        || manifest.unsigned.signing_public_key.is_some()
     {
         anyhow::bail!("install generation identity or target does not match the builder response")
+    }
+
+    let mut actual_payloads = BTreeMap::new();
+    collect_generation_payload_hashes(staged_directory, staged_directory, &mut actual_payloads)?;
+    if actual_payloads != manifest.unsigned.payload_sha256 {
+        anyhow::bail!("plugin builder generation bytes do not match its v3 digest inventory")
     }
 
     // `generation_plugin_manifest_paths` also validates plugin metadata, dependency ranges,
@@ -652,6 +661,12 @@ fn validate_plugin_install_generation(
         .context("requested plugin manifest is missing")?;
     let selected_manifest =
         read_external_plugin_manifest(&candidate.directory.join(selected_manifest_path))?;
+    let selected_payload_digest = candidate
+        .manifest
+        .unsigned
+        .payload_sha256
+        .get(&selected_manifest.payload.to_string_lossy().into_owned())
+        .context("requested plugin payload is absent from the generation hash inventory")?;
     let is_sha256 = |value: &str| {
         value.len() == 64
             && value
@@ -686,7 +701,7 @@ fn validate_plugin_install_generation(
         || selected_manifest
             .source_payload_sha256
             .as_deref()
-            .is_none_or(|value| !is_sha256(value))
+            .is_none_or(|value| !is_sha256(value) || value != selected_payload_digest)
         || selected_manifest
             .source_release_tag
             .as_deref()
@@ -812,6 +827,118 @@ fn validate_external_plugin_metadata(manifest: &ExternalPluginManifest) -> Resul
     Ok(())
 }
 
+fn validate_plugin_generation_provenance(
+    generation: &VerifiedGeneration,
+    manifest: &ExternalPluginManifest,
+) -> Result<()> {
+    let source_repository = manifest
+        .source_repository
+        .as_deref()
+        .context("generation plugin has no GitHub source repository")?;
+    let mut repository_parts = source_repository.split('/');
+    let owner = repository_parts.next().unwrap_or_default();
+    let repository = repository_parts.next().unwrap_or_default();
+    if owner.is_empty()
+        || repository.is_empty()
+        || repository_parts.next().is_some()
+        || ![owner, repository].iter().all(|part| {
+            part.len() <= 100
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    {
+        anyhow::bail!("generation plugin GitHub repository is invalid")
+    }
+
+    let source_commit = manifest
+        .source_commit
+        .as_deref()
+        .context("generation plugin has no pinned GitHub commit")?;
+    if source_commit.len() != 40 || !source_commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("generation plugin GitHub commit is invalid")
+    }
+
+    let source_manifest_path = manifest
+        .source_manifest_path
+        .as_deref()
+        .context("generation plugin has no source manifest path")?;
+    let source_payload_path = manifest
+        .source_payload_path
+        .as_deref()
+        .context("generation plugin has no source payload path")?;
+    if source_manifest_path.is_empty() || source_payload_path.is_empty() {
+        anyhow::bail!("generation plugin source paths cannot be empty")
+    }
+    let valid_source_path = |value: &str| {
+        value.len() <= 1024
+            && !value.starts_with('/')
+            && !value.contains('\\')
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_')
+            })
+            && value
+                .split('/')
+                .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+    };
+    if !valid_source_path(source_manifest_path)
+        || !valid_source_path(source_payload_path)
+        || source_manifest_path == source_payload_path
+    {
+        anyhow::bail!("generation plugin GitHub source paths are invalid")
+    }
+
+    let is_sha256 = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let source_manifest_digest = manifest
+        .source_manifest_sha256
+        .as_deref()
+        .context("generation plugin has no pinned source manifest digest")?;
+    let source_payload_digest = manifest
+        .source_payload_sha256
+        .as_deref()
+        .context("generation plugin has no pinned source payload digest")?;
+    if !is_sha256(source_manifest_digest) || !is_sha256(source_payload_digest) {
+        anyhow::bail!("generation plugin source digest is invalid")
+    }
+    let generation_payload_digest = generation
+        .manifest
+        .unsigned
+        .payload_sha256
+        .get(&manifest.payload.to_string_lossy().into_owned())
+        .context("generation plugin payload is absent from the generation hash inventory")?;
+    if source_payload_digest != generation_payload_digest {
+        anyhow::bail!("generation plugin payload digest differs from its GitHub release digest")
+    }
+
+    let release_tag = manifest
+        .source_release_tag
+        .as_deref()
+        .context("generation plugin has no pinned GitHub release tag")?;
+    let release_asset = manifest
+        .source_release_asset
+        .as_deref()
+        .context("generation plugin has no pinned GitHub release asset")?;
+    if release_tag.is_empty()
+        || release_tag.len() > 128
+        || !release_tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || release_asset.is_empty()
+        || release_asset.len() > 255
+        || release_asset.bytes().any(|byte| {
+            !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
+        })
+    {
+        anyhow::bail!("generation plugin GitHub release identity is invalid")
+    }
+    Ok(())
+}
+
 fn validate_packaged_plugin_ui(manifest: &ExternalPluginManifest) -> Result<()> {
     const MAX_UI_CONTRIBUTIONS: usize = 32;
     const MAX_UI_METADATA_BYTES: usize = 64 * 1024;
@@ -890,6 +1017,9 @@ fn validate_generation_plugin_manifest(
         .contains_key(manifest.payload.to_string_lossy().as_ref())
     {
         anyhow::bail!("external plugin payload is not covered by its generation manifest")
+    }
+    if generation.manifest.unsigned.format_version >= 3 {
+        validate_plugin_generation_provenance(generation, manifest)?;
     }
     match manifest.kind {
         ExternalPluginKind::Native => {
@@ -1298,6 +1428,10 @@ struct GenerationJobFile {
     format_version: u32,
     activate: bool,
     #[serde(default)]
+    core_release_tag: Option<String>,
+    #[serde(default)]
+    core_release_prepared: bool,
+    #[serde(default)]
     plugin_operation: Option<String>,
     #[serde(default)]
     plugin_id: Option<String>,
@@ -1457,15 +1591,20 @@ impl UnixSocketGenerationJobController {
         if current_status.state == "completed" {
             return Ok(current_status);
         }
-        if !self
-            .inbox
-            .join(id.to_string())
-            .join("generation/generation.json")
-            .is_file()
-        {
-            anyhow::bail!("generation artifact is not staged")
-        }
-        let generation_id = self.staged_generation_id(id)?;
+        let generation_id = if job.core_release_prepared {
+            job.generation_id
+                .context("prepared core release job has no candidate generation ID")?
+        } else {
+            if !self
+                .inbox
+                .join(id.to_string())
+                .join("generation/generation.json")
+                .is_file()
+            {
+                anyhow::bail!("generation artifact is not staged")
+            }
+            self.staged_generation_id(id)?
+        };
         self.update_job(id, "installing", Some(generation_id), None)?;
         if let Err(error) = self.start_worker(id).await {
             self.update_job(
@@ -1506,6 +1645,7 @@ impl UnixSocketGenerationJobController {
                 return GenerationJobStatus {
                     id: id.to_string(),
                     activate: job.activate,
+                    core_release_tag: job.core_release_tag.clone(),
                     state: "failed".into(),
                     generation_id,
                     message: result.message.or_else(|| {
@@ -1525,6 +1665,7 @@ impl UnixSocketGenerationJobController {
                 return GenerationJobStatus {
                     id: id.to_string(),
                     activate: job.activate,
+                    core_release_tag: job.core_release_tag.clone(),
                     state: "completed".into(),
                     generation_id,
                     message: None,
@@ -1541,6 +1682,7 @@ impl UnixSocketGenerationJobController {
         GenerationJobStatus {
             id: id.to_string(),
             activate: job.activate,
+            core_release_tag: job.core_release_tag.clone(),
             state: if let Some(state) = &job.state {
                 state.clone()
             } else if artifact.is_file() {
@@ -1716,6 +1858,83 @@ impl UnixSocketGenerationJobController {
         .await
         .context("generation deployment worker timed out")?
     }
+
+    async fn refresh_core_release(&self, tag: &str) -> Result<CoreReleaseRefreshResult> {
+        let request = serde_json::to_vec(&PrivilegedRequest::RefreshCoreRelease {
+            tag: tag.to_owned(),
+        })?;
+        let socket = self.socket.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(115), async move {
+            let mut stream = tokio::net::UnixStream::connect(&socket)
+                .await
+                .with_context(|| format!("connect privileged helper {}", socket.display()))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                anyhow::bail!("core release helper response exceeds limit")
+            }
+            match serde_json::from_slice::<PrivilegedResponse>(&response)? {
+                PrivilegedResponse::CoreReleaseRefreshed {
+                    tag: actual,
+                    target,
+                } if actual == tag => Ok(CoreReleaseRefreshResult {
+                    tag: actual,
+                    target,
+                    state: "snapshot_refreshed".into(),
+                }),
+                PrivilegedResponse::Rejected { message } => {
+                    anyhow::bail!("core release verification was rejected: {message}")
+                }
+                _ => anyhow::bail!("core release helper returned unexpected response"),
+            }
+        })
+        .await
+        .context("core release verification timed out")?
+    }
+
+    async fn prepare_core_release_worker(
+        &self,
+        job_id: uuid::Uuid,
+        tag: &str,
+    ) -> Result<uuid::Uuid> {
+        let request = serde_json::to_vec(&PrivilegedRequest::PrepareCoreRelease {
+            job_id,
+            tag: tag.to_owned(),
+        })?;
+        let socket = self.socket.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(9 * 60), async move {
+            let mut stream = tokio::net::UnixStream::connect(&socket)
+                .await
+                .with_context(|| format!("connect privileged helper {}", socket.display()))?;
+            stream.write_all(&request).await?;
+            stream.shutdown().await?;
+            let mut response = Vec::new();
+            stream
+                .take(homekhelper_privileged::MAX_REQUEST_BYTES + 1)
+                .read_to_end(&mut response)
+                .await?;
+            if response.len() as u64 > homekhelper_privileged::MAX_REQUEST_BYTES {
+                anyhow::bail!("core release preparation response exceeds limit")
+            }
+            match serde_json::from_slice::<PrivilegedResponse>(&response)? {
+                PrivilegedResponse::CoreReleaseCandidatePrepared {
+                    job_id: actual_job,
+                    generation_id,
+                } if actual_job == job_id => Ok(generation_id),
+                PrivilegedResponse::Rejected { message } => {
+                    anyhow::bail!("core release preparation was rejected: {message}")
+                }
+                _ => anyhow::bail!("core release helper returned unexpected response"),
+            }
+        })
+        .await
+        .context("core release candidate preparation timed out")?
+    }
 }
 
 #[async_trait::async_trait]
@@ -1747,8 +1966,99 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         Ok(jobs)
     }
 
+    async fn refresh_core_release(&self, tag: &str) -> Result<CoreReleaseRefreshResult> {
+        UnixSocketGenerationJobController::refresh_core_release(self, tag).await
+    }
+
+    async fn prepare_core_release(
+        &self,
+        raw_job_id: &str,
+        tag: &str,
+    ) -> Result<GenerationJobStatus> {
+        let _mutation_guard = self.generation_mutation_lock.lock().await;
+        let id = uuid::Uuid::parse_str(raw_job_id).context("invalid core release job ID")?;
+        let version = tag.strip_prefix('v').unwrap_or_default();
+        if tag.len() > 128 || version.contains('+') || semver::Version::parse(version).is_err() {
+            anyhow::bail!("core release tag must be a semantic version without build metadata")
+        }
+        self.valid_result_directory()?;
+        self.ensure_private_inbox()?;
+        let mut job = self.read_job(id)?;
+        if job.plugin_operation.is_some() {
+            anyhow::bail!("core release preparation cannot reuse a plugin generation job")
+        }
+        if let Some(existing_tag) = job.core_release_tag.as_deref()
+            && existing_tag != tag
+        {
+            anyhow::bail!("core release job is already bound to another tag")
+        }
+        if job.core_release_prepared {
+            return Ok(self.status(id, &job));
+        }
+        if matches!(job.state.as_deref(), Some("installing" | "completed")) {
+            anyhow::bail!("core release job has already entered deployment")
+        }
+
+        let job_directory = self.inbox.join(id.to_string());
+        match fs::create_dir(&job_directory) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&job_directory, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("create core release job directory"),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::symlink_metadata(&job_directory)?;
+            // SAFETY: geteuid has no pointer arguments or side effects.
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o7777 != 0o700
+            {
+                anyhow::bail!("core release job directory must be a private daemon-owned directory")
+            }
+        }
+
+        job.core_release_tag = Some(tag.to_owned());
+        job.state = Some("preparing".into());
+        job.message = None;
+        self.persist_job(id, &job)?;
+        match self.prepare_core_release_worker(id, tag).await {
+            Ok(generation_id) => {
+                job.core_release_prepared = true;
+                job.generation_id = Some(generation_id);
+                job.state = Some("staged".into());
+                job.message = None;
+                self.persist_job(id, &job)?;
+                Ok(self.status(id, &job))
+            }
+            Err(error) => {
+                job.state = Some("failed".into());
+                job.message = Some(
+                    "Core release candidate preparation failed; retry the same job or inspect the server journal.".into(),
+                );
+                self.persist_job(id, &job)?;
+                Err(error)
+            }
+        }
+    }
+
     fn plugin_builder_configured(&self) -> bool {
         self.plugin_builder.is_some()
+    }
+
+    async fn plugin_catalog(&self) -> Result<PluginCatalogSnapshot> {
+        self.plugin_builder
+            .as_ref()
+            .context("verified plugin builder is not configured")?
+            .catalog_snapshot()
+            .await
     }
 
     async fn install_plugin(
@@ -1781,6 +2091,8 @@ impl GenerationJobController for UnixSocketGenerationJobController {
             let job = GenerationJobFile {
                 format_version: GENERATION_JOB_FORMAT_VERSION,
                 activate: true,
+                core_release_tag: None,
+                core_release_prepared: false,
                 plugin_operation: Some("install".into()),
                 plugin_id: Some(plugin_id.to_owned()),
                 version_requirement: Some(requirement.clone()),
@@ -1898,6 +2210,8 @@ impl GenerationJobController for UnixSocketGenerationJobController {
             let job = GenerationJobFile {
                 format_version: GENERATION_JOB_FORMAT_VERSION,
                 activate: true,
+                core_release_tag: None,
+                core_release_prepared: false,
                 plugin_operation: Some("remove".into()),
                 plugin_id: Some(plugin_id.to_owned()),
                 version_requirement: None,
@@ -1970,6 +2284,8 @@ impl GenerationJobController for UnixSocketGenerationJobController {
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate,
+            core_release_tag: None,
+            core_release_prepared: false,
             plugin_operation: None,
             plugin_id: None,
             version_requirement: None,
@@ -3233,6 +3549,8 @@ mod tests {
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate: false,
+            core_release_tag: None,
+            core_release_prepared: false,
             plugin_operation: None,
             plugin_id: None,
             version_requirement: None,
@@ -3475,7 +3793,7 @@ mod tests {
     fn generation_fixture_with_dependencies(
         directory: &Path,
         generation_id: uuid::Uuid,
-        signing_key: &SigningKey,
+        _signing_key: &SigningKey,
         plugins: &[(&str, &str)],
         dependencies: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> VerifiedGeneration {
@@ -3484,6 +3802,7 @@ mod tests {
         for (id, payload) in plugins {
             let manifest_path = format!("plugins/{id}.json");
             let payload_path = format!("plugins/payloads/{id}.wasm");
+            let payload_digest = format!("{:x}", sha2::Sha256::digest(payload.as_bytes()));
             let plugin_manifest = serde_json::json!({
                 "format_version": 1,
                 "plugin_api_version": EXTERNAL_PLUGIN_API_VERSION,
@@ -3498,7 +3817,7 @@ mod tests {
                 "source_manifest_path": "plugin.json",
                 "source_manifest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 "source_payload_path": "plugin.wasm",
-                "source_payload_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                "source_payload_sha256": payload_digest,
                 "source_release_tag": "v1.0.0",
                 "source_release_asset": "plugin.wasm",
                 "dependencies": dependencies.get(*id).cloned().unwrap_or_default(),
@@ -3517,17 +3836,14 @@ mod tests {
         }
         let unsigned = UnsignedGenerationManifest {
             id: generation_id,
-            format_version: 2,
+            format_version: 3,
             homekhelper_version: "test".into(),
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
             source_digest: "test-source-digest".into(),
             payload_sha256,
-            signing_public_key: Some(hex(&signing_key.verifying_key().to_bytes())),
+            signing_public_key: None,
         };
-        let signature = hex(&signing_key
-            .sign(&serde_json::to_vec(&unsigned).unwrap())
-            .to_bytes());
         fs::write(
             directory.join("generation.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -3538,8 +3854,6 @@ mod tests {
                 "target_arch": unsigned.target_arch,
                 "source_digest": unsigned.source_digest,
                 "payload_sha256": unsigned.payload_sha256,
-                "signing_public_key": unsigned.signing_public_key,
-                "signature": signature,
             }))
             .unwrap(),
         )
@@ -3548,7 +3862,7 @@ mod tests {
             directory: directory.into(),
             manifest: GenerationManifest {
                 unsigned,
-                signature: Some(signature),
+                signature: None,
             },
         }
     }
@@ -3672,6 +3986,33 @@ mod tests {
             .is_ok()
         );
 
+        let tampered_candidate = generation_fixture(
+            &root.join("tampered-candidate"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[
+                ("example.notify", "notify-v2"),
+                ("example.files", "files-v1"),
+            ],
+        );
+        fs::write(
+            tampered_candidate
+                .directory
+                .join("plugins/payloads/example.notify.wasm"),
+            b"bytes that are not in the v3 generation inventory",
+        )
+        .unwrap();
+        assert!(
+            validate_plugin_install_generation(
+                Some(&base),
+                "example.notify",
+                "^1",
+                tampered_candidate.manifest.unsigned.id,
+                &tampered_candidate.directory,
+            )
+            .is_err()
+        );
+
         assert!(
             validate_plugin_install_generation(
                 Some(&base),
@@ -3758,6 +4099,44 @@ mod tests {
             )
             .is_err()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hash_only_plugin_generations_require_github_release_digest_provenance() {
+        let root = temporary_root();
+        let signing_key = SigningKey::from_bytes(&[44; 32]);
+        let mut generation = generation_fixture(
+            &root.join("generation"),
+            uuid::Uuid::new_v4(),
+            &signing_key,
+            &[("example.plugin", "release payload")],
+        );
+        assert!(generation_plugin_manifest_paths(&generation).is_ok());
+
+        let manifest_path = generation.directory.join("plugins/example.plugin.json");
+        let mut plugin_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        plugin_manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("source_payload_sha256");
+        let manifest_bytes = serde_json::to_vec(&plugin_manifest).unwrap();
+        fs::write(&manifest_path, &manifest_bytes).unwrap();
+        generation.manifest.unsigned.payload_sha256.insert(
+            "plugins/example.plugin.json".into(),
+            format!("{:x}", sha2::Sha256::digest(&manifest_bytes)),
+        );
+        assert!(generation_plugin_manifest_paths(&generation).is_err());
+
+        plugin_manifest["source_payload_sha256"] = serde_json::Value::String("b".repeat(64));
+        let manifest_bytes = serde_json::to_vec(&plugin_manifest).unwrap();
+        fs::write(&manifest_path, &manifest_bytes).unwrap();
+        generation.manifest.unsigned.payload_sha256.insert(
+            "plugins/example.plugin.json".into(),
+            format!("{:x}", sha2::Sha256::digest(&manifest_bytes)),
+        );
+        assert!(generation_plugin_manifest_paths(&generation).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4044,6 +4423,8 @@ mod tests {
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate: true,
+            core_release_tag: None,
+            core_release_prepared: false,
             plugin_operation: None,
             plugin_id: None,
             version_requirement: None,
@@ -4087,6 +4468,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_pinned_core_release_stages_without_starting_or_activating_job() {
+        let root = temporary_root();
+        fs::create_dir_all(&root).unwrap();
+        let socket = root.join("privileged.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let controller =
+            UnixSocketGenerationJobController::new(&root.join("homekhelper.db"), socket);
+        let job = controller.create(false).await.unwrap();
+        let job_id = uuid::Uuid::parse_str(&job.id).unwrap();
+        let generation_id = uuid::Uuid::new_v4();
+
+        let worker = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await.unwrap();
+            let request: PrivilegedRequest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                request,
+                PrivilegedRequest::PrepareCoreRelease {
+                    job_id,
+                    tag: "v1.2.3".into(),
+                }
+            );
+            let response = serde_json::to_vec(&PrivilegedResponse::CoreReleaseCandidatePrepared {
+                job_id,
+                generation_id,
+            })
+            .unwrap();
+            stream.write_all(&response).await.unwrap();
+        });
+
+        let staged = controller
+            .prepare_core_release(&job.id, "v1.2.3")
+            .await
+            .unwrap();
+        assert_eq!(staged.state, "staged");
+        let expected_generation_id = generation_id.to_string();
+        assert_eq!(
+            staged.generation_id.as_deref(),
+            Some(expected_generation_id.as_str())
+        );
+        assert!(
+            !staged.activate,
+            "preparation never changes the activation choice"
+        );
+        let persisted = controller.read_job(job_id).unwrap();
+        assert!(persisted.core_release_prepared);
+        assert_eq!(persisted.core_release_tag.as_deref(), Some("v1.2.3"));
+        assert_eq!(persisted.state.as_deref(), Some("staged"));
+        worker.await.unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn plugin_install_metadata_is_durable_and_bound_to_its_job_id() {
         let root = temporary_root();
         fs::create_dir_all(&root).unwrap();
@@ -4101,6 +4536,8 @@ mod tests {
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate: true,
+            core_release_tag: None,
+            core_release_prepared: false,
             plugin_operation: Some("install".into()),
             plugin_id: Some("example.notify".into()),
             version_requirement: Some("^1.2.0".into()),
@@ -4141,6 +4578,8 @@ mod tests {
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate: true,
+            core_release_tag: None,
+            core_release_prepared: false,
             plugin_operation: Some("install".into()),
             plugin_id: Some("example.notify".into()),
             version_requirement: Some("^1.2.0".into()),
@@ -4220,6 +4659,8 @@ mod tests {
         let job = GenerationJobFile {
             format_version: GENERATION_JOB_FORMAT_VERSION,
             activate: false,
+            core_release_tag: None,
+            core_release_prepared: false,
             plugin_operation: None,
             plugin_id: None,
             version_requirement: None,
@@ -4372,6 +4813,10 @@ mod tests {
             wat::parse_str(r#"(module (func (export "run")))"#).unwrap(),
         )
         .unwrap();
+        let payload_digest =
+            |path: &Path| format!("{:x}", sha2::Sha256::digest(fs::read(path).unwrap()));
+        let example_payload_digest = payload_digest(&payload_path);
+        let provider_payload_digest = payload_digest(&dependency_payload_path);
         let plugin_manifest_path = plugin_directory.join("example.wasm.json");
         fs::write(
             &plugin_manifest_path,
@@ -4382,6 +4827,14 @@ mod tests {
                 "version": "1.0.0",
                 "kind": "wasm",
                 "payload": "plugins/payloads/example.wasm",
+                "source_repository": "example-owner/example-plugin",
+                "source_commit": "0123456789abcdef0123456789abcdef01234567",
+                "source_manifest_path": "plugin.json",
+                "source_manifest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "source_payload_path": "example.wasm",
+                "source_payload_sha256": example_payload_digest,
+                "source_release_tag": "v1.0.0",
+                "source_release_asset": "example.wasm",
                 "export": "run",
                 "invocation_abi_version": 2,
                 "capabilities": [],
@@ -4413,14 +4866,20 @@ mod tests {
                 "version": "1.0.0",
                 "kind": "wasm",
                 "payload": "plugins/payloads/provider.wasm",
+                "source_repository": "example-owner/example-plugin",
+                "source_commit": "0123456789abcdef0123456789abcdef01234567",
+                "source_manifest_path": "provider.json",
+                "source_manifest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "source_payload_path": "provider.wasm",
+                "source_payload_sha256": provider_payload_digest,
+                "source_release_tag": "v1.0.0",
+                "source_release_asset": "provider.wasm",
                 "export": "run",
                 "capabilities": [],
             })
             .to_string(),
         )
         .unwrap();
-        let signing_key = SigningKey::from_bytes(&[13; 32]);
-        let public_key = signing_key.verifying_key().to_bytes();
         let mut payload_sha256 = BTreeMap::new();
         for relative in [
             "plugins/example.wasm.json",
@@ -4438,15 +4897,14 @@ mod tests {
         }
         let unsigned = UnsignedGenerationManifest {
             id,
-            format_version: 2,
+            format_version: 3,
             homekhelper_version: "test".to_owned(),
             target_os: std::env::consts::OS.to_owned(),
             target_arch: std::env::consts::ARCH.to_owned(),
             source_digest: "test".to_owned(),
             payload_sha256,
-            signing_public_key: Some(hex(&public_key)),
+            signing_public_key: None,
         };
-        let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
         let manifest = serde_json::json!({
             "id": unsigned.id,
             "format_version": unsigned.format_version,
@@ -4455,8 +4913,6 @@ mod tests {
             "target_arch": unsigned.target_arch,
             "source_digest": unsigned.source_digest,
             "payload_sha256": unsigned.payload_sha256,
-            "signing_public_key": unsigned.signing_public_key,
-            "signature": hex(&signature.to_bytes()),
         });
         fs::write(
             directory.join("generation.json"),
@@ -4495,7 +4951,7 @@ mod tests {
         subject.username = "alice".into();
         core.policy
             .upsert_rule(&homekhelper_core::AclRule {
-                id: "signed-wasm-target-allow".into(),
+                id: "wasm-target-allow".into(),
                 priority: 10,
                 subject: homekhelper_core::AclSubject::User("alice".into()),
                 resource: "app:media".into(),
@@ -4505,7 +4961,7 @@ mod tests {
             .unwrap();
         core.policy
             .upsert_rule(&homekhelper_core::AclRule {
-                id: "signed-wasm-target-deny".into(),
+                id: "wasm-target-deny".into(),
                 priority: 100,
                 subject: homekhelper_core::AclSubject::User("alice".into()),
                 resource: "app:media".into(),
@@ -4525,16 +4981,16 @@ mod tests {
                 .await
                 .unwrap(),
             serde_json::json!(false),
-            "the signed WASM guest must receive the central author's deny decision"
+            "the hash-verified WASM guest must receive the central author's deny decision"
         );
-        core.policy.remove_rule("signed-wasm-target-deny").unwrap();
+        core.policy.remove_rule("wasm-target-deny").unwrap();
         assert_eq!(
             plugin
                 .invoke_with_context("run", input.clone(), invocation_context())
                 .await
                 .unwrap(),
             serde_json::json!(true),
-            "the same signed WASM guest must receive the central author's allow decision"
+            "the same hash-verified WASM guest must receive the central author's allow decision"
         );
         let controller =
             GenerationPluginController::new(Arc::clone(&core), Arc::new(generation)).unwrap();
@@ -4600,7 +5056,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn daemon_registers_a_signed_native_v3_c_abi_plugin() {
+    async fn daemon_registers_a_hash_verified_native_v3_c_abi_plugin() {
         let root = temporary_root();
         let id = uuid::Uuid::new_v4();
         let directory = root.join(id.to_string());
@@ -4625,6 +5081,10 @@ mod tests {
             "compile native plugin fixture: {}",
             String::from_utf8_lossy(&compiler.stderr)
         );
+        let payload_digest = format!(
+            "{:x}",
+            sha2::Sha256::digest(fs::read(&payload_path).unwrap())
+        );
         let plugin_manifest_path = plugin_directory.join("example.native.json");
         fs::write(
             &plugin_manifest_path,
@@ -4635,13 +5095,19 @@ mod tests {
                 "version": "1.0.0",
                 "kind": "native",
                 "payload": "plugins/payloads/example.native.so",
+                "source_repository": "example-owner/example-plugin",
+                "source_commit": "0123456789abcdef0123456789abcdef01234567",
+                "source_manifest_path": "plugin.json",
+                "source_manifest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "source_payload_path": "plugin.so",
+                "source_payload_sha256": payload_digest,
+                "source_release_tag": "v1.0.0",
+                "source_release_asset": "plugin.so",
             })
             .to_string(),
         )
         .unwrap();
 
-        let signing_key = SigningKey::from_bytes(&[14; 32]);
-        let public_key = signing_key.verifying_key().to_bytes();
         let mut payload_sha256 = BTreeMap::new();
         for relative in [
             "plugins/example.native.json",
@@ -4657,15 +5123,14 @@ mod tests {
         }
         let unsigned = UnsignedGenerationManifest {
             id,
-            format_version: 2,
+            format_version: 3,
             homekhelper_version: "test".to_owned(),
             target_os: std::env::consts::OS.to_owned(),
             target_arch: std::env::consts::ARCH.to_owned(),
             source_digest: "test".to_owned(),
             payload_sha256,
-            signing_public_key: Some(hex(&public_key)),
+            signing_public_key: None,
         };
-        let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
         let manifest = serde_json::json!({
             "id": unsigned.id,
             "format_version": unsigned.format_version,
@@ -4674,8 +5139,6 @@ mod tests {
             "target_arch": unsigned.target_arch,
             "source_digest": unsigned.source_digest,
             "payload_sha256": unsigned.payload_sha256,
-            "signing_public_key": unsigned.signing_public_key,
-            "signature": hex(&signature.to_bytes()),
         });
         fs::write(
             directory.join("generation.json"),
@@ -4875,7 +5338,7 @@ mod tests {
                 "operation": {
                     "id": "check",
                     "title": "Check target access",
-                    "description": "Check a signed resource binding through central policy.",
+                    "description": "Check a generation-bound resource binding through central policy.",
                     "kind": "query",
                     "capability": "app.open",
                     "input_example": {"resource":"worker", "target":"private"}

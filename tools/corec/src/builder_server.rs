@@ -386,10 +386,10 @@ pub(super) fn import_base(source: &Path, cache: &Path, id: Uuid) -> Result<()> {
             if cached.unsigned.id != id
                 || serde_json::to_vec(&cached.unsigned)? != serde_json::to_vec(&manifest.unsigned)?
             {
-                bail!("a different signed base generation already uses this cache ID")
+                bail!("a different verified base generation already uses this cache ID")
             }
             // A retry after a lost response or a directory-sync error is safe only when the
-            // existing generation has the exact same verified signed manifest.
+            // existing generation has the exact same verified hash manifest.
             return Ok(());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1375,7 +1375,7 @@ async fn build_from_base_with_registry_transport(
         let daemon = base.join("bin/homekhelperd");
         let web = base.join("web");
         assemble_generation_from(&daemon, &web, &output, &plugin_sources, &migrations)
-            .context("assemble generation from cached base and signed plugins")?;
+            .context("assemble generation from cached base and GitHub-provenance plugins")?;
         let mut changed_ids = replacement_ids.clone();
         changed_ids.insert(plugin_id.to_owned());
         restore_unchanged_base_payloads(&base, &output, &changed_ids, &replacement_ids)
@@ -1506,7 +1506,7 @@ fn restore_unchanged_base_payloads(
                         bail!("assembled generation payload is not a regular file")
                     }
                     // Replace only the validated regular file inside this private,
-                    // not-yet-signed output tree; assembled copies can be read-only.
+                    // not-yet-hashed output tree; assembled copies can be read-only.
                     fs::remove_file(&destination)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2089,7 +2089,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_authentication_is_required_before_unavailable_builder_response() {
+    async fn request_authentication_and_capacity_gate_precede_payload_validation() {
         let state_dir = std::env::temp_dir().join(format!("corec-builder-auth-{}", Uuid::new_v4()));
         fs::create_dir(&state_dir).unwrap();
         let state = BuilderState {
@@ -2124,7 +2124,7 @@ mod tests {
             format!("Bearer {TEST_BUILDER_TOKEN}").parse().unwrap(),
         );
         let accepted = handle_request(State(state), valid, Bytes::from_static(b"{}")).await;
-        assert_eq!(accepted.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(accepted.status(), StatusCode::UNPROCESSABLE_ENTITY);
         fs::remove_dir_all(state_dir).unwrap();
     }
 

@@ -90,6 +90,42 @@ grep -Fxq 'target linux-x86_64' "$extracted_package/RELEASE-METADATA.txt"
 test -f "$extracted_package/CORE-PAYLOADS.json"
 test -f "$extracted_package/web/app.js"
 test -f "$temporary_directory/first-core-payloads.json"
+cmp --silent "$temporary_directory/first-core-payloads.json" \
+    "$extracted_package/CORE-PAYLOADS.json"
+
+# The published sidecar must match the verified manifest inside the archive. A mismatch fails
+# the release gate before the later release-creation/upload step can make anything public.
+readonly mismatched_payload_asset="$temporary_directory/mismatched-core-payloads.json"
+readonly mismatched_payload_checksum="$mismatched_payload_asset.sha256"
+readonly publish_marker="$temporary_directory/release-was-published"
+cp -- "$temporary_directory/first-core-payloads.json" "$mismatched_payload_asset"
+(
+    cd -- "$temporary_directory"
+    sha256sum -- "$(basename "$mismatched_payload_asset")" \
+        > "$(basename "$mismatched_payload_checksum")"
+)
+printf ' ' >> "$mismatched_payload_asset"
+if (
+    cd -- "$temporary_directory"
+    sha256sum --check --strict "$(basename "$mismatched_payload_checksum")" >/dev/null 2>&1 \
+        && cmp --silent "$mismatched_payload_asset" "$extracted_package/CORE-PAYLOADS.json"
+); then
+    touch -- "$publish_marker"
+fi
+[[ ! -e $publish_marker ]]
+(
+    cd -- "$temporary_directory"
+    sha256sum -- "$(basename "$mismatched_payload_asset")" \
+        > "$(basename "$mismatched_payload_checksum")"
+)
+if (
+    cd -- "$temporary_directory"
+    sha256sum --check --strict "$(basename "$mismatched_payload_checksum")" >/dev/null \
+        && cmp --silent "$mismatched_payload_asset" "$extracted_package/CORE-PAYLOADS.json"
+); then
+    touch -- "$publish_marker"
+fi
+[[ ! -e $publish_marker ]]
 test -x "$extracted_package/packaging/homekhelper-diagnostics.sh"
 test -x "$extracted_package/packaging/install-verified-debian.sh"
 test -x "$extracted_package/packaging/install-from-url.sh"

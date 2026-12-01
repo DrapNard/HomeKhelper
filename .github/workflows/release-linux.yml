@@ -82,13 +82,27 @@ jobs:
               "$artifact_directory/homekhelper-wasm-component-worker"
           fi
           tools/release_package.sh "$artifact_directory" "$RELEASE_VERSION" "$TARGET" "$archive"
-          sha256sum -- "$archive" >"$archive.sha256"
+          payload_manifest="${archive%.tar}-core-payloads.json"
           readonly verification_directory="$RUNNER_TEMP/homekhelper-verify"
           mkdir -m 0700 "$verification_directory"
-          package_root=$(packaging/verify-release.sh "$archive" "$(cut -d ' ' -f1 "$archive.sha256")" \
+          archive_digest=$(sha256sum -- "$archive")
+          archive_digest=${archive_digest%% *}
+          package_root=$(packaging/verify-release.sh "$archive" "$archive_digest" \
             "$verification_directory")
           [[ $(grep --fixed-strings --only-matching "target $TARGET" \
             "$package_root/RELEASE-METADATA.txt") == "target $TARGET" ]]
+          cmp --silent "$payload_manifest" "$package_root/CORE-PAYLOADS.json" || {
+            printf '%s\n' 'published core payload manifest differs from the verified release archive' >&2
+            exit 1
+          }
+          # Keep checksum paths relative so they remain valid after the artifact moves to the
+          # separate release-publication job.
+          (
+            cd "$RUNNER_TEMP"
+            sha256sum -- "$(basename "$archive")" >"$(basename "$archive").sha256"
+            sha256sum -- "$(basename "$payload_manifest")" \
+              >"$(basename "$payload_manifest").sha256"
+          )
           printf 'Release archive %s verified locally.\n' "$(basename "$archive")"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -122,12 +136,18 @@ jobs:
             archive="$assets_directory/homekhelper-v$release_version-$target.tar"
             checksum="$archive.sha256"
             payload_manifest="$assets_directory/homekhelper-v$release_version-$target-core-payloads.json"
+            payload_checksum="$payload_manifest.sha256"
             [[ -f $archive && ! -L $archive && -f $checksum && ! -L $checksum \
-              && -f $payload_manifest && ! -L $payload_manifest ]] || {
+              && -f $payload_manifest && ! -L $payload_manifest \
+              && -f $payload_checksum && ! -L $payload_checksum ]] || {
               printf 'release asset set is incomplete for %s\n' "$target" >&2
               exit 1
             }
-            (cd "$assets_directory" && sha256sum --check --strict "$(basename "$checksum")")
+            (
+              cd "$assets_directory"
+              sha256sum --check --strict "$(basename "$checksum")"
+              sha256sum --check --strict "$(basename "$payload_checksum")"
+            )
             python3 -m json.tool "$payload_manifest" >/dev/null
           done
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then

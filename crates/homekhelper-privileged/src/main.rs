@@ -58,6 +58,12 @@ use std::{
 /// from daemon state: losing daemon state must never turn an administrator interface into a
 /// deletable one.
 const PRIVILEGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper-privileged";
+#[cfg(target_os = "linux")]
+const CORE_RELEASE_PREPARED_ROOT: &str = "/var/lib/homekhelper-privileged/core-release-prepared";
+#[cfg(target_os = "linux")]
+const CORE_RELEASE_PREPARE_ENV_ROOT: &str = "/run/homekhelper/core-release-prepare";
+#[cfg(target_os = "linux")]
+const CORE_RELEASE_CANDIDATE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Optional administrator provisioned libvirt mapping. It must be root-owned and not writable
 /// by group or other users; only this allowlist may be controlled by the helper.
 const LIBVIRT_FENCING_CONFIG_FILE: &str = "/etc/homekhelper/libvirt-fencing.json";
@@ -4754,6 +4760,120 @@ impl SystemActions for LinuxActions {
         Ok(())
     }
 
+    fn refresh_core_release(&self, tag: &str, target: &str) -> Result<()> {
+        // Network access for the GitHub request lives only in this dedicated, sandboxed
+        // one-shot. The helper passes a validated semantic-version tag as a systemd instance;
+        // repository, URL, corec path, target, and snapshot path are fixed by packaged units.
+        let unit = match target {
+            "linux-x86_64" => format!("homekhelper-core-release-refresh@{tag}.service"),
+            "linux-aarch64" => {
+                format!("homekhelper-core-release-refresh-arm64@{tag}.service")
+            }
+            _ => bail!("core release refresh target is unsupported"),
+        };
+        run_podman_systemctl(&["start", &unit], Duration::from_secs(110))
+            .context("run the isolated HomeKhelper GitHub release verifier")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_core_release(
+        &self,
+        job_id: uuid::Uuid,
+        tag: &str,
+        target: &str,
+    ) -> Result<uuid::Uuid> {
+        use std::os::unix::fs::MetadataExt;
+
+        let version = tag.strip_prefix('v').unwrap_or_default();
+        if tag.len() > 128 || version.contains('+') || semver::Version::parse(version).is_err() {
+            bail!("core release preparation tag is invalid")
+        }
+        let unit_template = match target {
+            "linux-x86_64" => "homekhelper-core-release-prepare",
+            "linux-aarch64" => "homekhelper-core-release-prepare-arm64",
+            _ => bail!("core release preparation target is unsupported"),
+        };
+
+        let prepared_root = Path::new(CORE_RELEASE_PREPARED_ROOT);
+        validate_privileged_state_parent(
+            &Path::new(PRIVILEGED_STATE_DIRECTORY).join(".check"),
+            true,
+        )?;
+        match fs::symlink_metadata(prepared_root) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.uid() == 0
+                    && metadata.mode() & 0o777 == 0o700 => {}
+            Ok(_) => bail!("core release candidate root has unsafe ownership or permissions"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(prepared_root).context("create root-only core release directory")?;
+                fs::set_permissions(prepared_root, fs::Permissions::from_mode(0o700))?;
+                sync_directory(
+                    prepared_root
+                        .parent()
+                        .context("core release root has no parent")?,
+                )?;
+            }
+            Err(error) => return Err(error).context("inspect core release candidate root"),
+        }
+        prune_expired_core_release_candidates(prepared_root, job_id)?;
+
+        let job_directory = prepared_root.join(job_id.to_string());
+        let candidate = job_directory.join("generation");
+        if let Ok(metadata) = fs::symlink_metadata(&candidate) {
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != 0
+                || metadata.mode() & 0o077 != 0
+            {
+                bail!("existing core release candidate has unsafe metadata")
+            }
+            if let Ok(id) = read_root_core_release_candidate_id(&candidate) {
+                return Ok(id);
+            }
+        }
+        if let Ok(metadata) = fs::symlink_metadata(&job_directory) {
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != 0
+                || metadata.mode() & 0o077 != 0
+            {
+                bail!("existing core release job staging directory has unsafe metadata")
+            }
+            fs::remove_dir_all(&job_directory)
+                .context("remove incomplete root-owned core release candidate")?;
+        }
+        fs::create_dir(&job_directory).context("create root-only core release job directory")?;
+        fs::set_permissions(&job_directory, fs::Permissions::from_mode(0o700))?;
+
+        let env_root = Path::new(CORE_RELEASE_PREPARE_ENV_ROOT);
+        match fs::symlink_metadata(env_root) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.uid() == 0
+                    && metadata.mode() & 0o777 == 0o700 => {}
+            Ok(_) => bail!("core release service environment directory is unsafe"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(env_root).context("create private core release env directory")?;
+                fs::set_permissions(env_root, fs::Permissions::from_mode(0o700))?;
+            }
+            Err(error) => return Err(error).context("inspect core release service environment"),
+        }
+        let env_path = env_root.join(format!("{job_id}.env"));
+        let env = format!("HOMEKHELPER_CORE_RELEASE_TAG={tag}\n");
+        write_root_owned_atomic(&env_path, env.as_bytes(), 0o600)
+            .context("write private core release service parameters")?;
+        let unit = format!("{unit_template}@{job_id}.service");
+        let start = run_podman_systemctl(&["start", &unit], Duration::from_secs(8 * 60));
+        let remove_env = fs::remove_file(&env_path);
+        start.context("run the isolated root-pinned core release preparer")?;
+        remove_env.context("remove private core release service parameters")?;
+        let generation_id = read_root_core_release_candidate_id(&candidate)?;
+        Ok(generation_id)
+    }
+
     fn list_managed_volume_roots(&self) -> Result<Vec<ManagedVolumeRoot>> {
         list_managed_volume_roots()
     }
@@ -6427,6 +6547,90 @@ fn write_root_owned_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(target_os = "linux")]
+fn prune_expired_core_release_candidates(root: &Path, active_job: uuid::Uuid) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    for entry in fs::read_dir(root).context("list root-only core release candidates")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            bail!("core release candidate root contains a non-UTF-8 entry")
+        };
+        let Ok(job_id) = uuid::Uuid::parse_str(name) else {
+            bail!("core release candidate root contains an unexpected entry")
+        };
+        if job_id == active_job {
+            continue;
+        }
+        let path = entry.path();
+        let metadata =
+            fs::symlink_metadata(&path).context("inspect abandoned core release candidate")?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o077 != 0
+        {
+            bail!("abandoned core release candidate has unsafe metadata")
+        }
+        let expired = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= CORE_RELEASE_CANDIDATE_MAX_AGE);
+        if expired {
+            fs::remove_dir_all(&path).context("remove expired core release candidate")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_root_core_release_candidate_id(candidate: &Path) -> Result<uuid::Uuid> {
+    use std::os::unix::fs::MetadataExt;
+
+    let expected_root = Path::new(CORE_RELEASE_PREPARED_ROOT);
+    let job_directory = candidate
+        .parent()
+        .context("core release candidate has no job directory")?;
+    if job_directory.parent() != Some(expected_root) {
+        bail!("core release candidate is outside its fixed root-only directory")
+    }
+    for path in [expected_root, job_directory, candidate] {
+        let metadata = fs::symlink_metadata(path).context("inspect core release candidate path")?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o077 != 0
+        {
+            bail!("core release candidate directories must be root-only real directories")
+        }
+    }
+    let manifest = candidate.join("generation.json");
+    let metadata =
+        fs::symlink_metadata(&manifest).context("inspect prepared generation manifest")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != 0
+        || metadata.mode() & 0o022 != 0
+        || metadata.len() > 1024 * 1024
+    {
+        bail!("prepared generation manifest has unsafe metadata")
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).context("read prepared generation manifest")?)?;
+    let id = value
+        .get("id")
+        .or_else(|| {
+            value
+                .get("unsigned")
+                .and_then(|unsigned| unsigned.get("id"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .context("prepared generation manifest has no unsigned id")?;
+    uuid::Uuid::parse_str(id).context("prepared generation manifest id is invalid")
 }
 
 #[cfg(target_os = "linux")]
@@ -17472,9 +17676,6 @@ fn main() -> Result<()> {
                 | PrivilegedResponse::ManagedStateBackupSnapshotReleased { .. }) => {
                     println!("{}", serde_json::to_string(&response)?);
                 }
-                response @ PrivilegedResponse::CaddyRootCertificate { .. } => {
-                    println!("{}", serde_json::to_string(&response)?);
-                }
                 PrivilegedResponse::PowerScheduled { action } => {
                     println!("{}", serde_json::to_string(&action)?);
                 }
@@ -17484,6 +17685,10 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&response)?);
                 }
                 PrivilegedResponse::GenerationJobStarted { job_id } => println!("{job_id}"),
+                response @ (PrivilegedResponse::CoreReleaseRefreshed { .. }
+                | PrivilegedResponse::CoreReleaseCandidatePrepared { .. }) => {
+                    println!("{}", serde_json::to_string(&response)?);
+                }
                 PrivilegedResponse::ApfsVolumeManaged { volume } => {
                     println!("{}", serde_json::to_string(&volume)?);
                 }

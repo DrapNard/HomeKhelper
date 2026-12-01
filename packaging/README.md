@@ -51,6 +51,13 @@ repository or a previously installed release, never from an unverified archive.
 This installs the daemon and its isolated `homekhelper-buildd@.service` worker. The **Server
 settings → Updates** page submits system generations and trusted plugin builds through the daemon
 API; it never invokes shell commands from the browser.
+For core updates, the page first refreshes the root-pinned GitHub digest snapshot, downloads and
+stages the matching release as a hash-only generation, then presents a separate **Install
+generation** action. Activation remains the administrator's explicit choice and uses the existing
+health-gated rollback path. The network-enabled preparer writes only under the root-only
+`/var/lib/homekhelper-privileged/core-release-prepared` directory; buildd remains offline. A
+successfully installed candidate is removed, and abandoned root-only candidates are pruned after
+seven days when the next preparation begins.
 For a read-only readiness report, run `packaging/fedora-selinux-readiness.sh`. It fails closed if
 SELinux state cannot be determined and reports Enforcing as blocked until service integration has
 validated a dedicated policy. A permissive or disabled result is not evidence that such a policy is
@@ -94,7 +101,7 @@ Before replacing binaries or units, the installer writes a private, digest-check
 recovery manifest. A root-owned one-shot systemd service replays a complete pending snapshot at
 boot, before the daemon and privileged helper start. It restores files and unit enablement, then
 lets systemd start the recovered units normally. If power loss or a forced termination interrupts
-an upgrade while the host is running, the next signed installer run also replays that snapshot
+an upgrade while the host is running, the next installer run also replays that snapshot
 before starting a new transaction. The read-only diagnostic
 command is installed at `/usr/bin/homekhelper-diagnostics`; it checks installed file digests,
 service health and pending recovery state. It is covered by the same transactional rollback journal
@@ -153,8 +160,8 @@ arbitrary host paths.
 The default Linux artifact set uses the flat core-WASM runtime and omits Wasmtime. Component-model
 execution is an optional Linux package feature: include the separately built
 `homekhelper-wasm-component-worker` executable with both its service and socket templates. The
-release packager includes those three items together when the executable is present; the signed
-release verifier and installer reject incomplete sets. The candidate and source-based installer
+release packager includes those three items together when the executable is present; the release
+verifier and installer reject incomplete sets. The candidate and source-based installer
 VM build scripts compile the worker only when `HOMEKHELPER_BUILD_WASM_COMPONENT_WORKER=1` is set.
 Without the optional worker socket, core-WASM plugins continue to run and component-model plugin
 invocation reports that the worker is unavailable.
@@ -340,7 +347,7 @@ created local files from being exposed to other accounts. Install both
 `launchd/org.homekhelper.daemon.plist` and
 `launchd/org.homekhelper.generation-resolver.plist` as system daemons only after validating them
 with `plutil -lint`. The resolver is a narrow root-owned one-shot service: it atomically selects
-the package daemon or the signed current generation. The daemon remains unprivileged and executes
+the package daemon or the verified current generation. The daemon remains unprivileged and executes
 only that resolved link.
 
 The installer refuses the earlier layout with a daemon-owned parent, because the daemon could

@@ -237,6 +237,22 @@ enum Command {
         #[arg(long, default_value = "/etc/homekhelper/core-release.snapshot.json")]
         snapshot: PathBuf,
     },
+    /// Fetch the exact GitHub release archive, verify it against the root-pinned manifest, and
+    /// prepare a hash-only generation candidate while preserving installed plugin/migration data.
+    PrepareCoreRelease {
+        #[arg(long)]
+        tag: String,
+        #[arg(long, default_value = "linux-x86_64")]
+        target: String,
+        #[arg(long, default_value = "/var/lib/homekhelper-generations")]
+        root: PathBuf,
+        #[arg(long, default_value = "/etc/homekhelper/core-release.snapshot.json")]
+        snapshot: PathBuf,
+        /// Must be a new private staging directory. The regular deployment worker performs the
+        /// immutable install, snapshot, activation, health check, and rollback.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Verify a plugin-removal candidate changes only the requested plugin files.
     VerifyPluginRemoval {
         generation: PathBuf,
@@ -383,6 +399,9 @@ const MAX_PLUGIN_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_PLUGIN_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PLUGIN_CLOSURE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CORE_RELEASE_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CORE_RELEASE_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_CORE_RELEASE_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_CORE_RELEASE_LONG_NAME_BYTES: u64 = 4096;
 const MAX_CORE_RELEASE_PAYLOADS: usize = 4096;
 const HOMEKHELPER_RELEASE_REPOSITORY: &str = "DrapNard/HomeKhelper";
 const MAX_PLUGIN_CLOSURE_PACKAGES: usize = 256;
@@ -458,7 +477,7 @@ struct ExternalPluginSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invocation_abi_version: Option<u32>,
     /// Closed JSON Schema used by core WASM ABI v2 or component WIT ABI v3. The daemon validates
-    /// request JSON against this signed declaration before it reaches the guest.
+    /// request JSON against this generation-hash-bound declaration before it reaches the guest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_schema: Option<serde_json::Value>,
     #[serde(default)]
@@ -467,10 +486,11 @@ struct ExternalPluginSource {
     fuel: Option<u64>,
     #[serde(default)]
     max_memory_bytes: Option<usize>,
-    /// Signed resource ACL bindings resolved from WASM operation input before guest dispatch.
+    /// Resource ACL bindings resolved from WASM operation input before guest dispatch. The
+    /// generation payload inventory binds this declaration to the installed plugin bytes.
     #[serde(default)]
     authorization_requirements: Vec<WasmPluginResourceBinding>,
-    /// Native ABI V4 operation contracts, signed alongside the plugin payload.
+    /// Native ABI V4 operation contracts, covered by the generation payload inventory.
     #[serde(default)]
     operations: Vec<NativePluginOperationContract>,
     /// Required plugin package versions, keyed by plugin id and expressed as SemVer ranges.
@@ -490,7 +510,7 @@ const MIGRATION_NAMESPACE: &str = "generation.migrations";
 
 /// A deliberately small, data-only migration format.  Generation activation runs with the
 /// privileges necessary to stop and restart the service, so accepting arbitrary SQL or a shell
-/// script here would turn a signed package update into a broad privileged-command interface.
+/// script here would turn a provenance-checked package update into a broad privileged-command interface.
 /// These operations are enough to evolve HomeKhelper's namespaced state without creating that
 /// escape hatch.
 #[derive(Clone, Deserialize, Serialize)]
@@ -772,7 +792,7 @@ fn select_registry_package<'a>(
         .get(1)
         .is_some_and(|(_, version)| version.cmp_precedence(selected_version).is_eq())
     {
-        bail!("signed registry has ambiguous equal-precedence versions for {plugin_id}")
+        bail!("plugin catalog has ambiguous equal-precedence versions for {plugin_id}")
     }
     Ok(selected)
 }
@@ -1011,7 +1031,7 @@ fn registry_resource_url(index_url: &Url, relative_path: &str) -> Result<Url> {
         || !resource.username().is_empty()
         || resource.password().is_some()
     {
-        bail!("registry package URL escaped the signed registry origin")
+        bail!("registry package URL escaped the pinned catalog origin")
     }
     Ok(resource)
 }
@@ -1435,7 +1455,7 @@ async fn fetch_plugin_payload(
         .content_length()
         .is_some_and(|length| length != package.payload_size_bytes)
     {
-        bail!("registry plugin payload length does not match its signed index")
+        bail!("registry plugin payload length does not match its hash-pinned catalog")
     }
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -1457,7 +1477,7 @@ async fn fetch_plugin_payload(
     }
     file.sync_all().await?;
     if size != package.payload_size_bytes || hex(&digest.finalize()) != package.payload_sha256 {
-        bail!("registry plugin payload digest or size does not match its signed index")
+        bail!("registry plugin payload digest or size does not match its hash-pinned catalog")
     }
     Ok(())
 }
@@ -1574,7 +1594,7 @@ async fn fetch_registry_package(
             != Some(selected.source_manifest_sha256.as_str())
         || source.source_payload_sha256.as_deref() != Some(selected.payload_sha256.as_str())
     {
-        bail!("fetched plugin manifest does not match its signed registry entry")
+        bail!("fetched plugin manifest does not match its hash-pinned catalog entry")
     }
     validate_plugin_id(&source.id)?;
     validate_plugin_package_version(&source.version)?;
@@ -1762,14 +1782,14 @@ fn resolve_registry_dependency<'a>(
         candidates.sort_by(|left, right| right.1.cmp(&left.1));
         let Some((_, version)) = candidates.first().cloned() else {
             return Err(registry_dependency_conflict(format!(
-                "signed registry has no {plugin_id} package matching {requirement}"
+                "plugin catalog has no {plugin_id} package matching {requirement}"
             )));
         };
         if candidates
             .get(1)
             .is_some_and(|candidate| candidate.1.cmp(&version).is_eq())
         {
-            bail!("signed registry has ambiguous equal-precedence versions for {plugin_id}")
+            bail!("plugin catalog has ambiguous equal-precedence versions for {plugin_id}")
         }
         let mut last_conflict = None;
         for (package, _) in candidates {
@@ -1786,7 +1806,7 @@ fn resolve_registry_dependency<'a>(
                 )
                 .await?;
                 if hex(&Sha256::digest(&manifest_bytes)) != package.manifest_sha256 {
-                    bail!("registry plugin manifest digest does not match its signed index")
+                    bail!("registry plugin manifest digest does not match its hash-pinned catalog")
                 }
                 let source: ExternalPluginSource = serde_json::from_slice(&manifest_bytes)
                     .context("parse dependency plugin manifest")?;
@@ -1811,7 +1831,7 @@ fn resolve_registry_dependency<'a>(
                 validate_publish_source(&source)?;
                 validate_registry_path(&package.payload_path)?;
                 if source.dependencies.len() > registry.packages.len() {
-                    bail!("plugin dependency closure exceeds the signed registry package limit")
+                    bail!("plugin dependency closure exceeds the registry package limit")
                 }
 
                 let dependencies = source
@@ -2105,6 +2125,35 @@ async fn verify_generation_plugin_releases(generation: &Path) -> Result<()> {
         bail!("generation contains no plugin manifests to verify")
     }
     Ok(())
+}
+
+fn generation_has_plugin_manifests(generation: &Path) -> Result<bool> {
+    let plugin_root = generation.join("plugins");
+    let metadata = match fs::symlink_metadata(&plugin_root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("generation plugins path must be a real directory")
+    }
+    for entry in fs::read_dir(plugin_root)? {
+        let entry = entry?;
+        let metadata = entry.file_type()?;
+        if metadata.is_symlink() {
+            bail!("generation plugin directory cannot contain symbolic links")
+        }
+        if metadata.is_file()
+            && entry
+                .path()
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("json")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Clone)]
@@ -2438,6 +2487,689 @@ async fn fetch_core_release_snapshot(
         asset_sha256,
         manifest,
     })
+}
+
+struct BoundedAssetDigest {
+    expected_size: u64,
+    expected_sha256: String,
+    limit: u64,
+    copied: u64,
+    hasher: Sha256,
+}
+
+impl BoundedAssetDigest {
+    fn new(expected_size: u64, expected_sha256: &str, limit: u64) -> Result<Self> {
+        if expected_size == 0 || expected_size > limit || !valid_digest(expected_sha256) {
+            bail!("GitHub release asset has invalid size or SHA-256 metadata")
+        }
+        Ok(Self {
+            expected_size,
+            expected_sha256: expected_sha256.to_owned(),
+            limit,
+            copied: 0,
+            hasher: Sha256::new(),
+        })
+    }
+
+    fn update(&mut self, chunk: &[u8]) -> Result<()> {
+        self.copied = self.copied.saturating_add(chunk.len() as u64);
+        if self.copied > self.expected_size || self.copied > self.limit {
+            bail!("downloaded GitHub release asset exceeds its advertised size")
+        }
+        self.hasher.update(chunk);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.copied != self.expected_size || hex(&self.hasher.finalize()) != self.expected_sha256
+        {
+            bail!("downloaded GitHub release asset does not match its API size and SHA-256")
+        }
+        Ok(())
+    }
+}
+
+async fn download_core_release_archive(
+    tag: &str,
+    target: &str,
+    snapshot: &RootCoreReleaseSnapshot,
+    destination: &Path,
+) -> Result<()> {
+    let release = &snapshot.manifest;
+    if snapshot.repository != HOMEKHELPER_RELEASE_REPOSITORY
+        || release.tag != tag
+        || release.target != target
+        || !matches!(target, "linux-x86_64" | "linux-aarch64")
+    {
+        bail!("requested archive identity differs from the root-pinned core release")
+    }
+    let asset_name = format!("homekhelper-{tag}-{target}.tar");
+    validate_github_release_asset_name(&asset_name)?;
+    let client = github_source_client()?;
+    let api_url = format!(
+        "https://api.github.com/repos/{HOMEKHELPER_RELEASE_REPOSITORY}/releases/tags/{tag}"
+    );
+    let response = client
+        .get(api_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .context("fetch HomeKhelper GitHub release archive metadata")?;
+    let release_metadata: GithubReleaseMetadata =
+        serde_json::from_slice(&response_bytes_bounded(response, 4 * 1024 * 1024).await?)
+            .context("parse HomeKhelper GitHub release archive metadata")?;
+    if release_metadata.tag_name != tag {
+        bail!("GitHub returned a different core release tag")
+    }
+    let mut matching_assets = release_metadata
+        .assets
+        .iter()
+        .filter(|asset| asset.name == asset_name);
+    let asset = matching_assets
+        .next()
+        .context("GitHub release is missing the target archive")?;
+    if matching_assets.next().is_some() {
+        bail!("GitHub release contains duplicate target archives")
+    }
+    let api_digest = asset
+        .digest
+        .as_deref()
+        .and_then(|value| value.strip_prefix("sha256:"))
+        .context("GitHub Release API did not publish the archive SHA-256")?;
+    let (download_url, asset_size) = github_release_asset_metadata(
+        &release_metadata,
+        HOMEKHELPER_RELEASE_REPOSITORY,
+        tag,
+        &asset_name,
+        api_digest,
+    )?;
+    if asset_size == 0 || asset_size > MAX_CORE_RELEASE_ARCHIVE_BYTES {
+        bail!("GitHub core release archive exceeds its configured size limit")
+    }
+
+    let download_client = reqwest::Client::builder()
+        .user_agent(concat!("HomeKhelper/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            let host = url.host_str().unwrap_or_default();
+            let allowed = url.scheme() == "https"
+                && (host == "github.com"
+                    || host == "githubusercontent.com"
+                    || host.ends_with(".githubusercontent.com"));
+            if allowed && url.username().is_empty() && url.password().is_none() {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .context("build bounded GitHub release asset client")?;
+    let response = download_client
+        .get(download_url)
+        .send()
+        .await
+        .context("download HomeKhelper GitHub release archive")?;
+    let final_host = response.url().host_str().unwrap_or_default();
+    if !response.url().scheme().eq("https")
+        || !(final_host == "github.com" || final_host.ends_with(".githubusercontent.com"))
+    {
+        bail!("GitHub release archive redirected outside HTTPS GitHub asset hosts")
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length != asset_size)
+    {
+        bail!("GitHub release archive Content-Length differs from its API metadata")
+    }
+
+    let mut digest =
+        BoundedAssetDigest::new(asset_size, api_digest, MAX_CORE_RELEASE_ARCHIVE_BYTES)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options
+        .open(destination)
+        .context("create private core release archive staging file")?;
+    let transfer = async {
+        let mut response = response;
+        while let Some(chunk) = response.chunk().await? {
+            digest.update(&chunk)?;
+            output.write_all(&chunk)?;
+        }
+        output.sync_all()?;
+        digest.finish()?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if transfer.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    transfer.context("verify and store downloaded HomeKhelper release archive")
+}
+
+struct PrivateTemporaryDirectory(PathBuf);
+
+impl PrivateTemporaryDirectory {
+    fn create() -> Result<Self> {
+        let path =
+            std::env::temp_dir().join(format!("homekhelper-core-release-{}", Uuid::new_v4()));
+        fs::create_dir(&path).context("create private core release workspace")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for PrivateTemporaryDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tar_octal(field: &[u8], label: &str) -> Result<u64> {
+    if field.first().is_some_and(|byte| byte & 0x80 != 0) {
+        bail!("GNU tar base-256 {label} fields are unsupported")
+    }
+    let text = std::str::from_utf8(field).with_context(|| format!("invalid tar {label}"))?;
+    let text = text.trim_matches(|character| character == '\0' || character == ' ');
+    if text.is_empty() {
+        return Ok(0);
+    }
+    if !text.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        bail!("tar {label} is not octal")
+    }
+    u64::from_str_radix(text, 8).with_context(|| format!("parse tar {label}"))
+}
+
+fn tar_text_field(bytes: &[u8]) -> Result<&str> {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).context("tar path is not UTF-8")
+}
+
+fn tar_header_path(header: &[u8; 512]) -> Result<String> {
+    let name = tar_text_field(&header[..100])?;
+    let prefix = if &header[257..263] == b"ustar\0" {
+        tar_text_field(&header[345..500])?
+    } else {
+        ""
+    };
+    if name.is_empty() {
+        bail!("tar entry has an empty name")
+    }
+    Ok(if prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    })
+}
+
+fn validate_release_archive_path(path: &str, package_name: &str) -> Result<(PathBuf, bool)> {
+    let normalized = path.strip_suffix('/').unwrap_or(path);
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains('\\')
+        || normalized.split('/').any(|component| {
+            component.is_empty()
+                || matches!(component, "." | "..")
+                || !component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._@+-".contains(&byte))
+        })
+        || !(normalized == package_name || normalized.starts_with(&format!("{package_name}/")))
+    {
+        bail!("release archive contains a path outside its normalized package root")
+    }
+    Ok((PathBuf::from(normalized), path.ends_with('/')))
+}
+
+fn extract_verified_core_release_archive(
+    archive_path: &Path,
+    extraction_root: &Path,
+    package_name: &str,
+) -> Result<PathBuf> {
+    let metadata =
+        fs::symlink_metadata(archive_path).context("inspect verified release archive")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() == 0
+        || metadata.len() > MAX_CORE_RELEASE_ARCHIVE_BYTES
+        || metadata.len() % 512 != 0
+    {
+        bail!("verified release archive is not a bounded regular tar file")
+    }
+    let root_metadata = fs::symlink_metadata(extraction_root)
+        .context("inspect private release extraction directory")?;
+    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+        bail!("release extraction root must be a real private directory")
+    }
+    let mut reader = File::open(archive_path)?;
+    let mut extracted_bytes = 0u64;
+    let mut entry_count = 0usize;
+    let mut seen = BTreeSet::new();
+    let mut pending_long_name: Option<String> = None;
+    loop {
+        let mut header = [0u8; 512];
+        reader.read_exact(&mut header).context("read tar header")?;
+        if header.iter().all(|byte| *byte == 0) {
+            let mut end = [0u8; 512];
+            reader.read_exact(&mut end).context("read tar end marker")?;
+            if end.iter().any(|byte| *byte != 0) || pending_long_name.is_some() {
+                bail!("release tar has an invalid end marker")
+            }
+            let mut trailing = [0u8; 8192];
+            loop {
+                let count = reader.read(&mut trailing)?;
+                if count == 0 {
+                    break;
+                }
+                if trailing[..count].iter().any(|byte| *byte != 0) {
+                    bail!("release tar has non-zero data after its end marker")
+                }
+            }
+            break;
+        }
+
+        let expected_checksum = tar_octal(&header[148..156], "header checksum")?;
+        let calculated_checksum = header
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| {
+                if (148..156).contains(&index) {
+                    b' ' as u64
+                } else {
+                    u64::from(*byte)
+                }
+            })
+            .sum::<u64>();
+        if expected_checksum != calculated_checksum {
+            bail!("release tar header checksum is invalid")
+        }
+        let size = tar_octal(&header[124..136], "entry size")?;
+        let kind = header[156];
+        if kind == b'L' {
+            if pending_long_name.is_some() || size == 0 || size > MAX_CORE_RELEASE_LONG_NAME_BYTES {
+                bail!("release tar has an invalid GNU long-name entry")
+            }
+            let mut value = vec![0u8; size as usize];
+            reader.read_exact(&mut value)?;
+            let padding = (512 - size % 512) % 512;
+            let mut padding_bytes = vec![0u8; padding as usize];
+            reader.read_exact(&mut padding_bytes)?;
+            if padding_bytes.iter().any(|byte| *byte != 0) {
+                bail!("GNU long-name padding is invalid")
+            }
+            if value.last() != Some(&0) || value[..value.len() - 1].contains(&0) {
+                bail!("GNU long-name payload is malformed")
+            }
+            pending_long_name = Some(
+                std::str::from_utf8(&value[..value.len() - 1])
+                    .context("GNU long-name path is not UTF-8")?
+                    .to_owned(),
+            );
+            continue;
+        }
+
+        entry_count += 1;
+        if entry_count > MAX_CORE_RELEASE_ARCHIVE_ENTRIES {
+            bail!("release tar has too many entries")
+        }
+        let path_text = match pending_long_name.take() {
+            Some(path) => path,
+            None => tar_header_path(&header)?,
+        };
+        let (relative, trailing_slash) = validate_release_archive_path(&path_text, package_name)?;
+        let typeflag = kind;
+        let is_directory = typeflag == b'5' || (typeflag == 0 && trailing_slash);
+        if !(typeflag == 0 || typeflag == b'0' || typeflag == b'5') {
+            bail!("release tar contains a link, device, sparse file, or unsupported entry type")
+        }
+        if trailing_slash && typeflag != b'5' {
+            bail!("release tar regular-file path must not end with a slash")
+        }
+        if is_directory && size != 0 {
+            bail!("release tar directory entry unexpectedly contains data")
+        }
+        if !seen.insert(relative.clone()) {
+            bail!("release tar contains a duplicate path")
+        }
+        let destination = extraction_root.join(&relative);
+        let parent = destination.parent().context("tar entry has no parent")?;
+        fs::create_dir_all(parent)?;
+        let parent_metadata = fs::symlink_metadata(parent)?;
+        if !parent_metadata.is_dir() || parent_metadata.file_type().is_symlink() {
+            bail!("release tar parent path is not a real directory")
+        }
+        if is_directory {
+            match fs::create_dir(&destination) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let metadata = fs::symlink_metadata(&destination)?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        bail!("release tar directory conflicts with a non-directory path")
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o700))?;
+            }
+        } else {
+            extracted_bytes = extracted_bytes.saturating_add(size);
+            if extracted_bytes > MAX_CORE_RELEASE_ARCHIVE_BYTES {
+                bail!("release tar extracted payload exceeds its size limit")
+            }
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut output = options.open(&destination)?;
+            let mut remaining = size;
+            let mut buffer = [0u8; 64 * 1024];
+            while remaining > 0 {
+                let read_size = usize::try_from(remaining.min(buffer.len() as u64))?;
+                reader.read_exact(&mut buffer[..read_size])?;
+                output.write_all(&buffer[..read_size])?;
+                remaining -= read_size as u64;
+            }
+            output.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let executable = tar_octal(&header[100..108], "mode")? & 0o111 != 0;
+                let mode = if executable { 0o755 } else { 0o644 };
+                fs::set_permissions(&destination, fs::Permissions::from_mode(mode))?;
+            }
+            let padding = (512 - size % 512) % 512;
+            let mut padding_bytes = vec![0u8; padding as usize];
+            reader.read_exact(&mut padding_bytes)?;
+            if padding_bytes.iter().any(|byte| *byte != 0) {
+                bail!("release tar file padding is invalid")
+            }
+        }
+    }
+    if !seen.contains(Path::new(package_name)) {
+        bail!("release tar does not contain its declared package root")
+    }
+    let package = extraction_root.join(package_name);
+    let package_metadata = fs::symlink_metadata(&package)?;
+    if !package_metadata.is_dir() || package_metadata.file_type().is_symlink() {
+        bail!("release tar package root is not a real directory")
+    }
+    Ok(package)
+}
+
+fn release_package_metadata(package: &Path) -> Result<(CorePayloadReleaseManifest, PathBuf)> {
+    let metadata =
+        fs::symlink_metadata(package).context("inspect verified core release package")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("core release package must be a real extracted directory")
+    }
+    let core_manifest_path = regular_release_package_file(package, Path::new("CORE-PAYLOADS.json"))
+        .context("core release package is missing CORE-PAYLOADS.json")?;
+    let manifest_bytes = fs::read(&core_manifest_path)?;
+    if manifest_bytes.len() > MAX_CORE_RELEASE_MANIFEST_BYTES {
+        bail!("core release payload manifest exceeds its size limit")
+    }
+    let manifest: CorePayloadReleaseManifest = serde_json::from_slice(&manifest_bytes)?;
+    validate_core_payload_manifest(
+        &manifest,
+        HOMEKHELPER_RELEASE_REPOSITORY,
+        &manifest.tag,
+        &manifest.target,
+    )?;
+    if serde_json::to_vec(&manifest)? != manifest_bytes {
+        bail!("core release payload manifest is not canonical")
+    }
+
+    let metadata_path = regular_release_package_file(package, Path::new("RELEASE-METADATA.txt"))
+        .context("core release package is missing release metadata")?;
+    let expected = format!(
+        "format homekhelper-release-package-v1\nversion {}\ntarget {}\ncommit {}\ntag {}",
+        manifest.version, manifest.target, manifest.commit, manifest.tag
+    );
+    if fs::read(&metadata_path)? != expected.as_bytes() {
+        bail!("core release package metadata does not match its payload manifest")
+    }
+
+    let package_name = format!("homekhelper-{}-{}", manifest.version, manifest.target);
+    if package.file_name().and_then(|name| name.to_str()) != Some(package_name.as_str()) {
+        bail!("core release package directory does not match its pinned identity")
+    }
+    let artifacts = package.join("artifacts");
+    let artifacts_metadata = fs::symlink_metadata(&artifacts)
+        .context("core release package is missing its artifacts directory")?;
+    if !artifacts_metadata.is_dir() || artifacts_metadata.file_type().is_symlink() {
+        bail!("core release artifacts path must be a real directory")
+    }
+    let daemon = regular_release_package_file(package, Path::new("artifacts/homekhelperd"))?;
+    Ok((manifest, daemon))
+}
+
+fn regular_release_package_file(root: &Path, relative: &Path) -> Result<PathBuf> {
+    safe_relative(relative)?;
+    let components = relative.components().collect::<Vec<_>>();
+    let mut path = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            bail!("release package payload path is not a normalized relative path")
+        };
+        path.push(name);
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspect release package path {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("release package payload paths may not contain symbolic links")
+        }
+        let last = index + 1 == components.len();
+        if last && !metadata.is_file() {
+            bail!("release package payload is not a regular file")
+        }
+        if !last && !metadata.is_dir() {
+            bail!("release package payload parent is not a real directory")
+        }
+    }
+    Ok(path)
+}
+
+fn verify_core_release_package_payloads(
+    package: &Path,
+    release: &CorePayloadReleaseManifest,
+) -> Result<()> {
+    let (package_manifest, daemon) = release_package_metadata(package)?;
+    if package_manifest.repository != release.repository
+        || package_manifest.tag != release.tag
+        || package_manifest.version != release.version
+        || package_manifest.target != release.target
+        || package_manifest.commit != release.commit
+        || package_manifest.payload_sha256 != release.payload_sha256
+    {
+        bail!("extracted core release package differs from the root-pinned release manifest")
+    }
+    for (relative, expected) in &release.payload_sha256 {
+        let payload = if relative == "bin/homekhelperd" {
+            daemon.clone()
+        } else {
+            regular_release_package_file(package, Path::new(relative))?
+        };
+        let actual = hex(&Sha256::digest(fs::read(&payload)?));
+        if &actual != expected {
+            bail!("core release payload digest mismatch: {relative}")
+        }
+    }
+    let web = package.join("web");
+    let web_metadata = fs::symlink_metadata(&web).context("core release web payload is missing")?;
+    if !web_metadata.is_dir() || web_metadata.file_type().is_symlink() {
+        bail!("core release web payload must be a real directory")
+    }
+    let web_payloads = release
+        .payload_sha256
+        .keys()
+        .filter(|path| path.starts_with("web/"))
+        .count();
+    if web_payloads == 0 {
+        bail!("root-pinned core release has no web assets")
+    }
+    Ok(())
+}
+
+fn prepare_core_release_candidate(
+    tag: &str,
+    target: &str,
+    package: &Path,
+    root: &Path,
+    snapshot_path: &Path,
+    output: &Path,
+) -> Result<Uuid> {
+    let snapshot = load_root_core_release_snapshot(snapshot_path)?;
+    let release = &snapshot.manifest;
+    if release.tag != tag || release.target != target {
+        bail!("requested core release identity differs from the root-pinned snapshot")
+    }
+    if !output.is_absolute() || output.exists() || output.parent().is_none() {
+        bail!("core release candidate output must be a new absolute directory path")
+    }
+    let parent = output.parent().context("candidate output has no parent")?;
+    let parent_metadata =
+        fs::symlink_metadata(parent).context("inspect core release candidate output parent")?;
+    if !parent_metadata.is_dir() || parent_metadata.file_type().is_symlink() {
+        bail!("core release candidate output parent must be a real directory")
+    }
+    let current_id = read_pointer(root, "current")?.context("no active generation is available")?;
+    let current_path = root.join(current_id.to_string());
+    verify_generation_for_runtime(root, &current_path)
+        .context("verify current generation before core update")?;
+    let current = verify_generation_contents(&current_path, true)?;
+    let current_os = match release.target.as_str() {
+        "linux-x86_64" | "linux-aarch64" => "linux",
+        _ => bail!("unsupported target in root-pinned core release"),
+    };
+    let current_arch = match release.target.as_str() {
+        "linux-x86_64" => "x86_64",
+        "linux-aarch64" => "aarch64",
+        _ => bail!("unsupported target in root-pinned core release"),
+    };
+    if current.unsigned.target_os != current_os || current.unsigned.target_arch != current_arch {
+        bail!("root-pinned core release target differs from the active generation")
+    }
+    verify_core_release_package_payloads(package, release)?;
+
+    let result = (|| -> Result<Uuid> {
+        copy_dir(&current_path, output).context("copy active generation payloads")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(output, fs::Permissions::from_mode(0o700))?;
+        }
+        let bin = output.join("bin");
+        let bin_metadata =
+            fs::symlink_metadata(&bin).context("active generation has no bin directory")?;
+        if !bin_metadata.is_dir() || bin_metadata.file_type().is_symlink() {
+            bail!("active generation bin path is not a real directory")
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        }
+        let old_daemon = bin.join("homekhelperd");
+        fs::remove_file(&old_daemon).context("remove copied daemon from candidate")?;
+        copy_regular_payload(&package.join("artifacts/homekhelperd"), &old_daemon)?;
+
+        let web = output.join("web");
+        let web_metadata =
+            fs::symlink_metadata(&web).context("active generation has no web directory")?;
+        if !web_metadata.is_dir() || web_metadata.file_type().is_symlink() {
+            bail!("active generation web path is not a real directory")
+        }
+        fs::remove_dir_all(&web).context("replace copied web assets")?;
+        copy_dir(&package.join("web"), &web).context("copy verified release web assets")?;
+        fs::remove_file(output.join("generation.json"))?;
+
+        let payload_sha256 = payload_hashes(output)?;
+        let mut expected = current
+            .unsigned
+            .payload_sha256
+            .iter()
+            .filter(|(path, _)| !is_core_release_payload(path))
+            .map(|(path, digest)| (path.clone(), digest.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for (path, digest) in &release.payload_sha256 {
+            if expected.insert(path.clone(), digest.clone()).is_some() {
+                bail!("core release payload collides with retained plugin or migration data")
+            }
+        }
+        if payload_sha256 != expected {
+            bail!("prepared generation does not exactly preserve plugins and match core release")
+        }
+        let source_digest = hex(&Sha256::digest(serde_json::to_vec(release)?));
+        let unsigned = UnsignedGenerationManifest {
+            id: Uuid::new_v4(),
+            format_version: GENERATION_FORMAT_VERSION,
+            homekhelper_version: release.version.clone(),
+            target_os: current_os.to_owned(),
+            target_arch: current_arch.to_owned(),
+            source_digest,
+            payload_sha256,
+            signing_public_key: None,
+        };
+        let generation_id = unsigned.id;
+        let generation = GenerationManifest {
+            unsigned,
+            signature: None,
+        };
+        write_atomic(
+            &output.join("generation.json"),
+            &serde_json::to_vec_pretty(&generation)?,
+        )?;
+        verify_generation_against_core_release(output, root, snapshot_path)?;
+        Ok(generation_id)
+    })();
+    if result.is_err() && output.exists() {
+        let _ = fs::remove_dir_all(output);
+    }
+    result
+}
+
+async fn prepare_core_release_from_github(
+    tag: &str,
+    target: &str,
+    root: &Path,
+    snapshot_path: &Path,
+    output: &Path,
+) -> Result<Uuid> {
+    let snapshot = load_root_core_release_snapshot(snapshot_path)?;
+    if snapshot.manifest.tag != tag || snapshot.manifest.target != target {
+        bail!("requested core release differs from the root-pinned snapshot")
+    }
+    let temporary = PrivateTemporaryDirectory::create()?;
+    let archive_path = temporary.0.join("release.tar");
+    download_core_release_archive(tag, target, &snapshot, &archive_path).await?;
+    let package_name = format!("homekhelper-{}-{target}", snapshot.manifest.version);
+    let extraction = temporary.0.join("extracted");
+    fs::create_dir(&extraction)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&extraction, fs::Permissions::from_mode(0o700))?;
+    }
+    let package = extract_verified_core_release_archive(&archive_path, &extraction, &package_name)?;
+    prepare_core_release_candidate(tag, target, &package, root, snapshot_path, output)
 }
 
 fn write_root_core_release_snapshot(
@@ -5103,8 +5835,8 @@ fn harden_generation_payload(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Assemble the daemon, web shell, and explicitly declared external plugin payloads. A signed
-/// generation must never represent an arbitrary caller-prepared directory by accident.
+/// Assemble the daemon, web shell, and explicitly declared external plugin payloads. A v3
+/// generation binds every included plugin manifest and payload into its hash inventory.
 fn assemble_generation(
     output: &Path,
     daemon: Option<&Path>,
@@ -5750,6 +6482,21 @@ fn main() -> Result<()> {
             verify_generation_against_core_release(&generation, &root, &snapshot)?;
             println!("generation payloads match the root-pinned GitHub core release");
         }
+        Command::PrepareCoreRelease {
+            tag,
+            target,
+            root,
+            snapshot,
+            output,
+        } => {
+            let id = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(prepare_core_release_from_github(
+                    &tag, &target, &root, &snapshot, &output,
+                ))?;
+            println!("prepared verified GitHub core release generation {id}");
+        }
         Command::VerifyPluginRemoval {
             generation,
             root,
@@ -5771,6 +6518,15 @@ fn main() -> Result<()> {
             println!("verified {id}");
         }
         Command::Install { generation, root } => {
+            if generation_has_plugin_manifests(&generation)? {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(verify_generation_plugin_releases(&generation))
+                    .context(
+                        "refuse plugin installation without matching public GitHub release digests",
+                    )?;
+            }
             let id = install_generation(&root, &generation)?;
             println!("installed {id}")
         }
@@ -5894,6 +6650,47 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_tar_octal(field: &mut [u8], value: u64) {
+        let encoded = format!("{value:0width$o}\0", width = field.len() - 1);
+        field.copy_from_slice(encoded.as_bytes());
+    }
+
+    fn append_test_tar_entry(archive: &mut Vec<u8>, name: &str, kind: u8, data: &[u8]) {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        test_tar_octal(&mut header[100..108], 0o755);
+        test_tar_octal(&mut header[108..116], 0);
+        test_tar_octal(&mut header[116..124], 0);
+        test_tar_octal(&mut header[124..136], data.len() as u64);
+        test_tar_octal(&mut header[136..148], 0);
+        header[148..156].fill(b' ');
+        header[156] = kind;
+        header[257..263].copy_from_slice(b"ustar ");
+        header[263..265].copy_from_slice(b" \0");
+        let checksum = header.iter().map(|byte| u64::from(*byte)).sum::<u64>();
+        let checksum_text = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum_text.as_bytes());
+        archive.extend_from_slice(&header);
+        archive.extend_from_slice(data);
+        let padding = (512 - data.len() % 512) % 512;
+        archive.resize(archive.len() + padding, 0);
+    }
+
+    fn finish_test_tar(archive: &mut Vec<u8>) {
+        archive.resize(archive.len() + 1024, 0);
+    }
+
+    #[test]
+    fn install_only_triggers_github_verification_for_external_plugin_payloads() {
+        let root = temp_dir("install-plugin-provenance-gate");
+        fs::create_dir_all(root.join("plugins")).unwrap();
+        assert!(!generation_has_plugin_manifests(&root).unwrap());
+
+        fs::write(root.join("plugins/local.json"), b"{}").unwrap();
+        assert!(generation_has_plugin_manifests(&root).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn plugin_source(
         id: &str,
@@ -6996,6 +7793,78 @@ mod tests {
     }
 
     #[test]
+    fn core_release_asset_digest_is_stream_bounded_and_exact() {
+        let payload = b"release archive bytes";
+        let digest = hex(&Sha256::digest(payload));
+        let mut valid = BoundedAssetDigest::new(payload.len() as u64, &digest, 128).unwrap();
+        valid.update(&payload[..7]).unwrap();
+        valid.update(&payload[7..]).unwrap();
+        assert!(valid.finish().is_ok());
+
+        let mut wrong_digest =
+            BoundedAssetDigest::new(payload.len() as u64, &"0".repeat(64), 128).unwrap();
+        wrong_digest.update(payload).unwrap();
+        assert!(wrong_digest.finish().is_err());
+
+        let mut wrong_size =
+            BoundedAssetDigest::new((payload.len() + 1) as u64, &digest, 128).unwrap();
+        wrong_size.update(payload).unwrap();
+        assert!(wrong_size.finish().is_err());
+
+        let mut over_limit = BoundedAssetDigest::new(payload.len() as u64, &digest, 128).unwrap();
+        assert!(over_limit.update(&vec![0; payload.len() + 1]).is_err());
+    }
+
+    #[test]
+    fn release_tar_extraction_accepts_regular_payloads_and_rejects_traversal_and_links() {
+        let directory = temp_dir("core-release-tar");
+        fs::create_dir_all(&directory).unwrap();
+        let archive_path = directory.join("release.tar");
+        let extraction = directory.join("extract");
+        fs::create_dir(&extraction).unwrap();
+        let package_name = "homekhelper-1.2.3-linux-x86_64";
+        let mut archive = Vec::new();
+        append_test_tar_entry(&mut archive, &format!("{package_name}/"), b'5', &[]);
+        append_test_tar_entry(
+            &mut archive,
+            &format!("{package_name}/web/app.js"),
+            b'0',
+            b"safe payload",
+        );
+        finish_test_tar(&mut archive);
+        fs::write(&archive_path, &archive).unwrap();
+        let package =
+            extract_verified_core_release_archive(&archive_path, &extraction, package_name)
+                .unwrap();
+        assert_eq!(
+            fs::read(package.join("web/app.js")).unwrap(),
+            b"safe payload"
+        );
+
+        let bad_extraction = directory.join("bad-extract");
+        fs::create_dir(&bad_extraction).unwrap();
+        let mut traversal = Vec::new();
+        append_test_tar_entry(&mut traversal, "../escape", b'0', b"bad");
+        finish_test_tar(&mut traversal);
+        fs::write(&archive_path, traversal).unwrap();
+        assert!(
+            extract_verified_core_release_archive(&archive_path, &bad_extraction, package_name)
+                .is_err()
+        );
+        assert!(!directory.join("escape").exists());
+
+        let mut linked = Vec::new();
+        append_test_tar_entry(&mut linked, &format!("{package_name}/link"), b'2', &[]);
+        finish_test_tar(&mut linked);
+        fs::write(&archive_path, linked).unwrap();
+        assert!(
+            extract_verified_core_release_archive(&archive_path, &bad_extraction, package_name)
+                .is_err()
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn offline_core_release_verification_matches_release_and_preserves_non_core_payloads() {
         let root = temp_dir("core-release-root");
         let inputs = temp_dir("core-release-inputs");
@@ -7068,6 +7937,119 @@ mod tests {
         fs::write(next.join("migrations/keep.json"), b"unreleased change").unwrap();
         build_hash_only(&next, false).unwrap();
         assert!(verify_generation_against_core_release(&next, &root, &snapshot_path).is_err());
+
+        fs::remove_dir_all(inputs).unwrap();
+        remove_install_root(&root);
+    }
+
+    #[test]
+    fn prepared_core_release_candidate_replaces_only_root_pinned_core_payloads() {
+        let target = if std::env::consts::ARCH == "aarch64" {
+            "linux-aarch64"
+        } else {
+            "linux-x86_64"
+        };
+        let root = temp_dir("core-release-prepare-root");
+        let inputs = temp_dir("core-release-prepare-inputs");
+        let package_name = format!("homekhelper-{}-{target}", env!("CARGO_PKG_VERSION"));
+        let package = inputs.join(&package_name);
+        let current = inputs.join("current-generation");
+        let output = inputs.join("candidate");
+        let base_web = inputs.join("base-web");
+        let snapshot_path = inputs.join("core-release.snapshot.json");
+        fs::create_dir_all(package.join("artifacts")).unwrap();
+        fs::create_dir_all(package.join("web")).unwrap();
+        fs::create_dir_all(&base_web).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(inputs.join("base-daemon"), b"base daemon").unwrap();
+        fs::write(package.join("artifacts/homekhelperd"), b"released daemon").unwrap();
+        fs::write(package.join("web/app.js"), b"released web").unwrap();
+        fs::write(base_web.join("app.js"), b"old web").unwrap();
+        assemble_generation_from(&inputs.join("base-daemon"), &base_web, &current, &[], &[])
+            .unwrap();
+        fs::create_dir(current.join("plugins")).unwrap();
+        fs::write(current.join("plugins/keep.wasm"), b"keep plugin").unwrap();
+        fs::create_dir(current.join("migrations")).unwrap();
+        fs::write(current.join("migrations/keep.json"), b"keep migration").unwrap();
+        let current_id = build_hash_only(&current, false).unwrap();
+        install_generation(&root, &current).unwrap();
+        write_pointer(&root, "current", current_id).unwrap();
+
+        let mut payload_sha256 = BTreeMap::new();
+        payload_sha256.insert(
+            "bin/homekhelperd".into(),
+            hex(&Sha256::digest(b"released daemon")),
+        );
+        payload_sha256.insert("web/app.js".into(), hex(&Sha256::digest(b"released web")));
+        let manifest = CorePayloadReleaseManifest {
+            format_version: 1,
+            repository: HOMEKHELPER_RELEASE_REPOSITORY.to_owned(),
+            tag: format!("v{}", env!("CARGO_PKG_VERSION")),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            target: target.to_owned(),
+            commit: "a".repeat(40),
+            payload_sha256,
+        };
+        fs::write(
+            package.join("CORE-PAYLOADS.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let release_metadata = format!(
+            "format homekhelper-release-package-v1\nversion {}\ntarget {}\ncommit {}\ntag {}",
+            manifest.version, manifest.target, manifest.commit, manifest.tag
+        );
+        fs::write(package.join("RELEASE-METADATA.txt"), release_metadata).unwrap();
+        let snapshot = RootCoreReleaseSnapshot {
+            format_version: 1,
+            repository: HOMEKHELPER_RELEASE_REPOSITORY.to_owned(),
+            asset_name: format!("homekhelper-{}-{target}-core-payloads.json", manifest.tag),
+            asset_sha256: hex(&Sha256::digest(serde_json::to_vec(&manifest).unwrap())),
+            manifest,
+        };
+        fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        let candidate_id = prepare_core_release_candidate(
+            &snapshot.manifest.tag,
+            &snapshot.manifest.target,
+            &package,
+            &root,
+            &snapshot_path,
+            &output,
+        )
+        .unwrap();
+        assert_eq!(verify_artifact(&output).unwrap(), candidate_id);
+        assert_eq!(
+            fs::read(output.join("plugins/keep.wasm")).unwrap(),
+            b"keep plugin"
+        );
+        assert_eq!(
+            fs::read(output.join("migrations/keep.json")).unwrap(),
+            b"keep migration"
+        );
+        assert_eq!(
+            fs::read(output.join("bin/homekhelperd")).unwrap(),
+            b"released daemon"
+        );
+        assert_eq!(
+            fs::read(output.join("web/app.js")).unwrap(),
+            b"released web"
+        );
+
+        fs::write(package.join("web/app.js"), b"tampered web").unwrap();
+        let rejected_output = inputs.join("rejected-candidate");
+        assert!(
+            prepare_core_release_candidate(
+                &snapshot.manifest.tag,
+                &snapshot.manifest.target,
+                &package,
+                &root,
+                &snapshot_path,
+                &rejected_output,
+            )
+            .is_err()
+        );
+        assert!(!rejected_output.exists());
 
         fs::remove_dir_all(inputs).unwrap();
         remove_install_root(&root);

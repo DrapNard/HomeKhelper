@@ -2,6 +2,31 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
+## Current artifact trust and Linux scope — 2026-12-01
+
+- Current generation format v3 is hash-only: the manifest records SHA-256 payload hashes and
+  platform/source metadata, and the installer/runtime recheck those payloads. There is no
+  HomeKhelper generation or release signing authority. Legacy v2 generations are only accepted
+  from the protected managed root for local rollback compatibility; imported v2 bundles are refused.
+- The Debian online installer checks the downloaded system archive against the digest supplied by
+  the public `DrapNard/HomeKhelper` GitHub Releases API over HTTPS. This trusts GitHub and that
+  repository for the published bytes; it is not an independent builder-provenance proof. No public
+  release asset has been published, so there is not yet a release-backed one-command installation.
+- The plugin catalog format can bind entries to exact public GitHub repositories/commits and
+  compare declared source/payload hashes. The official catalog and plugin packages are not
+  published, plugin installation is not wired as a supported admin path, and the GitHub release
+  digest does not cover plugin catalog or remote-builder output.
+- This work is focused on single-node Debian 13/Btrfs. macOS testing remains off, and the earlier
+  signed acceptance artifacts documented below are historical test evidence only; they do not
+  qualify the current hash-only/GitHub-digest flow.
+
+Older dated entries below preserve what was tested and what remained open at that time. In
+particular, statements that production signing keys, signer provisioning, or a signed current
+candidate were still required describe the former acceptance-signature workflow; they are not
+current release requirements. Current release integrity uses GitHub's HTTPS release digest and
+the hash-only generation format described above. Debian single-node release qualification and
+publication of a public release asset are still open.
+
 ## Compose runtime aliases — `e62fca9` — 2026-12-01
 
 - Compose imports now preserve the service key as HomeKhelper's stable catalog/workload identity
@@ -10,22 +35,22 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - The 63 Apps module tests, workspace rustfmt check, and `git diff --check` passed with compilation
   and tests limited to one logical CPU. The commit is pushed to `github/main`.
 - Docker/Podman adapter, helper, recovery journal, and UI alias-routing tests passed in preceding
-  commits. A new signed Debian VM candidate has not yet been rebuilt to exercise imported aliases
-  end to end. Production release signing key/channel provisioning is still external and unconfigured.
+  commits. A new Debian VM candidate using the current GitHub-digest path has not yet been run to
+  exercise imported aliases end to end. No public release asset exists yet.
 
 ## Debian bootstrap and plugin-job recovery — `0b1f4bd` / `bdf6843` — 2026-12-01
 
-- `packaging/bootstrap-debian.sh` now provides a Debian-only bootstrap for an operator-supplied
-  signed archive URL, public key, and independently confirmed key fingerprint. It checks Btrfs on
-  `/var/lib`, installs only missing Debian prerequisites, pins the key, then delegates to the
-  existing signed installer. The bootstrap test, packaging check, release-package test, shell
-  syntax, and diff checks pass. No production release URL or key is configured.
+- The original `0b1f4bd` bootstrap used an operator-pinned signature key. That design is superseded:
+  the current online installer uses the public GitHub Releases API digest and no release key.
+  It still checks Btrfs on `/var/lib` and installs only missing Debian prerequisites. The current
+  digest path has focused local API/package tests; it has not yet passed a Debian VM gate against a
+  published public release, because no release asset exists.
 - Active plugin install/update jobs now resume polling from server job records when browser storage
   is empty or unavailable. The focused recovery UI test passes. The web elevation harness was
   updated to model runtime aliases and passes, along with `node --check web/app.js` and Prettier.
-- The source changes are pushed and included in signed candidate `d9e07f6`, which passed the
-  installer transaction gate below. The bootstrap command itself remains covered by its focused
-  packaging test; it was not run against a production release channel or key.
+- The source changes are included in historical acceptance candidate `d9e07f6`, which passed the
+  installer transaction gate below using an ephemeral test signature. That gate predates the
+  GitHub-digest trust path and is not its qualification.
 
 ## Exact-HEAD Debian installer transaction gate — `d9e07f6` — 2026-12-01
 
@@ -42,7 +67,7 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Exact-HEAD Debian installer transaction gate — `11fb8ae` — 2026-12-01
 
-- The ephemeral signed candidate built from exact HEAD `11fb8ae` passed install, same-payload
+- The historical ephemeral acceptance-signed candidate built from exact HEAD `11fb8ae` passed install, same-payload
   upgrade, health/diagnostics, tamper rejection without mutation, failed-upgrade rollback, and
   interrupted-update recovery in a disposable Debian 13 VM. Archive SHA-256:
   `41dc3ed4124d3c9eb726229864866a53a5e64b357f62834bdec0de3683608630`; manifest SHA-256:
@@ -51,9 +76,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   unsupported there. This does not requalify Btrfs. QEMU stopped cleanly, SSH port 2301 closed,
   overlay passed `qemu-img check` before deletion, and the Debian base image SHA-256 was unchanged:
   `6b220af8e98d6f8c47fe64f4a13291cedc8ebd675a6c893797ef2d546c83dfbb`.
-- The test used a disposable acceptance signing key. Production release signing key/channel remain
-  unconfigured. The candidate gate covers installer transactions; Compose runtime alias execution
-  still has source/UI tests but was not exercised end to end by this VM run.
+- The test used a disposable acceptance signing key. This gate predates the GitHub-digest trust
+  path and does not qualify it. Compose runtime alias execution still has source/UI tests but was
+  not exercised end to end by this VM run.
 
 ## Local OIDC consent management — `4060fbc` — 2026-12-01
 
@@ -71,8 +96,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 - Edit/save remains unverified. The available Debian VM fixture is from an older run; its logs show
   the workbench loaded, but the browser harness failed to detect the editor's iframe/worker WebSocket
-  before an edit could be exercised. No complete current signed candidate plus pinned offline image
-  fixture was available, so no VM, downloads, or product changes were attempted in this pass.
+  before an edit could be exercised. No current candidate and pinned offline image fixture were
+  available, so no VM, downloads, or product changes were attempted in this pass.
 
 ## Debian diagnostics and share rollback hardening — `b1c8f42` — 2026-12-01
 
@@ -83,8 +108,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   instead of stopping at the first one. A symlink-target regression test confirms the rollback
   does not follow the link and still restores a later NFS export. The new test plus three existing
   provider rollback/failure tests pass on one CPU; rustfmt and `git diff --check` pass.
-- Both fixes are pushed. They change diagnostics and rollback behavior only; the most recent signed
-  VM candidate has not yet been rebuilt to include them.
+- Both fixes are pushed. They change diagnostics and rollback behavior only; the most recent
+  acceptance VM candidate has not yet been rebuilt to include them.
 - The OpenVSCode VM runner's preflight cleanup now tolerates failure before its VM directory exists;
   its regression assertion and shell syntax check pass (`47246a0`). The attempted real browser
   validation was stopped before QEMU/overlay creation because preflight spent several minutes
@@ -93,7 +118,7 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 
 ## Docker Hub App Store → Podman browser validation — runner `b7aee7e` — 2026-11-30
 
-- The exact signed Debian single-node candidate `4dae369` passed the live Docker Hub catalog
+- The historical acceptance-signed Debian single-node candidate `4dae369` passed the live Docker Hub catalog
   browser flow in the disposable Debian VM: search, select an image, resolve its registry digest,
   deploy with Podman, persist the catalog entry, and create its launcher app. The selected Nginx
   image was digest-pinned (`sha256:6a3df739…e6dde3`) and the resulting workload was checked in the
@@ -107,8 +132,8 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   the normal daemon service on cleanup. Its focused harness test, `bash -n`, and `git diff --check`
   pass. These runner-only changes are pushed as `b7aee7e`; production code remains the signed
   candidate noted above.
-- This validates the live catalog-to-Podman path; it does not provision the still-missing production
-  release signing key or update channel.
+- This validates the live catalog-to-Podman path on that older candidate; it does not qualify the
+  current installer trust path against a public GitHub release asset.
 
 ## Latest pushed-head signed installer and browser verification — `0ef6392` — 2026-11-30
 
@@ -129,8 +154,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   system and data images passed `qemu-img check` and retained their recorded hashes. The VM used
   one vCPU, restricted guest networking, and loopback SSH; no host block device was opened or
   formatted. Artifact and gate evidence are under `/var/tmp/homekhelper-acceptance-0ef6392/`.
-- The signing key was ephemeral and used only for acceptance. Production release trust and an
-  update channel still require operator provisioning.
+- The signing key was ephemeral and used only for that historical acceptance run. The current
+  installer instead checks GitHub's published release digest; that path still needs a public asset
+  and a fresh Debian VM qualification.
 
 ## Debian single-node closeout — signed candidate `44aa6a7` — 2026-11-30
 
@@ -158,10 +184,10 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   Debian default Caddy listener collided with Nginx on port 80. The gate left no test route, container,
   network, volume, or staging directory. The VM was powered off, QEMU exited, and port 2243 closed.
   Both backing QCOW2 SHA-256 values matched the earlier baseline; no host block device was used.
-- Production release signing/update distribution still needs a production trust key and release
-  channel. No independent second builder host is configured. These are not replaced by the temporary
-  acceptance signer. Cross-host failover and macOS qualification remain outside this Debian
-  single-node closeout. OpenVSCode remains lower-priority and unverified: a later disposable-VM run
+- This historical closeout used a temporary acceptance signer. Under the current model, a public
+  GitHub release asset and a fresh digest-path qualification are still outstanding; no independent
+  second builder host is configured. Cross-host failover and macOS qualification remain outside this
+  Debian single-node closeout. OpenVSCode remains lower-priority and unverified: a later disposable-VM run
   reached guest-ready, but its host client failed before invoking Chromium; no login or edit/save was
   exercised. The earlier run reached HTTPS but had a mismatched admin credential and returned 401.
   The fixture uses a loopback Caddy probe/import that avoids Debian Nginx's port-80 conflict. Its
@@ -215,8 +241,9 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
 - The OpenVSCode host wrapper now preserves bounded/redacted logs and distinguishes tunnel from
   browser failure (`f48fec9`). Its diagnostic contract test passes. The real OpenVSCode edit/save
   path remains unverified; this is lower priority than the already qualified Docker/Podman paths.
-- Debian single-node source gates are now green on the current functional code. External release
-  signing key/channel and an independent remote builder host are still not configured; macOS,
+- Debian single-node source gates are now green on the current functional code. A public release
+  asset and a fresh Debian VM qualification of the GitHub-digest installer path are still pending;
+  macOS,
   Fedora, SFTP, and multi-host qualification remain outside the selected Debian single-node scope.
 
 ## Debian single-node candidate verification — 2026-11-30
@@ -255,15 +282,17 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   its failed-provider fixture passed. The earlier signed candidate's UI suite remains prior
   evidence, not qualification of this candidate.
 
-Production qualification is still open: there is no production update-signing key or release
-channel, no second independent SSH builder configured, and the full release-preflight matrix has
-not been rerun on this candidate. Cross-host failover remains deliberately disabled; macOS is out
-of scope for this Debian single-node closeout.
+Production qualification is still open: no public GitHub release asset has been published, the
+current digest-based installer path has not passed a Debian VM gate, no second independent SSH
+builder is configured, and the full release-preflight matrix has not been rerun on this candidate.
+Cross-host failover remains deliberately disabled; macOS is out of scope for this Debian single-node
+closeout.
 
 ## Debian single-node hardening after candidate `b66837f` — 2026-11-30
 
-The following source changes are integrated after the last signed candidate, so the checks below
-are source-level evidence and do not yet qualify a new signed release artifact:
+The following source changes are integrated after the last historical acceptance candidate, so the
+checks below are source-level evidence and do not yet qualify one exact release artifact using the
+current GitHub-digest flow:
 
 - The URL installer caps streamed downloads even when the server omits `Content-Length` or `curl`
   ignores its size option. Tests cover oversized chunked responses, HTTP errors, HTTPS downgrade
@@ -285,9 +314,9 @@ are source-level evidence and do not yet qualify a new signed release artifact:
 - The LUKS browser harness now checks administrator identity and surfaces UI errors promptly, but
   the earlier real-VM step-up failure still needs a successful rerun to establish the actual flow.
 
-The exact signed candidate remains `b66837f`; release qualification must be repeated on one
-candidate containing these updates. The production update key/channel and an independent remote
-builder host are not configured.
+The historical candidate remains `b66837f`; release qualification must be repeated on one candidate
+containing these updates under the current GitHub-digest flow. No public release asset or official
+plugin catalog has been published, and an independent remote builder host is not configured.
 
 ## Debian single-node signed-candidate verification — 2026-11-30
 
@@ -320,8 +349,9 @@ builder host are not configured.
   `b66837f`); shared-volume staging recovery supplies the helper's required scope (`4db6000`); and
   changing the current administrator's password clears stale browser session/elevation state
   (`e42304c`).
-- Full release sign-off is still open: the acceptance signer is temporary, no production update
-  signing key/channel is configured, and release-wide qualification remains outstanding.
+- At the time of this historical candidate run, full release sign-off remained open: it used a
+  temporary acceptance signer and release-wide qualification was outstanding. The current model
+  does not require a production signing key; current Debian release qualification remains open.
 
 ## Debian single-node follow-up — 2026-11-29
 
@@ -1875,7 +1905,12 @@ or launch VM/macOS/public-network tests.
 
 Status vocabulary: **DONE** means the scoped path and its tests are verified; **IMPLEMENTED_UNVERIFIED** means code exists but evidence is incomplete; **PARTIAL** means foundations exist while a required vertical path is missing; **NOT_STARTED** means no implementation is present.
 
-## Current verified work
+## Historical full acceptance matrix snapshot — 2026-11-02
+
+The table below records the scope and evidence of the 2026-11-02 acceptance run. It is not the
+current project status: later entries above it and the current-scope summary at the top supersede
+its release-signing, multi-node, macOS, builder, and candidate requirements. Acceptance signatures
+refer to temporary test artifacts from that run, not the current release trust model.
 
 - The current isolated API E2E passed against the debug daemon: local bootstrap/login, browser CSRF and same-origin WebSocket checks, browser/bearer isolation, chunked ACL-checked file transfer, plugin operations, ACL deny precedence, backup interruption recovery, audit/throttling, and TLS security headers. The test now also confirms firewall mutation is denied without an elevation token, then performs password step-up and verifies that the disabled loopback firewall provider fails closed. It uses a temporary state directory and loopback only; it does not invoke the privileged helper, alter firewall rules, or access physical storage.
 - Current workspace tests and strict all-target Clippy pass with Cargo limited to one job and host CPU work pinned to logical CPU 2. The tests include signed node revision quarantine, SFTP staging ownership recovery, bounded Office previews, DNS/proxy failure compensation, storage-mount startup reconciliation, interrupted systemd credential recovery, and all other workspace unit/doc tests. The first pass caught and fixed a missing node-conflict key, a stale fixture, and a recovery fixture that did not account for shared SecretStore roots. This source has not yet been rebuilt into a fresh signed VM candidate.
@@ -2238,7 +2273,7 @@ Update this file as implementation and evidence change. Never mark a row DONE ba
 - The same signed candidate passed the Compose startup-recovery VM gate on the Btrfs-root Debian guest. Two digest-verified local BusyBox fixtures used `--network none` and no volumes; after `SIGKILL` of only the daemon, systemd restarted it, the privileged helper stayed active, both original Podman IDs returned to their names, and the journal reached a terminal state. The install/recovery preflight and service-boundary checks also passed; postflight health was `ok` and no recovery fixture remained. The BusyBox image was downloaded into the disposable guest only.
 - A first candidate build exposed an exhaustive-match omission for the new typed host-file read response in `modules/shares`; commit `d5cc1ff` corrected it. The subsequent full workspace and optimized-daemon candidate build passed. Protected host-file editor UI checks, including elevation-expiry lockout, passed locally; Prettier and JavaScript syntax checks passed.
 - OpenVSCode diagnostic redaction now covers quoted JSON and assignment forms for API/private/SSH keys and credential suffixes (`e305ddb`); the focused Rust and script tests passed. Compose manual review is tested as a terminal state (`4d3b755`), and the Linux V0 acceptance sequence now includes signed plugin buildd activation (`7c8e035`).
-- These results qualify the listed single-node paths on this exact disposable Debian candidate. They do not establish full V1 completion: the broader Linux acceptance matrix, production release signing/channel, full current-source workspace test suite, and remaining partial roadmap areas still require closure. No host disk, public listener, macOS test, Fedora, or SFTP test was used in this run.
+- These results qualify the listed single-node paths on this exact disposable Debian candidate. They do not establish full V1 completion: the broader Linux acceptance matrix, public GitHub release publication and digest-path qualification, full current-source workspace test suite, and remaining partial roadmap areas still require closure. No host disk, public listener, macOS test, Fedora, or SFTP test was used in this run.
 - After that candidate run, `make check` passed with Cargo limited to one job and the command pinned to one CPU. It covered formatting/Prettier, all 51 Markdown documents, packaging and installer/recovery harnesses, strict workspace all-target Clippy, and every UI contract fixture. The run exposed two stale Compose test assertions (a boolean comparison and an old eight-second wait); both were corrected in test-only commit `4e3aa66`, and the full check then passed. This does not replace `cargo test --workspace` or a new signed artifact from the documentation/test-only follow-up commits.
 - `make test` then passed for the complete workspace, 79 acceptance-harness checks and four Nodes WebSocket diagnostic tests, pinned to one CPU with Cargo offline and one job. The first run found only an outdated acceptance assertion expecting OpenVSCode's earlier redaction pattern; it was updated in test-only commit `72b59c5`, and the full command passed on rerun.
 
@@ -2250,7 +2285,7 @@ Update this file as implementation and evidence change. Never mark a row DONE ba
 - A local loopback Docker Hub fixture now exercises the Podman-only app-store path through a real browser and disposable VM: search, tags, token, manifest digest, ACL preflight, catalog entry, Podman image pull from cache, container creation, and launcher start. The test-only HTTP endpoint feature is opt-in and accepts only a loopback IP; production requests remain HTTPS. This does not claim live Docker Hub interoperability.
 - A SQLite close/reopen regression verifies Compose migration recovery journals and runtime identities survive daemon restart. The UI recovery check verifies staging cleanup and rollback completion.
 - After updating the stale Btrfs acceptance-harness assertion, the full `make check` and `make test` pass on the current worktree with compilation restricted to one host CPU. This includes strict workspace Clippy, formatting/Prettier, 51 documentation checks, installer/packaging checks, browser/UI contracts, workspace tests, 81 acceptance-harness checks and four WebSocket diagnostic tests.
-- These changes have not yet been rebuilt into a fresh signed Debian candidate. Production release signing/trust-root provisioning and a hosted Debian update channel are still absent; a production one-line installer therefore cannot yet be published. Live Docker Hub, full OpenVSCode editing, Fedora/SFTP, macOS runtime tests, and multi-node production reliability are outside the current Debian single-node closeout.
+- These changes have not yet been rebuilt into a fresh Debian release artifact. A public GitHub release asset and Debian VM qualification of the digest-based installer are still absent; therefore the public one-line installer flow is not yet available. Live Docker Hub, full OpenVSCode editing, Fedora/SFTP, macOS runtime tests, and multi-node production reliability are outside the current Debian single-node closeout.
 
 ## Single-node Debian focused follow-up — 2026-11-30
 
@@ -2259,11 +2294,11 @@ Update this file as implementation and evidence change. Never mark a row DONE ba
 - The removable-backup plugin now has a start/stop/restart regression for its existing path-free storage invalidation subscription. All 31 removable-backup tests pass. The roadmapped hotplug implementation was already present; this corrects stale status wording. Its guest USB runner exists, but an old overlay points to a missing backing image, so that guest was not booted.
 - The TPM host-E2E script now covers the actual `homectl secret recovery-tpm-rebind` command against only its unique temporary vault, including fail-closed access before rebind and restored secret/0600 checks. The acceptance harness passes 82 checks and the script parses; the physical TPM runner was not executed in this session because its privileged socket is unavailable.
 - Chromium UI coverage now exercises keyboard navigation and ARIA state for plugin tabs while running the production tab-destination handler. The browser test, JavaScript syntax, and diff checks pass.
-- Installer review found no additional local Debian defect: signature-before-extraction, bounded inputs, recovery, Debian/Btrfs checks and buildd activation are covered. Publishing still needs an operator-provisioned production trust root and hosted HTTPS Debian channel; no key or feed was invented.
+- Installer review found no additional local Debian defect: digest-before-extraction, bounded inputs, recovery, Debian/Btrfs checks and buildd activation are covered. Publishing still needs a public GitHub release asset and a fresh Debian VM qualification of the GitHub-digest path; no separate signing trust root is part of the current design.
 - The signed-candidate Btrfs quiescence gate first exposed a fixture issue: the cached Nginx image requests SIGQUIT while the test process handled SIGTERM, and the runner's 45-second wait was shorter than the helper's bounded 130-second Podman-stop operation. The fixture now pins SIGTERM and waits 145 seconds, reporting process, marker, workload and journal state on failure. A direct disposable-guest stop check exited cleanly with code 0.
 - A fresh acceptance-signed candidate was built from exact HEAD `658b32c381ef8fbf9c907e520eda85d293657f76`; signature and payload digests verified. Archive SHA-256: `825e3b52d630bb5fd23d161b98b13d3de5515d257db71f3d4eaf138245c7f388`. The exact candidate passed the Btrfs quiescence crash-recovery VM gate: it journaled the exact Podman identity, recovered after helper SIGKILL and systemd restart, retried the same snapshot lease, verified the read-only snapshot payload and removed the lease. This ephemeral acceptance signature is not a production trust root.
 - After the runner correction, `CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true nice -n 19 taskset -c 2 make test` passed for the full workspace, 82 acceptance-harness checks and four Nodes WebSocket diagnostics. Documentation checks also pass. No host disk or public network was touched; macOS tests remain off.
-- Debian single-node implementation and its final signed-candidate Btrfs gate are locally verified. A production release still requires an operator-provisioned signing trust root and hosted HTTPS Debian update channel; these were deliberately left generic because no production key/feed was supplied. Live public Docker Hub, full OpenVSCode editing, Fedora/SFTP, macOS runtime tests and production multi-node reliability remain outside the current Debian single-node closeout.
+- Debian single-node implementation and its historical acceptance-signed Btrfs gate are locally verified. A production release still requires a public GitHub release asset and a fresh VM qualification of the digest-based installer; an operator signing trust root is not required by the current design. Live public Docker Hub, full OpenVSCode editing, Fedora/SFTP, macOS runtime tests and production multi-node reliability remain outside the current Debian single-node closeout.
 
 ## Linux hardening follow-up — 2026-11-30
 
@@ -2275,4 +2310,4 @@ Update this file as implementation and evidence change. Never mark a row DONE ba
 - Compose `container_name` remains unsupported because Docker/Podman lifecycle and recovery use HomeKhelper's namespaced workload ID. Import now explains that limitation and the service-key workaround instead of returning a vague rejection.
 - On this combined source, `make check` and `CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true nice -n 19 taskset -c 2 make test` pass. The latter includes the complete workspace, 82 acceptance checks and four Nodes WebSocket diagnostics.
 - A signed acceptance candidate from exact code HEAD `4dae36930bdbb112e8d59bf214d7eab222104bac` verified successfully; archive SHA-256 is `314cbab3a35e7463093e6c1029bb8974f2bc07192323f1ea42bc74bc99978c61`. The candidate passed the Debian 13/Btrfs snapshot-quiescence recovery gate, including exact Podman identity recovery after helper SIGKILL and read-only snapshot cleanup. Its ephemeral signing key is not a production trust root.
-- Production publishing still needs an operator-provisioned release key/fingerprint and hosted HTTPS Debian channel. The external signed builder/registry is also not deployed. Full runtime aliases for Compose `container_name`, live public Docker Hub/router checks, multi-node production reliability, and macOS remain incomplete or out of this Debian single-node scope.
+- At the time of this historical note, production publishing still lacked an operator-provisioned release key/fingerprint and hosted HTTPS Debian channel. The current trust model supersedes that requirement: a public GitHub release asset and a fresh Debian VM qualification of the digest-based installer are still needed. The external builder is optional and its identity is not authenticated by the release digest. Full runtime aliases for Compose `container_name`, live public Docker Hub/router checks, multi-node production reliability, and macOS remain incomplete or out of this Debian single-node scope.

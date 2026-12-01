@@ -235,3 +235,7 @@ HomeKhelper should support:
 
 Catalog metadata must include cryptographic hashes and immutable source provenance. HomeKhelper
 does not require a plugin-signing key or external signature authority.
+
+Local paths are useful for development and building test artifacts, but do not establish release
+provenance. A v3 plugin generation can be installed only after the plugin bytes match both the
+generation hash inventory and the SHA-256 digest of the declared public GitHub Release asset.

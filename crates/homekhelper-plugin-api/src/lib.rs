@@ -1800,7 +1800,7 @@ pub struct NativePluginResourceBinding {
     pub action: String,
 }
 
-/// Optional host services a signed native operation may receive for one invocation.
+/// Optional host services a generation-bound native operation may receive for one invocation.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativePluginHostCapability {
@@ -1808,7 +1808,8 @@ pub enum NativePluginHostCapability {
     UnixTime,
 }
 
-/// Signed operation metadata for a native ABI V4 plugin.
+/// Operation metadata for a native ABI V4 plugin. The containing plugin manifest and this
+/// contract are covered by the verified generation payload digest inventory.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativePluginOperationContract {
@@ -1821,9 +1822,9 @@ pub struct NativePluginOperationContract {
     pub authorization_requirements: Vec<NativePluginResourceBinding>,
 }
 
-/// Validate the signed native operation contracts independently of loading their library.
+/// Validate native operation contracts independently of loading their library.
 /// The runtime uses the same validator before adapting V4 operations; `corec` uses it before
-/// publishing or signing a generation.
+/// publishing a plugin package or assembling a generation.
 pub fn validate_native_plugin_operation_contracts(
     contracts: &[NativePluginOperationContract],
 ) -> Result<()> {
@@ -2496,7 +2497,7 @@ pub const MAX_INVOCATION_AUTHORIZATION_DECISIONS: usize = MAX_INVOCATION_AUTHORI
 pub const MAX_INVOCATION_AUTHORIZATION_RESOURCE_BYTES: usize = 512;
 pub const MAX_INVOCATION_AUTHORIZATION_ACTION_BYTES: usize = 128;
 
-/// A signed mapping from one string in a WASM operation's JSON input to a central ACL resource.
+/// A generation-bound mapping from one string in a WASM operation's JSON input to a central ACL resource.
 /// The API evaluates this requirement before dispatching the guest operation.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

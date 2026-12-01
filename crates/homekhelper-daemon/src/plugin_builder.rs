@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use homekhelper_api::GenerationArtifactFile;
+use homekhelper_api::{GenerationArtifactFile, PluginCatalogPackageSummary, PluginCatalogSnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -208,6 +208,29 @@ struct VerifiedPluginCatalog {
     catalog: PluginCatalog,
 }
 
+fn summarize_verified_plugin_catalog(verified: VerifiedPluginCatalog) -> PluginCatalogSnapshot {
+    let catalog = verified.catalog;
+    PluginCatalogSnapshot {
+        sha256: verified.sha256,
+        generated_at_unix: catalog.generated_at_unix,
+        expires_at_unix: catalog.expires_at_unix,
+        packages: catalog
+            .packages
+            .into_iter()
+            .map(|package| PluginCatalogPackageSummary {
+                id: package.id,
+                version: package.version,
+                payload_sha256: package.payload_sha256,
+                payload_size_bytes: package.payload_size_bytes,
+                source_repository: package.source_repository,
+                source_commit: package.source_commit,
+                source_release_tag: package.source_release_tag,
+                source_release_asset: package.source_release_asset,
+            })
+            .collect(),
+    }
+}
+
 struct BasePluginSnapshot {
     manifest_path: String,
     payload_path: String,
@@ -282,6 +305,11 @@ impl PluginBuilderClient {
         })
     }
 
+    pub async fn catalog_snapshot(&self) -> Result<PluginCatalogSnapshot> {
+        let verified = fetch_plugin_catalog(&self.client, &self.catalog_url).await?;
+        Ok(summarize_verified_plugin_catalog(verified))
+    }
+
     pub async fn install(
         &self,
         plugin_id: &str,
@@ -321,16 +349,16 @@ impl PluginBuilderClient {
             bail!("local builder response is not bound to the plugin install request")
         }
         let files = decode_files(response.files)?;
-        verify_response_artifact(
-            response.generation_id,
-            &response.artifact_sha256,
-            &response.attestation_sha256,
-            &response.attestation,
-            &files,
-            &response.target_os,
-            &response.target_arch,
-            response.base_generation_id,
-        )?;
+        verify_response_artifact(ArtifactVerification {
+            generation_id: response.generation_id,
+            artifact_sha256: &response.artifact_sha256,
+            attestation_sha256: &response.attestation_sha256,
+            attestation: &response.attestation,
+            files: &files,
+            target_os: &response.target_os,
+            target_arch: &response.target_arch,
+            base_generation_id: response.base_generation_id,
+        })?;
         ensure_attested_catalog_digest(
             response.attestation.catalog_sha256.as_deref(),
             &catalog.sha256,
@@ -374,16 +402,16 @@ impl PluginBuilderClient {
             bail!("local builder response is not bound to the plugin removal request")
         }
         let files = decode_files(response.files)?;
-        verify_response_artifact(
-            response.generation_id,
-            &response.artifact_sha256,
-            &response.attestation_sha256,
-            &response.attestation,
-            &files,
-            &response.target_os,
-            &response.target_arch,
-            Some(response.base_generation_id),
-        )?;
+        verify_response_artifact(ArtifactVerification {
+            generation_id: response.generation_id,
+            artifact_sha256: &response.artifact_sha256,
+            attestation_sha256: &response.attestation_sha256,
+            attestation: &response.attestation,
+            files: &files,
+            target_os: &response.target_os,
+            target_arch: &response.target_arch,
+            base_generation_id: Some(response.base_generation_id),
+        })?;
         Ok((response.generation_id, files))
     }
 
@@ -493,16 +521,28 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify_response_artifact(
+struct ArtifactVerification<'a> {
     generation_id: Uuid,
-    artifact_sha256: &str,
-    attestation_sha256: &str,
-    attestation: &BuilderAttestation,
-    files: &[GenerationArtifactFile],
-    target_os: &str,
-    target_arch: &str,
+    artifact_sha256: &'a str,
+    attestation_sha256: &'a str,
+    attestation: &'a BuilderAttestation,
+    files: &'a [GenerationArtifactFile],
+    target_os: &'a str,
+    target_arch: &'a str,
     base_generation_id: Option<Uuid>,
-) -> Result<()> {
+}
+
+fn verify_response_artifact(artifact: ArtifactVerification<'_>) -> Result<()> {
+    let ArtifactVerification {
+        generation_id,
+        artifact_sha256,
+        attestation_sha256,
+        attestation,
+        files,
+        target_os,
+        target_arch,
+        base_generation_id,
+    } = artifact;
     if generation_id.is_nil()
         || base_generation_id == Some(generation_id)
         || attestation.format_version != 2
@@ -1451,6 +1491,51 @@ mod tests {
         };
 
         assert!(validate_plugin_catalog(&catalog).is_ok());
+    }
+
+    #[test]
+    fn admin_catalog_summary_contains_only_verified_release_metadata() {
+        let verified = VerifiedPluginCatalog {
+            sha256: "e".repeat(64),
+            catalog: PluginCatalog {
+                format_version: 3,
+                generated_at_unix: 100,
+                expires_at_unix: 200,
+                packages: vec![PluginCatalogPackage {
+                    id: "example.notify".into(),
+                    version: "1.2.3".into(),
+                    manifest_path: "packages/example.notify/1.2.3/plugin.json".into(),
+                    manifest_sha256: "a".repeat(64),
+                    payload_path: "packages/example.notify/1.2.3/payload".into(),
+                    payload_sha256: "b".repeat(64),
+                    payload_size_bytes: 4096,
+                    source_repository: "example-owner/example-plugin".into(),
+                    source_commit: "c".repeat(40),
+                    source_manifest_path: "plugin.json".into(),
+                    source_manifest_sha256: "d".repeat(64),
+                    source_payload_path: "plugin.wasm".into(),
+                    source_release_tag: "v1.2.3".into(),
+                    source_release_asset: "plugin.wasm".into(),
+                }],
+            },
+        };
+
+        let summary = summarize_verified_plugin_catalog(verified);
+        assert_eq!(summary.sha256, "e".repeat(64));
+        assert_eq!(summary.generated_at_unix, 100);
+        assert_eq!(summary.expires_at_unix, 200);
+        assert_eq!(summary.packages.len(), 1);
+        assert_eq!(summary.packages[0].id, "example.notify");
+        assert_eq!(summary.packages[0].payload_sha256, "b".repeat(64));
+        assert_eq!(
+            summary.packages[0].source_repository,
+            "example-owner/example-plugin"
+        );
+        assert_eq!(summary.packages[0].source_commit, "c".repeat(40));
+        let encoded = serde_json::to_value(summary).unwrap();
+        let package = &encoded["packages"][0];
+        assert!(package.get("manifest_path").is_none());
+        assert!(package.get("payload_path").is_none());
     }
 
     #[test]

@@ -1,0 +1,37 @@
+[Unit]
+Description=Verify HomeKhelper GitHub core release %i for x86_64
+Documentation=https://github.com/DrapNard/HomeKhelper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+# The tag is semver-validated before systemd receives the unit name. Corec fixes the repository,
+# HTTPS endpoints, and root-owned snapshot path; this is the only service with GitHub egress.
+ExecStart=/usr/bin/corec refresh-core-release --tag %i --target linux-x86_64
+TimeoutStartSec=90s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/etc/homekhelper
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap

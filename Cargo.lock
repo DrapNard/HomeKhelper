@@ -2217,6 +2217,7 @@ dependencies = [
  "ed25519-dalek",
  "ipnet",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "uuid",

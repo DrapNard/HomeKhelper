@@ -85,6 +85,8 @@ struct PluginOperationDescriptor {
 pub struct GenerationJobStatus {
     pub id: String,
     pub activate: bool,
+    /// Present only when this job was prepared from the root-pinned HomeKhelper GitHub release.
+    pub core_release_tag: Option<String>,
     pub state: String,
     pub generation_id: Option<String>,
     /// Safe, actionable summary for failed deployments; never contains helper logs or secrets.
@@ -102,11 +104,51 @@ pub struct GenerationArtifactFile {
     pub contents: Vec<u8>,
 }
 
+#[derive(Clone, Serialize)]
+pub struct CoreReleaseRefreshResult {
+    pub tag: String,
+    pub target: String,
+    pub state: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PluginCatalogPackageSummary {
+    pub id: String,
+    pub version: String,
+    pub payload_sha256: String,
+    pub payload_size_bytes: u64,
+    pub source_repository: String,
+    pub source_commit: String,
+    pub source_release_tag: String,
+    pub source_release_asset: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PluginCatalogSnapshot {
+    pub sha256: String,
+    pub generated_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub packages: Vec<PluginCatalogPackageSummary>,
+}
+
 #[async_trait]
 pub trait GenerationJobController: Send + Sync {
     fn list(&self) -> anyhow::Result<Vec<GenerationJobStatus>>;
+    async fn prepare_core_release(
+        &self,
+        _job_id: &str,
+        _tag: &str,
+    ) -> anyhow::Result<GenerationJobStatus> {
+        anyhow::bail!("HomeKhelper core release preparation is unavailable")
+    }
+    async fn refresh_core_release(&self, _tag: &str) -> anyhow::Result<CoreReleaseRefreshResult> {
+        anyhow::bail!("HomeKhelper core release refresh is unavailable")
+    }
     fn plugin_builder_configured(&self) -> bool {
         false
+    }
+    async fn plugin_catalog(&self) -> anyhow::Result<PluginCatalogSnapshot> {
+        anyhow::bail!("verified plugin catalog is unavailable")
     }
     async fn install_plugin(
         &self,
@@ -5410,6 +5452,136 @@ async fn generation_jobs(State(state): State<ApiState>, headers: HeaderMap) -> R
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshCoreReleaseRequest {
+    tag: String,
+}
+
+async fn refresh_core_release(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<RefreshCoreReleaseRequest>,
+) -> Response {
+    let subject =
+        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
+            Ok(subject) => subject,
+            Err(response) => return response.into_response(),
+        };
+    let valid_tag = request.tag.len() <= 128
+        && request.tag.strip_prefix('v').is_some_and(|version| {
+            !version.contains('+') && semver::Version::parse(version).is_ok()
+        });
+    if !valid_tag {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "release tag must be a semantic version such as v1.2.3 (without build metadata)",
+        )
+        .into_response();
+    }
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "core release verification is unavailable",
+        )
+        .into_response();
+    };
+    match controller.refresh_core_release(&request.tag).await {
+        Ok(result) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "generation.core_release.refresh",
+                true,
+            );
+            Json(result).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(tag = %request.tag, error = %error, "core release verification failed");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "generation.core_release.refresh",
+                false,
+            );
+            ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "HomeKhelper GitHub release could not be verified",
+            )
+            .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareCoreReleaseRequest {
+    job_id: String,
+    tag: String,
+}
+
+async fn prepare_core_release(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<PrepareCoreReleaseRequest>,
+) -> Response {
+    let subject =
+        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
+            Ok(subject) => subject,
+            Err(response) => return response.into_response(),
+        };
+    let version = request.tag.strip_prefix('v').unwrap_or_default();
+    let valid_tag = request.tag.len() <= 128
+        && !version.contains('+')
+        && semver::Version::parse(version).is_ok();
+    if uuid::Uuid::parse_str(&request.job_id).is_err() || !valid_tag {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "preparation requires an existing generation job ID and a semantic-version tag",
+        )
+        .into_response();
+    }
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "core release preparation is unavailable",
+        )
+        .into_response();
+    };
+    match controller
+        .prepare_core_release(&request.job_id, &request.tag)
+        .await
+    {
+        Ok(job) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "generation.core_release.prepare",
+                true,
+            );
+            Json(serde_json::json!({"tag": request.tag, "job": job})).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(tag = %request.tag, job_id = %request.job_id, error = %error, "core release candidate preparation failed");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "generation.core_release.prepare",
+                false,
+            );
+            ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "HomeKhelper release could not be prepared as a generation candidate",
+            )
+            .into_response()
+        }
+    }
+}
+
 async fn plugin_builder_status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if let Err(response) = authorize(&state, &headers, "generations", "generation.manage").await {
         return response.into_response();
@@ -5425,6 +5597,54 @@ async fn plugin_builder_status(State(state): State<ApiState>, headers: HeaderMap
             serde_json::Value::String("Configure the local GitHub-verified plugin build service to install plugins.".into())
         }
     })).into_response()
+}
+
+async fn plugin_catalog(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let subject = match authorize(&state, &headers, "generations", "generation.manage").await {
+        Ok(subject) => subject,
+        Err(response) => return response.into_response(),
+    };
+    let Some(controller) = state.generation_jobs.as_ref() else {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "generation deployment is unavailable",
+        )
+        .into_response();
+    };
+    if !controller.plugin_builder_configured() {
+        return ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verified plugin catalog is not configured",
+        )
+        .into_response();
+    }
+    match controller.plugin_catalog().await {
+        Ok(catalog) => {
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "plugin.catalog.list",
+                true,
+            );
+            Json(catalog).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "validated plugin catalog is unavailable");
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "generations",
+                "plugin.catalog.list",
+                false,
+            );
+            ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "HomeKhelper could not load its verified plugin catalog",
+            )
+            .into_response()
+        }
+    }
 }
 
 async fn install_plugin_from_builder(
@@ -8133,7 +8353,12 @@ pub fn operation_requires_administrator_elevation(
         || (plugin_id == "storage.luks" && operation_id != "status")
         || (plugin_id == "storage.apfs" && input.get("id").is_some())
         || (matches!(plugin_id, "containers.docker" | "containers.podman")
-            && operation_id == "purge_managed_volumes")
+            && matches!(
+                operation_id,
+                "purge_managed_volumes"
+                    | "set_managed_volume_compression"
+                    | "recompress_managed_volume"
+            ))
         || (plugin_id == "containers.apple"
             && input
                 .get("volumes")
@@ -8976,8 +9201,20 @@ pub fn router(state: ApiState) -> Router {
             get(generation_jobs).post(create_generation_job),
         )
         .route(
+            "/api/v1/generations/core-release/refresh",
+            post(refresh_core_release),
+        )
+        .route(
+            "/api/v1/generations/core-release/prepare",
+            post(prepare_core_release),
+        )
+        .route(
             "/api/v1/generations/plugin-builder",
             get(plugin_builder_status),
+        )
+        .route(
+            "/api/v1/generations/plugins/catalog",
+            get(plugin_catalog),
         )
         .route(
             "/api/v1/generations/plugins/install",
@@ -12713,12 +12950,51 @@ mod tests {
     #[derive(Default)]
     struct TestGenerationJobs {
         removals: Mutex<Vec<(String, String)>>,
+        core_release_refreshes: Mutex<Vec<String>>,
+        core_release_preparations: Mutex<Vec<(String, String)>>,
     }
 
     #[async_trait]
     impl GenerationJobController for TestGenerationJobs {
         fn list(&self) -> anyhow::Result<Vec<GenerationJobStatus>> {
             Ok(Vec::new())
+        }
+
+        async fn refresh_core_release(
+            &self,
+            tag: &str,
+        ) -> anyhow::Result<CoreReleaseRefreshResult> {
+            self.core_release_refreshes
+                .lock()
+                .expect("test core release refresh lock poisoned")
+                .push(tag.to_owned());
+            Ok(CoreReleaseRefreshResult {
+                tag: tag.to_owned(),
+                target: "linux-x86_64".into(),
+                state: "snapshot_refreshed".into(),
+            })
+        }
+
+        async fn prepare_core_release(
+            &self,
+            job_id: &str,
+            tag: &str,
+        ) -> anyhow::Result<GenerationJobStatus> {
+            self.core_release_preparations
+                .lock()
+                .expect("test core release preparation lock poisoned")
+                .push((job_id.to_owned(), tag.to_owned()));
+            Ok(GenerationJobStatus {
+                id: job_id.to_owned(),
+                activate: false,
+                core_release_tag: Some(tag.to_owned()),
+                state: "staged".into(),
+                generation_id: Some("00000000-0000-4000-8000-000000000001".into()),
+                message: None,
+                plugin_id: None,
+                version_requirement: None,
+                plugin_operation: None,
+            })
         }
 
         fn plugin_builder_configured(&self) -> bool {
@@ -12737,6 +13013,7 @@ mod tests {
             Ok(GenerationJobStatus {
                 id: job_id.to_owned(),
                 activate: true,
+                core_release_tag: None,
                 state: "installing".into(),
                 generation_id: None,
                 message: None,
@@ -12775,6 +13052,186 @@ mod tests {
             format!("Bearer {}", token.token).parse().unwrap(),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn core_release_refresh_api_is_admin_gated_and_accepts_only_semver_tags() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let admin_session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user("member", "Member", "member password is long enough", false)
+            .unwrap();
+        let member_session = core
+            .auth
+            .authenticate_password("member", "member password is long enough")
+            .unwrap();
+        let generation_jobs = Arc::new(TestGenerationJobs::default());
+        let state =
+            State(ApiState::new(core, false, true).with_generation_jobs(generation_jobs.clone()));
+        let session_headers = |session: &homekhelper_auth::Session| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cookie",
+                HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+            );
+            headers.insert(
+                "x-csrf-token",
+                HeaderValue::from_str(&session.csrf_token).unwrap(),
+            );
+            headers
+        };
+        let request = || {
+            Json(RefreshCoreReleaseRequest {
+                tag: "v1.2.3-rc.1".into(),
+            })
+        };
+
+        let forbidden =
+            refresh_core_release(state.clone(), session_headers(&member_session), request()).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(
+            generation_jobs
+                .core_release_refreshes
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        let response =
+            refresh_core_release(state.clone(), session_headers(&admin_session), request()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8 * 1024)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["tag"], "v1.2.3-rc.1");
+        assert_eq!(result["target"], "linux-x86_64");
+        assert_eq!(result["state"], "snapshot_refreshed");
+        assert_eq!(
+            generation_jobs
+                .core_release_refreshes
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &["v1.2.3-rc.1"]
+        );
+
+        let invalid = refresh_core_release(
+            state,
+            session_headers(&admin_session),
+            Json(RefreshCoreReleaseRequest {
+                tag: "https://attacker.invalid/v1.2.3".into(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            generation_jobs.core_release_refreshes.lock().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn core_release_prepare_is_admin_gated_and_accepts_only_typed_tags_and_job_ids() {
+        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+        core.auth
+            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+            .unwrap();
+        let admin_session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        core.auth
+            .create_user("member", "Member", "member password is long enough", false)
+            .unwrap();
+        let member_session = core
+            .auth
+            .authenticate_password("member", "member password is long enough")
+            .unwrap();
+        let jobs = Arc::new(TestGenerationJobs::default());
+        let state = State(ApiState::new(core, false, true).with_generation_jobs(jobs.clone()));
+        let session_headers = |session: &homekhelper_auth::Session| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cookie",
+                HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+            );
+            headers.insert(
+                "x-csrf-token",
+                HeaderValue::from_str(&session.csrf_token).unwrap(),
+            );
+            headers
+        };
+        let job_id = "00000000-0000-4000-8000-000000000001";
+
+        let forbidden = prepare_core_release(
+            state.clone(),
+            session_headers(&member_session),
+            Json(PrepareCoreReleaseRequest {
+                job_id: job_id.into(),
+                tag: "v1.2.3".into(),
+            }),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(jobs.core_release_preparations.lock().unwrap().is_empty());
+
+        let staged = prepare_core_release(
+            state.clone(),
+            session_headers(&admin_session),
+            Json(PrepareCoreReleaseRequest {
+                job_id: job_id.into(),
+                tag: "v1.2.3-rc.1".into(),
+            }),
+        )
+        .await;
+        assert_eq!(staged.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(staged.into_body(), 8 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["tag"], "v1.2.3-rc.1");
+        assert_eq!(value["job"]["state"], "staged");
+
+        let invalid = prepare_core_release(
+            state.clone(),
+            session_headers(&admin_session),
+            Json(PrepareCoreReleaseRequest {
+                job_id: job_id.into(),
+                tag: "https://attacker.invalid/v1.2.3".into(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let invalid_job = prepare_core_release(
+            state.clone(),
+            session_headers(&admin_session),
+            Json(PrepareCoreReleaseRequest {
+                job_id: "/var/lib/homekhelper".into(),
+                tag: "v1.2.3".into(),
+            }),
+        )
+        .await;
+        assert_eq!(invalid_job.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            serde_json::from_value::<PrepareCoreReleaseRequest>(serde_json::json!({
+                "job_id": job_id,
+                "tag": "v1.2.3",
+                "url": "https://attacker.invalid"
+            }))
+            .is_err()
+        );
+        let dispatched = jobs.core_release_preparations.lock().unwrap();
+        assert_eq!(
+            dispatched.as_slice(),
+            &[(job_id.into(), "v1.2.3-rc.1".into())]
+        );
     }
 
     fn application_proxy_test_state(
@@ -14965,14 +15422,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_builder_status_requires_generation_management_authorization() {
+    async fn plugin_catalog_requires_generation_management_authorization() {
         let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
         core.auth
             .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
             .unwrap();
-        let response =
-            plugin_builder_status(State(ApiState::new(core, false, true)), HeaderMap::new()).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        core.auth
+            .create_user("member", "Member", "member password is long enough", false)
+            .unwrap();
+        let member_session = core
+            .auth
+            .authenticate_password("member", "member password is long enough")
+            .unwrap();
+        let admin_session = core
+            .auth
+            .authenticate_password("admin", "correct horse battery staple")
+            .unwrap();
+        let state = State(ApiState::new(core, false, true));
+        let session_headers = |session: &homekhelper_auth::Session| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "cookie",
+                HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+            );
+            headers
+        };
+
+        let anonymous = plugin_catalog(state.clone(), HeaderMap::new()).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let member = plugin_catalog(state.clone(), session_headers(&member_session)).await;
+        assert_eq!(member.status(), StatusCode::FORBIDDEN);
+        let admin = plugin_catalog(state, session_headers(&admin_session)).await;
+        assert_eq!(admin.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
@@ -16093,6 +16574,30 @@ mod tests {
             "preflight_managed_volume_copy",
             &serde_json::json!({})
         ));
+    }
+
+    #[test]
+    fn managed_btrfs_compression_mutations_require_fresh_administrator_elevation() {
+        for plugin in ["containers.docker", "containers.podman"] {
+            for operation in [
+                "set_managed_volume_compression",
+                "recompress_managed_volume",
+            ] {
+                assert!(
+                    operation_requires_administrator_elevation(
+                        plugin,
+                        operation,
+                        &serde_json::json!({"id":"media-app"})
+                    ),
+                    "{plugin}/{operation} changes a managed Btrfs data policy or extents"
+                );
+            }
+            assert!(!operation_requires_administrator_elevation(
+                plugin,
+                "inspect",
+                &serde_json::json!({"id":"media-app"})
+            ));
+        }
     }
 
     #[test]
