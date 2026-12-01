@@ -62,8 +62,6 @@ files_type(homekhelper_corec_journal_t)
 type homekhelper_corec_pointer_t;
 files_type(homekhelper_corec_pointer_t)
 
-type homekhelper_corec_trust_t;
-files_type(homekhelper_corec_trust_t)
 
 type homekhelper_privileged_state_t;
 files_type(homekhelper_privileged_state_t)
@@ -106,7 +104,6 @@ allow homekhelper_corec_recovery_t homekhelperd_generation_t:file { getattr ioct
 allow homekhelper_corec_recovery_t homekhelper_corec_lock_t:file { create getattr ioctl lock open read setattr write };
 allow homekhelper_corec_recovery_t homekhelper_corec_journal_t:file { getattr ioctl open read unlink };
 allow homekhelper_corec_recovery_t homekhelper_corec_pointer_t:file { create getattr ioctl lock open read rename setattr unlink write };
-allow homekhelper_corec_recovery_t homekhelper_corec_trust_t:file { getattr ioctl map open read };
 type_transition homekhelper_corec_recovery_t homekhelperd_generation_t:file homekhelper_corec_lock_t ".corec-activation.lock";
 type_transition homekhelper_corec_recovery_t homekhelperd_generation_t:file homekhelper_corec_journal_t "activation-recovery.json";
 type_transition homekhelper_corec_recovery_t homekhelperd_generation_t:file homekhelper_corec_pointer_t;
@@ -144,7 +141,6 @@ allow homekhelperd_resolver_t homekhelper_privileged_runtime_t:dir { add_name ge
 allow homekhelperd_resolver_t homekhelperd_generation_t:dir { getattr open read search };
 allow homekhelperd_resolver_t homekhelperd_generation_t:file { getattr ioctl map open read };
 allow homekhelperd_resolver_t homekhelper_corec_pointer_t:file { getattr ioctl map open read };
-allow homekhelperd_resolver_t homekhelper_corec_trust_t:file { getattr ioctl map open read };
 allow homekhelperd_resolver_t homekhelperd_runtime_link_t:lnk_file { create getattr read rename unlink };
 allow homekhelperd_resolver_t homekhelperd_exec_t:file { getattr ioctl map open read };
 allow homekhelperd_resolver_t homekhelperd_state_t:dir { getattr open read search };

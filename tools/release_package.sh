@@ -62,6 +62,7 @@ case "$target" in
             "$source_root/packaging/install-fedora.sh" \
             "$source_root/packaging/install-verified-debian.sh" \
             "$source_root/packaging/install-from-url.sh" \
+            "$source_root/packaging/github-release-download.py" \
             "$source_root/packaging/installer-health.sh" \
             "$source_root/packaging/release-inputs.sh" \
             "$source_root/packaging/recover-debian-install.sh" \
@@ -92,8 +93,6 @@ case "$target" in
 esac
 install -m 0755 -- "$source_root/tools/installed_diagnostics.sh" \
     "$package_root/packaging/homekhelper-diagnostics.sh"
-install -m 0755 -- "$source_root/tools/release_attest.sh" \
-    "$package_root/packaging/homekhelper-release-attest.sh"
 
 for binary in "${binaries[@]}"; do
     candidate="$artifact_directory/$binary"

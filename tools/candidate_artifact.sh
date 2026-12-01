@@ -153,8 +153,6 @@ case "$command_name" in
         install --mode 0755 "$target_directory/release/homekhelperd" \
             "$stage_directory/target/release/homekhelperd"
         cp -a -- "$root_directory/packaging" "$stage_directory/packaging"
-        install --mode 0755 "$root_directory/tools/release_attest.sh" \
-            "$stage_directory/packaging/homekhelper-release-attest.sh"
         install --mode 0755 "$root_directory/tools/installed_diagnostics.sh" \
             "$stage_directory/packaging/homekhelper-diagnostics.sh"
         install --mode 0755 "$root_directory/tools/reproducible_archive.sh" \

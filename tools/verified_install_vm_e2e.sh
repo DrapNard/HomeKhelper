@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Exercise the signed production installer only in an explicitly selected disposable Debian VM.
+# Exercise the GitHub-digest production installer only in a disposable Debian VM.
 set -Eeuo pipefail
 
-: "${HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E:?set to 1 to run the signed installer VM test}"
+: "${HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E:?set to 1 to run the verified installer VM test}"
 [[ $HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E == 1 ]] || {
     printf '%s\n' 'HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E must be 1' >&2
     exit 2
 }
 : "${HOMEKHELPER_VM_ROOT:?set the root of a disposable Debian 13 VM}"
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set a freshly built signed candidate artifact directory}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set a freshly built candidate artifact directory}"
 
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root=$(cd -- "$HOMEKHELPER_VM_ROOT" && pwd -P)
@@ -18,7 +18,7 @@ readonly ssh_port="${HOMEKHELPER_VM_SSH_PORT:-2222}"
 readonly ssh_host="${HOMEKHELPER_VM_SSH_HOST:-127.0.0.1}"
 readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@$ssh_host}"
 readonly known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-$vm_root/known_hosts}"
-# The disposable guest mounts /tmp as a small tmpfs. A signed candidate plus the broken and
+# The disposable guest mounts /tmp as a small tmpfs. A candidate plus the broken and
 # upgrade fixtures can exceed that limit, so stage the large test archives on guest /var/tmp.
 readonly remote_root="/var/tmp/homekhelper-verified-install-e2e-$RANDOM-$$"
 readonly temporary_root=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-verified-install-e2e.XXXXXXXX")
@@ -26,6 +26,11 @@ readonly version="0.0.0-e2e.$(date -u +%Y%m%d%H%M%S)"
 readonly upgrade_version="$version.upgrade"
 readonly package_name="homekhelper-$version-linux-x86_64"
 readonly package_root="$temporary_root/stage/$package_name"
+readonly release_archive_name="homekhelper-v$version-linux-x86_64.tar"
+readonly upgrade_archive_name="homekhelper-v$upgrade_version-linux-x86_64.tar"
+readonly release_archive="$temporary_root/$release_archive_name"
+readonly broken_archive="$temporary_root/broken/$release_archive_name"
+readonly upgrade_archive="$temporary_root/upgrade/$upgrade_archive_name"
 component_worker_enabled=0
 
 fail() { printf 'verified installer VM E2E: %s\n' "$1" >&2; exit 1; }
@@ -52,7 +57,7 @@ ssh_vm true || fail 'the selected disposable Debian VM is not reachable over its
 
 # Verify then stage exactly the candidate produced for this acceptance run. This prevents a VM
 # check from quietly using an older target/debug directory or live packaging files that differ
-# from the signed candidate.
+# from the candidate.
 cpu2 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"
 readonly candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
 [[ $candidate_commit == "$(git -C "$source_root" rev-parse HEAD)" ]] \
@@ -88,11 +93,11 @@ tar --extract --file "$candidate_directory/candidate-artifact.tar" \
 readonly candidate_root="$temporary_root/candidate"
 readonly artifact_directory="$candidate_root/target/debug"
 readonly candidate_packaging="$candidate_root/packaging"
-readonly release_attester="$candidate_packaging/homekhelper-release-attest.sh"
-[[ -f $candidate_root/LICENSE && -f $release_attester && -x $release_attester ]] \
-    || fail 'signed candidate omits the license or release attester'
+[[ -f $candidate_root/LICENSE && -f $candidate_packaging/github-release-download.py ]] \
+    || fail 'candidate omits the license or GitHub release digest verifier'
 for relative_path in packaging/install-debian.sh packaging/install-fedora.sh \
     packaging/install-verified-debian.sh packaging/install-from-url.sh \
+    packaging/github-release-download.py \
     packaging/release-inputs.sh packaging/recover-debian-install.sh \
     packaging/verify-release.sh packaging/installer-health.sh packaging/README.md; do
     cmp --silent -- "$source_root/$relative_path" "$candidate_root/$relative_path" \
@@ -108,9 +113,6 @@ for unit_file in "$source_root"/packaging/systemd/*; do
     cmp --silent -- "$unit_file" "$candidate_packaging/systemd/$unit_name" \
         || fail "candidate systemd unit differs from the current worktree: $unit_name"
 done
-cmp --silent -- "$source_root/tools/release_attest.sh" \
-    "$candidate_packaging/homekhelper-release-attest.sh" \
-    || fail 'candidate release attester differs from the current worktree'
 cmp --silent -- "$source_root/tools/installed_diagnostics.sh" \
     "$candidate_packaging/homekhelper-diagnostics.sh" \
     || fail 'candidate diagnostic differs from the current worktree'
@@ -126,12 +128,12 @@ cp -- "$candidate_packaging/install-debian.sh" \
     "$candidate_packaging/install-fedora.sh" \
     "$candidate_packaging/install-verified-debian.sh" \
     "$candidate_packaging/install-from-url.sh" \
+    "$candidate_packaging/github-release-download.py" \
     "$candidate_packaging/release-inputs.sh" \
     "$candidate_packaging/recover-debian-install.sh" \
     "$candidate_packaging/verify-release.sh" \
     "$candidate_packaging/installer-health.sh" \
     "$candidate_packaging/README.md" \
-    "$candidate_packaging/homekhelper-release-attest.sh" \
     "$candidate_packaging/homekhelper-diagnostics.sh" \
     "$candidate_packaging/homekhelper-reproducible-archive.sh" "$package_root/packaging/"
 for unit_file in "$candidate_packaging"/systemd/*; do
@@ -173,9 +175,9 @@ readonly source_commit=$candidate_commit
         "$version" "$source_commit" "$version"
 } > "$package_root/RELEASE-METADATA.txt"
 cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
-    "$temporary_root/stage" "$temporary_root/release.tar" "$package_name"
+    "$temporary_root/stage" "$release_archive" "$package_name"
 
-# Build a second, validly signed release whose daemon cannot start. The VM test confirms the
+# Build a second release whose daemon cannot start. The VM test confirms the
 # installer restores the previous binaries, unit files, enablement and running health state.
 mkdir -- "$temporary_root/broken-stage"
 cp -a -- "$package_root" "$temporary_root/broken-stage/$package_name"
@@ -188,10 +190,11 @@ chmod 0755 "$temporary_root/broken-stage/$package_name/artifacts/homekhelperd"
     cd -- "$temporary_root/broken-stage/$package_name"
     cpu2 sha256sum artifacts/* > ARTIFACTS.sha256
 )
+mkdir -- "$(dirname -- "$broken_archive")"
 cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
-    "$temporary_root/broken-stage" "$temporary_root/broken-release.tar" "$package_name"
+    "$temporary_root/broken-stage" "$broken_archive" "$package_name"
 
-# A second signed package exercises a successful versioned upgrade from the exact same verified
+# A second package exercises a successful versioned upgrade from the exact same verified
 # candidate payload. Only release metadata changes; every installed binary and unit remains
 # byte-for-byte bound to the candidate inventory.
 readonly upgrade_package_name="homekhelper-$upgrade_version-linux-x86_64"
@@ -208,49 +211,32 @@ mv -fT -- "$upgrade_stage/RELEASE-METADATA.txt" \
 cmp --silent -- "$package_root/ARTIFACTS.sha256" \
     "$upgrade_stage/$upgrade_package_name/ARTIFACTS.sha256"
 cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
-    "$upgrade_stage" "$temporary_root/upgrade-release.tar" "$upgrade_package_name"
+    "$upgrade_stage" "$upgrade_archive" "$upgrade_package_name"
 
-cpu2 openssl genpkey -algorithm ED25519 -out "$temporary_root/operator-test-key.pem"
-chmod 0600 "$temporary_root/operator-test-key.pem"
-cpu2 openssl pkey -in "$temporary_root/operator-test-key.pem" -pubout \
-    -out "$temporary_root/operator-test-key.pub.pem"
-"$release_attester" sign \
-    "$temporary_root/release.tar" "$temporary_root/release.manifest" \
-    "$temporary_root/release.sig" "$temporary_root/operator-test-key.pem" \
-    e2e-test "$version" linux-x86_64 "$source_commit"
-"$release_attester" sign \
-    "$temporary_root/broken-release.tar" "$temporary_root/broken-release.manifest" \
-    "$temporary_root/broken-release.sig" "$temporary_root/operator-test-key.pem" \
-    e2e-test "$version" linux-x86_64 "$source_commit"
-"$release_attester" sign \
-    "$temporary_root/upgrade-release.tar" "$temporary_root/upgrade-release.manifest" \
-    "$temporary_root/upgrade-release.sig" "$temporary_root/operator-test-key.pem" \
-    e2e-test "$upgrade_version" linux-x86_64 "$source_commit"
+sha256sum "$release_archive" | cut -d ' ' -f1 > "$temporary_root/release.sha256"
+sha256sum "$broken_archive" | cut -d ' ' -f1 > "$temporary_root/broken-release.sha256"
+sha256sum "$upgrade_archive" | cut -d ' ' -f1 > "$temporary_root/upgrade-release.sha256"
 
-ssh_vm "install --directory --mode 0700 '$remote_root/bootstrap' '$remote_root/input'"
+ssh_vm "install --directory --mode 0700 '$remote_root/bootstrap' '$remote_root/input/broken' '$remote_root/input/upgrade' '$remote_root/input/tampered'"
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
-    "$temporary_root/release.tar" "$temporary_root/release.manifest" \
-    "$temporary_root/release.sig" "$temporary_root/broken-release.tar" \
-    "$temporary_root/broken-release.manifest" "$temporary_root/broken-release.sig" \
-    "$temporary_root/upgrade-release.tar" "$temporary_root/upgrade-release.manifest" \
-    "$temporary_root/upgrade-release.sig" \
-    "$temporary_root/operator-test-key.pub.pem" \
+    "$release_archive" "$temporary_root/release.sha256" \
     "$ssh_target:$remote_root/input/"
+scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
+    "$broken_archive" "$temporary_root/broken-release.sha256" \
+    "$ssh_target:$remote_root/input/broken/"
+scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
+    "$upgrade_archive" "$temporary_root/upgrade-release.sha256" \
+    "$ssh_target:$remote_root/input/upgrade/"
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
     "$candidate_packaging/install-verified-debian.sh" \
     "$candidate_packaging/release-inputs.sh" \
     "$candidate_packaging/verify-release.sh" \
+    "$candidate_packaging/github-release-download.py" \
     "$ssh_target:$remote_root/bootstrap/"
-scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
-    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
-    "$release_attester" "$ssh_target:$remote_root/bootstrap/release_attest.sh"
-scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
-    -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -P "$ssh_port" \
-    "$release_attester" \
-    "$ssh_target:$remote_root/bootstrap/homekhelper-release-attest.sh"
-
 ssh_vm "bash -s -- '$remote_root' '$version' '$component_worker_enabled' '$upgrade_version'" <<'REMOTE'
 set -Eeuo pipefail
 readonly root=$1
@@ -260,9 +246,10 @@ readonly upgrade_version=$4
 readonly input="$root/input"
 readonly bootstrap="$root/bootstrap"
 readonly package_name="homekhelper-$version-linux-x86_64"
-readonly trust="$root/trust"
 readonly wrapper="$bootstrap/install-verified-debian.sh"
-tar --extract --to-stdout --file "$input/release.tar" \
+readonly release_archive="homekhelper-v$version-linux-x86_64.tar"
+readonly upgrade_archive="homekhelper-v$upgrade_version-linux-x86_64.tar"
+tar --extract --to-stdout --file "$input/$release_archive" \
     "$package_name/packaging/homekhelper-diagnostics.sh" > "$root/diagnostics.sh"
 chmod 0755 "$root/diagnostics.sh"
 binaries=(homekhelperd homekhelper-privileged homekhelper-webdav \
@@ -287,9 +274,8 @@ wait_for_health() {
     return 1
 }
 
-install --directory --owner root --group root --mode 0755 "$trust"
 chmod 0755 "$bootstrap/install-verified-debian.sh" "$bootstrap/verify-release.sh" \
-    "$bootstrap/release_attest.sh" "$bootstrap/homekhelper-release-attest.sh"
+    "$bootstrap/github-release-download.py"
 if [[ -e /var/lib/homekhelper-generations/current || -L /var/lib/homekhelper-generations/current ]]; then
     printf '%s\n' 'signed installer E2E requires no active generation so the packaged daemon is the service fallback' >&2
     exit 1
@@ -297,10 +283,8 @@ fi
 command -v setfacl >/dev/null \
     || { printf '%s\n' 'preinstall Debian acl in the disposable guest; this test never configures package repositories'; exit 1; }
 command -v curl >/dev/null || { printf '%s\n' 'curl is required for the health assertion' >&2; exit 1; }
-"$bootstrap/release_attest.sh" trust-add "$input/operator-test-key.pub.pem" e2e-test "$trust" \
-    "$("$bootstrap/release_attest.sh" fingerprint "$input/operator-test-key.pub.pem")"
-"$wrapper" --archive "$input/release.tar" --manifest "$input/release.manifest" \
-    --signature "$input/release.sig" --trust-directory "$trust" --enable \
+"$wrapper" --archive "$input/$release_archive" \
+    --expected-sha256 "$(cat "$input/release.sha256")" --enable \
     --allow-unsupported-filesystem
 
 systemctl is-active --quiet homekhelper-privileged.service
@@ -315,7 +299,7 @@ if [[ $component_worker_enabled == 1 ]]; then
         exit 1
     fi
 else
-    if tar --list --file "$input/release.tar" | grep --extended-regexp --quiet \
+    if tar --list --file "$input/$release_archive" | grep --extended-regexp --quiet \
         'artifacts/homekhelper-wasm-component-worker|homekhelper-wasm-component-worker\.(service|socket)'; then
         printf '%s\n' 'default release archive unexpectedly contains the optional component worker' >&2
         exit 1
@@ -332,8 +316,8 @@ wait_for_health
 grep --fixed-strings --quiet 'health: ok' "$root/diagnostics-initial.log"
 grep --fixed-strings --quiet 'installed artifacts: verified (' "$root/diagnostics-initial.log"
 
-# Compare installed bytes with the exact digest inventory inside the signed archive.
-tar --extract --to-stdout --file "$input/release.tar" "$package_name/ARTIFACTS.sha256" \
+# Compare installed bytes with the exact digest inventory inside the release archive.
+tar --extract --to-stdout --file "$input/$release_archive" "$package_name/ARTIFACTS.sha256" \
     > "$root/expected-artifacts.sha256"
 declare -A expected_hashes=()
 while read -r digest path; do
@@ -367,12 +351,11 @@ if [[ $component_worker_enabled == 1 ]]; then
     test "${installed_unit_modes[homekhelper-wasm-component-worker.socket]}" = root:root:644
 fi
 
-# Validate the signed upgrade package before the negative-update rollback case. It carries the
+# Validate the digest-checked upgrade package before the negative-update rollback case. It carries the
 # same candidate binaries and systemd files as the first install, under a monotonically newer
 # release version.
-"$wrapper" --archive "$input/upgrade-release.tar" \
-    --manifest "$input/upgrade-release.manifest" \
-    --signature "$input/upgrade-release.sig" --trust-directory "$trust" --enable \
+"$wrapper" --archive "$input/$upgrade_archive" \
+    --expected-sha256 "$(cat "$input/upgrade-release.sha256")" --enable \
     --allow-unsupported-filesystem > "$root/successful-upgrade.log" 2>&1
 grep --fixed-strings --quiet 'HomeKhelper installation completed.' "$root/successful-upgrade.log"
 for binary in "${binaries[@]}"; do
@@ -394,48 +377,30 @@ temp_before=$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-install.*
 # Sparse guest-only inputs exercise the real privileged wrapper's file-size gates without
 # writing multi-gigabyte data. They must be refused before a root-owned staging directory exists.
 truncate --size 4294967297 "$input/oversized.tar"
-if "$wrapper" --archive "$input/oversized.tar" --manifest "$input/release.manifest" \
-    --signature "$input/release.sig" --trust-directory "$trust" \
+if "$wrapper" --archive "$input/oversized.tar" \
+    --expected-sha256 "$(printf '0%.0s' {1..64})" \
     >"$root/oversized-archive.log" 2>&1; then
     printf '%s\n' 'verified installer accepted an archive above its input limit' >&2
     exit 1
 fi
 grep --fixed-strings --quiet 'release archive exceeds the 4294967296-byte safety limit' \
     "$root/oversized-archive.log"
-truncate --size 65537 "$input/oversized.manifest"
-if "$wrapper" --archive "$input/release.tar" --manifest "$input/oversized.manifest" \
-    --signature "$input/release.sig" --trust-directory "$trust" \
-    >"$root/oversized-manifest.log" 2>&1; then
-    printf '%s\n' 'verified installer accepted a manifest above its input limit' >&2
-    exit 1
-fi
-grep --fixed-strings --quiet 'release manifest exceeds the 65536-byte safety limit' \
-    "$root/oversized-manifest.log"
-truncate --size 4097 "$input/oversized.sig"
-if "$wrapper" --archive "$input/release.tar" --manifest "$input/release.manifest" \
-    --signature "$input/oversized.sig" --trust-directory "$trust" \
-    >"$root/oversized-signature.log" 2>&1; then
-    printf '%s\n' 'verified installer accepted a signature above its input limit' >&2
-    exit 1
-fi
-grep --fixed-strings --quiet 'release signature exceeds the 4096-byte safety limit' \
-    "$root/oversized-signature.log"
 temp_after=$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-install.*' -printf '%f\n' | sort)
 test "$temp_before" = "$temp_after"
 for binary in "${binaries[@]}"; do
     test "$(sha256sum "/usr/bin/$binary" | cut -d ' ' -f 1)" = "${installed_hashes[$binary]}"
 done
 
-# Corrupt a signed payload after installation. Rejection must happen before extraction or replace.
-cp -- "$input/release.tar" "$input/tampered.tar"
-printf x >> "$input/tampered.tar"
-if "$wrapper" --archive "$input/tampered.tar" --manifest "$input/release.manifest" \
-    --signature "$input/release.sig" --trust-directory "$trust" --enable \
+# Corrupt the payload after recording its GitHub digest. Rejection precedes extraction or replace.
+cp -- "$input/$release_archive" "$input/tampered/$release_archive"
+printf x >> "$input/tampered/$release_archive"
+if "$wrapper" --archive "$input/tampered/$release_archive" \
+    --expected-sha256 "$(cat "$input/release.sha256")" --enable \
     --allow-unsupported-filesystem >"$root/tampered.log" 2>&1; then
     printf '%s\n' 'signed installer accepted a tampered archive' >&2
     exit 1
 fi
-grep --fixed-strings --quiet 'release archive digest does not match signed manifest' "$root/tampered.log"
+grep --fixed-strings --quiet 'release archive SHA-256 does not match expected digest' "$root/tampered.log"
 for binary in "${binaries[@]}"; do
     test "$(sha256sum "/usr/bin/$binary" | cut -d ' ' -f 1)" = "${installed_hashes[$binary]}"
     test "$(stat --format '%U:%G:%a' "/usr/bin/$binary")" = root:root:755
@@ -457,11 +422,11 @@ wait_for_health
 temp_after=$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-install.*' -printf '%f\n' | sort)
 test "$temp_before" = "$temp_after"
 
-# This archive has a valid signature and a correct hash inventory, so it reaches the installer.
+# This archive has a matching digest and correct hash inventory, so it reaches the installer.
 # Its daemon exits immediately, forcing the install transaction to restore the previous package.
-if "$wrapper" --archive "$input/broken-release.tar" \
-    --manifest "$input/broken-release.manifest" --signature "$input/broken-release.sig" \
-    --trust-directory "$trust" --enable --allow-unsupported-filesystem \
+if "$wrapper" --archive "$input/broken/$release_archive" \
+    --expected-sha256 "$(cat "$input/broken/broken-release.sha256")" \
+    --enable --allow-unsupported-filesystem \
     >"$root/broken-update.log" 2>&1; then
     printf '%s\n' 'installer accepted a release whose daemon cannot start' >&2
     exit 1
@@ -573,7 +538,7 @@ wait_for_health
 "/usr/bin/homekhelper-diagnostics" > "$root/diagnostics-recovered.log"
 grep --fixed-strings --quiet 'health: ok' "$root/diagnostics-recovered.log"
 test -z "$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-installer-rollback.*' -print -quit)"
-printf '%s\n' 'signed candidate install, same-payload successful upgrade, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed'
+printf '%s\n' 'candidate install, digest-checked upgrade, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed'
 REMOTE
 
 printf '%s\n' 'Signed verified installer Debian VM E2E passed.'

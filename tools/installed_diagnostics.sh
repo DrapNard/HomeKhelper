@@ -102,7 +102,6 @@ verify_linux_generation_selection() {
     local runtime_root=${HOMEKHELPER_DIAGNOSTICS_RUNTIME_ROOT:-/run/homekhelper}
     local runtime_link="$runtime_root/current-daemon"
     local current_pointer="$generation_root/current"
-    local trust_key="$generation_root/trusted-generation-public-key"
     local generation_id generation_directory expected_target actual_target metadata verification
 
     if [[ ! -e $generation_root && ! -L $generation_root ]]; then
@@ -134,17 +133,12 @@ verify_linux_generation_selection() {
             [[ -d $generation_directory && ! -L $generation_directory ]] \
                 || fail 'selected generation directory is missing or unsafe'
             verify_linux_generation_tree "$generation_directory"
-            metadata=$(stat --format '%u:%g:%a' "$trust_key") \
-                || fail 'cannot inspect generation trust key'
-            [[ -f $trust_key && ! -L $trust_key && $metadata == 0:0:644 ]] \
-                || fail 'generation trust key is missing or has unsafe ownership or permissions'
-            verification=$("${root%/}/usr/bin/corec" verify "$generation_directory" \
-                --trusted-public-key "$trust_key") \
-                || fail 'selected generation failed signature, payload or platform verification'
+            verification=$("${root%/}/usr/bin/corec" verify "$generation_directory") \
+                || fail 'selected generation failed payload or platform verification'
             [[ $verification == "verified $generation_id" ]] \
                 || fail 'verified generation ID does not match the current pointer'
             expected_target="$generation_directory/bin/homekhelperd"
-            printf 'generation: %s (signature, payloads and selection verified)\n' "$generation_id"
+            printf 'generation: %s (payloads and selection verified)\n' "$generation_id"
         fi
     fi
 

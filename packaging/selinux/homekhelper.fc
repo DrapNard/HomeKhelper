@@ -8,7 +8,6 @@
 /var/lib/homekhelper-generations/\.corec-activation\.lock -- gen_context(system_u:object_r:homekhelper_corec_lock_t,s0)
 /var/lib/homekhelper-generations/activation-recovery\.json -- gen_context(system_u:object_r:homekhelper_corec_journal_t,s0)
 /var/lib/homekhelper-generations/(current|previous) -- gen_context(system_u:object_r:homekhelper_corec_pointer_t,s0)
-/var/lib/homekhelper-generations/trusted-generation-public-key -- gen_context(system_u:object_r:homekhelper_corec_trust_t,s0)
 /var/lib/homekhelper-generations(/.*)? gen_context(system_u:object_r:homekhelperd_generation_t,s0)
 /var/lib/homekhelper-privileged/containers(/.*)? gen_context(system_u:object_r:homekhelperd_container_t,s0)
 /var/lib/homekhelper-privileged(/(?!containers(/|$)).*)? gen_context(system_u:object_r:homekhelper_privileged_state_t,s0)

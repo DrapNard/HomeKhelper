@@ -142,8 +142,6 @@ printf '%s\n' "$actual_candidate_sha256" > "$artifact_root/candidate-artifact.sh
 # Build the two signed releases before transfer.  The VM must receive only immutable release
 # payloads: it neither has this source tree nor runs Cargo.  This prevents the gate from merely
 # proving that a checkout can be rebuilt on the target host.
-signing_key="$artifact_root/signing.key"
-openssl rand -out "$signing_key" 32
 mkdir "$artifact_root/generation-one" "$artifact_root/generation-two" "$artifact_root/migrations"
 cat > "$artifact_root/migrations/001-generation-one.json" <<'EOF'
 {
@@ -175,24 +173,16 @@ cat > "$artifact_root/migrations/002-generation-two.json" <<'EOF'
 EOF
 (
     cd -- "$artifact_root"
-    ./corec build --output "$artifact_root/generation-one" --signing-key "$signing_key" \
+    ./corec build --output "$artifact_root/generation-one" \
         --migration "$artifact_root/migrations/001-generation-one.json" >/dev/null
-    ./corec build --output "$artifact_root/generation-two" --signing-key "$signing_key" \
+    ./corec build --output "$artifact_root/generation-two" \
         --migration "$artifact_root/migrations/002-generation-two.json" >/dev/null
 )
-python3 - "$artifact_root/generation-one/generation.json" "$artifact_root/trusted.public" <<'PY'
-import json
-import sys
 
-manifest = json.load(open(sys.argv[1], encoding="utf-8"))
-open(sys.argv[2], "w", encoding="ascii").write(manifest["signing_public_key"] + "\n")
-PY
-
-# The archive is the release boundary: a separately transferred digest is verified before the
-# VM extracts anything.  Excluding `signing.key` is intentional; an installed host receives only
-# public trust material and already-signed generations.
+# The archive is the release boundary: a separately transferred digest is verified before the VM
+# extracts anything.
 tar --create --gzip --file "$release_archive" --directory "$artifact_root" \
-    candidate-artifact.sha256 corec generation-one generation-two trusted.public
+    candidate-artifact.sha256 corec generation-one generation-two
 (
     cd "$(dirname "$release_archive")"
     sha256sum "$(basename "$release_archive")" > "$release_checksum"
@@ -346,7 +336,6 @@ for _ in $(seq 1 30); do
 done
 curl --fail --silent http://127.0.0.1:9080/api/v1/health >/dev/null
 printf '%s\n' 'started package daemon with isolated Btrfs state'
-public_key="$artifacts/trusted.public"
 first_id=$(python3 - "$artifacts/generation-one/generation.json" <<'PY'
 import json
 import sys
@@ -361,12 +350,12 @@ PY
 )
 
 "$artifacts/corec" install "$artifacts/generation-one" --root "$generation_root" \
-  --trusted-public-key "$public_key" >/dev/null
+  >/dev/null
 "$artifacts/corec" install "$artifacts/generation-two" --root "$generation_root" \
-  --trusted-public-key "$public_key" >/dev/null
-printf '%s\n' 'installed two signed immutable generations'
+  >/dev/null
+printf '%s\n' 'installed two immutable hash-verified generations'
 
-# A healthy activation selects an immutable signed generation and removes its state snapshot.
+# A healthy activation selects an immutable hash-verified generation and removes its state snapshot.
 if ! "$artifacts/corec" activate-systemd "$first_id" --root "$generation_root" \
   --state-subvolume "$state_subvolume" --managed-parent "$mount_root" \
   --snapshot-dir snapshots >"$artifacts/first-activation.log" 2>&1; then
@@ -389,7 +378,7 @@ assert connection.execute(
     "SELECT value FROM kv WHERE namespace='generation-e2e' AND key='second'"
 ).fetchone() is None
 PY
-printf '%s\n' 'activated and health-checked the first signed generation'
+printf '%s\n' 'activated and health-checked the first hash-verified generation'
 
 # A valid replacement whose deliberately wrong loopback health port cannot pass must restore the
 # selected pointer and Btrfs state, then restart the previously healthy generation.

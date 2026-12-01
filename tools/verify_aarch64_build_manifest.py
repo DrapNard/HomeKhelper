@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verify trusted provenance for binaries entering the ARM64 installer gate.
+"""Check ARM64 binary hashes against a manifest for the current GitHub source commit.
 
-The detached Ed25519 key must be pinned outside the artifact directory. The signer attests that
-these exact binaries came from the named clean source commit and locked release build.
+This detects mismatched or corrupted build inputs. The manifest is not a signature, and its
+hashes do not prove who built the binaries; release trust comes from the public GitHub repository
+and its HTTPS Release asset digest.
 """
 
 from __future__ import annotations
@@ -13,18 +14,20 @@ import json
 import re
 import stat
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
 
-FORMAT = "homekhelper-aarch64-build-attestation-v1"
+FORMAT = "homekhelper-aarch64-build-manifest-v1"
+REPOSITORY = "DrapNard/HomeKhelper"
 HEX_256 = re.compile(r"^[0-9a-f]{64}$")
 HEX_COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+BINARY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+MAX_MANIFEST_SIZE = 64 * 1024
 
 
-def fail(message: str) -> "NoReturn":
-    raise SystemExit(f"ARM64 build attestation: {message}")
+def fail(message: str) -> NoReturn:
+    raise SystemExit(f"ARM64 build manifest: {message}")
 
 
 def regular_file(path: Path, label: str) -> Path:
@@ -55,71 +58,56 @@ def object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def current_commit(source_root: Path) -> str:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(source_root), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        fail(f"cannot read the current source commit: {error}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--attestation", type=Path, required=True)
-    parser.add_argument("--signature", type=Path, required=True)
-    parser.add_argument("--public-key", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--binary", action="append", required=True)
     arguments = parser.parse_args()
 
-    attestation_path = regular_file(arguments.attestation, "attestation")
-    signature_path = regular_file(arguments.signature, "signature")
-    public_key_path = regular_file(arguments.public_key, "trusted public key")
+    manifest_path = regular_file(arguments.manifest, "build manifest")
+    if manifest_path.stat().st_size > MAX_MANIFEST_SIZE:
+        fail("build manifest exceeds the 64 KiB limit")
     source_root = arguments.source_root.resolve(strict=True)
     artifact_root = arguments.artifact_dir.resolve(strict=True)
     if not source_root.is_dir() or not artifact_root.is_dir():
         fail("source and artifact paths must be directories")
-    for controlled_directory, label in (
-        (artifact_root, "artifact directory"),
-        (source_root, "source checkout"),
-    ):
-        try:
-            public_key_path.relative_to(controlled_directory)
-        except ValueError:
-            continue
-        fail(f"trusted public key must be provisioned outside the {label}")
-
     if not HEX_COMMIT.fullmatch(arguments.source_commit):
-        fail("current source commit is malformed")
-
-    try:
-        subprocess.run(
-            [
-                "openssl",
-                "pkeyutl",
-                "-verify",
-                "-rawin",
-                "-pubin",
-                "-inkey",
-                str(public_key_path),
-                "-in",
-                str(attestation_path),
-                "-sigfile",
-                str(signature_path),
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        fail("signature is invalid under the independently trusted public key")
+        fail("requested source commit is malformed")
+    if current_commit(source_root) != arguments.source_commit:
+        fail("requested source commit differs from the checked-out Git HEAD")
+    if not arguments.binary or len(arguments.binary) != len(set(arguments.binary)):
+        fail("gate binary list is empty or contains duplicates")
+    for name in arguments.binary:
+        if not BINARY_NAME.fullmatch(name) or name in {".", ".."}:
+            fail(f"gate binary name is unsafe: {name!r}")
 
     try:
         document = json.loads(
-            attestation_path.read_text(encoding="utf-8"),
+            manifest_path.read_text(encoding="utf-8"),
             object_pairs_hook=object_without_duplicates,
         )
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        fail(f"attestation JSON is invalid: {error}")
+        fail(f"build manifest JSON is invalid: {error}")
     if not isinstance(document, dict):
-        fail("attestation root must be a JSON object")
-
+        fail("build manifest root must be a JSON object")
     expected_fields = {
         "format",
+        "repository",
         "source_commit",
         "target",
         "profile",
@@ -131,19 +119,19 @@ def main() -> None:
         "artifacts",
     }
     if set(document) != expected_fields:
-        fail("attestation fields do not match the v1 schema")
-    if document["format"] != FORMAT:
-        fail("unsupported attestation format")
+        fail("build manifest fields do not match the v1 schema")
+    if document["format"] != FORMAT or document["repository"] != REPOSITORY:
+        fail("manifest repository or format is unsupported")
     if document["source_commit"] != arguments.source_commit:
-        fail("attested source commit differs from the current checkout")
+        fail("manifest source commit differs from the current checkout")
     if document["target"] != "aarch64-unknown-linux-gnu" or document["profile"] != "release":
-        fail("attested target/profile must be native Linux ARM64 release")
+        fail("manifest target/profile must be native Linux ARM64 release")
     if document["builder_arch"] != "aarch64":
-        fail("attested builder architecture is not ARM64")
+        fail("manifest builder architecture is not ARM64")
     if not isinstance(document["rustc"], str) or not document["rustc"].strip():
-        fail("attested rustc version is empty")
+        fail("manifest rustc version is empty")
     if not isinstance(document["cargo"], str) or not document["cargo"].strip():
-        fail("attested Cargo version is empty")
+        fail("manifest Cargo version is empty")
 
     for field, source_file in (
         ("cargo_lock_sha256", source_root / "Cargo.lock"),
@@ -158,9 +146,7 @@ def main() -> None:
 
     artifact_digests = document["artifacts"]
     if not isinstance(artifact_digests, dict) or set(artifact_digests) != set(arguments.binary):
-        fail("attested executable set differs from the binaries required by this gate")
-    if len(arguments.binary) != len(set(arguments.binary)):
-        fail("gate binary list contains duplicates")
+        fail("manifest executable set differs from the binaries required by this gate")
     for name in arguments.binary:
         digest = artifact_digests[name]
         if not isinstance(digest, str) or not HEX_256.fullmatch(digest):
@@ -169,9 +155,9 @@ def main() -> None:
         if not binary_path.stat().st_mode & 0o111:
             fail(f"artifact is not executable: {name}")
         if sha256(binary_path) != digest:
-            fail(f"artifact bytes differ from signed provenance: {name}")
+            fail(f"artifact bytes differ from the build manifest: {name}")
 
-    print(f"verified signed ARM64 build provenance for {len(arguments.binary)} artifacts")
+    print(f"verified ARM64 build manifest for {len(arguments.binary)} artifacts at {arguments.source_commit}")
 
 
 if __name__ == "__main__":

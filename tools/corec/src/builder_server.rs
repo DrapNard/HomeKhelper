@@ -1,8 +1,8 @@
-//! Local-cache-backed implementation of the signed plugin-builder HTTP contract.
+//! Local-cache-backed implementation of the GitHub-provenance plugin-builder HTTP contract.
 //!
 //! TLS is deliberately terminated by an operator-managed HTTPS proxy. This process binds only to
-//! loopback and accepts a fixed registry, generation signer, and response signer from its service
-//! configuration; callers cannot provide URLs, keys, or commands.
+//! loopback and accepts a fixed immutable GitHub catalog from service configuration; callers
+//! cannot provide arbitrary source URLs, signing keys, or commands.
 
 use super::*;
 use axum::{
@@ -34,11 +34,6 @@ const INSTALL_PROTOCOL_VERSION: u32 = 3;
 const REMOVE_PROTOCOL_VERSION: u32 = 4;
 const BUILDER_TOKEN_LENGTH: usize = 43;
 #[cfg(unix)]
-const BUILDER_CREDENTIALS_DIRECTORY: &str = "/run/credentials/homekhelper-builder.service";
-#[cfg(unix)]
-const BUILDER_GENERATION_CREDENTIAL: &str = "homekhelper-builder-generation.key";
-#[cfg(unix)]
-const BUILDER_RESPONSE_CREDENTIAL: &str = "homekhelper-builder-response.key";
 #[cfg(test)]
 const TEST_BUILDER_TOKEN: &str = "1234567890123456789012345678901234567890123";
 
@@ -70,17 +65,12 @@ pub(super) struct BuilderConfig {
     pub bootstrap_base_generation_id: Option<Uuid>,
     pub registry_url: String,
     pub registry_ca_certificate: Option<PathBuf>,
-    pub registry_public_keys: Vec<PathBuf>,
-    pub generation_signing_key: PathBuf,
-    pub response_signing_key: PathBuf,
 }
 
 #[derive(Clone)]
 struct BuilderState {
     config: BuilderConfig,
     gate: Arc<Semaphore>,
-    generation_key: Arc<SigningKey>,
-    response_key: Arc<SigningKey>,
     auth_token: Arc<[u8]>,
 }
 
@@ -107,6 +97,7 @@ struct InstallRequest {
     base_generation_id: Option<Uuid>,
     target_os: String,
     target_arch: String,
+    catalog_sha256: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -132,12 +123,41 @@ struct BuilderInputIdentity {
 struct BuilderAttestation {
     format_version: u32,
     source_digest: String,
+    catalog_sha256: Option<String>,
     inputs: BuilderInputIdentity,
     toolchain: BuilderToolchainIdentity,
     target_os: String,
     target_arch: String,
     generation_id: Uuid,
     output_sha256: BTreeMap<String, String>,
+    plugin_sources: Vec<PluginSourceAttestation>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PluginSourceAttestation {
+    id: String,
+    version: String,
+    source_repository: String,
+    source_commit: String,
+    source_manifest_path: String,
+    source_manifest_sha256: String,
+    source_payload_path: String,
+    source_payload_sha256: String,
+    generation_payload_path: String,
+}
+
+#[derive(Deserialize)]
+struct BuiltPluginSourceManifest {
+    id: String,
+    version: String,
+    payload: String,
+    source_repository: String,
+    source_commit: String,
+    source_manifest_path: String,
+    source_manifest_sha256: Option<String>,
+    source_payload_path: String,
+    source_payload_sha256: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -150,34 +170,6 @@ struct RemoveRequest {
     base_generation_id: Uuid,
     target_os: String,
     target_arch: String,
-}
-
-#[derive(Serialize)]
-struct InstallResponse<'a> {
-    format_version: u32,
-    request_id: Uuid,
-    plugin_id: &'a str,
-    version_requirement: &'a str,
-    base_generation_id: Option<Uuid>,
-    target_os: &'a str,
-    target_arch: &'a str,
-    generation_id: Uuid,
-    artifact_sha256: &'a str,
-    attestation_sha256: &'a str,
-}
-
-#[derive(Serialize)]
-struct RemoveResponse<'a> {
-    format_version: u32,
-    operation: &'static str,
-    request_id: Uuid,
-    plugin_id: &'a str,
-    base_generation_id: Uuid,
-    target_os: &'a str,
-    target_arch: &'a str,
-    generation_id: Uuid,
-    artifact_sha256: &'a str,
-    attestation_sha256: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,10 +212,9 @@ struct InstallEnvelope {
     target_arch: String,
     generation_id: Uuid,
     artifact_sha256: String,
+    attestation_sha256: String,
     attestation: BuilderAttestation,
-    attestation_signature: String,
     files: Vec<EncodedFile>,
-    signature: String,
 }
 
 #[derive(Serialize)]
@@ -237,10 +228,9 @@ struct RemoveEnvelope {
     target_arch: String,
     generation_id: Uuid,
     artifact_sha256: String,
+    attestation_sha256: String,
     attestation: BuilderAttestation,
-    attestation_signature: String,
     files: Vec<EncodedFile>,
-    signature: String,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +246,7 @@ fn build_attestation(
     target_os: &str,
     target_arch: &str,
     generation_id: Uuid,
+    catalog_sha256: Option<String>,
 ) -> Result<BuilderAttestation> {
     let manifest_file = files
         .iter()
@@ -271,15 +262,52 @@ fn build_attestation(
         bail!("built generation manifest identity is invalid for attestation")
     }
     let mut output_sha256 = BTreeMap::new();
+    let mut plugin_sources = Vec::new();
     for file in files {
         let digest = hex(&Sha256::digest(&file.contents));
         if output_sha256.insert(file.path.clone(), digest).is_some() {
             bail!("built generation contains a duplicate path while attesting")
         }
+        if file.path.starts_with("plugins/")
+            && file.path.ends_with(".json")
+            && !file.path.starts_with("plugins/payloads/")
+        {
+            let source: BuiltPluginSourceManifest = serde_json::from_slice(&file.contents)
+                .context("parse external plugin source manifest while attesting")?;
+            let manifest_sha256 = source
+                .source_manifest_sha256
+                .context("plugin manifest lacks its GitHub source manifest hash")?;
+            let payload_sha256 = source
+                .source_payload_sha256
+                .context("plugin manifest lacks its GitHub payload hash")?;
+            if !valid_sha256(&manifest_sha256) || !valid_sha256(&payload_sha256) {
+                bail!("plugin GitHub source hashes are invalid")
+            }
+            let payload = files
+                .iter()
+                .find(|candidate| candidate.path == source.payload)
+                .context("plugin source manifest points to a missing generation payload")?;
+            if hex(&Sha256::digest(&payload.contents)) != payload_sha256 {
+                bail!("plugin generation payload differs from its GitHub source hash")
+            }
+            plugin_sources.push(PluginSourceAttestation {
+                id: source.id,
+                version: source.version,
+                source_repository: source.source_repository,
+                source_commit: source.source_commit,
+                source_manifest_path: source.source_manifest_path,
+                source_manifest_sha256: manifest_sha256,
+                source_payload_path: source.source_payload_path,
+                source_payload_sha256: payload_sha256,
+                generation_payload_path: source.payload,
+            });
+        }
     }
+    plugin_sources.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(BuilderAttestation {
         format_version: 2,
         source_digest: manifest.source_digest,
+        catalog_sha256,
         inputs: BuilderInputIdentity {
             cargo_lock_sha256: env!("HOMEKHELPER_CARGO_LOCK_SHA256").to_owned(),
             rust_toolchain_sha256: env!("HOMEKHELPER_RUST_TOOLCHAIN_SHA256").to_owned(),
@@ -296,6 +324,7 @@ fn build_attestation(
         target_arch: target_arch.to_owned(),
         generation_id,
         output_sha256,
+        plugin_sources,
     })
 }
 
@@ -322,22 +351,12 @@ fn valid_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn sign_attestation(
-    attestation: &BuilderAttestation,
-    key: &SigningKey,
-) -> Result<(String, String)> {
+fn attestation_sha256(attestation: &BuilderAttestation) -> Result<String> {
     let bytes = serde_json::to_vec(attestation)?;
-    let digest = hex(&Sha256::digest(&bytes));
-    let signature = hex(&key.sign(&bytes).to_bytes());
-    Ok((digest, signature))
+    Ok(hex(&Sha256::digest(&bytes)))
 }
 
-pub(super) fn import_base(
-    source: &Path,
-    cache: &Path,
-    id: Uuid,
-    trusted: &VerifyingKey,
-) -> Result<()> {
+pub(super) fn import_base(source: &Path, cache: &Path, id: Uuid) -> Result<()> {
     if !cache.is_absolute() {
         bail!("builder base cache path must be absolute")
     }
@@ -351,7 +370,8 @@ pub(super) fn import_base(
     validate_private_base_cache(cache)?;
     let _cache_lock = acquire_base_cache_lock(cache)?;
     recover_interrupted_base_imports(cache)?;
-    let manifest = verify_generation(source, trusted)?;
+    let manifest = verify_generation_contents(source, false)?;
+    verify_platform_compatibility(&manifest)?;
     if manifest.unsigned.id != id {
         bail!("base generation ID changed while importing")
     }
@@ -361,11 +381,10 @@ pub(super) fn import_base(
             if !metadata.is_dir() || metadata.file_type().is_symlink() {
                 bail!("existing builder base cache entry is not a real generation directory")
             }
-            let cached = verify_generation(&destination, trusted)
+            let cached = verify_generation_contents(&destination, false)
                 .context("verify existing builder base generation")?;
             if cached.unsigned.id != id
                 || serde_json::to_vec(&cached.unsigned)? != serde_json::to_vec(&manifest.unsigned)?
-                || cached.signature != manifest.signature
             {
                 bail!("a different signed base generation already uses this cache ID")
             }
@@ -390,7 +409,7 @@ pub(super) fn import_base(
         validate_private_base_cache(&staging)?;
         copy_directory_contents_without_links(source, &staging)?;
         harden_generation_payload(&staging).context("harden staged builder base generation")?;
-        let staged_manifest = verify_generation(&staging, trusted)
+        let staged_manifest = verify_generation_contents(&staging, false)
             .context("re-verify staged builder base generation")?;
         if staged_manifest.unsigned.id != id {
             bail!("staged base generation identity changed during import")
@@ -657,9 +676,6 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
     {
         bail!("builder cache, state, and authentication credential paths must be absolute")
     }
-    if config.registry_public_keys.is_empty() {
-        bail!("at least one signed registry key is required")
-    }
     validate_registry_url(&config.registry_url, false)?;
     if let Some(path) = config.registry_ca_certificate.as_deref() {
         super::load_registry_ca_certificate(path)?;
@@ -677,21 +693,17 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
     }
     validate_private_directory(&config.base_cache, &base_metadata)?;
     let _service_lock = acquire_service_lock(&config.state_directory)?;
-    let response_key = Arc::new(secure_signing_key(&config.response_signing_key)?);
-    let generation_key = Arc::new(secure_signing_key(&config.generation_signing_key)?);
     let auth_token = Arc::from(load_auth_token(&config.auth_token_file)?);
-    if response_key.verifying_key() == generation_key.verifying_key() {
-        bail!("builder response and generation signing keys must be distinct")
-    }
     if let Some(base_id) = config.bootstrap_base_generation_id {
         let bootstrap = config.base_cache.join(base_id.to_string());
-        let manifest = verify_generation(&bootstrap, &generation_key.verifying_key())?;
+        let manifest = verify_generation_contents(&bootstrap, false)?;
+        verify_platform_compatibility(&manifest)?;
         if manifest.unsigned.id != base_id
             || manifest.unsigned.target_os != std::env::consts::OS
             || manifest.unsigned.target_arch != std::env::consts::ARCH
         {
             bail!(
-                "configured bootstrap generation is not a cached signed generation for this target"
+                "configured bootstrap generation is not a cached verified generation for this target"
             )
         }
     }
@@ -726,8 +738,6 @@ pub(super) fn serve(config: BuilderConfig) -> Result<()> {
     let state = BuilderState {
         config,
         gate: Arc::new(Semaphore::new(1)),
-        generation_key,
-        response_key,
         auth_token,
     };
     let app = Router::new()
@@ -997,136 +1007,6 @@ fn validate_private_directory(_: &Path, _: &fs::Metadata) -> Result<()> {
     bail!("remote builder requires Unix ownership and permission checks")
 }
 
-fn secure_signing_key(path: &Path) -> Result<SigningKey> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-        const MAX_SIGNING_KEY_FILE_BYTES: u64 = 64;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .context("open builder signing key without following symbolic links")?;
-        let metadata = file
-            .metadata()
-            .context("inspect opened builder signing key")?;
-        // SAFETY: geteuid has no pointer arguments or memory safety preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let service_owned_private = metadata.uid() == uid && metadata.mode() & 0o077 == 0;
-        let loaded_systemd_credential = uid != 0 && is_systemd_builder_credential(path, &metadata);
-        if !metadata.is_file()
-            || (!service_owned_private && !loaded_systemd_credential)
-            || metadata.len() > MAX_SIGNING_KEY_FILE_BYTES
-        {
-            bail!(
-                "builder signing key must be a bounded, private regular file owned by its service user or systemd"
-            )
-        }
-
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        (&mut file)
-            .take(MAX_SIGNING_KEY_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .context("read opened builder signing key")?;
-        let after_read = file
-            .metadata()
-            .context("reinspect opened builder signing key")?;
-        if bytes.len() as u64 != metadata.len()
-            || after_read.len() != metadata.len()
-            || after_read.dev() != metadata.dev()
-            || after_read.ino() != metadata.ino()
-        {
-            bail!("builder signing key changed while it was read")
-        }
-
-        let is_hex = std::str::from_utf8(&bytes)
-            .ok()
-            .is_some_and(|text| text.trim().len() == 64);
-        let key_bytes = if is_hex {
-            let text = std::str::from_utf8(&bytes).context("builder signing key is not UTF-8")?;
-            decode_hex(text.trim()).context("decode hexadecimal builder signing key")?
-        } else {
-            bytes
-        };
-        let key_bytes: [u8; 32] = key_bytes.try_into().map_err(|_| {
-            anyhow::anyhow!(
-                "builder signing key must contain 32 raw bytes or 64 hexadecimal characters"
-            )
-        })?;
-        Ok(SigningKey::from_bytes(&key_bytes))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        bail!("remote builder signing keys require Unix file ownership checks")
-    }
-}
-
-#[cfg(unix)]
-fn is_systemd_builder_credential(path: &Path, file: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let credentials_directory = Path::new(BUILDER_CREDENTIALS_DIRECTORY);
-    let configured_directory = std::env::var_os("CREDENTIALS_DIRECTORY");
-    if configured_directory.as_deref() != Some(credentials_directory.as_os_str())
-        || !is_canonical_systemd_builder_credential_path(path, credentials_directory)
-    {
-        return false;
-    }
-
-    let Ok(directory) = fs::symlink_metadata(credentials_directory) else {
-        return false;
-    };
-    if !directory.is_dir()
-        || directory.file_type().is_symlink()
-        || !fs::canonicalize(credentials_directory)
-            .is_ok_and(|canonical| canonical == credentials_directory)
-    {
-        return false;
-    }
-
-    // LoadCredentialEncrypted creates root-owned, read-only files inside this root-owned,
-    // non-writable directory and grants the service UID read access with a named POSIX ACL. The
-    // no-follow open above must already have succeeded as this process, proving that ACL grants
-    // access to the service; these checks prevent widening that access through ordinary mode bits.
-    systemd_credential_metadata_is_private(
-        directory.uid(),
-        directory.gid(),
-        directory.mode() & 0o777,
-        file.uid(),
-        file.gid(),
-        file.mode() & 0o777,
-    )
-}
-
-#[cfg(unix)]
-fn is_canonical_systemd_builder_credential_path(path: &Path, directory: &Path) -> bool {
-    matches!(
-        path.file_name(),
-        Some(name)
-            if name == BUILDER_GENERATION_CREDENTIAL || name == BUILDER_RESPONSE_CREDENTIAL
-    ) && path.parent() == Some(directory)
-}
-
-#[cfg(unix)]
-fn systemd_credential_metadata_is_private(
-    directory_uid: u32,
-    directory_gid: u32,
-    directory_mode: u32,
-    file_uid: u32,
-    file_gid: u32,
-    file_mode: u32,
-) -> bool {
-    directory_uid == 0
-        && directory_gid == 0
-        && directory_mode == 0o550
-        && file_uid == 0
-        && file_gid == 0
-        && file_mode == 0o440
-}
-
 async fn handle_request(
     State(state): State<BuilderState>,
     headers: HeaderMap,
@@ -1134,6 +1014,12 @@ async fn handle_request(
 ) -> Response<String> {
     if !has_valid_bearer_token(&headers, &state.auth_token) {
         return failure(StatusCode::UNAUTHORIZED, "builder authentication required");
+    }
+    if !remote_artifact_verification_available() {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "remote plugin builds are disabled until generated artifacts can be independently verified against a GitHub Release digest or reproduced locally",
+        );
     }
     let _guard = match Arc::clone(&state.gate).try_acquire_owned() {
         Ok(guard) => guard,
@@ -1171,6 +1057,13 @@ async fn handle_request(
             )
         }
     }
+}
+
+fn remote_artifact_verification_available() -> bool {
+    // Source provenance and self-reported output hashes do not prove which sources produced a
+    // compiled binary. Keep the remote endpoint fail-closed until GitHub Release digests or an
+    // independent reproducible build check cover the complete generation artifact.
+    false
 }
 
 fn has_valid_bearer_token(headers: &HeaderMap, expected: &[u8]) -> bool {
@@ -1322,36 +1215,25 @@ async fn cached_or_build_install(
     }
     let generation_id =
         resolve_install_base_generation_id(request, state.config.bootstrap_base_generation_id)?;
-    let (generation, files) = build_from_base(
+    let (generation, files, catalog_sha256) = build_from_base(
         state,
         generation_id,
         &request.plugin_id,
         Some(&request.version_requirement),
+        Some(&request.catalog_sha256),
     )
     .await?;
-    let attestation =
-        build_attestation(&files, &request.target_os, &request.target_arch, generation)?;
-    let (attestation_sha256, attestation_signature) =
-        sign_attestation(&attestation, &state.response_key)?;
+    let attestation = build_attestation(
+        &files,
+        &request.target_os,
+        &request.target_arch,
+        generation,
+        catalog_sha256,
+    )?;
+    let attestation_sha256 = attestation_sha256(&attestation)?;
     let files = encode_files(files)?;
     let digest = bundle_digest(&files)?;
     let requirement = semver::VersionReq::parse(&request.version_requirement)?.to_string();
-    let unsigned = InstallResponse {
-        format_version: INSTALL_PROTOCOL_VERSION,
-        request_id: request.request_id,
-        plugin_id: &request.plugin_id,
-        version_requirement: &requirement,
-        base_generation_id: request.base_generation_id,
-        target_os: &request.target_os,
-        target_arch: &request.target_arch,
-        generation_id: generation,
-        artifact_sha256: &digest,
-        attestation_sha256: &attestation_sha256,
-    };
-    let signature = hex(&state
-        .response_key
-        .sign(&serde_json::to_vec(&unsigned)?)
-        .to_bytes());
     Ok(serde_json::to_vec(&InstallEnvelope {
         format_version: INSTALL_PROTOCOL_VERSION,
         request_id: request.request_id,
@@ -1362,10 +1244,9 @@ async fn cached_or_build_install(
         target_arch: request.target_arch.clone(),
         generation_id: generation,
         artifact_sha256: digest,
+        attestation_sha256,
         attestation,
-        attestation_signature,
         files,
-        signature,
     })?)
 }
 
@@ -1383,30 +1264,24 @@ async fn cached_or_build_remove(
     )? {
         return Ok(response);
     }
-    let (generation, files) =
-        build_from_base(state, request.base_generation_id, &request.plugin_id, None).await?;
-    let attestation =
-        build_attestation(&files, &request.target_os, &request.target_arch, generation)?;
-    let (attestation_sha256, attestation_signature) =
-        sign_attestation(&attestation, &state.response_key)?;
+    let (generation, files, catalog_sha256) = build_from_base(
+        state,
+        request.base_generation_id,
+        &request.plugin_id,
+        None,
+        None,
+    )
+    .await?;
+    let attestation = build_attestation(
+        &files,
+        &request.target_os,
+        &request.target_arch,
+        generation,
+        catalog_sha256,
+    )?;
+    let attestation_sha256 = attestation_sha256(&attestation)?;
     let files = encode_files(files)?;
     let digest = bundle_digest(&files)?;
-    let unsigned = RemoveResponse {
-        format_version: REMOVE_PROTOCOL_VERSION,
-        operation: "remove_plugin",
-        request_id: request.request_id,
-        plugin_id: &request.plugin_id,
-        base_generation_id: request.base_generation_id,
-        target_os: &request.target_os,
-        target_arch: &request.target_arch,
-        generation_id: generation,
-        artifact_sha256: &digest,
-        attestation_sha256: &attestation_sha256,
-    };
-    let signature = hex(&state
-        .response_key
-        .sign(&serde_json::to_vec(&unsigned)?)
-        .to_bytes());
     Ok(serde_json::to_vec(&RemoveEnvelope {
         format_version: REMOVE_PROTOCOL_VERSION,
         operation: "remove_plugin".into(),
@@ -1417,10 +1292,9 @@ async fn cached_or_build_remove(
         target_arch: request.target_arch.clone(),
         generation_id: generation,
         artifact_sha256: digest,
+        attestation_sha256,
         attestation,
-        attestation_signature,
         files,
-        signature,
     })?)
 }
 
@@ -1429,8 +1303,17 @@ async fn build_from_base(
     base_id: Uuid,
     plugin_id: &str,
     version: Option<&str>,
-) -> Result<(Uuid, Vec<GenerationFile>)> {
-    build_from_base_with_registry_transport(state, base_id, plugin_id, version, false).await
+    expected_catalog_sha256: Option<&str>,
+) -> Result<(Uuid, Vec<GenerationFile>, Option<String>)> {
+    build_from_base_with_registry_transport(
+        state,
+        base_id,
+        plugin_id,
+        version,
+        expected_catalog_sha256,
+        false,
+    )
+    .await
 }
 
 async fn build_from_base_with_registry_transport(
@@ -1438,15 +1321,17 @@ async fn build_from_base_with_registry_transport(
     base_id: Uuid,
     plugin_id: &str,
     version: Option<&str>,
+    expected_catalog_sha256: Option<&str>,
     allow_insecure_loopback: bool,
-) -> Result<(Uuid, Vec<GenerationFile>)> {
+) -> Result<(Uuid, Vec<GenerationFile>, Option<String>)> {
     let base = state.config.base_cache.join(base_id.to_string());
     let base_meta =
         fs::symlink_metadata(&base).context("requested base generation is not cached")?;
     if !base_meta.is_dir() || base_meta.file_type().is_symlink() {
         bail!("cached base generation is not a real directory")
     }
-    let base_manifest = verify_generation(&base, &state.generation_key.verifying_key())?;
+    let base_manifest = verify_generation_contents(&base, false)?;
+    verify_platform_compatibility(&base_manifest)?;
     if base_manifest.unsigned.id != base_id
         || base_manifest.unsigned.target_os != std::env::consts::OS
         || base_manifest.unsigned.target_arch != std::env::consts::ARCH
@@ -1462,11 +1347,10 @@ async fn build_from_base_with_registry_transport(
     #[cfg(unix)]
     fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?;
     let result = async {
-        let closure = if let Some(version_requirement) = version {
+        let (closure, catalog_sha256) = if let Some(version_requirement) = version {
             let closure = work.join("registry-closure");
-            fetch_registry_closure(
+            let catalog_sha256 = fetch_registry_closure(
                 &state.config.registry_url,
-                &state.config.registry_public_keys,
                 plugin_id,
                 version_requirement,
                 &closure,
@@ -1474,10 +1358,13 @@ async fn build_from_base_with_registry_transport(
                 state.config.registry_ca_certificate.as_deref(),
             )
             .await
-            .context("fetch signed plugin dependency closure")?;
-            Some(closure)
+            .context("fetch GitHub-provenance plugin dependency closure")?;
+            if expected_catalog_sha256 != Some(catalog_sha256.as_str()) {
+                bail!("daemon and builder resolved different immutable plugin catalogs")
+            }
+            (Some(closure), Some(catalog_sha256))
         } else {
-            None
+            (None, None)
         };
         let replacement_ids = closure
             .as_deref()
@@ -1492,7 +1379,7 @@ async fn build_from_base_with_registry_transport(
         if let Some(closure) = closure {
             plugin_sources.extend(
                 copy_closure_sources(&closure, &work)
-                    .context("copy signed registry plugin sources")?,
+                    .context("copy GitHub-verified plugin sources")?,
             );
         }
         let output = work.join("generation");
@@ -1504,14 +1391,13 @@ async fn build_from_base_with_registry_transport(
         changed_ids.insert(plugin_id.to_owned());
         restore_unchanged_base_payloads(&base, &output, &changed_ids, &replacement_ids)
             .context("restore unchanged base generation payloads")?;
-        let generation_id = build(&output, &state.generation_key, true)
-            .context("sign assembled plugin generation")?;
-        let trusted = state.generation_key.verifying_key();
-        if verify_artifact(&output, &trusted)? != generation_id {
+        let generation_id =
+            build_hash_only(&output, true).context("hash assembled plugin generation")?;
+        if verify_artifact(&output)? != generation_id {
             bail!("newly built generation did not verify")
         }
         let files = read_generation_bundle(&output).context("read assembled generation bundle")?;
-        Ok((generation_id, files))
+        Ok((generation_id, files, catalog_sha256))
     }
     .await;
     let cleanup = remove_builder_work_tree(&work).context("remove builder work directory");
@@ -1949,7 +1835,6 @@ fn persist_idempotent_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn builder_service_bind_is_loopback_only() {
@@ -1968,82 +1853,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn signing_key_loader_requires_a_private_regular_file_and_rejects_symlinks() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!("corec-builder-key-{}", Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        let key_path = root.join("response.key");
-        let link_path = root.join("response-link.key");
-        fs::write(&key_path, [0x5a; 32]).unwrap();
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
-
-        let loaded = secure_signing_key(&key_path).unwrap();
-        assert_eq!(loaded.to_bytes(), [0x5a; 32]);
-
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
-        assert!(secure_signing_key(&link_path).is_err());
-        fs::remove_file(&link_path).unwrap();
-
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(secure_signing_key(&key_path).is_err());
-
-        make_private_tree_removable(&root).unwrap();
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn systemd_builder_credentials_are_limited_to_the_canonical_root_readonly_location() {
-        let directory = Path::new(BUILDER_CREDENTIALS_DIRECTORY);
-        for name in [BUILDER_GENERATION_CREDENTIAL, BUILDER_RESPONSE_CREDENTIAL] {
-            assert!(is_canonical_systemd_builder_credential_path(
-                &directory.join(name),
-                directory
-            ));
-        }
-        for path in [
-            PathBuf::from("/etc/credstore.encrypted/homekhelper-builder-generation.key"),
-            directory.join("unrelated.key"),
-            PathBuf::from("/run/credentials/homekhelper-builder.service/../secret.key"),
-        ] {
-            assert!(!is_canonical_systemd_builder_credential_path(
-                &path, directory
-            ));
-        }
-
-        assert!(systemd_credential_metadata_is_private(
-            0, 0, 0o550, 0, 0, 0o440
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            1000, 0, 0o550, 0, 0, 0o440
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            0, 1, 0o550, 0, 0, 0o440
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            0, 0, 0o570, 0, 0, 0o440
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            0, 0, 0o555, 0, 0, 0o440
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            0, 0, 0o550, 1000, 0, 0o440
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            0, 0, 0o550, 0, 1, 0o440
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            0, 0, 0o550, 0, 0, 0o444
-        ));
-        assert!(!systemd_credential_metadata_is_private(
-            0, 0, 0o550, 0, 0, 0o460
-        ));
-    }
-
     #[test]
     fn builder_work_cleanup_removes_read_only_registry_payloads() {
         let root =
@@ -2051,7 +1860,7 @@ mod tests {
         let work = root.join("work");
         let payload = work.join("registry-closure/plugin/1.0.0/payloads");
         fs::create_dir_all(&payload).unwrap();
-        fs::write(payload.join("plugin.wasm"), b"signed payload").unwrap();
+        fs::write(payload.join("plugin.wasm"), b"verified payload").unwrap();
 
         #[cfg(unix)]
         {
@@ -2071,38 +1880,11 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn native_plugin_source(
-        id: &str,
-        version: &str,
-        payload: &str,
-        dependencies: BTreeMap<String, String>,
-    ) -> ExternalPluginSource {
-        ExternalPluginSource {
-            format_version: 1,
-            plugin_api_version: EXTERNAL_PLUGIN_API_VERSION,
-            id: id.into(),
-            name: id.into(),
-            version: version.into(),
-            kind: ExternalPluginKind::Native,
-            payload: PathBuf::from(payload),
-            export: None,
-            invocation_abi_version: None,
-            input_schema: None,
-            capabilities: Vec::new(),
-            fuel: None,
-            max_memory_bytes: None,
-            authorization_requirements: Vec::new(),
-            operations: Vec::new(),
-            dependencies,
-            ui: Vec::new(),
-        }
-    }
-
     #[test]
     fn base_import_recovers_only_known_staging_and_never_replaces_a_final_path() {
         let root =
             std::env::temp_dir().join(format!("corec-builder-base-import-{}", Uuid::new_v4()));
-        let source = root.join("signed-base");
+        let source = root.join("hash-verified-base");
         let cache = root.join("cache");
         fs::create_dir_all(source.join("bin")).unwrap();
         fs::create_dir(&cache).unwrap();
@@ -2130,7 +1912,7 @@ mod tests {
         fs::create_dir(&unrelated).unwrap();
         fs::write(unrelated.join("keep"), b"not ours to remove").unwrap();
 
-        import_base(&source, &cache, generation_id, &signing_key.verifying_key()).unwrap();
+        import_base(&source, &cache, generation_id).unwrap();
 
         assert!(!interrupted.exists());
         assert_eq!(
@@ -2143,13 +1925,13 @@ mod tests {
             b"signed daemon payload"
         );
         assert_eq!(
-            verify_generation(&destination, &signing_key.verifying_key())
+            verify_generation_contents(&destination, false)
                 .unwrap()
                 .unsigned
                 .id,
             generation_id
         );
-        import_base(&source, &cache, generation_id, &signing_key.verifying_key()).unwrap();
+        import_base(&source, &cache, generation_id).unwrap();
 
         let excessive_staging = (0..=MAX_INTERRUPTED_BASE_IMPORTS)
             .map(|_| {
@@ -2162,7 +1944,7 @@ mod tests {
         for staging in &excessive_staging {
             fs::create_dir(staging).unwrap();
         }
-        assert!(import_base(&source, &cache, generation_id, &signing_key.verifying_key()).is_err());
+        assert!(import_base(&source, &cache, generation_id).is_err());
         assert!(excessive_staging.iter().all(|staging| staging.exists()));
         for staging in excessive_staging {
             fs::remove_dir(staging).unwrap();
@@ -2174,221 +1956,11 @@ mod tests {
             fs::set_permissions(&destination, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(destination.join("operator-marker"), b"preserve final path").unwrap();
-        assert!(import_base(&source, &cache, generation_id, &signing_key.verifying_key()).is_err());
+        assert!(import_base(&source, &cache, generation_id).is_err());
         assert_eq!(
             fs::read(destination.join("operator-marker")).unwrap(),
             b"preserve final path"
         );
-    }
-
-    #[tokio::test]
-    async fn signed_registry_install_builds_verified_generation_with_dependency_closure() {
-        let root = std::env::temp_dir().join(format!("corec-builder-install-{}", Uuid::new_v4()));
-        let base_cache = root.join("base-cache");
-        let state_directory = root.join("state");
-        let registry_root = root.join("registry");
-        fs::create_dir_all(&base_cache).unwrap();
-        fs::create_dir_all(&state_directory).unwrap();
-
-        let generation_key = Arc::new(SigningKey::from_bytes(&[21; 32]));
-        let registry_key = SigningKey::from_bytes(&[22; 32]);
-        let base = root.join("base-generation");
-        fs::create_dir_all(base.join("bin")).unwrap();
-        fs::create_dir_all(base.join("web")).unwrap();
-        fs::create_dir_all(base.join("plugins/payloads")).unwrap();
-        fs::write(base.join("bin/homekhelperd"), b"daemon fixture").unwrap();
-        fs::write(base.join("web/index.html"), b"web fixture").unwrap();
-        fs::write(base.join("plugins/payloads/demo.plugin.wasm"), b"old demo").unwrap();
-        fs::write(
-            base.join("plugins/payloads/keep.plugin.wasm"),
-            b"keep payload",
-        )
-        .unwrap();
-        let old_demo = native_plugin_source(
-            "demo.plugin",
-            "1.0.0",
-            "plugins/payloads/demo.plugin.wasm",
-            BTreeMap::new(),
-        );
-        let keep = native_plugin_source(
-            "keep.plugin",
-            "3.2.1",
-            "plugins/payloads/keep.plugin.wasm",
-            BTreeMap::new(),
-        );
-        fs::write(
-            base.join("plugins/demo.plugin.json"),
-            serde_json::to_vec_pretty(&old_demo).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            base.join("plugins/keep.plugin.json"),
-            serde_json::to_vec_pretty(&keep).unwrap(),
-        )
-        .unwrap();
-        let base_id = build(&base, &generation_key, false).unwrap();
-        import_base(&base, &base_cache, base_id, &generation_key.verifying_key()).unwrap();
-
-        let sources = root.join("sources");
-        fs::create_dir_all(sources.join("demo")).unwrap();
-        fs::create_dir_all(sources.join("shared")).unwrap();
-        fs::write(sources.join("demo/payload.bin"), b"demo v2 payload").unwrap();
-        fs::write(sources.join("shared/payload.bin"), b"shared v2 payload").unwrap();
-        let mut demo_dependencies = BTreeMap::new();
-        demo_dependencies.insert("shared.lib".into(), "^2.0".into());
-        let demo_manifest = sources.join("demo/plugin.json");
-        let shared_manifest = sources.join("shared/plugin.json");
-        fs::write(
-            &demo_manifest,
-            serde_json::to_vec_pretty(&native_plugin_source(
-                "demo.plugin",
-                "2.0.0",
-                "payload.bin",
-                demo_dependencies,
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            &shared_manifest,
-            serde_json::to_vec_pretty(&native_plugin_source(
-                "shared.lib",
-                "2.4.0",
-                "payload.bin",
-                BTreeMap::new(),
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        publish_plugin_registry(
-            &[demo_manifest, shared_manifest],
-            &registry_key,
-            &registry_root,
-            600,
-        )
-        .unwrap();
-        let signed_index = fs::read(registry_root.join("index.json")).unwrap();
-        let index: SignedPluginRegistry = serde_json::from_slice(&signed_index).unwrap();
-        let mut responses = BTreeMap::from([("/registry/index.json".to_owned(), signed_index)]);
-        for package in index.unsigned.packages {
-            responses.insert(
-                format!("/registry/{}", package.manifest_path),
-                fs::read(registry_root.join(package.manifest_path)).unwrap(),
-            );
-            responses.insert(
-                format!("/registry/{}", package.payload_path),
-                fs::read(registry_root.join(package.payload_path)).unwrap(),
-            );
-        }
-        let response_count = responses.len();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for _ in 0..response_count {
-                let (mut socket, peer) = listener.accept().await.unwrap();
-                assert!(peer.ip().is_loopback());
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let count = socket.read(&mut chunk).await.unwrap();
-                    assert!(count > 0 && request.len() + count <= 8192);
-                    request.extend_from_slice(&chunk[..count]);
-                }
-                let line = String::from_utf8_lossy(&request)
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .to_owned();
-                let path = line.split_ascii_whitespace().nth(1).unwrap();
-                let body = responses.get(path).expect("unexpected registry request");
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                socket.write_all(headers.as_bytes()).await.unwrap();
-                socket.write_all(body).await.unwrap();
-            }
-        });
-
-        let registry_public_key = root.join("registry.pub");
-        fs::write(
-            &registry_public_key,
-            registry_key.verifying_key().as_bytes(),
-        )
-        .unwrap();
-        let state = BuilderState {
-            config: BuilderConfig {
-                bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-                base_cache,
-                state_directory,
-                auth_token_file: root.join("auth.token"),
-                bootstrap_base_generation_id: None,
-                registry_url: format!("http://{address}/registry/index.json"),
-                registry_ca_certificate: None,
-                registry_public_keys: vec![registry_public_key],
-                generation_signing_key: root.join("generation.key"),
-                response_signing_key: root.join("response.key"),
-            },
-            gate: Arc::new(Semaphore::new(1)),
-            generation_key: Arc::clone(&generation_key),
-            response_key: Arc::new(SigningKey::from_bytes(&[23; 32])),
-            auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
-        };
-
-        let (generation_id, files) = build_from_base_with_registry_transport(
-            &state,
-            base_id,
-            "demo.plugin",
-            Some("^2.0"),
-            true,
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{error:#}"));
-        server.await.unwrap();
-
-        let output = root.join("verify-output");
-        fs::create_dir(&output).unwrap();
-        for file in files {
-            let path = output.join(file.path);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(path, file.contents).unwrap();
-        }
-        assert_eq!(
-            verify_artifact(&output, &generation_key.verifying_key()).unwrap(),
-            generation_id
-        );
-        let manifest = verify_generation(&output, &generation_key.verifying_key()).unwrap();
-        assert_eq!(manifest.unsigned.id, generation_id);
-        assert_eq!(
-            fs::read(output.join("bin/homekhelperd")).unwrap(),
-            b"daemon fixture"
-        );
-        assert_eq!(
-            fs::read(output.join("web/index.html")).unwrap(),
-            b"web fixture"
-        );
-        assert_eq!(
-            fs::read(output.join("plugins/payloads/keep.plugin.wasm")).unwrap(),
-            b"keep payload"
-        );
-        assert!(!output.join("plugins/payloads/demo.plugin.wasm").exists());
-        let installed_demo: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(output.join("plugins/demo.plugin.json")).unwrap())
-                .unwrap();
-        let installed_shared: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(output.join("plugins/shared.lib.json")).unwrap())
-                .unwrap();
-        let old_retained: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(output.join("plugins/keep.plugin.json")).unwrap())
-                .unwrap();
-        assert_eq!(installed_demo.version, "2.0.0");
-        assert_eq!(installed_demo.dependencies["shared.lib"], "^2.0");
-        assert_eq!(installed_shared.version, "2.4.0");
-        assert_eq!(old_retained.version, "3.2.1");
-        make_private_tree_removable(&root).unwrap();
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2400,6 +1972,7 @@ mod tests {
             plugin_id: "example.notify".into(),
             version_requirement: "^1.0".into(),
             base_generation_id: Some(Uuid::new_v4()),
+            catalog_sha256: "a".repeat(64),
             target_os: std::env::consts::OS.into(),
             target_arch: std::env::consts::ARCH.into(),
         };
@@ -2463,6 +2036,7 @@ mod tests {
             std::env::consts::OS,
             std::env::consts::ARCH,
             generation_id,
+            None,
         )
         .unwrap();
         assert_eq!(attestation.source_digest, "a".repeat(64));
@@ -2526,7 +2100,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_authentication_is_required_before_work_permit() {
+    async fn request_authentication_is_required_before_unavailable_builder_response() {
         let state_dir = std::env::temp_dir().join(format!("corec-builder-auth-{}", Uuid::new_v4()));
         fs::create_dir(&state_dir).unwrap();
         let state = BuilderState {
@@ -2538,13 +2112,8 @@ mod tests {
                 bootstrap_base_generation_id: None,
                 registry_url: "https://registry.invalid/index.json".into(),
                 registry_ca_certificate: None,
-                registry_public_keys: Vec::new(),
-                generation_signing_key: state_dir.join("generation.key"),
-                response_signing_key: state_dir.join("response.key"),
             },
             gate: Arc::new(Semaphore::new(1)),
-            generation_key: Arc::new(SigningKey::from_bytes(&[1; 32])),
-            response_key: Arc::new(SigningKey::from_bytes(&[2; 32])),
             auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
         };
         let occupied = Arc::clone(&state.gate).try_acquire_owned().unwrap();
@@ -2566,7 +2135,7 @@ mod tests {
             format!("Bearer {TEST_BUILDER_TOKEN}").parse().unwrap(),
         );
         let accepted = handle_request(State(state), valid, Bytes::from_static(b"{}")).await;
-        assert_eq!(accepted.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(accepted.status(), StatusCode::SERVICE_UNAVAILABLE);
         fs::remove_dir_all(state_dir).unwrap();
     }
 
@@ -2601,13 +2170,8 @@ mod tests {
                 bootstrap_base_generation_id: None,
                 registry_url: "https://registry.invalid/index.json".into(),
                 registry_ca_certificate: None,
-                registry_public_keys: Vec::new(),
-                generation_signing_key: state_dir.join("private-generation.key"),
-                response_signing_key: state_dir.join("private-response.key"),
             },
             gate: Arc::new(Semaphore::new(1)),
-            generation_key: Arc::new(SigningKey::from_bytes(&[1; 32])),
-            response_key: Arc::new(SigningKey::from_bytes(&[2; 32])),
             auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
         };
 
@@ -2756,13 +2320,8 @@ mod tests {
                         bootstrap_base_generation_id: None,
                         registry_url: "https://registry.invalid/index.json".into(),
                         registry_ca_certificate: None,
-                        registry_public_keys: Vec::new(),
-                        generation_signing_key: state.join("generation.key"),
-                        response_signing_key: state.join("response.key"),
                     },
                     gate: Arc::new(Semaphore::new(1)),
-                    generation_key: Arc::new(SigningKey::from_bytes(&[1; 32])),
-                    response_key: Arc::new(SigningKey::from_bytes(&[2; 32])),
                     auth_token: Arc::from(TEST_BUILDER_TOKEN.as_bytes()),
                 },
                 "install",
@@ -2855,6 +2414,12 @@ mod tests {
             version: "1.0.0".into(),
             kind: ExternalPluginKind::Wasm,
             payload: PathBuf::from("plugins/payloads/keep.wasm"),
+            source_repository: "example-owner/example-plugin".into(),
+            source_commit: "a".repeat(40),
+            source_manifest_path: "plugin.json".into(),
+            source_payload_path: "plugin.wasm".into(),
+            source_manifest_sha256: Some("b".repeat(64)),
+            source_payload_sha256: Some("c".repeat(64)),
             export: Some("run".into()),
             invocation_abi_version: None,
             input_schema: None,

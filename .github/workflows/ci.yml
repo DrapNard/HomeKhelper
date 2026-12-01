@@ -25,7 +25,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --workspace
       - run: python3 tools/packaging_check.py
-      - run: python3 tools/aarch64_build_attestation_test.py
+      - run: python3 tools/aarch64_build_manifest_test.py
       - if: matrix.os == 'ubuntu-latest'
         run: python3 tools/api_e2e.py
       - if: matrix.os == 'ubuntu-latest'
@@ -370,8 +370,7 @@ jobs:
 
   linux-aarch64-release-staging:
     # Build and package on native ARM64 so this validates the release target rather than merely
-    # checking that Cargo accepts its target triple. The unsigned staging archive is never a
-    # release artifact; the release owner must still sign it through the documented process.
+    # checking that Cargo accepts its target triple. GitHub Releases provide the archive digest.
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -413,7 +412,7 @@ jobs:
           (cd "$package" && sha256sum --check --strict ARTIFACTS.sha256)
           sha256sum "$archive" >"$archive.sha256"
           sha256sum --check --strict "$archive.sha256"
-          printf '## ARM64 staging package uploaded\n\n`%s`\n\nSHA-256: `%s`\n\nGitHub build provenance is a separate opt-in job and requires a GitHub plan that supports attestations for this repository visibility.\n' \
+          printf '## ARM64 staging package uploaded\n\n`%s`\n\nSHA-256: `%s`\n' \
             "$(basename "$archive")" "$(cut -d ' ' -f 1 "$archive.sha256")" \
             >>"$GITHUB_STEP_SUMMARY"
       - name: Upload ARM64 staging archive and checksum
@@ -425,43 +424,6 @@ jobs:
             ${{ runner.temp }}/homekhelper-0.0.0-ci.${{ github.run_id }}.${{ github.run_attempt }}-linux-aarch64.tar.sha256
           if-no-files-found: error
           retention-days: 14
-
-  linux-aarch64-staging-provenance:
-    # GitHub artifact attestations for private repositories require GitHub Enterprise Cloud.
-    # This explicit repository variable makes the plan/visibility requirement a deliberate opt-in.
-    # No long-lived signing key is used: actions/attest obtains a short-lived Sigstore identity via OIDC.
-    if: >-
-      github.repository == 'DrapNard/HomeKhelper' &&
-      vars.HOMEKHELPER_ENABLE_PRIVATE_ARTIFACT_ATTESTATIONS == 'true' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule')
-    needs: [linux-aarch64-release-staging]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - name: Download ARM64 staging archive
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
-        with:
-          name: homekhelper-linux-aarch64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/homekhelper-linux-aarch64
-      - name: Validate checksum before attesting
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cd "$RUNNER_TEMP/homekhelper-linux-aarch64"
-          shopt -s nullglob
-          archives=(homekhelper-*-linux-aarch64.tar)
-          [[ ${#archives[@]} == 1 ]] || {
-            printf 'expected one ARM64 staging archive, found %s\n' "${#archives[@]}" >&2
-            exit 1
-          }
-          sha256sum --check --strict "${archives[0]}.sha256"
-      - name: Attest ARM64 staging archive provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/homekhelper-linux-aarch64/homekhelper-*-linux-aarch64.tar
 
   security-audit:
     runs-on: ubuntu-latest

@@ -22,17 +22,14 @@ homekhelper_validate_release_input() {
 }
 
 homekhelper_validate_release_inputs() {
-    (($# == 3)) || { printf '%s\n' 'expected archive, manifest and signature paths' >&2; return 2; }
+    (($# == 1)) || { printf '%s\n' 'expected one release archive path' >&2; return 2; }
     homekhelper_validate_release_input "$1" 'release archive' 4294967296 || return
-    homekhelper_validate_release_input "$2" 'release manifest' 65536 || return
-    homekhelper_validate_release_input "$3" 'release signature' 4096
 }
 
 homekhelper_require_release_tools() {
     local requirement command_name package
     local -a requirements=(
         'python3:python3'
-        'openssl:openssl'
         'sha256sum:coreutils'
         'stat:coreutils'
         'tar:tar'
@@ -112,8 +109,6 @@ PY
 }
 
 homekhelper_copy_release_inputs() {
-    (($# == 6)) || { printf '%s\n' 'expected three source and three destination paths' >&2; return 2; }
-    homekhelper_copy_release_input "$1" "$4" 'release archive' 4294967296 || return
-    homekhelper_copy_release_input "$2" "$5" 'release manifest' 65536 || return
-    homekhelper_copy_release_input "$3" "$6" 'release signature' 4096
+    (($# == 2)) || { printf '%s\n' 'expected source and destination archive paths' >&2; return 2; }
+    homekhelper_copy_release_input "$1" "$2" 'release archive' 4294967296
 }

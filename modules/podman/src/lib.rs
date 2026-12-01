@@ -778,10 +778,10 @@ fn validate_container_create_fields(input: &serde_json::Value) -> Result<()> {
     }) {
         bail!("container create input contains unsupported fields")
     }
-    if let Some(name) = input.get("runtime_name") {
-        if !name.as_str().is_some_and(valid_container_name) {
-            bail!("runtime container name is invalid")
-        }
+    if let Some(name) = input.get("runtime_name")
+        && !name.as_str().is_some_and(valid_container_name)
+    {
+        bail!("runtime container name is invalid")
     }
     Ok(())
 }

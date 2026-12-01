@@ -79,9 +79,6 @@ PASSKEY_VM_GATE = (Path(__file__).parent / "passkey_vm_e2e.sh").read_text()
 PASSKEY_BROWSER_GATE = (Path(__file__).parent / "passkey_browser_vm_e2e.py").read_text()
 API_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-api/src/lib.rs").read_text()
 PRIVILEGED_SOURCE = (Path(__file__).parents[1] / "crates/homekhelper-privileged/src/main.rs").read_text()
-PLUGIN_BUILDER_SOURCE = (
-    Path(__file__).parents[1] / "crates/homekhelper-daemon/src/plugin_builder.rs"
-).read_text()
 DAEMON_MAIN_SOURCE = (
     Path(__file__).parents[1] / "crates/homekhelper-daemon/src/main.rs"
 ).read_text()
@@ -1486,7 +1483,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
         )
         self.assertIn('export HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port"', SOURCE)
 
-    def test_signed_candidate_is_the_release_installer_input(self) -> None:
+    def test_current_candidate_is_the_release_installer_input(self) -> None:
         self.assertIn(
             'HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"',
             SOURCE,
@@ -1498,7 +1495,8 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn("make verified-install-vm-e2e", SOURCE)
         self.assertIn('"$candidate_packaging/install-debian.sh"', VERIFIED_INSTALL_VM)
         self.assertIn('candidate="$artifact_directory/$binary"', VERIFIED_INSTALL_VM)
-        self.assertIn('"$release_attester" sign', VERIFIED_INSTALL_VM)
+        self.assertIn('--expected-sha256', VERIFIED_INSTALL_VM)
+        self.assertNotIn('"$release_attester" sign', VERIFIED_INSTALL_VM)
         self.assertIn('diagnostics-pending.log', VERIFIED_INSTALL_VM)
         self.assertIn('"$candidate_directory"', VERIFIED_INSTALL_VM)
 
@@ -1684,16 +1682,12 @@ class AcceptanceHarnessTests(unittest.TestCase):
         ):
             self.assertIn(expected, invocation)
 
-    def test_signed_plugin_install_cannot_reuse_or_omit_generation_identity(self) -> None:
+    def test_remote_plugin_install_is_disabled_until_output_verification_is_available(self) -> None:
+        self.assertIn('"install_available": false', API_SOURCE)
         self.assertIn(
-            "response.generation_id.is_nil()\n        || response.base_generation_id == Some(response.generation_id)",
-            PLUGIN_BUILDER_SOURCE,
+            "Remote plugin builds are disabled until generated artifacts can be independently verified",
+            API_SOURCE,
         )
-        self.assertIn(
-            "fn builder_install_response_rejects_nil_or_reused_generation_ids()",
-            PLUGIN_BUILDER_SOURCE,
-        )
-        self.assertIn("[Uuid::nil(), base_generation_id]", PLUGIN_BUILDER_SOURCE)
         self.assertIn(
             "expected_generation_id.is_nil()\n        || base.is_some_and(|base| "
             "base.manifest.unsigned.id == expected_generation_id)",

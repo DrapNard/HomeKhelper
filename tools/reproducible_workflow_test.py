@@ -43,7 +43,7 @@ def main() -> None:
         "cargo test",
         "cargo build",
         "packaging check",
-        "ARM64 signature and gate fixtures",
+        "ARM64 build manifest and hash gate fixtures",
         "API E2E",
         "plugin-generation E2E",
         "npm ci",
@@ -66,19 +66,19 @@ def main() -> None:
             f"local Linux gate does not enforce/include {required}"
         )
 
-    reproducible_builder = WORKFLOW.parents[2] / "tools/reproducible_build_check.sh"
+    reproducible_builder = WORKFLOW.parents[2] / "tools/reproducible_remote_build.sh"
     reproducible_builder_text = reproducible_builder.read_text(encoding="utf-8")
-    remote_build = reproducible_builder_text.split("REMOTE_BUILD", 1)[1]
+    remote_build = reproducible_builder_text
     assert remote_build.index("cargo fetch --locked") < remote_build.index(
         "cargo build --offline --locked"
     ), "a fresh remote builder must fetch the locked dependency graph before its offline build"
-    assert "checksummed graph in Cargo.lock" in reproducible_builder_text
+    assert "Resolve only the committed lockfile graph" in reproducible_builder_text
     assert "no release build was produced" in reproducible_builder_text
 
     rust_matrix = parsed["jobs"]["rust"]["strategy"]["matrix"]["os"]
     assert rust_matrix == ["ubuntu-latest"], "default Rust CI must not start macOS jobs"
     assert any(
-        step.get("run") == "python3 tools/aarch64_build_attestation_test.py"
+        step.get("run") == "python3 tools/aarch64_build_manifest_test.py"
         for step in parsed["jobs"]["rust"]["steps"]
     ), "the Linux workflow must exercise the offline ARM64 provenance gate fixtures"
     windows_job = parsed["jobs"]["windows-portability"]
@@ -169,30 +169,9 @@ def main() -> None:
     assert len(upload["with"]["path"].splitlines()) == 2
     assert ".tar.sha256" in upload["with"]["path"]
 
-    provenance = parsed["jobs"]["linux-aarch64-staging-provenance"]
-    assert "HOMEKHELPER_ENABLE_PRIVATE_ARTIFACT_ATTESTATIONS == 'true'" in provenance["if"]
-    assert "github.repository == 'DrapNard/HomeKhelper'" in provenance["if"]
-    assert provenance["needs"] == ["linux-aarch64-release-staging"]
-    assert provenance["permissions"] == {
-        "contents": "read",
-        "id-token": "write",
-        "attestations": "write",
-    }
-    provenance_steps = provenance["steps"]
-    checksum_index = next(
-        index
-        for index, step in enumerate(provenance_steps)
-        if step.get("name") == "Validate checksum before attesting"
-    )
-    attest_index = next(
-        index
-        for index, step in enumerate(provenance_steps)
-        if step.get("name") == "Attest ARM64 staging archive provenance"
-    )
-    assert checksum_index < attest_index
-    assert provenance_steps[attest_index]["uses"] == (
-        "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
-    )
+    assert "linux-aarch64-staging-provenance" not in parsed["jobs"]
+    assert "actions/attest" not in workflow
+    assert "attestations: write" not in workflow
 
     for job in parsed["jobs"].values():
         for step in job.get("steps", []):

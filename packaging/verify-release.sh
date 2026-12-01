@@ -1,23 +1,17 @@
 #!/usr/bin/env bash
-# Verify a signed Linux release, then safely extract it into an operator-provided private temp dir.
+# Verify the GitHub Releases SHA-256, then safely extract into a private temp directory.
 set -Eeuo pipefail
 
 fail() { printf 'verified release: %s\n' "$1" >&2; exit 1; }
 usage() {
-    printf 'usage: %s ARCHIVE MANIFEST SIGNATURE TRUST_DIRECTORY PRIVATE_DESTINATION\n' "$0" >&2
+    printf 'usage: %s ARCHIVE EXPECTED_SHA256 PRIVATE_DESTINATION\n' "$0" >&2
     exit 2
 }
-[[ $# -eq 5 ]] || usage
-readonly archive=$1 manifest=$2 signature=$3 trust_directory=$4 destination=$5
-readonly script_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-readonly attester="$script_directory/homekhelper-release-attest.sh"
+[[ $# -eq 3 ]] || usage
+readonly archive=$1 expected_sha256=$2 destination=$3
 
-for file in "$archive" "$manifest" "$signature"; do
-    [[ -f $file && ! -L $file ]] || fail "input must be a regular non-symlink file: $file"
-done
-[[ -d $trust_directory && ! -L $trust_directory ]] || fail 'trust directory must be a real directory'
-[[ -f $attester && ! -L $attester && -x $attester ]] \
-    || fail 'trusted release attestation tool is missing beside this helper'
+[[ -f $archive && ! -L $archive ]] || fail "archive must be a regular non-symlink file: $archive"
+[[ $expected_sha256 =~ ^[0-9a-f]{64}$ ]] || fail 'expected archive SHA-256 is malformed'
 [[ -d $destination && ! -L $destination ]] || fail 'destination must be a real directory'
 [[ -z $(find "$destination" -mindepth 1 -maxdepth 1 -print -quit) ]] \
     || fail 'destination must be empty'
@@ -26,19 +20,16 @@ destination_mode=$(stat -c '%a' "$destination" 2>/dev/null || stat -f '%Lp' "$de
 [[ $destination_owner == "$EUID" ]] || fail 'destination must be owned by the current user'
 (( (8#$destination_mode & 0077) == 0 )) || fail 'destination must be private (mode 0700 or stricter)'
 
-# Authenticate the exact archive bytes before inspecting or extracting any member.
-"$attester" verify "$archive" "$manifest" "$signature" "$trust_directory" >/dev/null
-mapfile -t manifest_fields < "$manifest"
-[[ ${#manifest_fields[@]} -eq 6 && ${manifest_fields[0]} == 'format homekhelper-release-v1' ]] \
-    || fail 'release manifest is malformed'
-release_version=${manifest_fields[2]#version }
-release_target=${manifest_fields[3]#target }
-release_commit=${manifest_fields[4]#commit }
-[[ ${manifest_fields[2]} == "version $release_version" \
-    && ${manifest_fields[3]} == "target $release_target" \
-    && ${manifest_fields[4]} == "commit $release_commit" ]] || fail 'release metadata is malformed'
-[[ $release_version =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$ ]] || fail 'release version is invalid'
-[[ $release_commit =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || fail 'release commit is invalid'
+# Verify the exact archive bytes against the digest supplied by the GitHub Releases API (online)
+# or independently obtained by the operator (offline) before inspecting or extracting anything.
+actual_sha256=$(sha256sum -- "$archive") || fail 'could not calculate release archive SHA-256'
+actual_sha256=${actual_sha256%% *}
+[[ $actual_sha256 == "$expected_sha256" ]] || fail 'release archive SHA-256 does not match expected digest'
+archive_name=${archive##*/}
+[[ $archive_name =~ ^homekhelper-v([0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?)-(linux-x86_64|linux-aarch64)\.tar$ ]] \
+    || fail 'release archive filename does not match the supported release format'
+release_version=${BASH_REMATCH[1]}
+release_target=${BASH_REMATCH[3]}
 case "$(uname -m):$release_target" in
     x86_64:linux-x86_64|aarch64:linux-aarch64) ;;
     *) fail "release target $release_target does not match this Linux host ($(uname -m))" ;;
@@ -105,11 +96,21 @@ tar --extract --file "$archive" --directory "$destination" \
 [[ -f $package_root/ARTIFACTS.sha256 && ! -L $package_root/ARTIFACTS.sha256 ]] \
     || fail 'artifact digest inventory is missing'
 
+[[ -f $package_root/RELEASE-METADATA.txt && ! -L $package_root/RELEASE-METADATA.txt ]] \
+    || fail 'release metadata is missing'
+mapfile -t release_metadata < "$package_root/RELEASE-METADATA.txt"
+[[ ${#release_metadata[@]} -eq 5 \
+    && ${release_metadata[0]} == 'format homekhelper-release-package-v1' \
+    && ${release_metadata[1]} == "version $release_version" \
+    && ${release_metadata[2]} == "target $release_target" \
+    && ${release_metadata[3]} =~ ^commit\ ([0-9a-f]{40}|[0-9a-f]{64})$ \
+    && ${release_metadata[4]} == "tag v$release_version" ]] || fail 'release metadata does not match the archive filename'
+release_commit=${release_metadata[3]#commit }
 expected_metadata=$(printf 'format homekhelper-release-package-v1\nversion %s\ntarget %s\ncommit %s\ntag v%s' \
     "$release_version" "$release_target" "$release_commit" "$release_version")
 actual_metadata=$(cat -- "$package_root/RELEASE-METADATA.txt")
 [[ $actual_metadata == "$expected_metadata" ]] \
-    || fail 'signed manifest metadata does not match the release package'
+    || fail 'release metadata is malformed'
 
 declare -A listed_artifacts=()
 while read -r digest path; do
@@ -148,41 +149,45 @@ fi
 (
     cd -- "$package_root"
     sha256sum --check --strict ARTIFACTS.sha256 >/dev/null
-) || fail 'an extracted release artifact does not match its signed digest inventory'
+) || fail 'an extracted release artifact does not match its digest inventory'
 [[ -f $package_root/packaging/install-debian.sh && ! -L $package_root/packaging/install-debian.sh ]] \
-    || fail 'shared Debian/Fedora systemd installer is missing from the signed package'
+    || fail 'shared Debian/Fedora systemd installer is missing from the release package'
 [[ -f $package_root/packaging/install-fedora.sh \
     && ! -L $package_root/packaging/install-fedora.sh \
     && -x $package_root/packaging/install-fedora.sh ]] \
-    || fail 'Fedora installer entry point is missing or not executable in the signed package'
+    || fail 'Fedora installer entry point is missing or not executable in the release package'
 [[ -f $package_root/packaging/install-from-url.sh \
     && ! -L $package_root/packaging/install-from-url.sh \
     && -x $package_root/packaging/install-from-url.sh ]] \
-    || fail 'HTTPS release installer entry point is missing or not executable in the signed package'
+    || fail 'HTTPS release installer entry point is missing or not executable in the release package'
+[[ -f $package_root/packaging/github-release-download.py \
+    && ! -L $package_root/packaging/github-release-download.py \
+    && -x $package_root/packaging/github-release-download.py ]] \
+    || fail 'GitHub release digest verifier is missing or not executable from the release package'
 [[ -f $package_root/packaging/recover-debian-install.sh \
     && ! -L $package_root/packaging/recover-debian-install.sh \
     && -x $package_root/packaging/recover-debian-install.sh ]] \
     || fail 'Debian installer recovery helper is missing or not executable'
 [[ -f $package_root/packaging/systemd/homekhelperd.service \
     && ! -L $package_root/packaging/systemd/homekhelperd.service ]] \
-    || fail 'daemon service unit is missing from the signed package'
+    || fail 'daemon service unit is missing from the release package'
 [[ -f $package_root/packaging/systemd/homekhelper-buildd@.service \
     && ! -L $package_root/packaging/systemd/homekhelper-buildd@.service ]] \
-    || fail 'signed-generation deployment worker unit is missing from the signed package'
+    || fail 'signed-generation deployment worker unit is missing from the release package'
 [[ -f $package_root/packaging/systemd/homekhelper-builder.service \
     && ! -L $package_root/packaging/systemd/homekhelper-builder.service ]] \
-    || fail 'remote plugin-builder service unit is missing from the signed package'
+    || fail 'remote plugin-builder service unit is missing from the release package'
 [[ -f $package_root/packaging/systemd/mnt-homekhelper-storage.mount \
     && ! -L $package_root/packaging/systemd/mnt-homekhelper-storage.mount ]] \
-    || fail 'shared storage propagation mount unit is missing from the signed package'
+    || fail 'shared storage propagation mount unit is missing from the release package'
 [[ -f $package_root/packaging/systemd/homekhelper-luks-boot@.service \
     && ! -L $package_root/packaging/systemd/homekhelper-luks-boot@.service ]] \
-    || fail 'TPM-backed LUKS boot unlock unit is missing from the signed package'
+    || fail 'TPM-backed LUKS boot unlock unit is missing from the release package'
 if [[ -n ${listed_artifacts[artifacts/homekhelper-wasm-component-worker]+x} ]]; then
     for unit in homekhelper-wasm-component-worker.service homekhelper-wasm-component-worker.socket; do
         [[ -f $package_root/packaging/systemd/$unit \
             && ! -L $package_root/packaging/systemd/$unit ]] \
-            || fail "component worker unit is missing from the signed package: $unit"
+            || fail "component worker unit is missing from the release package: $unit"
     done
 fi
 

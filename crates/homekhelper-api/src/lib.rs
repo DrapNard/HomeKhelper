@@ -96,16 +96,6 @@ pub struct GenerationJobStatus {
     pub plugin_operation: Option<String>,
 }
 
-/// Public metadata for one operator-pinned plugin-builder response key. Public key bytes are not
-/// returned; the administrator enters them only during an explicit overlap-rotation operation.
-#[derive(Clone, Serialize)]
-pub struct PluginBuilderTrustKeyStatus {
-    pub label: String,
-    pub fingerprint: String,
-    pub active: bool,
-    pub added_at_unix_seconds: u64,
-}
-
 #[derive(Clone)]
 pub struct GenerationArtifactFile {
     pub path: String,
@@ -117,23 +107,6 @@ pub trait GenerationJobController: Send + Sync {
     fn list(&self) -> anyhow::Result<Vec<GenerationJobStatus>>;
     fn plugin_builder_configured(&self) -> bool {
         false
-    }
-    fn plugin_builder_trust_status(&self) -> anyhow::Result<Vec<PluginBuilderTrustKeyStatus>> {
-        anyhow::bail!("plugin builder trust management is unavailable")
-    }
-    fn add_plugin_builder_trust_key(
-        &self,
-        _label: &str,
-        _public_key_base64: &str,
-        _fingerprint_confirmation: &str,
-    ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
-        anyhow::bail!("plugin builder trust management is unavailable")
-    }
-    fn revoke_plugin_builder_trust_key(
-        &self,
-        _fingerprint: &str,
-    ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
-        anyhow::bail!("plugin builder trust management is unavailable")
     }
     async fn install_plugin(
         &self,
@@ -5441,214 +5414,11 @@ async fn plugin_builder_status(State(state): State<ApiState>, headers: HeaderMap
     if let Err(response) = authorize(&state, &headers, "generations", "generation.manage").await {
         return response.into_response();
     }
-    let Some(controller) = state.generation_jobs.as_ref() else {
-        return Json(serde_json::json!({ "configured": false, "trusted_keys": [] }))
-            .into_response();
-    };
-    if !controller.plugin_builder_configured() {
-        return Json(serde_json::json!({ "configured": false, "trusted_keys": [] }))
-            .into_response();
-    }
-    match controller.plugin_builder_trust_status() {
-        Ok(trusted_keys) => Json(serde_json::json!({
-            "configured": true,
-            "trusted_keys": trusted_keys
-        }))
-        .into_response(),
-        Err(error) => {
-            tracing::warn!(error = %error, "plugin builder trust status is unavailable");
-            ApiErrorResponse::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "plugin builder trust status unavailable",
-            )
-            .into_response()
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AddPluginBuilderTrustKeyRequest {
-    label: String,
-    public_key_base64: String,
-    fingerprint_confirmation: String,
-}
-
-async fn add_plugin_builder_trust_key(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Json(request): Json<AddPluginBuilderTrustKeyRequest>,
-) -> Response {
-    let subject =
-        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
-            Ok(subject) => subject,
-            Err(response) => return response.into_response(),
-        };
-    if request.label.trim().is_empty()
-        || request.label.trim().len() > 64
-        || request.label.chars().any(char::is_control)
-        || request.public_key_base64.len() > 128
-        || request.fingerprint_confirmation.len() != 64
-    {
-        let _ = record_operation_outcome(
-            &state,
-            &subject,
-            "plugin-builder-key:invalid",
-            "plugin_builder.trust.add",
-            false,
-        );
-        return ApiErrorResponse::new(
-            StatusCode::BAD_REQUEST,
-            "plugin builder public key details are invalid",
-        )
-        .into_response();
-    }
-    let key_bytes = match BASE64.decode(&request.public_key_base64) {
-        Ok(bytes) if bytes.len() == 32 => bytes,
-        _ => {
-            let _ = record_operation_outcome(
-                &state,
-                &subject,
-                "plugin-builder-key:invalid",
-                "plugin_builder.trust.add",
-                false,
-            );
-            return ApiErrorResponse::new(
-                StatusCode::BAD_REQUEST,
-                "plugin builder key must be a base64-encoded Ed25519 public key",
-            )
-            .into_response();
-        }
-    };
-    if ed25519_dalek::VerifyingKey::from_bytes(
-        key_bytes
-            .as_slice()
-            .try_into()
-            .expect("length checked above"),
-    )
-    .is_err()
-    {
-        let _ = record_operation_outcome(
-            &state,
-            &subject,
-            "plugin-builder-key:invalid",
-            "plugin_builder.trust.add",
-            false,
-        );
-        return ApiErrorResponse::new(
-            StatusCode::BAD_REQUEST,
-            "plugin builder Ed25519 public key is invalid",
-        )
-        .into_response();
-    }
-    let fingerprint = hex::encode(sha2::Sha256::digest(&key_bytes));
-    if request.fingerprint_confirmation != fingerprint {
-        let _ = record_operation_outcome(
-            &state,
-            &subject,
-            &format!("plugin-builder-key:{fingerprint}"),
-            "plugin_builder.trust.add",
-            false,
-        );
-        return ApiErrorResponse::new(
-            StatusCode::BAD_REQUEST,
-            "plugin builder key fingerprint confirmation does not match",
-        )
-        .into_response();
-    }
-    let Some(controller) = state.generation_jobs.as_ref() else {
-        let _ = record_operation_outcome(
-            &state,
-            &subject,
-            &format!("plugin-builder-key:{fingerprint}"),
-            "plugin_builder.trust.add",
-            false,
-        );
-        return ApiErrorResponse::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "plugin builder is not configured",
-        )
-        .into_response();
-    };
-    match controller.add_plugin_builder_trust_key(
-        request.label.trim(),
-        &request.public_key_base64,
-        &request.fingerprint_confirmation,
-    ) {
-        Ok(status) => {
-            let resource = format!("plugin-builder-key:{}", status.fingerprint);
-            let _ = record_operation_outcome(
-                &state,
-                &subject,
-                &resource,
-                "plugin_builder.trust.add",
-                true,
-            );
-            Json(status).into_response()
-        }
-        Err(error) => {
-            tracing::warn!(fingerprint = %fingerprint, error = %error, "plugin builder trust key addition failed");
-            let _ = record_operation_outcome(
-                &state,
-                &subject,
-                &format!("plugin-builder-key:{fingerprint}"),
-                "plugin_builder.trust.add",
-                false,
-            );
-            ApiErrorResponse::new(
-                StatusCode::CONFLICT,
-                "plugin builder key could not be added; it may already be trusted",
-            )
-            .into_response()
-        }
-    }
-}
-
-async fn revoke_plugin_builder_trust_key(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Path(fingerprint): Path<String>,
-) -> Response {
-    let subject =
-        match authorize_mutating(&state, &headers, "generations", "generation.manage").await {
-            Ok(subject) => subject,
-            Err(response) => return response.into_response(),
-        };
-    let resource = format!("plugin-builder-key:{fingerprint}");
-    let Some(controller) = state.generation_jobs.as_ref() else {
-        return ApiErrorResponse::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "plugin builder is not configured",
-        )
-        .into_response();
-    };
-    match controller.revoke_plugin_builder_trust_key(&fingerprint) {
-        Ok(status) => {
-            let _ = record_operation_outcome(
-                &state,
-                &subject,
-                &resource,
-                "plugin_builder.trust.revoke",
-                true,
-            );
-            Json(status).into_response()
-        }
-        Err(error) => {
-            tracing::warn!(fingerprint = %fingerprint, error = %error, "plugin builder trust key revocation failed");
-            let _ = record_operation_outcome(
-                &state,
-                &subject,
-                &resource,
-                "plugin_builder.trust.revoke",
-                false,
-            );
-            ApiErrorResponse::new(
-                StatusCode::CONFLICT,
-                "plugin builder key could not be revoked; the last active key cannot be removed",
-            )
-            .into_response()
-        }
-    }
+    Json(serde_json::json!({
+        "configured": false,
+        "install_available": false,
+        "reason": "Remote plugin builds are disabled until generated artifacts can be independently verified against a GitHub Release digest or reproduced locally."
+    })).into_response()
 }
 
 async fn install_plugin_from_builder(
@@ -8935,14 +8705,6 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/generations/plugin-builder",
             get(plugin_builder_status),
-        )
-        .route(
-            "/api/v1/generations/plugin-builder/trust",
-            post(add_plugin_builder_trust_key),
-        )
-        .route(
-            "/api/v1/generations/plugin-builder/trust/{fingerprint}",
-            delete(revoke_plugin_builder_trust_key),
         )
         .route(
             "/api/v1/generations/plugins/install",
@@ -12615,7 +12377,6 @@ mod tests {
     #[derive(Default)]
     struct TestGenerationJobs {
         removals: Mutex<Vec<(String, String)>>,
-        trusted_keys: Mutex<Vec<PluginBuilderTrustKeyStatus>>,
     }
 
     #[async_trait]
@@ -12626,52 +12387,6 @@ mod tests {
 
         fn plugin_builder_configured(&self) -> bool {
             true
-        }
-
-        fn plugin_builder_trust_status(&self) -> anyhow::Result<Vec<PluginBuilderTrustKeyStatus>> {
-            Ok(self.trusted_keys.lock().unwrap().clone())
-        }
-
-        fn add_plugin_builder_trust_key(
-            &self,
-            label: &str,
-            public_key_base64: &str,
-            fingerprint_confirmation: &str,
-        ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
-            let key_bytes = BASE64.decode(public_key_base64)?;
-            let fingerprint = hex::encode(sha2::Sha256::digest(&key_bytes));
-            anyhow::ensure!(
-                fingerprint == fingerprint_confirmation,
-                "fingerprint mismatch"
-            );
-            let mut keys = self.trusted_keys.lock().unwrap();
-            anyhow::ensure!(
-                !keys.iter().any(|key| key.fingerprint == fingerprint),
-                "already trusted"
-            );
-            let status = PluginBuilderTrustKeyStatus {
-                label: label.to_owned(),
-                fingerprint,
-                active: true,
-                added_at_unix_seconds: 1,
-            };
-            keys.push(status.clone());
-            Ok(status)
-        }
-
-        fn revoke_plugin_builder_trust_key(
-            &self,
-            fingerprint: &str,
-        ) -> anyhow::Result<PluginBuilderTrustKeyStatus> {
-            let mut keys = self.trusted_keys.lock().unwrap();
-            let active_count = keys.iter().filter(|key| key.active).count();
-            let key = keys
-                .iter_mut()
-                .find(|key| key.fingerprint == fingerprint && key.active)
-                .ok_or_else(|| anyhow::anyhow!("active key not found"))?;
-            anyhow::ensure!(active_count > 1, "cannot revoke last active key");
-            key.active = false;
-            Ok(key.clone())
         }
 
         async fn remove_plugin(
@@ -14922,116 +14637,6 @@ mod tests {
         let response =
             plugin_builder_status(State(ApiState::new(core, false, true)), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn plugin_builder_trust_mutations_require_csrf_confirm_fingerprint_and_audit() {
-        let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
-        core.auth
-            .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
-            .unwrap();
-        let session = core
-            .auth
-            .authenticate_password("admin", "correct horse battery staple")
-            .unwrap();
-        let jobs = Arc::new(TestGenerationJobs::default());
-        // Keep an initial key active so rotation can preserve overlap.
-        jobs.trusted_keys
-            .lock()
-            .unwrap()
-            .push(PluginBuilderTrustKeyStatus {
-                label: "initial".into(),
-                fingerprint: "11".repeat(32),
-                active: true,
-                added_at_unix_seconds: 1,
-            });
-        let state =
-            State(ApiState::new(core.clone(), false, true).with_generation_jobs(jobs.clone()));
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "cookie",
-            HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
-        );
-
-        let keypair = SigningKey::from_bytes(&[42_u8; 32]);
-        let public_key = keypair.verifying_key().to_bytes();
-        let encoded_key = BASE64.encode(public_key);
-        let fingerprint = hex::encode(sha2::Sha256::digest(public_key));
-        let request = || AddPluginBuilderTrustKeyRequest {
-            label: "rotation key".into(),
-            public_key_base64: encoded_key.clone(),
-            fingerprint_confirmation: fingerprint.clone(),
-        };
-
-        let missing_csrf =
-            add_plugin_builder_trust_key(state.clone(), headers.clone(), Json(request())).await;
-        assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
-        assert!(jobs.trusted_keys.lock().unwrap().len() == 1);
-
-        headers.insert(
-            "x-csrf-token",
-            HeaderValue::from_str(&session.csrf_token).unwrap(),
-        );
-        let mismatch = add_plugin_builder_trust_key(
-            state.clone(),
-            headers.clone(),
-            Json(AddPluginBuilderTrustKeyRequest {
-                fingerprint_confirmation: "00".repeat(32),
-                ..request()
-            }),
-        )
-        .await;
-        assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(jobs.trusted_keys.lock().unwrap().len(), 1);
-
-        let added =
-            add_plugin_builder_trust_key(state.clone(), headers.clone(), Json(request())).await;
-        assert_eq!(added.status(), StatusCode::OK);
-        let keys = jobs.trusted_keys.lock().unwrap().clone();
-        assert_eq!(keys.len(), 2);
-        assert!(keys.iter().all(|key| key.active));
-
-        let revoked = revoke_plugin_builder_trust_key(
-            state.clone(),
-            headers.clone(),
-            Path(fingerprint.clone()),
-        )
-        .await;
-        assert_eq!(revoked.status(), StatusCode::OK);
-        let last_active =
-            revoke_plugin_builder_trust_key(state.clone(), headers, Path("11".repeat(32))).await;
-        assert_eq!(last_active.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            jobs.trusted_keys
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|key| key.active)
-                .count(),
-            1
-        );
-
-        let audit = core.audit.list(100).unwrap();
-        assert!(
-            audit
-                .iter()
-                .any(|record| record.action == "plugin_builder.trust.add" && record.allowed)
-        );
-        assert!(
-            audit
-                .iter()
-                .any(|record| record.action == "plugin_builder.trust.add" && !record.allowed)
-        );
-        assert!(
-            audit
-                .iter()
-                .any(|record| record.action == "plugin_builder.trust.revoke" && record.allowed)
-        );
-        assert!(
-            audit
-                .iter()
-                .any(|record| record.action == "plugin_builder.trust.revoke" && !record.allowed)
-        );
     }
 
     #[tokio::test]

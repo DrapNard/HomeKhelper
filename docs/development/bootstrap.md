@@ -146,21 +146,21 @@ HOMEKHELPER_API_TOKEN='…' cargo run -p homectl -- logout
 ## Build a generation manifest
 
 ```bash
-make generation SIGNING_KEY=/path/to/ed25519-private-key
+make generation
 ```
 
-`corec` requires an explicit 32-byte raw or 64-character hexadecimal Ed25519 private key. The
-builder assembles a fresh generation directory from the release daemon and web assets before it is
-signed; an existing non-empty output directory is rejected. The resulting artifact is signed and
-can be installed only with the matching trusted public key.
+The builder assembles a fresh generation directory from the release daemon and web assets, then
+writes a manifest containing the SHA-256 digest of each payload plus its target and source
+metadata. Generation installation requires no signing key; installed payloads are copied into an
+immutable managed directory and rechecked before activation.
 
 An artifact received from a CI or remote builder can be checked without installation:
 
 ```bash
-cargo run -p corec -- verify dist --trusted-public-key /path/to/ed25519-public-key
+cargo run -p corec -- verify dist
 ```
 
-Linux systemd activation performs its Btrfs state snapshot, applies only signed declarative KV
+Linux systemd activation performs its Btrfs state snapshot, applies only declarative KV
 migrations (`set_if_absent`, `rename`, and `delete`), switches immutable generation pointers
 atomically, restarts the daemon, and health-checks its loopback endpoint. A failed post-snapshot
 activation restores both the state subvolume and the previous pointer before restarting the prior

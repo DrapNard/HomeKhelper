@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild native Linux ARM64 artifacts twice, compare them, and sign their provenance."""
+"""Rebuild native Linux ARM64 artifacts twice, compare them, and record their hashes."""
 
 from __future__ import annotations
 
@@ -83,10 +83,9 @@ def build_release(workspace: Path, target_directory: Path) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 2:
         fail(
-            "usage: create_aarch64_build_attestation.py PRIVATE_ED25519_KEY "
-            "ATTESTATION.json SIGNATURE"
+            "usage: create_aarch64_build_manifest.py MANIFEST.json"
         )
     if platform.machine() not in {"aarch64", "arm64"}:
         fail("must run on a native Linux ARM64 builder")
@@ -106,28 +105,10 @@ def main() -> None:
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
         fail("Git HEAD is not a valid commit")
 
-    private_key_input = Path(sys.argv[1])
-    key_stat = private_key_input.lstat()
-    if private_key_input.is_symlink() or not stat.S_ISREG(key_stat.st_mode):
-        fail("signing key must be a regular non-symlink file")
-    if stat.S_IMODE(key_stat.st_mode) & 0o077:
-        fail("signing key must not be accessible by group or other users")
-    if os.getuid() != key_stat.st_uid:
-        fail("signing key must be owned by the current builder account")
-    private_key = private_key_input.resolve(strict=True)
-    try:
-        private_key.relative_to(ROOT)
-    except ValueError:
-        pass
-    else:
-        fail("signing key must be provisioned outside the source checkout")
-    attestation_input = Path(sys.argv[2])
-    signature_input = Path(sys.argv[3])
-    if attestation_input.exists() or attestation_input.is_symlink() \
-        or signature_input.exists() or signature_input.is_symlink():
-        fail("refusing to replace existing attestation outputs")
-    attestation_path = attestation_input.parent.resolve(strict=True) / attestation_input.name
-    signature_path = signature_input.parent.resolve(strict=True) / signature_input.name
+    manifest_input = Path(sys.argv[1])
+    if manifest_input.exists() or manifest_input.is_symlink():
+        fail("refusing to replace an existing build manifest")
+    manifest_path = manifest_input.parent.resolve(strict=True) / manifest_input.name
 
     target_root = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
     target_root.mkdir(parents=True, exist_ok=True)
@@ -269,7 +250,8 @@ def main() -> None:
         artifacts[binary] = sha256(path)
 
     document = {
-        "format": "homekhelper-aarch64-build-attestation-v1",
+        "format": "homekhelper-aarch64-build-manifest-v1",
+        "repository": "DrapNard/HomeKhelper",
         "source_commit": commit,
         "target": "aarch64-unknown-linux-gnu",
         "profile": "release",
@@ -283,61 +265,28 @@ def main() -> None:
         "artifacts": artifacts,
     }
     payload = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    attestation_path.parent.mkdir(parents=True, exist_ok=True)
-    signature_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="homekhelper-arm64-attestation-") as temporary:
-        temporary_path = Path(temporary)
-        unsigned = temporary_path / "attestation.json"
-        signature = temporary_path / "attestation.sig"
-        public_key = temporary_path / "attestation.pub.pem"
-        unsigned.write_bytes(payload)
-        subprocess.run(
-            ["openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)],
-            check=True,
-        )
-        subprocess.run(
-            [
-                "openssl",
-                "pkeyutl",
-                "-sign",
-                "-rawin",
-                "-inkey",
-                str(private_key),
-                "-in",
-                str(unsigned),
-                "-out",
-                str(signature),
-            ],
-            check=True,
-        )
-        # O_EXCL semantics prevent a raced caller from silently replacing prior evidence.
-        with attestation_path.open("xb") as output:
-            output.write(payload)
-        with signature_path.open("xb") as output:
-            output.write(signature.read_bytes())
-        verification = [
-            "python3",
-            str(ROOT / "tools/verify_aarch64_build_attestation.py"),
-            "--attestation",
-            str(attestation_path),
-            "--signature",
-            str(signature_path),
-            "--public-key",
-            str(public_key),
-            "--source-root",
-            str(ROOT),
-            "--source-commit",
-            commit,
-            "--artifact-dir",
-            str(artifact_root),
-        ]
-        for binary in artifacts:
-            verification.extend(("--binary", binary))
-        subprocess.run(verification, check=True)
-        print(
-            f"signed reproducible native ARM64 build provenance for commit {commit} "
-            f"({len(reproducible_binaries)} binaries compared)"
-        )
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    with manifest_path.open("xb") as output:
+        output.write(payload)
+    verification = [
+        "python3",
+        str(ROOT / "tools/verify_aarch64_build_manifest.py"),
+        "--manifest",
+        str(manifest_path),
+        "--source-root",
+        str(ROOT),
+        "--source-commit",
+        commit,
+        "--artifact-dir",
+        str(artifact_root),
+    ]
+    for binary in artifacts:
+        verification.extend(("--binary", binary))
+    subprocess.run(verification, check=True)
+    print(
+        f"verified reproducible native ARM64 binary hashes for commit {commit} "
+        f"({len(reproducible_binaries)} binaries compared)"
+    )
 
 
 if __name__ == "__main__":

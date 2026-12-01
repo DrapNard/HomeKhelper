@@ -1,5 +1,5 @@
 [Unit]
-Description=HomeKhelper signed generation deployment job %i
+Description=HomeKhelper generation deployment job %i
 Documentation=https://github.com/HomeKhelper/HomeKhelper
 Requires=homekhelper-installer-recovery.service
 After=homekhelper-installer-recovery.service network-online.target homekhelperd.service
@@ -13,12 +13,12 @@ UMask=0077
 # `%i` is validated as a UUID by the worker before it addresses the bounded inbox.
 ExecStart=/usr/bin/homekhelper-buildd %i
 # Keep a legitimate activation alive through bounded state migration and health verification.
-# Installation includes digest verification and durable publication of every signed payload.
+# Installation includes payload digest verification and durable publication.
 # Keep a generous but bounded window for slow disks and large generations.
 TimeoutStartSec=15min
 # A signal, timeout, or crash can interrupt a job before it publishes its receipt. The worker
-# safely replays the same UUID: partial staging is removed and an already installed signed
-# generation is verified idempotently. Ordinary validation errors remain failed jobs.
+# safely replays the same UUID: partial staging is removed and an already installed generation
+# is verified idempotently. Ordinary validation errors remain failed jobs.
 Restart=on-abnormal
 RestartSec=3s
 

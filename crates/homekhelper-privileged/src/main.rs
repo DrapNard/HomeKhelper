@@ -3827,21 +3827,19 @@ impl SystemActions for LinuxActions {
 
     fn manage_container(&self, request: ContainerCommand<'_>) -> Result<String> {
         recover_pending_container_snapshot_quiescence()?;
-        if !matches!(&request.action, ContainerAction::Create) {
-            if let (Some(workload_id), Some(runtime_name)) =
+        if !matches!(&request.action, ContainerAction::Create)
+            && let (Some(workload_id), Some(runtime_name)) =
                 (request.workload_id, request.runtime_name)
-            {
-                if runtime_name != workload_id {
-                    let binary = binary_for_container_runtime(&request.runtime);
-                    if container_runtime_has_id(binary, runtime_name)? {
-                        verify_container_runtime_workload_id(
-                            binary,
-                            &request.runtime,
-                            runtime_name,
-                            workload_id,
-                        )?;
-                    }
-                }
+            && runtime_name != workload_id
+        {
+            let binary = binary_for_container_runtime(request.runtime);
+            if container_runtime_has_id(binary, runtime_name)? {
+                verify_container_runtime_workload_id(
+                    binary,
+                    request.runtime,
+                    runtime_name,
+                    workload_id,
+                )?;
             }
         }
         let operation_locks = if matches!(

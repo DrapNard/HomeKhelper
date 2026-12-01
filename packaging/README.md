@@ -2,71 +2,45 @@
 
 ## Debian bootstrap
 
-For a host whose `/var/lib` is already on Btrfs, the checked-in Debian bootstrap combines missing
-Debian prerequisites, operator-pinned release-key import, and the signed HTTPS installer:
+For a Debian host whose `/var/lib` is already on Btrfs, install a published version with:
 
 ```bash
-sudo packaging/bootstrap-debian.sh \
-  --archive-url https://releases.example.net/HomeKhelper/v1.0.0/homekhelper-v1.0.0-linux-x86_64.tar \
-  --public-key /root/keys/homekhelper-release.pub.pem \
-  --key-id release-2026 \
-  --fingerprint CONFIRMED_64_CHARACTER_SHA256_FINGERPRINT \
-  --enable
+sudo packaging/bootstrap-debian.sh --version 1.0.0 --enable
 ```
 
-The URL, public key, and fingerprint are operator-supplied. The fingerprint must be confirmed
-through a trusted channel independent of the key and release host; this project has not provisioned
-a production release channel or signing key. The bootstrap installs only missing `acl`,
-`btrfs-progs`, `curl`, and `python3` packages from configured APT sources. It never formats or
-converts a disk. The bootstrap script itself must also come from a trusted source.
+The bootstrap installs only missing `acl`, `btrfs-progs`, and `python3` packages from configured
+APT sources. It never formats or converts a disk. Get the bootstrap itself from the public
+HomeKhelper GitHub repository.
 
-For a production Debian 13 or Fedora installation, use the signed release wrapper. It verifies the detached
-Ed25519 signature and archive digest against the operator-provisioned trust root before extraction,
-checks the signed target/metadata and artifact digest inventory, extracts into a private temporary
-directory, and only then invokes the raw installer:
+The online installer asks the fixed `DrapNard/HomeKhelper` GitHub Releases API for the exact tag
+and platform asset. It checks the HTTPS response, exact tag, canonical download URL, asset size,
+and `sha256:<digest>` field, downloads the archive over HTTPS, and compares SHA-256 before
+extraction. No detached release signature, pinned signing key, Sigstore attestation, or GitHub
+token is used. Archive metadata, safe paths, and the per-binary hash inventory are still validated
+before running the installer. Unauthenticated API access requires the repository to be public;
+installation fails if GitHub does not provide an asset digest.
+
+For an offline archive, obtain its expected SHA-256 from the GitHub Release page or API over HTTPS
+and provide it explicitly:
 
 ```bash
 sudo packaging/install-verified-debian.sh \
   --archive /path/to/homekhelper-v1.0.0-linux-x86_64.tar \
-  --manifest /path/to/homekhelper-v1.0.0-linux-x86_64.manifest \
-  --signature /path/to/homekhelper-v1.0.0-linux-x86_64.sig \
-  --trust-directory /etc/homekhelper/release-trust --enable
+  --expected-sha256 64_CHARACTER_SHA256_DIGEST --enable
 ```
 
-The same wrapper dispatches to the signed Debian or Fedora installer selected from `/etc/os-release`.
-The signed Linux bundle must contain the verified and HTTPS installer entry points and
-target-matching Linux binaries.
-One invocation installs the complete HomeKhelper service set, including `/usr/bin/homekhelper-buildd`
-and `homekhelper-buildd@.service`; no separate build-worker installer is needed. This systemd unit
-is started for each verified deployment job and remains idle between jobs. The daemon's restricted
+The wrapper dispatches to the Debian or Fedora installer selected from `/etc/os-release`. The Linux
+release package contains the HTTPS entry point and target-matching binaries. One invocation installs
+the complete HomeKhelper service set, including `/usr/bin/homekhelper-buildd` and
+`homekhelper-buildd@.service`; no separate build-worker installer is needed. The daemon's restricted
 privileged helper starts it with an opaque job ID; the browser never calls systemd directly.
-Fedora's enforcing SELinux mode is refused until a reviewed policy is shipped in a signed release;
-the installer never disables or weakens SELinux. Fedora hosts need `policycoreutils` so the installer
-can determine SELinux state. The wrapper and its verifier must themselves come from a trusted bootstrap source or a previously
-verified release. Never execute them from an unverified archive. Provision the trust directory and
-public key through a separate trusted channel, and confirm its fingerprint before importing it;
-see the [release trust procedure](../operations/release-readiness.md#release-archive-trust-and-key-rotation).
-
-For an HTTPS-hosted signed release, the URL entry point fetches only the files for the host
-architecture and then calls the same signature-verifying installer. The trust directory and its
-public key must already be provisioned out of band:
-
-```bash
-sudo packaging/install-from-url.sh \
-  --archive-url https://releases.example.invalid/HomeKhelper/v1.0.0/homekhelper-v1.0.0-linux-x86_64.tar \
-  --trust-directory /etc/homekhelper/release-trust \
-  --enable
-```
-
-The matching `.manifest` and `.sig` files are fetched beside the archive URL. The older
-`--base-url URL --version VERSION` form remains available for release hosts that group each version
-in a directory.
+Fedora's enforcing SELinux mode is refused until a reviewed policy is shipped; the installer never
+disables or weakens SELinux. The wrapper and verifier should themselves come from the public
+repository or a previously installed release, never from an unverified archive.
 
 This installs the daemon and its isolated `homekhelper-buildd@.service` worker. The **Server
-settings → Updates** page then submits signed system generations and trusted plugin builds through
-the daemon API; it never invokes shell commands from the browser. The URL entry point does not
-download or trust the signing key, and does not bypass release signature verification. Install
-`curl` before using the URL entry point.
+settings → Updates** page submits system generations and trusted plugin builds through the daemon
+API; it never invokes shell commands from the browser.
 For a read-only readiness report, run `packaging/fedora-selinux-readiness.sh`. It fails closed if
 SELinux state cannot be determined and reports Enforcing as blocked until service integration has
 validated a dedicated policy. A permissive or disabled result is not evidence that such a policy is
@@ -83,16 +57,16 @@ The source policy in `packaging/selinux/` now has a disposable Fedora 45 Enforci
 SMB share path: one managed share was created, updated, removed, and a failed apply restored the
 empty definition and fragment. This does not validate the other privileged providers, package
 upgrade/recovery, or all helper operations. The installer activation guard remains hard-disabled,
-and the policy is not included in signed packages; Fedora Enforcing installation therefore still
+and the policy is not included in release packages; Fedora Enforcing installation therefore still
 fails closed.
 `--allow-unsupported-filesystem` is available only to explicitly exercise installs on disposable
 development/test guests without Btrfs; it disables the managed-state filesystem guarantee and
 must not be used for production installations. The installer also requires `python3` for
 structured health checks and the distribution's `acl` package for
 managed Btrfs backup snapshots.
-Before signature verification, the signed wrapper checks for `python3`, `openssl`, `sha256sum`,
-`stat`, and `tar`; if one is missing it names the package to install instead of failing later
-with a tool-specific error. The raw installer separately checks the systemd, Btrfs, and ACL tools
+Before archive verification, the wrapper checks for `python3`, `sha256sum`, `stat`, and `tar`; if
+one is missing it names the package to install instead of failing later with a tool-specific error.
+The raw installer separately checks the systemd, Btrfs, and ACL tools
 needed by the selected host configuration.
 
 The lower-level `install-debian.sh` accepts an artifact directory for development and VM testing on
@@ -132,8 +106,8 @@ paths untouched and preserves snapshots whose manifest is missing or invalid for
 
 ## Linux / systemd
 
-On Debian 13 and Fedora, the production path is the signed release wrapper above. Fedora's default
-SELinux enforcing configuration remains unsupported until a signed HomeKhelper policy is published.
+On Debian 13 and Fedora, the production path is the GitHub-digest release wrapper above. Fedora's
+default SELinux enforcing configuration remains unsupported until a reviewed HomeKhelper policy is published.
 For isolated development
 or VM integration tests only, the raw installer can accept local build artifacts:
 

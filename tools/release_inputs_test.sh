@@ -11,7 +11,7 @@ source "$root_directory/packaging/release-inputs.sh"
 # Fail with a package-specific message before copying files when minimal Debian is missing a verifier tool.
 readonly prerequisite_bin="$temporary_directory/prerequisite-bin"
 mkdir -- "$prerequisite_bin"
-for required_tool in openssl sha256sum stat tar; do
+for required_tool in sha256sum stat tar; do
     ln -s -- "$(command -v "$required_tool")" "$prerequisite_bin/$required_tool"
 done
 saved_path=$PATH
@@ -24,12 +24,8 @@ PATH=$saved_path
 grep -Fxq 'HomeKhelper release installer: required command python3 is missing (install package python3)' "$temporary_directory/missing-tool.out"
 
 printf '1234567890' > "$temporary_directory/archive.tar"
-printf 'format homekhelper-release-v1\n' > "$temporary_directory/release.manifest"
-printf 'signature' > "$temporary_directory/release.sig"
 homekhelper_validate_release_inputs \
-    "$temporary_directory/archive.tar" \
-    "$temporary_directory/release.manifest" \
-    "$temporary_directory/release.sig"
+    "$temporary_directory/archive.tar"
 homekhelper_validate_release_input "$temporary_directory/archive.tar" test-file 10
 if homekhelper_validate_release_input "$temporary_directory/archive.tar" test-file 9 \
     > /dev/null 2>&1; then
@@ -73,18 +69,6 @@ ln -s -- "$temporary_directory/archive.tar" "$temporary_directory/archive-link.t
 if homekhelper_validate_release_input "$temporary_directory/archive-link.tar" test-file 20 \
     > /dev/null 2>&1; then
     printf '%s\n' 'release input size validator accepted a symlink' >&2
-    exit 1
-fi
-head -c 65537 /dev/zero > "$temporary_directory/oversized.manifest"
-if homekhelper_validate_release_input "$temporary_directory/oversized.manifest" manifest 65536 \
-    > /dev/null 2>&1; then
-    printf '%s\n' 'release input size validator accepted an oversized manifest' >&2
-    exit 1
-fi
-head -c 4097 /dev/zero > "$temporary_directory/oversized.sig"
-if homekhelper_validate_release_input "$temporary_directory/oversized.sig" signature 4096 \
-    > /dev/null 2>&1; then
-    printf '%s\n' 'release input size validator accepted an oversized signature' >&2
     exit 1
 fi
 printf '%s\n' 'verified installer input type and size bounds passed.'

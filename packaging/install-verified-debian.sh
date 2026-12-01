@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Production entry point: verify a signed release before extracting or installing it.
+# Production/offline entry point: verify the caller-supplied archive SHA-256 before extraction.
 set -Eeuo pipefail
 umask 077
 
@@ -9,11 +9,12 @@ usage() {
     local help
     help=$(cat <<'EOF'
 Usage: sudo packaging/install-verified-debian.sh \
-  --archive RELEASE.tar --manifest RELEASE.manifest --signature RELEASE.sig \
-  --trust-directory /etc/homekhelper/release-trust [--enable] \
+  --archive RELEASE.tar --expected-sha256 SHA256 [--enable] \
   [--allow-unsupported-filesystem]
 
-The public trust root must be provisioned out of band. The archive is verified before extraction.
+For online installs, the expected digest is obtained from the fixed GitHub Releases API over HTTPS.
+For offline installs, obtain the expected digest independently and verify it before proceeding.
+The archive is checked before extraction.
 The verified package must contain a Debian or Fedora installer. Fedora support requires a release
 that includes a reviewed SELinux policy; until then this installer fails closed under enforcing SELinux.
 The filesystem override is only for disposable integration tests and development systems.
@@ -24,17 +25,13 @@ EOF
 }
 
 archive=''
-manifest=''
-signature=''
-trust_directory=''
+expected_sha256=''
 enable_services=false
 allow_unsupported_filesystem=false
 while (($#)); do
     case "$1" in
         --archive) (($# >= 2)) || fail '--archive requires a file'; archive=$2; shift 2 ;;
-        --manifest) (($# >= 2)) || fail '--manifest requires a file'; manifest=$2; shift 2 ;;
-        --signature) (($# >= 2)) || fail '--signature requires a file'; signature=$2; shift 2 ;;
-        --trust-directory) (($# >= 2)) || fail '--trust-directory requires a directory'; trust_directory=$2; shift 2 ;;
+        --expected-sha256) (($# >= 2)) || fail '--expected-sha256 requires a SHA-256 digest'; expected_sha256=$2; shift 2 ;;
         --enable) enable_services=true; shift ;;
         --allow-unsupported-filesystem) allow_unsupported_filesystem=true; shift ;;
         --help) usage 0 ;;
@@ -43,11 +40,8 @@ while (($#)); do
 done
 
 [[ $EUID -eq 0 ]] || fail 'run this installer as root'
-[[ -n $archive && -n $manifest && -n $signature && -n $trust_directory ]] || usage
-for input in "$archive" "$manifest" "$signature"; do
-    [[ -f $input && ! -L $input ]] || fail "release input must be a regular non-symlink file: $input"
-done
-[[ -d $trust_directory && ! -L $trust_directory ]] || fail 'trust directory must be a real directory'
+[[ -n $archive && $expected_sha256 =~ ^[0-9a-f]{64}$ ]] || usage
+[[ -f $archive && ! -L $archive ]] || fail "release archive must be a regular non-symlink file: $archive"
 
 readonly script_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly verify_helper="$script_directory/verify-release.sh"
@@ -56,13 +50,12 @@ readonly input_validator="$script_directory/release-inputs.sh"
     || fail 'verified extraction helper is missing beside this wrapper'
 [[ -f $input_validator && ! -L $input_validator ]] \
     || fail 'release input size validator is missing beside this wrapper'
-# Bound privileged temporary storage before copying any caller-provided archive or metadata.
-# Signature verification still authenticates the copied bytes before extraction.
+# Bound privileged temporary storage before copying any caller-provided archive.
 # shellcheck source=packaging/release-inputs.sh
 source "$input_validator"
 homekhelper_require_release_tools \
     || fail 'install the listed release-verification tools before running the verified installer'
-homekhelper_validate_release_inputs "$archive" "$manifest" "$signature" \
+homekhelper_validate_release_inputs "$archive" \
     || fail 'release inputs failed type or size validation'
 
 # Always create a root-owned private directory in the fixed system temp area. Do not honor TMPDIR
@@ -75,19 +68,18 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+archive_basename=${archive##*/}
+[[ $archive_basename =~ ^homekhelper-v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?-linux-(x86_64|aarch64)\.tar$ ]] \
+    || fail 'archive filename does not match the supported release format'
 homekhelper_copy_release_inputs \
-    "$archive" "$manifest" "$signature" \
-    "$work_directory/release.tar" \
-    "$work_directory/release.manifest" \
-    "$work_directory/release.sig" \
+    "$archive" \
+    "$work_directory/$archive_basename" \
     || fail 'could not safely stage release inputs'
 install --directory --mode 0700 "$work_directory/extracted"
 
 package_root=$("$verify_helper" \
-    "$work_directory/release.tar" \
-    "$work_directory/release.manifest" \
-    "$work_directory/release.sig" \
-    "$trust_directory" \
+    "$work_directory/$archive_basename" \
+    "$expected_sha256" \
     "$work_directory/extracted")
 if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091

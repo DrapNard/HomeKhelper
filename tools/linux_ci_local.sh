@@ -32,7 +32,7 @@ One-core Linux CI local plan:
   cargo test --workspace
   cargo build --workspace
   python3 tools/packaging_check.py (packaging check)
-  python3 tools/aarch64_build_attestation_test.py (ARM64 signature and gate fixtures)
+  python3 tools/aarch64_build_manifest_test.py (ARM64 build manifest and hash gate fixtures)
   python3 tools/api_e2e.py (API E2E)
   make plugins-generation-e2e (plugin-generation E2E)
   npm ci; Prettier check; node --check web/app.js
@@ -40,7 +40,7 @@ One-core Linux CI local plan:
   make reproducibility-check (reproducible-release-binaries, independent-source builds of homekhelperd + corec)
   cargo audit
   NOT VERIFIED locally: independent GitHub runner A/B, native ARM64 runner/package upload,
-                       optional SSH deployment builder, GitHub artifact provenance
+                       optional SSH deployment builder
 EOF
     exit 0
 fi
@@ -111,7 +111,7 @@ run 'Rust clippy workspace gate' cargo clippy --workspace --all-targets -- -D wa
 run 'Rust workspace tests' cargo test --workspace
 run 'Rust workspace build' cargo build --workspace
 run 'Linux package validation' python3 tools/packaging_check.py
-run 'ARM64 signed provenance gate fixtures' python3 tools/aarch64_build_attestation_test.py
+run 'ARM64 build manifest and hash gate fixtures' python3 tools/aarch64_build_manifest_test.py
 run 'API end-to-end smoke test' python3 tools/api_e2e.py
 run 'Plugin generation end-to-end test' make plugins-generation-e2e
 
@@ -129,5 +129,5 @@ cat <<'EOF'
 Local Linux CI checks completed.
 GitHub independent-runner reproducibility: NOT VERIFIED locally (requires two independent GitHub hosts).
 Native ARM64 release staging/upload: NOT VERIFIED locally (requires the configured native ARM64 runner).
-Optional SSH deployment builder and GitHub artifact provenance: NOT VERIFIED unless their separate CI gates are configured and run.
+Optional SSH deployment builder: NOT VERIFIED unless its separate CI gate is configured and run.
 EOF

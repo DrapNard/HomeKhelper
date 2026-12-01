@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Signed Debian 13 ARM64 install check in an isolated QEMU TCG guest.
+# Debian 13 ARM64 install check in an isolated QEMU TCG guest.
 set -Ee -o pipefail
 umask 077
 
@@ -8,9 +8,7 @@ usage() {
 Usage: HOMEKHELPER_RUN_VERIFIED_INSTALL_AARCH64_QEMU_E2E=1 \
   HOMEKHELPER_AARCH64_VM_BASE_QCOW2=/path/debian13-arm64.qcow2 \
   HOMEKHELPER_AARCH64_ARTIFACT_DIRECTORY=/path/native-arm64-artifacts \
-  HOMEKHELPER_AARCH64_BUILD_ATTESTATION=/path/build-attestation.json \
-  HOMEKHELPER_AARCH64_BUILD_SIGNATURE=/path/build-attestation.sig \
-  HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY=/trusted/path/build-attestation.pub.pem \
+  HOMEKHELPER_AARCH64_BUILD_MANIFEST=/path/build-manifest.json \
   HOMEKHELPER_AARCH64_VM_SSH_KEY=/path/root-ssh-key \
   tools/verified_install_aarch64_qemu_e2e.sh
 
@@ -19,10 +17,10 @@ curl, setfacl and openssh-server. The runner boots a temporary QCOW2 overlay, us
 single-vCPU QEMU TCG and restricts guest networking to an SSH forward on 127.0.0.1.
 It never writes to the supplied base image or formats a disk.
 
-The artifact directory must be accompanied by a detached Ed25519 build attestation and signature.
-The public key must be provisioned independently and stored outside the artifact directory. The
-signed statement binds the exact executable digests, clean source commit, Cargo.lock, toolchain,
-native ARM64 target and release profile; an artifact directory alone is never accepted.
+The artifact directory must be accompanied by a build manifest. The manifest binds the executable
+hashes to the current clean Git commit, Cargo.lock, toolchain, native ARM64 target and release
+profile. The hashes detect mismatches and corruption; GitHub Releases provide the published archive
+digest and this manifest does not create a separate signing authority.
 
 For Btrfs qualification, also supply HOMEKHELPER_AARCH64_BTRFS_BASE_QCOW2 pointing to
 a separate, prepared Debian 13 ARM64 QCOW2 with /var/lib on Btrfs. Its image must have
@@ -40,12 +38,8 @@ if [[ $# -gt 0 && $1 == --help ]]; then usage; exit 0; fi
     || fail 'set HOMEKHELPER_AARCH64_VM_BASE_QCOW2'
 [[ -n $HOMEKHELPER_AARCH64_ARTIFACT_DIRECTORY ]] \
     || fail 'set HOMEKHELPER_AARCH64_ARTIFACT_DIRECTORY'
-[[ -n ${HOMEKHELPER_AARCH64_BUILD_ATTESTATION:-} ]] \
-    || fail 'set HOMEKHELPER_AARCH64_BUILD_ATTESTATION'
-[[ -n ${HOMEKHELPER_AARCH64_BUILD_SIGNATURE:-} ]] \
-    || fail 'set HOMEKHELPER_AARCH64_BUILD_SIGNATURE'
-[[ -n ${HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY:-} ]] \
-    || fail 'set HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY to an independently trusted key'
+[[ -n ${HOMEKHELPER_AARCH64_BUILD_MANIFEST:-} ]] \
+    || fail 'set HOMEKHELPER_AARCH64_BUILD_MANIFEST'
 [[ -n $HOMEKHELPER_AARCH64_VM_SSH_KEY ]] || fail 'set HOMEKHELPER_AARCH64_VM_SSH_KEY'
 [[ -f $HOMEKHELPER_AARCH64_VM_BASE_QCOW2 && ! -L $HOMEKHELPER_AARCH64_VM_BASE_QCOW2 ]] \
     || fail 'base image must be a regular non-symlink file'
@@ -53,11 +47,8 @@ if [[ $# -gt 0 && $1 == --help ]]; then usage; exit 0; fi
     || fail 'artifact directory must be a real non-symlink directory'
 [[ -f $HOMEKHELPER_AARCH64_VM_SSH_KEY && ! -L $HOMEKHELPER_AARCH64_VM_SSH_KEY ]] \
     || fail 'SSH key must be a regular non-symlink file'
-for input in "$HOMEKHELPER_AARCH64_BUILD_ATTESTATION" \
-    "$HOMEKHELPER_AARCH64_BUILD_SIGNATURE" "$HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY"; do
-    [[ -f $input && ! -L $input ]] \
-        || fail "build provenance input must be a regular non-symlink file: $input"
-done
+[[ -f $HOMEKHELPER_AARCH64_BUILD_MANIFEST && ! -L $HOMEKHELPER_AARCH64_BUILD_MANIFEST ]] \
+    || fail 'build manifest must be a regular non-symlink file'
 
 readonly source_root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 readonly base_image=$(realpath --canonicalize-existing -- "$HOMEKHELPER_AARCH64_VM_BASE_QCOW2")
@@ -150,35 +141,32 @@ if [[ -e $artifact_directory/homekhelper-wasm-component-worker \
     arm64_binaries+=(homekhelper-wasm-component-worker)
     optional_worker=1
 fi
-attestation_arguments=()
+manifest_arguments=()
 for binary in "${arm64_binaries[@]}"; do
-    attestation_arguments+=(--binary "$binary")
+    manifest_arguments+=(--binary "$binary")
 done
-python3 "$source_root/tools/verify_aarch64_build_attestation.py" \
-    --attestation "$HOMEKHELPER_AARCH64_BUILD_ATTESTATION" \
-    --signature "$HOMEKHELPER_AARCH64_BUILD_SIGNATURE" \
-    --public-key "$HOMEKHELPER_AARCH64_BUILD_PUBLIC_KEY" \
+python3 "$source_root/tools/verify_aarch64_build_manifest.py" \
+    --manifest "$HOMEKHELPER_AARCH64_BUILD_MANIFEST" \
     --source-root "$source_root" --source-commit "$source_commit" \
-    --artifact-dir "$artifact_directory" "${attestation_arguments[@]}"
+    --artifact-dir "$artifact_directory" "${manifest_arguments[@]}"
 
 package_name=homekhelper-$version-linux-aarch64
 package_root=$temporary_root/stage/$package_name
-release_archive=$temporary_root/$package_name.tar
+release_archive_name=homekhelper-v$version-linux-aarch64.tar
+release_archive=$temporary_root/$release_archive_name
 broken_root=$temporary_root/broken-stage/$package_name
-broken_archive=$temporary_root/$package_name-broken.tar
-signing_key=$temporary_root/operator-test-key.pem
-release_attester=$source_root/tools/release_attest.sh
-mkdir -p -- "$package_root/artifacts" "$package_root/packaging/systemd" "$broken_root"
+broken_archive=$temporary_root/broken/$release_archive_name
+mkdir -p -- "$package_root/artifacts" "$package_root/packaging/systemd" "$broken_root" \
+    "$(dirname -- "$broken_archive")"
 cp -- "$source_root/LICENSE" "$package_root/"
 cp -- "$source_root/packaging/install-debian.sh" "$source_root/packaging/install-fedora.sh" \
-    "$source_root/packaging/install-verified-debian.sh" \
+    "$source_root/packaging/install-verified-debian.sh" "$source_root/packaging/install-from-url.sh" \
+    "$source_root/packaging/github-release-download.py" \
     "$source_root/packaging/release-inputs.sh" "$source_root/packaging/recover-debian-install.sh" \
     "$source_root/packaging/verify-release.sh" "$source_root/packaging/README.md" \
     "$package_root/packaging/"
 cp -- "$source_root/tools/installed_diagnostics.sh" \
     "$package_root/packaging/homekhelper-diagnostics.sh"
-cp -- "$source_root/tools/release_attest.sh" \
-    "$package_root/packaging/homekhelper-release-attest.sh"
 cp -- "$source_root/tools/reproducible_archive.sh" \
     "$package_root/packaging/homekhelper-reproducible-archive.sh"
 cp -- "$source_root"/packaging/systemd/*.service \
@@ -219,13 +207,8 @@ chmod 0755 "$broken_root/artifacts/homekhelperd"
 )
 "$source_root/tools/reproducible_archive.sh" \
     "$temporary_root/broken-stage" "$broken_archive" "$package_name"
-openssl genpkey -algorithm ED25519 -out "$signing_key"
-chmod 0600 "$signing_key"
-openssl pkey -in "$signing_key" -pubout -out "$temporary_root/operator-test-key.pub.pem"
-"$release_attester" sign "$release_archive" "$temporary_root/release.manifest" \
-    "$temporary_root/release.sig" "$signing_key" arm64-e2e "$version" linux-aarch64 "$source_commit"
-"$release_attester" sign "$broken_archive" "$temporary_root/broken-release.manifest" \
-    "$temporary_root/broken-release.sig" "$signing_key" arm64-e2e "$version" linux-aarch64 "$source_commit"
+sha256sum "$release_archive" | cut -d ' ' -f1 > "$temporary_root/release.sha256"
+sha256sum "$broken_archive" | cut -d ' ' -f1 > "$temporary_root/broken-release.sha256"
 
 cp -- "$firmware_vars" "$vars_copy"
 qemu-img create -f qcow2 -F qcow2 -b "$image_for_guest" "$overlay_image" >/dev/null
@@ -270,14 +253,12 @@ else
     ssh_vm 'test "$(findmnt --noheadings --output FSTYPE --target /var/lib | tr -d "[:space:]")" = ext4' \
         || fail 'the default installer path requires an ext4 guest; use the separate Btrfs base for qualification'
 fi
-ssh_vm "install --directory --mode 0700 '$remote_root/input' '$remote_root/bootstrap'"
-scp_vm "$release_archive" "$temporary_root/release.manifest" "$temporary_root/release.sig" \
-    "$broken_archive" "$temporary_root/broken-release.manifest" "$temporary_root/broken-release.sig" \
-    "$temporary_root/operator-test-key.pub.pem" "$ssh_target:$remote_root/input/"
+ssh_vm "install --directory --mode 0700 '$remote_root/input' '$remote_root/input/broken' '$remote_root/bootstrap'"
+scp_vm "$release_archive" "$temporary_root/release.sha256" "$ssh_target:$remote_root/input/"
+scp_vm "$broken_archive" "$temporary_root/broken-release.sha256" "$ssh_target:$remote_root/input/broken/"
 scp_vm "$source_root/packaging/install-verified-debian.sh" \
     "$source_root/packaging/release-inputs.sh" "$source_root/packaging/verify-release.sh" \
-    "$source_root/tools/release_attest.sh" "$ssh_target:$remote_root/bootstrap/"
-ssh_vm "cp '$remote_root/bootstrap/release_attest.sh' '$remote_root/bootstrap/homekhelper-release-attest.sh'"
+    "$source_root/packaging/github-release-download.py" "$ssh_target:$remote_root/bootstrap/"
 filesystem_override=--allow-unsupported-filesystem
 if [[ -n $btrfs_image ]]; then filesystem_override=; fi
 ssh_vm "bash -s -- '$remote_root' '$version' '$filesystem_override'" <<'REMOTE'
@@ -288,9 +269,9 @@ filesystem_override=$3
 input=$root/input
 bootstrap=$root/bootstrap
 package_name=homekhelper-$version-linux-aarch64
-trust=$root/trust
 wrapper=$bootstrap/install-verified-debian.sh
 diagnostics=$root/diagnostics.sh
+release_archive=homekhelper-v$version-linux-aarch64.tar
 
 wait_for_health() {
     local response
@@ -308,25 +289,21 @@ wait_for_health() {
     return 1
 }
 
-install --directory --owner root --group root --mode 0755 "$trust"
 chmod 0755 "$bootstrap/install-verified-debian.sh" "$bootstrap/verify-release.sh" \
-    "$bootstrap/release-inputs.sh" "$bootstrap/release_attest.sh" \
-    "$bootstrap/homekhelper-release-attest.sh"
+    "$bootstrap/release-inputs.sh" "$bootstrap/github-release-download.py"
 if [[ -e /var/lib/homekhelper-generations/current || -L /var/lib/homekhelper-generations/current ]]; then
     printf '%s\n' 'signed installer E2E requires no active generation' >&2
     exit 1
 fi
-"$bootstrap/release_attest.sh" trust-add "$input/operator-test-key.pub.pem" arm64-e2e "$trust" \
-    "$("$bootstrap/release_attest.sh" fingerprint "$input/operator-test-key.pub.pem")"
-"$wrapper" --archive "$input/release.tar" --manifest "$input/release.manifest" \
-    --signature "$input/release.sig" --trust-directory "$trust" --enable $filesystem_override
+"$wrapper" --archive "$input/$release_archive" \
+    --expected-sha256 "$(cat "$input/release.sha256")" --enable $filesystem_override
 systemctl is-active --quiet homekhelper-privileged.service
 systemctl is-active --quiet homekhelperd.service
 systemctl is-enabled --quiet homekhelper-privileged.service
 systemctl is-enabled --quiet homekhelperd.service
 test "$(systemctl show --property User --value homekhelperd.service)" = homekhelper
 test "$(systemctl show --property Group --value homekhelperd.service)" = homekhelper
-tar --extract --to-stdout --file "$input/release.tar" \
+tar --extract --to-stdout --file "$input/$release_archive" \
     "$package_name/packaging/homekhelper-diagnostics.sh" > "$diagnostics"
 chmod 0755 "$diagnostics"
 "$diagnostics" > "$root/diagnostics-initial.log"
@@ -334,7 +311,7 @@ grep --fixed-strings --quiet 'health: ok' "$root/diagnostics-initial.log"
 grep --fixed-strings --quiet 'installed artifacts: verified (' "$root/diagnostics-initial.log"
 wait_for_health
 
-tar --extract --to-stdout --file "$input/release.tar" \
+tar --extract --to-stdout --file "$input/$release_archive" \
     "$package_name/ARTIFACTS.sha256" > "$root/expected-artifacts.sha256"
 for binary in homekhelperd homekhelper-privileged homekhelper-webdav \
     homekhelper-generation-resolver homekhelper-buildd homectl corec; do
@@ -352,10 +329,10 @@ helper_active=$(systemctl is-active homekhelper-privileged.service)
 daemon_enabled=$(systemctl is-enabled homekhelperd.service)
 helper_enabled=$(systemctl is-enabled homekhelper-privileged.service)
 
-if "$wrapper" --archive "$input/broken-release.tar" \
-    --manifest "$input/broken-release.manifest" --signature "$input/broken-release.sig" \
-    --trust-directory "$trust" --enable $filesystem_override > "$root/broken-update.log" 2>&1; then
-    printf '%s\n' 'installer accepted a signed release whose daemon cannot start' >&2
+if "$wrapper" --archive "$input/broken/$release_archive" \
+    --expected-sha256 "$(cat "$input/broken/broken-release.sha256")" \
+    --enable $filesystem_override > "$root/broken-update.log" 2>&1; then
+    printf '%s\n' 'installer accepted a release whose daemon cannot start' >&2
     exit 1
 fi
 grep --fixed-strings --quiet 'rollback restored the previous files and service state' "$root/broken-update.log"
@@ -378,7 +355,7 @@ test "$(systemctl is-enabled homekhelper-privileged.service)" = "$helper_enabled
 wait_for_health
 "$diagnostics" > "$root/diagnostics-after-rollback.log"
 grep --fixed-strings --quiet 'health: ok' "$root/diagnostics-after-rollback.log"
-printf '%s\n' 'signed Debian 13 ARM64 install, service health, diagnostics and rollback passed'
+printf '%s\n' 'Debian 13 ARM64 install, service health, diagnostics and rollback passed'
 REMOTE
 
-printf '%s\n' 'Signed verified installer Debian 13 ARM64 QEMU TCG E2E passed.'
+printf '%s\n' 'Verified installer Debian 13 ARM64 QEMU TCG E2E passed.'

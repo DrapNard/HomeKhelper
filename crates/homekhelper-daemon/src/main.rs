@@ -3,18 +3,16 @@ mod compose_recovery;
 mod external_exposure;
 mod openvscode;
 mod openvscode_gateway;
-mod plugin_builder;
 mod scheduler_dispatch;
 
 use anyhow::{Context, Result};
 use application_proxy::NodeApplicationProxy;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use external_exposure::CoreExternalExposureIntegration;
 use homekhelper_api::{
     ApiState, ExternalPluginController, ExternalPluginStatus, GenerationArtifactFile,
     GenerationJobController, GenerationJobStatus, OidcApiConfiguration,
-    OidcProviderApiConfiguration, OpenVsCodeApiController, PasskeyApiConfiguration,
-    PluginBuilderTrustKeyStatus, router,
+    OidcProviderApiConfiguration, OpenVsCodeApiController, PasskeyApiConfiguration, router,
 };
 use homekhelper_auth::HostAccessPolicy;
 #[cfg(target_os = "linux")]
@@ -137,17 +135,16 @@ use openvscode::{
     ManagedOpenVsCodeWorkspaceStore, OpenVsCodeSessions, UnixSocketOpenVsCodeProvider,
 };
 use openvscode_gateway::{OpenVsCodeGateway, OpenVsCodeGatewaySessions};
-use plugin_builder::PluginBuilderClient;
 use sha2::Digest;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileTypeExt;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{error, info};
@@ -174,14 +171,18 @@ struct UnsignedGenerationManifest {
     target_arch: String,
     source_digest: String,
     payload_sha256: BTreeMap<String, String>,
-    signing_public_key: String,
+    /// Retained to parse pre-v3 generations during a local upgrade. It is not a trust anchor.
+    #[serde(default)]
+    signing_public_key: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct GenerationManifest {
     #[serde(flatten)]
     unsigned: UnsignedGenerationManifest,
-    signature: String,
+    /// Retained to parse pre-v3 generations during a local upgrade. Payload hashes are authoritative.
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -192,6 +193,49 @@ struct GenerationIdentity {
 struct VerifiedGeneration {
     directory: PathBuf,
     manifest: GenerationManifest,
+}
+
+fn collect_generation_payload_hashes(
+    root: &Path,
+    current: &Path,
+    payloads: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let path = entry.path();
+        let relative = path.strip_prefix(root)?;
+        if relative.is_absolute()
+            || relative.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            anyhow::bail!("unsafe generation payload path")
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            anyhow::bail!("generation payload tree contains a symbolic link")
+        }
+        if file_type.is_dir() {
+            collect_generation_payload_hashes(root, &path, payloads)?;
+        } else if file_type.is_file() {
+            if relative == Path::new("generation.json") {
+                continue;
+            }
+            let digest = format!("{:x}", sha2::Sha256::digest(fs::read(&path)?));
+            if payloads
+                .insert(relative.to_string_lossy().into_owned(), digest)
+                .is_some()
+            {
+                anyhow::bail!("generation has a duplicate payload path")
+            }
+        } else {
+            anyhow::bail!("generation contains a non-regular payload")
+        }
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -229,7 +273,7 @@ struct ExternalPluginManifest {
     max_memory_bytes: Option<usize>,
     #[serde(default)]
     dependencies: BTreeMap<String, String>,
-    /// Native operation metadata and resource bindings are part of this signed generation
+    /// Native operation metadata and resource bindings are part of this generation manifest
     /// manifest. The API resolves these fields before central authorization and only then invokes
     /// a V4 native callback with the bounded decision table.
     #[serde(default)]
@@ -237,7 +281,7 @@ struct ExternalPluginManifest {
     /// Signed resource ACL bindings resolved from WASM operation input before guest dispatch.
     #[serde(default)]
     authorization_requirements: Vec<WasmPluginResourceBinding>,
-    /// Optional data-only workspace/page/widget declarations. These are part of the signed
+    /// Optional data-only workspace/page/widget declarations. These are part of the generation
     /// package manifest and are registered only while the package itself is enabled.
     #[serde(default)]
     ui: Vec<UiContribution>,
@@ -263,17 +307,6 @@ const fn default_external_plugin_api_version() -> u32 {
 
 const EXTERNAL_PLUGIN_STATE_NAMESPACE: &str = "external-plugin.enabled";
 
-fn decode_hex(value: &str) -> Result<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
-        anyhow::bail!("invalid hexadecimal generation value")
-    }
-    value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
-        .collect()
-}
-
 /// Revalidate a selected immutable generation in the daemon as defense in depth. Absence of a
 /// current pointer is the supported OS-package bootstrap state; a present pointer is never
 /// trusted merely because systemd resolved it earlier.
@@ -295,25 +328,23 @@ fn verified_current_generation(root: &Path) -> Result<Option<VerifiedGeneration>
     }
     let manifest: GenerationManifest =
         serde_json::from_slice(&fs::read(directory.join("generation.json"))?)?;
+    let legacy_v2 = manifest.unsigned.format_version == 2;
     if manifest.unsigned.id != id
-        || manifest.unsigned.format_version != 2
+        || !matches!(manifest.unsigned.format_version, 2 | 3)
         || manifest.unsigned.target_os != std::env::consts::OS
         || manifest.unsigned.target_arch != std::env::consts::ARCH
     {
         anyhow::bail!("generation manifest is incompatible")
     }
-    let trusted =
-        decode_hex(fs::read_to_string(root.join("trusted-generation-public-key"))?.trim())?;
-    let declared = decode_hex(&manifest.unsigned.signing_public_key)?;
-    let trusted: [u8; 32] = trusted
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid trusted generation key"))?;
-    if declared.as_slice() != trusted {
-        anyhow::bail!("generation signer is not trusted")
+    if legacy_v2 && (manifest.unsigned.signing_public_key.is_none() || manifest.signature.is_none())
+    {
+        anyhow::bail!("legacy generation is missing its original integrity metadata")
     }
-    let key = VerifyingKey::from_bytes(&trusted)?;
-    let signature = Signature::from_slice(&decode_hex(&manifest.signature)?)?;
-    key.verify(&serde_json::to_vec(&manifest.unsigned)?, &signature)?;
+    if !legacy_v2
+        && (manifest.unsigned.signing_public_key.is_some() || manifest.signature.is_some())
+    {
+        anyhow::bail!("v3 generation must not contain signature authority fields")
+    }
     for (relative, expected) in &manifest.unsigned.payload_sha256 {
         let path = Path::new(&relative);
         if path.is_absolute()
@@ -334,6 +365,14 @@ fn verified_current_generation(root: &Path) -> Result<Option<VerifiedGeneration>
         if actual != *expected {
             anyhow::bail!("generation payload hash mismatch")
         }
+    }
+    if manifest.unsigned.payload_sha256.is_empty() {
+        anyhow::bail!("generation must contain payload files")
+    }
+    let mut actual_payloads = BTreeMap::new();
+    collect_generation_payload_hashes(&directory, &directory, &mut actual_payloads)?;
+    if actual_payloads != manifest.unsigned.payload_sha256 {
+        anyhow::bail!("generation payload inventory does not match the hash manifest")
     }
     Ok(Some(VerifiedGeneration {
         directory,
@@ -440,6 +479,7 @@ fn generation_plugin_manifest_paths(generation: &VerifiedGeneration) -> Result<V
 
 /// Verify that a signed plugin-removal artifact is precisely the active immutable generation
 /// with only the requested plugin manifest and payload removed.
+#[cfg(test)]
 fn validate_plugin_removal_generation(
     base: &VerifiedGeneration,
     plugin_id: &str,
@@ -472,23 +512,13 @@ fn validate_plugin_removal_generation(
         || candidate.unsigned.target_os != base_unsigned.target_os
         || candidate.unsigned.target_arch != base_unsigned.target_arch
         || candidate.unsigned.source_digest != base_unsigned.source_digest
-        || candidate.unsigned.signing_public_key != base_unsigned.signing_public_key
     {
         anyhow::bail!("plugin removal generation does not match the active generation identity")
     }
-    let trusted_bytes = decode_hex(&base_unsigned.signing_public_key)?;
-    let trusted: [u8; 32] = trusted_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("active generation signing key has an invalid length"))?;
-    let key = VerifyingKey::from_bytes(&trusted)?;
-    let signature = Signature::from_slice(&decode_hex(&candidate.signature)?)?;
-    key.verify(&serde_json::to_vec(&candidate.unsigned)?, &signature)
-        .context("verify plugin removal generation signature")?;
-
     let mut expected_payloads = base_unsigned.payload_sha256.clone();
     for path in removed_paths {
         if expected_payloads.remove(&path).is_none() {
-            anyhow::bail!("plugin removal target has an unsigned payload path")
+            anyhow::bail!("plugin removal target has a payload path absent from the manifest")
         }
     }
     if candidate.unsigned.payload_sha256 != expected_payloads {
@@ -517,10 +547,11 @@ fn validate_plugin_removal_generation(
 }
 
 /// Validate the semantic contract of an install/update response before it is handed to the
-/// privileged generation worker. The worker remains the authority for the generation signature
-/// and every payload digest; this check binds a trusted builder response to the operation the
-/// administrator actually requested. In particular, a validly signed response must not silently
+/// privileged generation worker. The worker rechecks every payload digest; this check binds a
+/// trusted builder response to the operation the administrator actually requested. In particular,
+/// a validly authenticated response must not silently
 /// omit another active plugin or satisfy a selector with a different package version.
+#[cfg(test)]
 fn validate_plugin_install_generation(
     base: Option<&VerifiedGeneration>,
     plugin_id: &str,
@@ -542,7 +573,7 @@ fn validate_plugin_install_generation(
     }
     let manifest: GenerationManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
     if manifest.unsigned.id != expected_generation_id
-        || manifest.unsigned.format_version != 2
+        || !matches!(manifest.unsigned.format_version, 2 | 3)
         || manifest.unsigned.target_os != std::env::consts::OS
         || manifest.unsigned.target_arch != std::env::consts::ARCH
     {
@@ -550,9 +581,9 @@ fn validate_plugin_install_generation(
     }
 
     // `generation_plugin_manifest_paths` also validates plugin metadata, dependency ranges,
-    // signed payload membership, duplicate IDs, and the permitted WASM declaration surface.
-    // Signature and payload-byte verification happen again in homekhelper-buildd, which owns the
-    // generation trust anchor and is deliberately outside daemon-writable state.
+    // payload membership, duplicate IDs, and the permitted WASM declaration surface. Payload-byte
+    // verification happens again in homekhelper-buildd, which owns the generation root and is
+    // deliberately outside daemon-writable state.
     let candidate = VerifiedGeneration {
         directory: staged_directory.to_path_buf(),
         manifest,
@@ -702,7 +733,7 @@ fn validate_generation_plugin_manifest(
         .payload_sha256
         .contains_key(manifest.payload.to_string_lossy().as_ref())
     {
-        anyhow::bail!("external plugin payload is not signed by its generation")
+        anyhow::bail!("external plugin payload is not covered by its generation manifest")
     }
     match manifest.kind {
         ExternalPluginKind::Native => {
@@ -790,7 +821,7 @@ async fn register_generation_plugin(
                 || plugin.metadata().name != manifest.name
                 || plugin.metadata().version != manifest.version
             {
-                anyhow::bail!("native plugin descriptor does not match its signed manifest")
+                anyhow::bail!("native plugin descriptor does not match its generation manifest")
             }
             let plugin = Arc::new(plugin);
             if manifest.operations.is_empty() {
@@ -1140,18 +1171,20 @@ struct GenerationJobResultFile {
     message: Option<String>,
 }
 
-/// Daemon-side intake for signed-generation jobs. It stores only regular files below the daemon
+/// Daemon-side intake for generation jobs. It stores only regular files below the daemon
 /// state directory; the privileged worker later copies and verifies them again in root-owned
 /// staging before installation.
 struct UnixSocketGenerationJobController {
     inbox: PathBuf,
     results: PathBuf,
     socket: PathBuf,
-    plugin_builder: Option<PluginBuilderClient>,
     base_generation_id: Option<uuid::Uuid>,
     base_generation: Option<Arc<VerifiedGeneration>>,
     generation_mutation_lock: tokio::sync::Mutex<()>,
-    install_locks: tokio::sync::Mutex<HashMap<uuid::Uuid, Weak<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    install_locks: tokio::sync::Mutex<
+        std::collections::HashMap<uuid::Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    >,
 }
 
 impl UnixSocketGenerationJobController {
@@ -1172,22 +1205,12 @@ impl UnixSocketGenerationJobController {
             // The daemon only reads worker receipts; the fixed worker is their sole writer.
             results,
             socket: socket.into(),
-            plugin_builder: None,
             base_generation_id: None,
             base_generation: None,
             generation_mutation_lock: tokio::sync::Mutex::new(()),
-            install_locks: tokio::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            install_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         }
-    }
-
-    fn with_plugin_builder(
-        mut self,
-        plugin_builder: PluginBuilderClient,
-        base_generation_id: Option<uuid::Uuid>,
-    ) -> Self {
-        self.plugin_builder = Some(plugin_builder);
-        self.base_generation_id = base_generation_id;
-        self
     }
 
     fn with_active_generation(mut self, generation: Arc<VerifiedGeneration>) -> Self {
@@ -1196,10 +1219,11 @@ impl UnixSocketGenerationJobController {
         self
     }
 
+    #[cfg(test)]
     async fn install_lock(&self, id: uuid::Uuid) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.install_locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+        if let Some(lock) = locks.get(&id).and_then(std::sync::Weak::upgrade) {
             return lock;
         }
         let lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -1561,380 +1585,28 @@ impl GenerationJobController for UnixSocketGenerationJobController {
     }
 
     fn plugin_builder_configured(&self) -> bool {
-        self.plugin_builder.is_some()
-    }
-
-    fn plugin_builder_trust_status(&self) -> Result<Vec<PluginBuilderTrustKeyStatus>> {
-        self.plugin_builder
-            .as_ref()
-            .context("trusted plugin builder is not configured")?
-            .trust_status()
-            .map(|keys| {
-                keys.into_iter()
-                    .map(|key| PluginBuilderTrustKeyStatus {
-                        label: key.label,
-                        fingerprint: key.fingerprint,
-                        active: key.active,
-                        added_at_unix_seconds: key.added_at_unix_seconds,
-                    })
-                    .collect()
-            })
-    }
-
-    fn add_plugin_builder_trust_key(
-        &self,
-        label: &str,
-        public_key_base64: &str,
-        fingerprint_confirmation: &str,
-    ) -> Result<PluginBuilderTrustKeyStatus> {
-        let key = self
-            .plugin_builder
-            .as_ref()
-            .context("trusted plugin builder is not configured")?
-            .add_trusted_key(label, public_key_base64, fingerprint_confirmation)?;
-        Ok(PluginBuilderTrustKeyStatus {
-            label: key.label,
-            fingerprint: key.fingerprint,
-            active: key.active,
-            added_at_unix_seconds: key.added_at_unix_seconds,
-        })
-    }
-
-    fn revoke_plugin_builder_trust_key(
-        &self,
-        fingerprint: &str,
-    ) -> Result<PluginBuilderTrustKeyStatus> {
-        let key = self
-            .plugin_builder
-            .as_ref()
-            .context("trusted plugin builder is not configured")?
-            .revoke_trusted_key(fingerprint)?;
-        Ok(PluginBuilderTrustKeyStatus {
-            label: key.label,
-            fingerprint: key.fingerprint,
-            active: key.active,
-            added_at_unix_seconds: key.added_at_unix_seconds,
-        })
+        false
     }
 
     async fn install_plugin(
         &self,
-        raw_job_id: &str,
-        plugin_id: &str,
-        version_requirement: &str,
+        _raw_job_id: &str,
+        _plugin_id: &str,
+        _version_requirement: &str,
     ) -> Result<GenerationJobStatus> {
-        let _mutation_guard = self.generation_mutation_lock.lock().await;
-        let id = uuid::Uuid::parse_str(raw_job_id).context("invalid plugin installation job ID")?;
-        let lock = self.install_lock(id).await;
-        let _guard = lock.lock().await;
-        self.valid_result_directory()?;
-        self.ensure_private_inbox()?;
-        let job_path = self.job_path(id);
-        let mut job = if job_path.exists() {
-            let job = self.read_job(id)?;
-            if job.plugin_id.as_deref() != Some(plugin_id)
-                || job.version_requirement.as_deref() != Some(version_requirement)
-            {
-                anyhow::bail!("job ID is already bound to a different plugin request")
-            }
-            job
-        } else {
-            let job = GenerationJobFile {
-                format_version: GENERATION_JOB_FORMAT_VERSION,
-                activate: true,
-                plugin_operation: Some("install".into()),
-                plugin_id: Some(plugin_id.to_owned()),
-                version_requirement: Some(version_requirement.to_owned()),
-                builder_base_generation_id: self.base_generation_id,
-                builder_base_generation_pinned: true,
-                state: Some("building".into()),
-                generation_id: None,
-                message: None,
-            };
-            self.persist_job(id, &job)?;
-            job
-        };
-        // Older persisted jobs predate explicit builder-base persistence. Pin their base on
-        // their first post-upgrade retry so subsequent retries use the same signed request.
-        if !job.builder_base_generation_pinned {
-            job.builder_base_generation_id = self.base_generation_id;
-            job.builder_base_generation_pinned = true;
-            self.persist_job(id, &job)?;
-        }
-        if self.read_result(id).is_some() || job.state.as_deref() == Some("completed") {
-            return Ok(self.status(id, &job));
-        }
-        // The browser generated this UUID before the request, so it can recover by polling even
-        // if activation restarts the daemon before the original POST receives a response.
-        let current_status = self.status(id, &job);
-        if current_status.state == "completed" {
-            return Ok(current_status);
-        }
-        if current_status.state == "installing" {
-            return Ok(current_status);
-        }
-        if job.builder_base_generation_id != self.base_generation_id {
-            self.update_job(
-                id,
-                "failed",
-                job.generation_id,
-                Some(
-                    "Plugin install job is bound to a stale base generation; create a new job."
-                        .into(),
-                ),
-            )?;
-            anyhow::bail!("plugin install retry is bound to a different base generation")
-        }
-        let builder = self
-            .plugin_builder
-            .as_ref()
-            .context("trusted plugin builder is not configured")?;
-        let artifact_exists = self
-            .inbox
-            .join(id.to_string())
-            .join("generation/generation.json")
-            .is_file();
-        if !artifact_exists {
-            job.state = Some("building".into());
-            job.message = None;
-            self.persist_job(id, &job)?;
-            let (expected_generation_id, files) = match builder
-                .build_generation_with_request_id(
-                    plugin_id,
-                    version_requirement,
-                    job.builder_base_generation_id,
-                    id,
-                )
-                .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    self.update_job(
-                        id,
-                        "failed",
-                        None,
-                        Some("Trusted builder request failed. Retry this job or inspect server logs.".into()),
-                    )?;
-                    return Err(error);
-                }
-            };
-            if job
-                .generation_id
-                .is_some_and(|previous| previous != expected_generation_id)
-            {
-                self.update_job(
-                    id,
-                    "failed",
-                    job.generation_id,
-                    Some("Retry returned a different signed generation for this job ID.".into()),
-                )?;
-                anyhow::bail!("plugin builder retry changed the generation for an existing job")
-            }
-            job.generation_id = Some(expected_generation_id);
-            job.state = Some("staging".into());
-            self.persist_job(id, &job)?;
-            self.stage(raw_job_id, files).await?;
-            let actual_generation_id = self.staged_generation_id(id)?;
-            if actual_generation_id != expected_generation_id {
-                self.update_job(
-                    id,
-                    "failed",
-                    Some(expected_generation_id),
-                    Some("Builder response did not match the signed generation manifest.".into()),
-                )?;
-                anyhow::bail!("trusted builder response generation ID mismatch")
-            }
-        } else {
-            let actual_generation_id = self.staged_generation_id(id)?;
-            if job.generation_id != Some(actual_generation_id) {
-                self.update_job(
-                    id,
-                    "failed",
-                    job.generation_id,
-                    Some("Staged plugin generation does not match the job's verified ID.".into()),
-                )?;
-                anyhow::bail!("staged plugin generation ID does not match persisted job metadata")
-            }
-        }
-        let staged_directory = self.inbox.join(id.to_string()).join("generation");
-        if let Err(error) = validate_plugin_install_generation(
-            self.base_generation.as_deref(),
-            plugin_id,
-            version_requirement,
-            job.generation_id
-                .context("plugin install generation ID is missing")?,
-            &staged_directory,
-        ) {
-            self.update_job(
-                id,
-                "failed",
-                job.generation_id,
-                Some("Builder artifact does not match the requested plugin update.".into()),
-            )?;
-            return Err(error).context("validate trusted plugin install artifact");
-        }
-        job.state = Some("staged".into());
-        job.message = None;
-        self.persist_job(id, &job)?;
-        self.start_generation_job(id).await
+        anyhow::bail!(
+            "remote plugin installation is disabled until release digests or independent builds can verify its output"
+        )
     }
 
     async fn remove_plugin(
         &self,
-        raw_job_id: &str,
-        plugin_id: &str,
+        _raw_job_id: &str,
+        _plugin_id: &str,
     ) -> Result<GenerationJobStatus> {
-        let _mutation_guard = self.generation_mutation_lock.lock().await;
-        let id = uuid::Uuid::parse_str(raw_job_id).context("invalid plugin removal job ID")?;
-        let base_generation_id = self
-            .base_generation_id
-            .context("plugin removal requires an active signed generation")?;
-        let base_generation = self
-            .base_generation
-            .as_ref()
-            .context("plugin removal requires a verified active generation")?;
-        let lock = self.install_lock(id).await;
-        let _guard = lock.lock().await;
-        self.valid_result_directory()?;
-        self.ensure_private_inbox()?;
-        let job_path = self.job_path(id);
-        let mut job = if job_path.exists() {
-            let job = self.read_job(id)?;
-            if job.plugin_operation.as_deref() != Some("remove")
-                || job.plugin_id.as_deref() != Some(plugin_id)
-                || job.version_requirement.is_some()
-            {
-                anyhow::bail!("job ID is already bound to a different generation request")
-            }
-            job
-        } else {
-            let job = GenerationJobFile {
-                format_version: GENERATION_JOB_FORMAT_VERSION,
-                activate: true,
-                plugin_operation: Some("remove".into()),
-                plugin_id: Some(plugin_id.to_owned()),
-                version_requirement: None,
-                builder_base_generation_id: Some(base_generation_id),
-                builder_base_generation_pinned: true,
-                state: Some("building".into()),
-                generation_id: None,
-                message: None,
-            };
-            self.persist_job(id, &job)?;
-            job
-        };
-        if !job.builder_base_generation_pinned {
-            job.builder_base_generation_id = Some(base_generation_id);
-            job.builder_base_generation_pinned = true;
-            self.persist_job(id, &job)?;
-        }
-        if self.read_result(id).is_some() || job.state.as_deref() == Some("completed") {
-            return Ok(self.status(id, &job));
-        }
-        let current_status = self.status(id, &job);
-        if current_status.state == "completed" {
-            return Ok(current_status);
-        }
-        if current_status.state == "installing" {
-            return Ok(current_status);
-        }
-        if job.builder_base_generation_id != Some(base_generation_id) {
-            self.update_job(
-                id,
-                "failed",
-                job.generation_id,
-                Some(
-                    "Plugin removal job is bound to a stale base generation; create a new job."
-                        .into(),
-                ),
-            )?;
-            anyhow::bail!("plugin removal retry is bound to a different base generation")
-        }
-        let builder = self
-            .plugin_builder
-            .as_ref()
-            .context("trusted plugin builder is not configured")?;
-        let staged_directory = self.inbox.join(id.to_string()).join("generation");
-        let artifact_exists = staged_directory.join("generation.json").is_file();
-        if !artifact_exists {
-            job.state = Some("building".into());
-            job.message = None;
-            self.persist_job(id, &job)?;
-            let (expected_generation_id, files) = match builder
-                .remove_plugin_with_request_id(
-                    plugin_id,
-                    job.builder_base_generation_id.expect("validated above"),
-                    id,
-                )
-                .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    self.update_job(
-                        id,
-                        "failed",
-                        None,
-                        Some(
-                            "Trusted builder could not create a plugin removal generation.".into(),
-                        ),
-                    )?;
-                    return Err(error);
-                }
-            };
-            if job
-                .generation_id
-                .is_some_and(|previous| previous != expected_generation_id)
-            {
-                self.update_job(
-                    id,
-                    "failed",
-                    job.generation_id,
-                    Some("Retry returned a different signed generation for this job ID.".into()),
-                )?;
-                anyhow::bail!("plugin removal retry changed the signed generation for one job")
-            }
-            job.generation_id = Some(expected_generation_id);
-            job.state = Some("staging".into());
-            self.persist_job(id, &job)?;
-            self.stage(raw_job_id, files).await?;
-            let actual_generation_id = self.staged_generation_id(id)?;
-            if actual_generation_id != expected_generation_id {
-                self.update_job(
-                    id,
-                    "failed",
-                    Some(expected_generation_id),
-                    Some("Builder response did not match the signed generation manifest.".into()),
-                )?;
-                anyhow::bail!("plugin removal builder generation ID mismatch")
-            }
-        } else if job.generation_id != Some(self.staged_generation_id(id)?) {
-            self.update_job(
-                id,
-                "failed",
-                job.generation_id,
-                Some("Staged removal generation does not match its recorded ID.".into()),
-            )?;
-            anyhow::bail!("staged plugin removal generation ID mismatch")
-        }
-        if let Err(error) = validate_plugin_removal_generation(
-            base_generation,
-            plugin_id,
-            job.generation_id
-                .context("plugin removal generation ID is missing")?,
-            &staged_directory,
-        ) {
-            self.update_job(
-                id,
-                "failed",
-                job.generation_id,
-                Some("Removal artifact changed files outside the selected plugin.".into()),
-            )?;
-            return Err(error).context("validate precise plugin removal artifact");
-        }
-        job.state = Some("staged".into());
-        job.message = None;
-        self.persist_job(id, &job)?;
-        self.start_generation_job(id).await
+        anyhow::bail!(
+            "remote plugin removal is disabled until release digests or independent builds can verify its output"
+        )
     }
 
     async fn create(&self, activate: bool) -> Result<GenerationJobStatus> {
@@ -2005,7 +1677,7 @@ impl GenerationJobController for UnixSocketGenerationJobController {
     }
 }
 
-/// Generation signatures bind file paths and contents, not host filesystem metadata. Apply a
+/// Generation manifests bind file paths and contents by SHA-256, not host filesystem metadata. Apply a
 /// narrow, deterministic permission policy while staging: only the fixed runtime daemon entry
 /// may be executable; every other payload is regular data. This preserves the daemon execute bit
 /// through the builder's JSON/base64 transport without allowing arbitrary plugin payloads to
@@ -2040,7 +1712,7 @@ fn write_staged_generation_artifact(
     _relative_path: &str,
     _contents: &[u8],
 ) -> Result<()> {
-    anyhow::bail!("signed generation staging requires Unix file permissions")
+    anyhow::bail!("generation staging requires Unix file permissions")
 }
 
 async fn shutdown_signal() {
@@ -2905,30 +2577,7 @@ async fn main() -> Result<()> {
     let active_generation = external_plugins
         .as_ref()
         .map(|controller| Arc::clone(&controller.generation));
-    let active_generation_id = active_generation
-        .as_ref()
-        .map(|generation| generation.manifest.unsigned.id);
-    let plugin_builder = match (
-        config.plugin_builder_url.as_deref(),
-        config.plugin_builder_public_key.as_deref(),
-        config.plugin_builder_token_file.as_deref(),
-    ) {
-        (Some(endpoint), Some(public_key), Some(token_file)) => {
-            let trust_store_path = config
-                .state_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("plugin-builder-trust.json");
-            Some(PluginBuilderClient::new_with_trust_store(
-                endpoint,
-                public_key,
-                token_file,
-                config.plugin_builder_ca_certificate.as_deref(),
-                &trust_store_path,
-            )?)
-        }
-        _ => None,
-    };
+    // Remote plugin builds stay disabled until generated artifacts can be independently verified.
     let openvscode_sessions = if config.openvscode_runtime {
         let settings = config
             .openvscode
@@ -2985,9 +2634,6 @@ async fn main() -> Result<()> {
     if let Some(helper_socket) = config.privileged_socket.as_ref() {
         let mut controller =
             UnixSocketGenerationJobController::new(&config.state_path, helper_socket);
-        if let Some(builder) = plugin_builder {
-            controller = controller.with_plugin_builder(builder, active_generation_id);
-        }
         if let Some(generation) = active_generation {
             controller = controller.with_active_generation(generation);
         }
@@ -3324,9 +2970,9 @@ mod tests {
                     target_arch: std::env::consts::ARCH.into(),
                     source_digest: String::new(),
                     payload_sha256: payloads,
-                    signing_public_key: String::new(),
+                    signing_public_key: Some(String::new()),
                 },
-                signature: String::new(),
+                signature: Some(String::new()),
             },
         };
         (root, generation)
@@ -3441,7 +3087,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn signed_generation_fixture(
+    fn generation_fixture(
         directory: &Path,
         generation_id: uuid::Uuid,
         signing_key: &SigningKey,
@@ -3483,7 +3129,7 @@ mod tests {
             target_arch: std::env::consts::ARCH.into(),
             source_digest: "test-source-digest".into(),
             payload_sha256,
-            signing_public_key: hex(&signing_key.verifying_key().to_bytes()),
+            signing_public_key: Some(hex(&signing_key.verifying_key().to_bytes())),
         };
         let signature = hex(&signing_key
             .sign(&serde_json::to_vec(&unsigned).unwrap())
@@ -3508,13 +3154,13 @@ mod tests {
             directory: directory.into(),
             manifest: GenerationManifest {
                 unsigned,
-                signature,
+                signature: Some(signature),
             },
         }
     }
 
     #[test]
-    fn signed_generation_plugins_validate_dependency_ranges_and_order() {
+    fn generation_plugins_validate_dependency_ranges_and_order() {
         let (root, generation) = generation_with_plugins(&[
             ("consumer", "1.0.0", serde_json::json!({"provider": "^2.0"})),
             ("provider", "2.1.0", serde_json::json!({})),
@@ -3534,10 +3180,10 @@ mod tests {
     }
 
     #[test]
-    fn plugin_removal_generation_preserves_all_unrelated_signed_payloads() {
+    fn plugin_removal_generation_preserves_all_unrelated_payloads() {
         let root = temporary_root();
         let signing_key = SigningKey::from_bytes(&[41; 32]);
-        let base = signed_generation_fixture(
+        let base = generation_fixture(
             &root.join("base"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3546,7 +3192,7 @@ mod tests {
                 ("example.files", "files-wasm"),
             ],
         );
-        let candidate = signed_generation_fixture(
+        let candidate = generation_fixture(
             &root.join("candidate"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3562,7 +3208,7 @@ mod tests {
             .is_ok()
         );
 
-        let changed_candidate = signed_generation_fixture(
+        let changed_candidate = generation_fixture(
             &root.join("changed"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3578,7 +3224,7 @@ mod tests {
             .is_err()
         );
 
-        let unremoved_candidate = signed_generation_fixture(
+        let unremoved_candidate = generation_fixture(
             &root.join("unremoved"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3603,7 +3249,7 @@ mod tests {
     fn plugin_install_generation_binds_selector_and_preserves_active_plugins() {
         let root = temporary_root();
         let signing_key = SigningKey::from_bytes(&[42; 32]);
-        let base = signed_generation_fixture(
+        let base = generation_fixture(
             &root.join("base"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3612,7 +3258,7 @@ mod tests {
                 ("example.files", "files-v1"),
             ],
         );
-        let candidate = signed_generation_fixture(
+        let candidate = generation_fixture(
             &root.join("candidate"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3653,7 +3299,7 @@ mod tests {
             .is_err()
         );
 
-        let missing_requested = signed_generation_fixture(
+        let missing_requested = generation_fixture(
             &root.join("missing-requested"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3670,7 +3316,7 @@ mod tests {
             .is_err()
         );
 
-        let missing_active = signed_generation_fixture(
+        let missing_active = generation_fixture(
             &root.join("missing-active"),
             uuid::Uuid::new_v4(),
             &signing_key,
@@ -3995,7 +3641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugin_install_retry_rejects_a_changed_base_generation() {
+    async fn plugin_install_retry_stays_disabled_until_its_output_can_be_verified() {
         let root = temporary_root();
         fs::create_dir_all(&root).unwrap();
         let old_base = uuid::Uuid::new_v4();
@@ -4029,7 +3675,11 @@ mod tests {
             Ok(_) => panic!("stale base generation must reject a plugin install retry"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("different base generation"));
+        assert!(
+            error
+                .to_string()
+                .contains("remote plugin installation is disabled")
+        );
         let recovered = controller.read_job(id).unwrap();
         assert_eq!(recovered.builder_base_generation_id, Some(old_base));
         assert_eq!(recovered.state.as_deref(), Some("failed"));
@@ -4163,7 +3813,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_accepts_a_signed_generation_then_rejects_a_tampered_payload() {
+    fn daemon_accepts_a_hash_only_generation_then_rejects_a_tampered_payload() {
         let root = temporary_root();
         let id = uuid::Uuid::new_v4();
         let directory = root.join(id.to_string());
@@ -4171,8 +3821,6 @@ mod tests {
         fs::create_dir_all(payload.parent().unwrap()).unwrap();
         fs::write(&payload, b"known-good daemon payload").unwrap();
 
-        let signing_key = SigningKey::from_bytes(&[42; 32]);
-        let public_key = signing_key.verifying_key().to_bytes();
         let mut payload_sha256 = BTreeMap::new();
         payload_sha256.insert(
             "bin/homekhelperd".to_owned(),
@@ -4180,33 +3828,24 @@ mod tests {
         );
         let unsigned = UnsignedGenerationManifest {
             id,
-            format_version: 2,
+            format_version: 3,
             homekhelper_version: "test".to_owned(),
             target_os: std::env::consts::OS.to_owned(),
             target_arch: std::env::consts::ARCH.to_owned(),
             source_digest: "test".to_owned(),
             payload_sha256,
-            signing_public_key: hex(&public_key),
+            signing_public_key: None,
         };
-        let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
-        let manifest = serde_json::json!({
-            "id": unsigned.id,
-            "format_version": unsigned.format_version,
-            "homekhelper_version": unsigned.homekhelper_version,
-            "target_os": unsigned.target_os,
-            "target_arch": unsigned.target_arch,
-            "source_digest": unsigned.source_digest,
-            "payload_sha256": unsigned.payload_sha256,
-            "signing_public_key": unsigned.signing_public_key,
-            "signature": hex(&signature.to_bytes()),
-        });
         fs::write(
             directory.join("generation.json"),
-            serde_json::to_vec(&manifest).unwrap(),
+            serde_json::to_vec(&GenerationManifest {
+                unsigned,
+                signature: None,
+            })
+            .unwrap(),
         )
         .unwrap();
         fs::write(root.join("current"), id.to_string()).unwrap();
-        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
 
         assert!(verified_current_generation(&root).is_ok());
         fs::write(&payload, b"tampered daemon payload").unwrap();
@@ -4215,7 +3854,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_registers_only_wasm_plugins_declared_by_a_signed_generation() {
+    async fn daemon_registers_only_wasm_plugins_declared_by_the_generation_manifest() {
         let root = temporary_root();
         let id = uuid::Uuid::new_v4();
         let directory = root.join(id.to_string());
@@ -4325,7 +3964,7 @@ mod tests {
             target_arch: std::env::consts::ARCH.to_owned(),
             source_digest: "test".to_owned(),
             payload_sha256,
-            signing_public_key: hex(&public_key),
+            signing_public_key: Some(hex(&public_key)),
         };
         let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
         let manifest = serde_json::json!({
@@ -4345,7 +3984,6 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("current"), id.to_string()).unwrap();
-        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
 
         let generation = verified_current_generation(&root).unwrap().unwrap();
         let core = Arc::new(Core::new(
@@ -4363,7 +4001,7 @@ mod tests {
         }));
         let plugin = core.plugins.get("example.wasm").unwrap();
         let input = serde_json::json!({
-            "payload":"round trip through signed generation",
+            "payload":"round trip through generation manifest",
             "target":"media"
         });
         let requirements = plugin
@@ -4545,7 +4183,7 @@ mod tests {
             target_arch: std::env::consts::ARCH.to_owned(),
             source_digest: "test".to_owned(),
             payload_sha256,
-            signing_public_key: hex(&public_key),
+            signing_public_key: Some(hex(&public_key)),
         };
         let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
         let manifest = serde_json::json!({
@@ -4565,7 +4203,6 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("current"), id.to_string()).unwrap();
-        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
 
         let generation = verified_current_generation(&root).unwrap().unwrap();
         let core = Arc::new(Core::new(
@@ -4638,7 +4275,7 @@ mod tests {
             target_arch: std::env::consts::ARCH.to_owned(),
             source_digest: "native-rust-v4-example-test".to_owned(),
             payload_sha256,
-            signing_public_key: hex(&public_key),
+            signing_public_key: Some(hex(&public_key)),
         };
         let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
         let generation_manifest = serde_json::json!({
@@ -4658,7 +4295,6 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("current"), id.to_string()).unwrap();
-        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
 
         let generation = verified_current_generation(&root).unwrap().unwrap();
         let core = Arc::new(Core::new(
@@ -4825,7 +4461,7 @@ mod tests {
             target_arch: std::env::consts::ARCH.to_owned(),
             source_digest: "test".to_owned(),
             payload_sha256,
-            signing_public_key: hex(&public_key),
+            signing_public_key: Some(hex(&public_key)),
         };
         let signature = signing_key.sign(&serde_json::to_vec(&unsigned).unwrap());
         let manifest = serde_json::json!({
@@ -4845,7 +4481,6 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("current"), id.to_string()).unwrap();
-        fs::write(root.join("trusted-generation-public-key"), hex(&public_key)).unwrap();
 
         let generation = verified_current_generation(&root).unwrap().unwrap();
         let core = Arc::new(Core::new(

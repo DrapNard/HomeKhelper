@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::SigningKey;
 use homekhelper_plugin_api::{
     NativePluginOperationContract, UiContribution, WasmPluginResourceBinding,
     validate_native_plugin_operation_contracts, validate_plugin_package_version,
@@ -32,8 +33,7 @@ mod schema_bindings;
 mod source_digest;
 mod wit_bindings;
 
-const GENERATION_FORMAT_VERSION: u32 = 2;
-const TRUSTED_PUBLIC_KEY_FILE: &str = "trusted-generation-public-key";
+const GENERATION_FORMAT_VERSION: u32 = 3;
 const ACTIVATION_JOURNAL_FILE: &str = "activation-recovery.json";
 const ACTIVATION_JOURNAL_VERSION: u32 = 1;
 const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
@@ -82,41 +82,34 @@ enum Command {
         #[arg(long, default_value = "dist")]
         output: PathBuf,
         /// Prebuilt daemon payload produced by a controlled local or remote builder. The file is
-        /// copied into the signed generation; absent this uses target/release/homekhelperd.
+        /// copied into the generation; absent this uses target/release/homekhelperd.
         #[arg(long)]
         daemon: Option<PathBuf>,
-        /// A 32-byte raw or 64-character hexadecimal Ed25519 private key.
-        #[arg(long)]
-        signing_key: PathBuf,
         /// A declarative external-plugin source manifest. Each manifest and its selected payload
-        /// are copied into, and therefore authenticated by, the resulting generation.
+        /// are copied into and hashed by the resulting generation.
         #[arg(long = "plugin")]
         plugins: Vec<PathBuf>,
         /// A package tree created by `registry-fetch-closure`. Every plugin manifest and its
-        /// declared payload are verified and included in the signed generation.
+        /// declared payload are verified and included in the generation.
         #[arg(long = "plugin-closure")]
         plugin_closures: Vec<PathBuf>,
-        /// A declarative KV-state migration. Migration documents are copied into the signed
+        /// A declarative KV-state migration. Migration documents are copied into the
         /// generation and can only perform the bounded operations defined by corec.
         #[arg(long = "migration")]
         migrations: Vec<PathBuf>,
-        /// Derive the generation identifier from its signed inputs so identical payloads and
-        /// signing keys produce byte-identical manifests. The default keeps unique generation IDs.
+        /// Derive the generation identifier from its inputs so identical payloads produce the
+        /// same generation ID. The default keeps unique generation IDs.
         #[arg(long)]
         reproducible: bool,
     },
-    /// Fetch one plugin package from a signed HTTPS registry snapshot. The fetched manifest and
-    /// payload are digest-verified and can then be passed to `corec build --plugin`.
+    /// Fetch one plugin package from a GitHub-provenance catalog. The fetched source and payload
+    /// are checked against the exact public GitHub commit before they can be built.
     RegistryFetch {
         #[arg(long)]
         index_url: String,
-        /// A 32-byte raw or 64-character hexadecimal Ed25519 public key trusted for this
-        /// registry. Repeat during an operator-managed rotation to trust both old and new keys.
-        #[arg(long = "trusted-public-key", action = clap::ArgAction::Append, required = true)]
-        trusted_public_keys: Vec<PathBuf>,
         #[arg(long)]
         plugin: String,
-        /// SemVer requirement; defaults to the latest stable version in the signed index.
+        /// SemVer requirement; defaults to the latest stable version in the catalog.
         #[arg(long, default_value = "*")]
         version: String,
         #[arg(long)]
@@ -129,12 +122,10 @@ enum Command {
         #[arg(long)]
         allow_insecure_loopback: bool,
     },
-    /// Fetch a requested plugin and its complete dependency closure from one signed snapshot.
+    /// Fetch a requested plugin and its complete dependency closure from one GitHub-provenance catalog.
     RegistryFetchClosure {
         #[arg(long)]
         index_url: String,
-        #[arg(long = "trusted-public-key", action = clap::ArgAction::Append, required = true)]
-        trusted_public_keys: Vec<PathBuf>,
         #[arg(long)]
         plugin: String,
         #[arg(long, default_value = "*")]
@@ -148,15 +139,11 @@ enum Command {
         #[arg(long)]
         allow_insecure_loopback: bool,
     },
-    /// Build a portable local directory containing a signed plugin registry snapshot.
+    /// Build a portable local directory containing an unsigned GitHub-provenance plugin catalog.
     RegistryPublish {
         /// Declarative plugin manifests; each manifest and payload becomes one registry package.
         #[arg(long = "plugin", required = true)]
         plugins: Vec<PathBuf>,
-        /// Ed25519 private key used to sign the snapshot. Keep this key offline and out of the
-        /// published output directory.
-        #[arg(long)]
-        signing_key: PathBuf,
         /// New output directory; existing paths are never replaced.
         #[arg(long)]
         output: PathBuf,
@@ -164,7 +151,7 @@ enum Command {
         #[arg(long, default_value_t = 86_400)]
         expires_in_secs: u64,
     },
-    /// Serve the documented, signed plugin-builder protocol behind a local HTTPS proxy.
+    /// Serve the plugin-builder protocol behind a local HTTPS proxy.
     BuilderServe {
         #[arg(
             long,
@@ -186,51 +173,28 @@ enum Command {
         /// remain enabled and hostname validation is never disabled.
         #[arg(long, env = "HOMEKHELPER_BUILDER_REGISTRY_CA_CERTIFICATE")]
         registry_ca_certificate: Option<PathBuf>,
-        #[arg(long = "registry-public-key", env = "HOMEKHELPER_BUILDER_REGISTRY_PUBLIC_KEYS", value_delimiter = ',', required = true, action = clap::ArgAction::Append)]
-        registry_public_keys: Vec<PathBuf>,
-        #[arg(long, env = "HOMEKHELPER_BUILDER_GENERATION_SIGNING_KEY")]
-        generation_signing_key: PathBuf,
-        #[arg(long, env = "HOMEKHELPER_BUILDER_RESPONSE_SIGNING_KEY")]
-        response_signing_key: PathBuf,
     },
-    /// Create one Ed25519 response-signing key pair. Existing paths are never replaced.
-    BuilderKeygen {
-        #[arg(long)]
-        private_key: PathBuf,
-        #[arg(long)]
-        public_key: PathBuf,
-    },
-    /// Derive the public key corresponding to one existing Ed25519 generation key.
-    BuilderPublicKey {
-        #[arg(long)]
-        private_key: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Import one exact, signed base generation into the remote builder's local cache.
+    /// Import one exact, verified base generation into the remote builder's local cache.
     BuilderImportBase {
         generation: PathBuf,
         #[arg(long)]
         base_cache: PathBuf,
-        #[arg(long)]
-        trusted_public_key: PathBuf,
     },
     Inspect {
         generation: PathBuf,
     },
-    /// Verify signatures, payload digests, and target compatibility without installing anything.
+    /// Verify payload digests and target compatibility without installing anything.
     Verify {
         generation: PathBuf,
-        #[arg(long)]
-        trusted_public_key: PathBuf,
+        /// Permit hash-checked legacy v2 data only when `generation` is a direct child of this
+        /// protected managed root. This is for resolver checks of already-installed generations.
+        #[arg(long, requires = "generation")]
+        installed_root: Option<PathBuf>,
     },
     Install {
         generation: PathBuf,
         #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
-        /// A 32-byte raw or 64-character hexadecimal Ed25519 public key trusted for generations.
-        #[arg(long)]
-        trusted_public_key: PathBuf,
     },
     Activate {
         id: Uuid,
@@ -241,7 +205,7 @@ enum Command {
         #[arg(long)]
         unsafe_pointer_switch: bool,
     },
-    /// Activate a signed generation through the Linux systemd supervisor with a Btrfs state
+    /// Activate a verified generation through the Linux systemd supervisor with a Btrfs state
     /// snapshot, offline migration guard, restart, health gate, and automatic rollback.
     ActivateSystemd {
         id: Uuid,
@@ -278,7 +242,7 @@ enum Command {
         #[arg(long, default_value = "homekhelper-snapshots")]
         snapshot_dir: PathBuf,
     },
-    /// Activate a signed generation through the macOS launchd supervisor. Managed SQLite state
+    /// Activate a verified generation through the macOS launchd supervisor. Managed SQLite state
     /// is copied to a private rollback directory before migrations; this is deliberately not an
     /// APFS snapshot claim, because the public APFS interface does not expose a scoped managed
     /// volume rollback primitive yet.
@@ -324,6 +288,7 @@ enum Command {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UnsignedGenerationManifest {
     id: Uuid,
     format_version: u32,
@@ -332,17 +297,22 @@ struct UnsignedGenerationManifest {
     target_arch: String,
     source_digest: String,
     payload_sha256: BTreeMap<String, String>,
-    signing_public_key: String,
+    /// Present only on legacy v2 generations. New generations are unsigned and hash-verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signing_public_key: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GenerationManifest {
     #[serde(flatten)]
     unsigned: UnsignedGenerationManifest,
-    signature: String,
+    /// Present only on legacy v2 generations. Never treated as an authority for imported data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<String>,
 }
 
-const REGISTRY_FORMAT_VERSION: u32 = 1;
+const REGISTRY_FORMAT_VERSION: u32 = 2;
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REGISTRY_PACKAGES: usize = 10_000;
 const MAX_PLUGIN_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -361,14 +331,6 @@ struct PluginRegistryUnsigned {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SignedPluginRegistry {
-    #[serde(flatten)]
-    unsigned: PluginRegistryUnsigned,
-    signature: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PluginRegistryPackage {
     id: String,
     version: String,
@@ -377,6 +339,11 @@ struct PluginRegistryPackage {
     payload_path: String,
     payload_sha256: String,
     payload_size_bytes: u64,
+    source_repository: String,
+    source_commit: String,
+    source_manifest_path: String,
+    source_manifest_sha256: String,
+    source_payload_path: String,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -400,6 +367,18 @@ struct ExternalPluginSource {
     kind: ExternalPluginKind,
     /// Relative to this source manifest, never an arbitrary generation directory path.
     payload: PathBuf,
+    /// Canonical public GitHub repository, in `owner/repository` form.
+    source_repository: String,
+    /// Full immutable Git commit SHA. Branches and tags are never accepted as provenance.
+    source_commit: String,
+    /// Source tree paths at `source_commit`, independent from the registry's staged paths.
+    source_manifest_path: String,
+    source_payload_path: String,
+    /// Filled by the catalog publisher from GitHub's immutable source files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_payload_sha256: Option<String>,
     #[serde(default)]
     export: Option<String>,
     /// Flat guest operation ABI; omission selects the backwards-compatible no-input v1 ABI.
@@ -620,7 +599,7 @@ fn validate_registry_index(registry: &PluginRegistryUnsigned, now_unix: u64) -> 
             .saturating_sub(registry.generated_at_unix)
             > 90 * 24 * 60 * 60
     {
-        bail!("signed plugin registry metadata is invalid or expired")
+        bail!("plugin catalog metadata is invalid or expired")
     }
     let mut identities = std::collections::BTreeSet::new();
     for package in &registry.packages {
@@ -629,13 +608,42 @@ fn validate_registry_index(registry: &PluginRegistryUnsigned, now_unix: u64) -> 
             .context("registry package version is invalid")?;
         validate_registry_path(&package.manifest_path)?;
         validate_registry_path(&package.payload_path)?;
+        validate_github_repository(&package.source_repository)?;
+        validate_github_commit(&package.source_commit)?;
+        validate_registry_path(&package.source_manifest_path)?;
+        validate_registry_path(&package.source_payload_path)?;
         if !identities.insert((package.id.as_str(), package.version.as_str()))
             || !valid_digest(&package.manifest_sha256)
             || !valid_digest(&package.payload_sha256)
+            || !valid_digest(&package.source_manifest_sha256)
             || !(1..=MAX_PLUGIN_PAYLOAD_BYTES).contains(&package.payload_size_bytes)
         {
             bail!("registry package metadata is duplicated or invalid")
         }
+    }
+    Ok(())
+}
+
+fn validate_github_repository(value: &str) -> Result<()> {
+    let mut parts = value.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repository = parts.next().unwrap_or_default();
+    let valid_component = |component: &str| {
+        !component.is_empty()
+            && component.len() <= 100
+            && component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
+    if parts.next().is_some() || !valid_component(owner) || !valid_component(repository) {
+        bail!("plugin source repository must be a canonical GitHub owner/repository")
+    }
+    Ok(())
+}
+
+fn validate_github_commit(value: &str) -> Result<()> {
+    if value.len() != 40 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("plugin source commit must be a full 40-character Git commit SHA")
     }
     Ok(())
 }
@@ -804,30 +812,14 @@ fn valid_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn verify_signed_plugin_registry(
-    bytes: &[u8],
-    trusted: &[VerifyingKey],
-    now_unix: u64,
-) -> Result<PluginRegistryUnsigned> {
-    if trusted.is_empty() {
-        bail!("at least one locally trusted registry key is required")
-    }
+fn verify_plugin_catalog(bytes: &[u8], now_unix: u64) -> Result<PluginRegistryUnsigned> {
     if bytes.len() > MAX_REGISTRY_BYTES {
-        bail!("signed plugin registry exceeds its size limit")
+        bail!("plugin catalog exceeds its size limit")
     }
-    let signed: SignedPluginRegistry =
-        serde_json::from_slice(bytes).context("parse signed plugin registry")?;
-    let signature = Signature::from_slice(&decode_hex(&signed.signature)?)
-        .context("invalid plugin registry signature")?;
-    let signed_bytes = serde_json::to_vec(&signed.unsigned)?;
-    if !trusted
-        .iter()
-        .any(|key| key.verify(&signed_bytes, &signature).is_ok())
-    {
-        bail!("plugin registry signature does not match any locally trusted key")
-    }
-    validate_registry_index(&signed.unsigned, now_unix)?;
-    Ok(signed.unsigned)
+    let catalog: PluginRegistryUnsigned =
+        serde_json::from_slice(bytes).context("parse GitHub-provenance plugin catalog")?;
+    validate_registry_index(&catalog, now_unix)?;
+    Ok(catalog)
 }
 
 fn validate_registry_url(value: &str, allow_insecure_loopback: bool) -> Result<Url> {
@@ -850,6 +842,19 @@ fn validate_registry_url(value: &str, allow_insecure_loopback: bool) -> Result<U
             }))
     {
         bail!("plugin registries require HTTPS; HTTP is allowed only for explicit loopback tests")
+    }
+    if url.scheme() == "https" {
+        if url.host_str() != Some("raw.githubusercontent.com") {
+            bail!("production plugin catalogs must be served from immutable GitHub raw content")
+        }
+        let path = url
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .collect::<Vec<_>>();
+        if path.len() < 4 || validate_github_commit(path[2]).is_err() {
+            bail!("GitHub plugin catalog URL must pin an immutable full commit SHA")
+        }
     }
     Ok(url)
 }
@@ -932,6 +937,169 @@ async fn response_bytes_bounded(response: reqwest::Response, limit: usize) -> Re
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[derive(Deserialize)]
+struct GithubRepositoryMetadata {
+    private: bool,
+}
+
+#[derive(Deserialize)]
+struct GithubCommitMetadata {
+    sha: String,
+}
+
+fn github_source_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("HomeKhelper/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build GitHub source provenance client")
+}
+
+fn github_source_url(repository: &str, commit: &str, path: &str) -> Result<Url> {
+    validate_github_repository(repository)?;
+    validate_github_commit(commit)?;
+    validate_registry_path(path)?;
+    let url = Url::parse(&format!(
+        "https://raw.githubusercontent.com/{repository}/{commit}/{path}"
+    ))?;
+    if url.host_str() != Some("raw.githubusercontent.com") {
+        bail!("GitHub raw source URL must stay on the canonical GitHub content host")
+    }
+    Ok(url)
+}
+
+async fn verify_public_github_commit(
+    client: &reqwest::Client,
+    repository: &str,
+    commit: &str,
+) -> Result<()> {
+    validate_github_repository(repository)?;
+    validate_github_commit(commit)?;
+    let repository_metadata: GithubRepositoryMetadata = serde_json::from_slice(
+        &response_bytes_bounded(
+            client
+                .get(format!("https://api.github.com/repos/{repository}"))
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .send()
+                .await
+                .context("query GitHub repository visibility")?,
+            1024 * 1024,
+        )
+        .await?,
+    )
+    .context("parse GitHub repository visibility")?;
+    if repository_metadata.private {
+        bail!("plugin source repository must be public on GitHub")
+    }
+    let commit_metadata: GithubCommitMetadata = serde_json::from_slice(
+        &response_bytes_bounded(
+            client
+                .get(format!(
+                    "https://api.github.com/repos/{repository}/commits/{commit}"
+                ))
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .send()
+                .await
+                .context("query immutable GitHub commit identity")?,
+            1024 * 1024,
+        )
+        .await?,
+    )
+    .context("parse GitHub commit identity")?;
+    if !commit_metadata.sha.eq_ignore_ascii_case(commit) {
+        bail!("GitHub returned a different commit than the pinned plugin source")
+    }
+    Ok(())
+}
+
+async fn fetch_github_source_file(
+    client: &reqwest::Client,
+    repository: &str,
+    commit: &str,
+    path: &str,
+    expected_sha256: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    if !valid_digest(expected_sha256) {
+        bail!("GitHub source file hash is invalid")
+    }
+    let bytes = response_bytes_bounded(
+        client
+            .get(github_source_url(repository, commit, path)?)
+            .send()
+            .await
+            .with_context(|| format!("fetch GitHub source file {repository}@{commit}:{path}"))?,
+        limit,
+    )
+    .await?;
+    if hex(&Sha256::digest(&bytes)) != expected_sha256 {
+        bail!("GitHub source file does not match the catalog SHA-256")
+    }
+    Ok(bytes)
+}
+
+async fn verify_github_plugin_source(
+    client: &reqwest::Client,
+    package: &PluginRegistryPackage,
+    manifest_bytes: &[u8],
+    payload_bytes: &[u8],
+) -> Result<()> {
+    verify_public_github_commit(client, &package.source_repository, &package.source_commit).await?;
+    let source_manifest = fetch_github_source_file(
+        client,
+        &package.source_repository,
+        &package.source_commit,
+        &package.source_manifest_path,
+        &package.source_manifest_sha256,
+        MAX_PLUGIN_MANIFEST_BYTES,
+    )
+    .await?;
+    let source: ExternalPluginSource = serde_json::from_slice(&source_manifest)
+        .context("parse source manifest from the pinned GitHub commit")?;
+    if source.id != package.id
+        || source.version != package.version
+        || source.source_repository != package.source_repository
+        || !source
+            .source_commit
+            .eq_ignore_ascii_case(&package.source_commit)
+        || source.source_manifest_path != package.source_manifest_path
+        || source.source_payload_path != package.source_payload_path
+        || source.source_manifest_sha256.as_deref() != Some(package.source_manifest_sha256.as_str())
+        || source.source_payload_sha256.as_deref() != Some(package.payload_sha256.as_str())
+        || source.payload.to_string_lossy() != package.source_payload_path
+    {
+        bail!("GitHub source manifest does not match the catalog package identity")
+    }
+    let mut expected_packaged_source = source.clone();
+    expected_packaged_source.payload = PathBuf::from(&package.payload_path);
+    expected_packaged_source.source_manifest_sha256 = Some(package.source_manifest_sha256.clone());
+    expected_packaged_source.source_payload_sha256 = Some(package.payload_sha256.clone());
+    let expected_manifest = serde_json::to_value(expected_packaged_source)?;
+    let packaged_manifest: serde_json::Value =
+        serde_json::from_slice(manifest_bytes).context("parse catalog plugin manifest")?;
+    if packaged_manifest != expected_manifest {
+        bail!("catalog plugin manifest differs from the exact GitHub source manifest")
+    }
+    let github_payload = fetch_github_source_file(
+        client,
+        &package.source_repository,
+        &package.source_commit,
+        &package.source_payload_path,
+        &package.payload_sha256,
+        usize::try_from(MAX_PLUGIN_PAYLOAD_BYTES).unwrap_or(usize::MAX),
+    )
+    .await?;
+    if hex(&Sha256::digest(manifest_bytes)) != package.manifest_sha256
+        || hex(&Sha256::digest(payload_bytes)) != package.payload_sha256
+        || payload_bytes != github_payload
+    {
+        bail!("registry plugin files do not match the pinned GitHub source commit")
+    }
+    Ok(())
 }
 
 async fn fetch_plugin_payload(
@@ -1034,7 +1202,6 @@ fn sync_package_tree_directories(root: &Path) -> Result<()> {
 
 async fn fetch_registry_package(
     index_url: &str,
-    trusted_key_paths: &[PathBuf],
     plugin_id: &str,
     version_requirement: &str,
     output: &Path,
@@ -1046,13 +1213,6 @@ async fn fetch_registry_package(
     let index_url = validate_registry_url(index_url, allow_insecure_loopback)?;
     let requirement = semver::VersionReq::parse(version_requirement)
         .context("parse plugin version requirement")?;
-    if trusted_key_paths.is_empty() {
-        bail!("at least one locally trusted registry key is required")
-    }
-    let trusted = trusted_key_paths
-        .iter()
-        .map(|path| verifying_key(path))
-        .collect::<Result<Vec<_>>>()?;
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
@@ -1063,13 +1223,13 @@ async fn fetch_registry_package(
     }
     let client = client_builder
         .build()
-        .context("build signed plugin registry client")?;
+        .context("build HTTPS plugin catalog client")?;
     let registry_bytes = response_bytes_bounded(
         client.get(index_url.clone()).send().await?,
         MAX_REGISTRY_BYTES,
     )
     .await?;
-    let registry = verify_signed_plugin_registry(&registry_bytes, &trusted, registry_now_unix()?)?;
+    let registry = verify_plugin_catalog(&registry_bytes, registry_now_unix()?)?;
     let selected = select_registry_package(&registry.packages, plugin_id, &requirement)
         .with_context(|| format!("registry has no {plugin_id} package matching {requirement}"))?;
     let manifest_url = registry_resource_url(&index_url, &selected.manifest_path)?;
@@ -1080,7 +1240,7 @@ async fn fetch_registry_package(
     )
     .await?;
     if hex(&Sha256::digest(&manifest_bytes)) != selected.manifest_sha256 {
-        bail!("registry plugin manifest digest does not match its signed index")
+        bail!("registry plugin manifest digest does not match its catalog")
     }
     let source: ExternalPluginSource =
         serde_json::from_slice(&manifest_bytes).context("parse fetched plugin manifest")?;
@@ -1089,6 +1249,15 @@ async fn fetch_registry_package(
         || source.id != selected.id
         || source.version != selected.version
         || source.payload.to_string_lossy() != selected.payload_path
+        || source.source_repository != selected.source_repository
+        || !source
+            .source_commit
+            .eq_ignore_ascii_case(&selected.source_commit)
+        || source.source_manifest_path != selected.source_manifest_path
+        || source.source_payload_path != selected.source_payload_path
+        || source.source_manifest_sha256.as_deref()
+            != Some(selected.source_manifest_sha256.as_str())
+        || source.source_payload_sha256.as_deref() != Some(selected.payload_sha256.as_str())
     {
         bail!("fetched plugin manifest does not match its signed registry entry")
     }
@@ -1133,6 +1302,8 @@ async fn fetch_registry_package(
         manifest_file.sync_all().await?;
         let payload_response = client.get(payload_url).send().await?;
         fetch_plugin_payload(payload_response, &payload_path, selected).await?;
+        let payload_bytes = fs::read(&payload_path).context("read staged plugin payload")?;
+        verify_github_plugin_source(&client, selected, &manifest_bytes, &payload_bytes).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -1150,7 +1321,7 @@ async fn fetch_registry_package(
     }
     sync_directory(&parent).context("sync plugin package publication directory")?;
     println!(
-        "fetched signed plugin {} {} into {}",
+        "fetched GitHub-verified plugin {} {} into {}",
         selected.id,
         selected.version,
         destination.display()
@@ -1309,8 +1480,18 @@ fn resolve_registry_dependency<'a>(
                     || source.id != package.id
                     || source.version != package.version
                     || source.payload.to_string_lossy() != package.payload_path
+                    || source.source_repository != package.source_repository
+                    || !source
+                        .source_commit
+                        .eq_ignore_ascii_case(&package.source_commit)
+                    || source.source_manifest_path != package.source_manifest_path
+                    || source.source_payload_path != package.source_payload_path
+                    || source.source_manifest_sha256.as_deref()
+                        != Some(package.source_manifest_sha256.as_str())
+                    || source.source_payload_sha256.as_deref()
+                        != Some(package.payload_sha256.as_str())
                 {
-                    bail!("dependency plugin manifest does not match its signed registry entry")
+                    bail!("dependency plugin manifest does not match its GitHub catalog entry")
                 }
                 validate_publish_source(&source)?;
                 validate_registry_path(&package.payload_path)?;
@@ -1371,24 +1552,16 @@ fn resolve_registry_dependency<'a>(
 
 async fn fetch_registry_closure(
     index_url: &str,
-    trusted_key_paths: &[PathBuf],
     plugin_id: &str,
     version_requirement: &str,
     output: &Path,
     allow_insecure_loopback: bool,
     registry_ca_certificate: Option<&Path>,
-) -> Result<()> {
+) -> Result<String> {
     let index_url = validate_registry_url(index_url, allow_insecure_loopback)?;
     validate_plugin_id(plugin_id)?;
     let requirement = semver::VersionReq::parse(version_requirement)
         .context("parse plugin version requirement")?;
-    if trusted_key_paths.is_empty() {
-        bail!("at least one locally trusted registry key is required")
-    }
-    let trusted = trusted_key_paths
-        .iter()
-        .map(|path| verifying_key(path))
-        .collect::<Result<Vec<_>>>()?;
     let mut client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
@@ -1399,13 +1572,14 @@ async fn fetch_registry_closure(
     }
     let client = client_builder
         .build()
-        .context("build signed plugin registry client")?;
+        .context("build HTTPS plugin catalog client")?;
     let registry_bytes = response_bytes_bounded(
         client.get(index_url.clone()).send().await?,
         MAX_REGISTRY_BYTES,
     )
     .await?;
-    let registry = verify_signed_plugin_registry(&registry_bytes, &trusted, registry_now_unix()?)?;
+    let catalog_sha256 = hex(&Sha256::digest(&registry_bytes));
+    let registry = verify_plugin_catalog(&registry_bytes, registry_now_unix()?)?;
     let mut selected = BTreeMap::new();
     resolve_registry_dependency(
         &client,
@@ -1453,7 +1627,7 @@ async fn fetch_registry_closure(
     let result = async {
         for resolved in selected.values() {
             if hex(&Sha256::digest(&resolved.manifest_bytes)) != resolved.package.manifest_sha256 {
-                bail!("resolved plugin manifest no longer matches the signed index")
+                bail!("resolved plugin manifest no longer matches the catalog")
             }
             let package_dir = staging
                 .join(&resolved.package.id)
@@ -1464,6 +1638,14 @@ async fn fetch_registry_closure(
             let payload_url = registry_resource_url(&index_url, &resolved.package.payload_path)?;
             let payload_response = client.get(payload_url).send().await?;
             fetch_plugin_payload(payload_response, &payload_path, &resolved.package).await?;
+            let payload_bytes = fs::read(&payload_path).context("read staged closure payload")?;
+            verify_github_plugin_source(
+                &client,
+                &resolved.package,
+                &resolved.manifest_bytes,
+                &payload_bytes,
+            )
+            .await?;
 
             let mut source = resolved.source.clone();
             source.payload = PathBuf::from("payload");
@@ -1494,7 +1676,7 @@ async fn fetch_registry_closure(
     }
     sync_directory(&parent).context("sync plugin closure publication directory")?;
     println!(
-        "fetched {} plugin packages including dependency closure for {} into {}",
+        "fetched {} GitHub-verified plugin packages including dependency closure for {} into {}",
         selected.len(),
         plugin_id,
         destination.display()
@@ -1509,7 +1691,7 @@ async fn fetch_registry_closure(
             resolved.package.version
         );
     }
-    Ok(())
+    Ok(catalog_sha256)
 }
 
 fn digest_file(path: &Path, maximum_size: u64) -> Result<(u64, String)> {
@@ -1543,6 +1725,15 @@ fn validate_publish_source(source: &ExternalPluginSource) -> Result<()> {
     }
     validate_plugin_package_version(&source.version)
         .context("external plugin package version is invalid")?;
+    validate_github_repository(&source.source_repository)?;
+    validate_github_commit(&source.source_commit)?;
+    validate_registry_path(&source.source_manifest_path)?;
+    validate_registry_path(&source.source_payload_path)?;
+    if source.payload.as_os_str().is_empty()
+        || source.source_manifest_path == source.source_payload_path
+    {
+        bail!("external plugin GitHub source paths are invalid")
+    }
     if source.dependencies.len() > MAX_REGISTRY_PACKAGES {
         bail!("external plugin declares too many dependencies")
     }
@@ -1719,7 +1910,21 @@ fn set_registry_tree_permissions(root: &Path) -> Result<()> {
 
 fn publish_plugin_registry(
     plugin_manifests: &[PathBuf],
-    key: &SigningKey,
+    output: &Path,
+    expires_in_secs: u64,
+) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(publish_plugin_registry_async(
+            plugin_manifests,
+            output,
+            expires_in_secs,
+        ))
+}
+
+async fn publish_plugin_registry_async(
+    plugin_manifests: &[PathBuf],
     output: &Path,
     expires_in_secs: u64,
 ) -> Result<()> {
@@ -1733,6 +1938,7 @@ fn publish_plugin_registry(
 
     let mut packages = BTreeMap::new();
     let mut dependency_sources = BTreeMap::new();
+    let github = github_source_client()?;
     for manifest_path in plugin_manifests {
         let metadata = fs::symlink_metadata(manifest_path)
             .with_context(|| format!("inspect plugin manifest {}", manifest_path.display()))?;
@@ -1745,12 +1951,44 @@ fn publish_plugin_registry(
         let mut source: ExternalPluginSource = serde_json::from_slice(&fs::read(manifest_path)?)
             .context("parse plugin manifest for registry publishing")?;
         validate_publish_source(&source)?;
+        verify_public_github_commit(&github, &source.source_repository, &source.source_commit)
+            .await?;
+        let source_manifest_bytes = response_bytes_bounded(
+            github
+                .get(github_source_url(
+                    &source.source_repository,
+                    &source.source_commit,
+                    &source.source_manifest_path,
+                )?)
+                .send()
+                .await
+                .context("fetch plugin source manifest from GitHub")?,
+            MAX_PLUGIN_MANIFEST_BYTES,
+        )
+        .await?;
+        let github_manifest: ExternalPluginSource = serde_json::from_slice(&source_manifest_bytes)
+            .context("parse plugin source manifest from GitHub")?;
+        if serde_json::to_value(&github_manifest)? != serde_json::to_value(&source)? {
+            bail!("local plugin manifest differs from the exact pinned GitHub source manifest")
+        }
         let payload_source = safe_plugin_payload(manifest_path, &source.payload)?;
         validate_wasm_payload_abi(&source, &payload_source)?;
         let (payload_size_bytes, payload_sha256) =
             digest_file(&payload_source, MAX_PLUGIN_PAYLOAD_BYTES)?;
         if payload_size_bytes == 0 {
             bail!("registry plugin payload cannot be empty")
+        }
+        let github_payload = fetch_github_source_file(
+            &github,
+            &source.source_repository,
+            &source.source_commit,
+            &source.source_payload_path,
+            &payload_sha256,
+            usize::try_from(MAX_PLUGIN_PAYLOAD_BYTES).unwrap_or(usize::MAX),
+        )
+        .await?;
+        if fs::read(&payload_source)? != github_payload {
+            bail!("local plugin payload differs from the exact pinned GitHub source file")
         }
         let package_root = format!("packages/{}/{}/", source.id, source.version);
         let payload_path = format!("{package_root}payload");
@@ -1763,6 +2001,8 @@ fn publish_plugin_registry(
             )
         }
         source.payload = PathBuf::from(&payload_path);
+        source.source_manifest_sha256 = Some(hex(&Sha256::digest(&source_manifest_bytes)));
+        source.source_payload_sha256 = Some(payload_sha256.clone());
         let manifest_bytes = serde_json::to_vec_pretty(&source)?;
         if manifest_bytes.len() > MAX_PLUGIN_MANIFEST_BYTES {
             bail!("published plugin manifest exceeds its size limit")
@@ -1775,6 +2015,11 @@ fn publish_plugin_registry(
             payload_size_bytes,
             manifest_path,
             payload_path,
+            source_repository: source.source_repository.clone(),
+            source_commit: source.source_commit.clone(),
+            source_manifest_path: source.source_manifest_path.clone(),
+            source_manifest_sha256: hex(&Sha256::digest(&source_manifest_bytes)),
+            source_payload_path: source.source_payload_path.clone(),
         };
         dependency_sources.insert((source.id.clone(), source.version.clone()), source.clone());
         packages.insert(
@@ -1798,12 +2043,7 @@ fn publish_plugin_registry(
             .collect(),
     };
     validate_registry_index(&unsigned, generated_at_unix)?;
-    let signature = key.sign(&serde_json::to_vec(&unsigned)?);
-    let signed = SignedPluginRegistry {
-        unsigned,
-        signature: hex(&signature.to_bytes()),
-    };
-    let index_bytes = serde_json::to_vec_pretty(&signed)?;
+    let index_bytes = serde_json::to_vec_pretty(&unsigned)?;
     if index_bytes.len() > MAX_REGISTRY_BYTES {
         bail!("published registry index exceeds its size limit")
     }
@@ -1870,7 +2110,7 @@ fn publish_plugin_registry(
     }
     result?;
     println!(
-        "published signed plugin registry to {}",
+        "published unsigned GitHub-provenance plugin catalog to {}",
         destination.display()
     );
     Ok(())
@@ -1968,6 +2208,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(test)]
 fn decode_hex(value: &str) -> Result<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
         bail!("hex value has an odd length")
@@ -1983,6 +2224,7 @@ fn decode_hex(value: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+#[cfg(test)]
 fn read_key(path: &Path, expected_len: usize) -> Result<Vec<u8>> {
     let bytes = fs::read(path).with_context(|| format!("read key {}", path.display()))?;
     let trimmed = std::str::from_utf8(&bytes)
@@ -2004,11 +2246,13 @@ fn read_key(path: &Path, expected_len: usize) -> Result<Vec<u8>> {
     Ok(key)
 }
 
+#[cfg(test)]
 fn signing_key(path: &Path) -> Result<SigningKey> {
     let bytes: [u8; 32] = read_key(path, 32)?.try_into().expect("length checked");
     Ok(SigningKey::from_bytes(&bytes))
 }
 
+#[cfg(test)]
 fn generate_builder_keypair(private_path: &Path, public_path: &Path) -> Result<()> {
     if !private_path.is_absolute() || !public_path.is_absolute() || private_path == public_path {
         bail!("builder key output paths must be distinct absolute paths")
@@ -2067,6 +2311,7 @@ fn generate_builder_keypair(private_path: &Path, public_path: &Path) -> Result<(
     }
 }
 
+#[cfg(test)]
 fn write_builder_public_key(private_path: &Path, output: &Path) -> Result<()> {
     if !private_path.is_absolute() || !output.is_absolute() || private_path == output {
         bail!("builder private and public key paths must be distinct absolute paths")
@@ -2095,11 +2340,6 @@ fn write_builder_public_key(private_path: &Path, output: &Path) -> Result<()> {
     {
         bail!("builder public key export is available on Unix only")
     }
-}
-
-fn verifying_key(path: &Path) -> Result<VerifyingKey> {
-    let bytes: [u8; 32] = read_key(path, 32)?.try_into().expect("length checked");
-    VerifyingKey::from_bytes(&bytes).context("invalid Ed25519 public key")
 }
 
 fn safe_relative(path: &Path) -> Result<()> {
@@ -2166,28 +2406,30 @@ fn require_payloads(payloads: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-fn signed_bytes(unsigned: &UnsignedGenerationManifest) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(unsigned)?)
-}
-
-fn verify_generation(dir: &Path, trusted: &VerifyingKey) -> Result<GenerationManifest> {
+fn verify_generation_contents(
+    dir: &Path,
+    allow_local_legacy_v2: bool,
+) -> Result<GenerationManifest> {
     let manifest = manifest(dir)?;
-    if manifest.unsigned.format_version != GENERATION_FORMAT_VERSION {
+    let legacy_v2 = manifest.unsigned.format_version == 2;
+    if manifest.unsigned.format_version != GENERATION_FORMAT_VERSION
+        && !(legacy_v2 && allow_local_legacy_v2)
+    {
         bail!("unsupported generation format")
     }
-    let declared_key = decode_hex(&manifest.unsigned.signing_public_key)?;
-    if declared_key.as_slice() != trusted.as_bytes() {
-        bail!("generation signer is not the trusted public key")
+    if legacy_v2 && (manifest.signature.is_none() || manifest.unsigned.signing_public_key.is_none())
+    {
+        bail!("legacy generation is missing its original integrity metadata")
     }
-    let signature = Signature::from_slice(&decode_hex(&manifest.signature)?)
-        .context("invalid generation signature")?;
-    trusted
-        .verify(&signed_bytes(&manifest.unsigned)?, &signature)
-        .context("generation signature verification failed")?;
+    if !legacy_v2
+        && (manifest.signature.is_some() || manifest.unsigned.signing_public_key.is_some())
+    {
+        bail!("new generation format must not contain signature authority fields")
+    }
     let actual = payload_hashes(dir)?;
     require_payloads(&actual)?;
     if actual != manifest.unsigned.payload_sha256 {
-        bail!("generation payload hashes do not match the signed manifest")
+        bail!("generation payload hashes do not match the manifest")
     }
     Ok(manifest)
 }
@@ -2209,21 +2451,31 @@ fn verify_platform_compatibility(manifest: &GenerationManifest) -> Result<()> {
 
 /// Validate a received artifact before it reaches the generation root. This has no filesystem
 /// mutation beyond reads, so CI and remote builders can use the same acceptance rule as install.
-fn verify_artifact(generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
-    let manifest = verify_generation(generation, trusted)?;
+fn verify_artifact(generation: &Path) -> Result<Uuid> {
+    let manifest = verify_generation_contents(generation, false)?;
     verify_platform_compatibility(&manifest)?;
     Ok(manifest.unsigned.id)
 }
 
-fn trusted_key_path(root: &Path) -> PathBuf {
-    root.join(TRUSTED_PUBLIC_KEY_FILE)
+fn verify_generation_for_runtime(root: &Path, generation: &Path) -> Result<Uuid> {
+    ensure_private_generation_root(root)?;
+    if generation.parent() != Some(root) {
+        bail!("installed generation must be a direct child of its managed root")
+    }
+    let metadata = fs::symlink_metadata(generation)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("installed generation must be a real managed directory")
+    }
+    let manifest = verify_generation_contents(generation, true)?;
+    verify_platform_compatibility(&manifest)?;
+    Ok(manifest.unsigned.id)
 }
 
 /// The generation root owns the trust anchor and all pointer files. It must not be writable by
-/// another local account: signatures protect execution integrity, but a writable root would still
-/// permit pointer replacement, staged-install denial of service, or races during activation.
-/// Payloads contain executables and public UI assets, never secrets, so the daemon account needs
-/// read/search access in order for systemd to execute a selected immutable generation.
+/// another local account: a writable root would permit pointer replacement, staged-install denial
+/// of service, or races during activation. Payloads contain executables and public UI assets,
+/// never secrets, so the daemon account needs read/search access in order for systemd to execute a
+/// selected immutable generation.
 fn ensure_private_generation_root(root: &Path) -> Result<()> {
     if root.as_os_str().is_empty() {
         bail!("generation root cannot be empty")
@@ -2348,33 +2600,30 @@ impl Drop for GenerationRootLock {
     }
 }
 
-fn stored_trusted_key(root: &Path) -> Result<VerifyingKey> {
-    verifying_key(&trusted_key_path(root))
-}
-
-fn persist_trusted_key(root: &Path, key: &VerifyingKey) -> Result<()> {
-    write_protected_metadata(&trusted_key_path(root), hex(key.as_bytes()).as_bytes())
-}
-
 /// A pointer is executable state, not merely history. Re-verify every generation it references
 /// before retaining or restoring it so a corrupted previous pointer cannot become a rollback
 /// target after an otherwise valid update.
-fn verify_installed_generation(root: &Path, id: Uuid, trusted: &VerifyingKey) -> Result<()> {
+fn verify_installed_generation(root: &Path, id: Uuid) -> Result<()> {
     let dir = root.join(id.to_string());
     if !dir.is_dir() {
         bail!("generation {id} is not installed")
     }
-    let manifest = verify_generation(&dir, trusted)?;
+    // The managed root is private and the entry is required to be a real child directory.
+    // This is the only path where v2 local generations remain accepted during upgrade.
+    let metadata = fs::symlink_metadata(&dir)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || dir.parent() != Some(root) {
+        bail!("installed generation must be a real directory directly under its managed root")
+    }
+    let manifest = verify_generation_contents(&dir, true)?;
     verify_platform_compatibility(&manifest)
 }
 
 fn activate(root: &Path, id: Uuid) -> Result<()> {
     let _lock = GenerationRootLock::acquire(root, GENERATION_ACTIVATION_LOCK)?;
     ensure_private_generation_root(root)?;
-    let trusted = stored_trusted_key(root)?;
-    verify_installed_generation(root, id, &trusted)?;
+    verify_installed_generation(root, id)?;
     if let Some(current) = read_pointer(root, "current")? {
-        verify_installed_generation(root, current, &trusted)?;
+        verify_installed_generation(root, current)?;
         write_pointer(root, "previous", current)?;
     }
     write_pointer(root, "current", id)
@@ -2541,7 +2790,6 @@ fn recover_systemd_activation(
     let Some(journal) = read_activation_journal(root)? else {
         return Ok(false);
     };
-    let trusted = stored_trusted_key(root)?;
     for generation in [
         Some(journal.target),
         journal.old_current,
@@ -2550,7 +2798,7 @@ fn recover_systemd_activation(
     .into_iter()
     .flatten()
     {
-        verify_installed_generation(root, generation, &trusted)?;
+        verify_installed_generation(root, generation)?;
     }
 
     // A crash can occur after either pointer update. Refuse to overwrite pointers changed by
@@ -2626,13 +2874,12 @@ pub fn activate_transactionally<H: ActivationHooks>(
 ) -> Result<()> {
     let _lock = GenerationRootLock::acquire(root, GENERATION_ACTIVATION_LOCK)?;
     ensure_private_generation_root(root)?;
-    let trusted = stored_trusted_key(root)?;
-    verify_installed_generation(root, id, &trusted)?;
+    verify_installed_generation(root, id)?;
 
     let old_current = read_pointer(root, "current")?;
     let old_previous = read_pointer(root, "previous")?;
     for pointed_generation in old_current.into_iter().chain(old_previous) {
-        verify_installed_generation(root, pointed_generation, &trusted)?;
+        verify_installed_generation(root, pointed_generation)?;
     }
     if read_activation_journal(root)?.is_some() {
         bail!("an interrupted generation activation must be recovered before another activation")
@@ -4096,23 +4343,15 @@ fn resolve_external_plugin_dependencies(
     Ok(order)
 }
 
-fn install_generation(root: &Path, generation: &Path, trusted: &VerifyingKey) -> Result<Uuid> {
+fn install_generation(root: &Path, generation: &Path) -> Result<Uuid> {
     let _lock = GenerationRootLock::acquire(root, GENERATION_INSTALL_LOCK)?;
-    install_generation_locked(root, generation, trusted)
+    install_generation_locked(root, generation)
 }
 
-fn install_generation_locked(
-    root: &Path,
-    generation: &Path,
-    trusted: &VerifyingKey,
-) -> Result<Uuid> {
-    let manifest = verify_generation(generation, trusted)?;
+fn install_generation_locked(root: &Path, generation: &Path) -> Result<Uuid> {
+    let manifest = verify_generation_contents(generation, false)?;
     verify_platform_compatibility(&manifest)?;
     ensure_private_generation_root(root)?;
-    let trust_path = trusted_key_path(root);
-    if trust_path.exists() && stored_trusted_key(root)?.as_bytes() != trusted.as_bytes() {
-        bail!("generation root already has a different trusted public key")
-    }
     let destination = root.join(manifest.unsigned.id.to_string());
     if destination.exists() {
         let metadata =
@@ -4120,14 +4359,11 @@ fn install_generation_locked(
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             bail!("already installed generation is not a real directory")
         }
-        // A crash after the immutable directory rename but before the trust anchor was written
-        // leaves a valid artifact that older corec versions could never recover. Re-verify and
-        // harden it before completing the missing metadata write; never accept an arbitrary
-        // pre-existing directory merely because its name is a generation UUID.
-        verify_generation(&destination, trusted)?;
+        // A crash after the immutable directory rename leaves a valid artifact that can be
+        // recovered by re-checking its manifest and payload hashes.
+        verify_generation_contents(&destination, true)?;
         harden_generation_payload(&destination)?;
-        verify_generation(&destination, trusted)?;
-        persist_trusted_key(root, trusted)?;
+        verify_generation_contents(&destination, true)?;
         sync_directory(root)?;
         return Ok(manifest.unsigned.id);
     }
@@ -4144,12 +4380,11 @@ fn install_generation_locked(
     }
     let result = (|| -> Result<()> {
         copy_dir(generation, &staging)?;
-        verify_generation(&staging, trusted)?;
+        verify_generation_contents(&staging, false)?;
         harden_generation_payload(&staging)?;
-        verify_generation(&staging, trusted)?;
+        verify_generation_contents(&staging, false)?;
         fs::rename(&staging, &destination)?;
         sync_directory(root)?;
-        persist_trusted_key(root, trusted)?;
         Ok(())
     })();
     if result.is_err() {
@@ -4165,7 +4400,6 @@ fn deterministic_generation_id(
     target_arch: &str,
     source_digest: &str,
     payload_sha256: &BTreeMap<String, String>,
-    signing_public_key: &str,
 ) -> Result<Uuid> {
     // UUIDv8 is reserved for application-defined layouts. Hashing an explicit tuple avoids
     // depending on JSON map ordering or filesystem traversal order when producing the ID.
@@ -4175,7 +4409,6 @@ fn deterministic_generation_id(
         target_arch,
         source_digest,
         payload_sha256,
-        signing_public_key,
     ))?;
     let digest = Sha256::digest(identity);
     let mut bytes: [u8; 16] = digest[..16]
@@ -4186,7 +4419,7 @@ fn deterministic_generation_id(
     Ok(Uuid::from_bytes(bytes))
 }
 
-fn build(output: &Path, key: &SigningKey, reproducible: bool) -> Result<Uuid> {
+fn build_hash_only(output: &Path, reproducible: bool) -> Result<Uuid> {
     fs::create_dir_all(output)?;
     let payload_sha256 = payload_hashes(output)?;
     require_payloads(&payload_sha256)?;
@@ -4194,7 +4427,6 @@ fn build(output: &Path, key: &SigningKey, reproducible: bool) -> Result<Uuid> {
     let target_os = std::env::consts::OS.to_owned();
     let target_arch = std::env::consts::ARCH.to_owned();
     let source_digest = source_digest()?;
-    let signing_public_key = hex(key.verifying_key().as_bytes());
     let id = if reproducible {
         deterministic_generation_id(
             &homekhelper_version,
@@ -4202,7 +4434,6 @@ fn build(output: &Path, key: &SigningKey, reproducible: bool) -> Result<Uuid> {
             &target_arch,
             &source_digest,
             &payload_sha256,
-            &signing_public_key,
         )?
     } else {
         Uuid::new_v4()
@@ -4215,18 +4446,22 @@ fn build(output: &Path, key: &SigningKey, reproducible: bool) -> Result<Uuid> {
         target_arch,
         source_digest,
         payload_sha256,
-        signing_public_key,
+        signing_public_key: None,
     };
-    let signature = key.sign(&signed_bytes(&unsigned)?);
     let manifest = GenerationManifest {
         unsigned,
-        signature: hex(&signature.to_bytes()),
+        signature: None,
     };
     write_atomic(
         &output.join("generation.json"),
         &serde_json::to_vec_pretty(&manifest)?,
     )?;
     Ok(manifest.unsigned.id)
+}
+
+#[cfg(test)]
+fn build(output: &Path, _legacy_generation_key: &SigningKey, reproducible: bool) -> Result<Uuid> {
+    build_hash_only(output, reproducible)
 }
 
 fn main() -> Result<()> {
@@ -4278,7 +4513,6 @@ fn main() -> Result<()> {
         Command::Build {
             output,
             daemon,
-            signing_key: key_path,
             plugins,
             plugin_closures,
             migrations,
@@ -4287,12 +4521,11 @@ fn main() -> Result<()> {
             let mut all_plugins = plugins;
             all_plugins.extend(discover_plugin_closure_manifests(&plugin_closures)?);
             assemble_generation(&output, daemon.as_deref(), &all_plugins, &migrations)?;
-            let id = build(&output, &signing_key(&key_path)?, reproducible)?;
-            println!("created signed generation {id}")
+            let id = build_hash_only(&output, reproducible)?;
+            println!("created generation {id}")
         }
         Command::RegistryFetch {
             index_url,
-            trusted_public_keys,
             plugin,
             version,
             output,
@@ -4304,7 +4537,6 @@ fn main() -> Result<()> {
                 .build()?
                 .block_on(fetch_registry_package(
                     &index_url,
-                    &trusted_public_keys,
                     &plugin,
                     &version,
                     &output,
@@ -4314,7 +4546,6 @@ fn main() -> Result<()> {
         }
         Command::RegistryFetchClosure {
             index_url,
-            trusted_public_keys,
             plugin,
             version,
             output,
@@ -4326,7 +4557,6 @@ fn main() -> Result<()> {
                 .build()?
                 .block_on(fetch_registry_closure(
                     &index_url,
-                    &trusted_public_keys,
                     &plugin,
                     &version,
                     &output,
@@ -4336,11 +4566,10 @@ fn main() -> Result<()> {
         }
         Command::RegistryPublish {
             plugins,
-            signing_key: key_path,
             output,
             expires_in_secs,
         } => {
-            publish_plugin_registry(&plugins, &signing_key(&key_path)?, &output, expires_in_secs)?;
+            publish_plugin_registry(&plugins, &output, expires_in_secs)?;
         }
         Command::BuilderServe {
             bind,
@@ -4350,9 +4579,6 @@ fn main() -> Result<()> {
             bootstrap_base_generation_id,
             registry_url,
             registry_ca_certificate,
-            registry_public_keys,
-            generation_signing_key,
-            response_signing_key,
         } => {
             builder_server::serve(builder_server::BuilderConfig {
                 bind,
@@ -4362,50 +4588,32 @@ fn main() -> Result<()> {
                 bootstrap_base_generation_id,
                 registry_url,
                 registry_ca_certificate,
-                registry_public_keys,
-                generation_signing_key,
-                response_signing_key,
             })?;
-        }
-        Command::BuilderKeygen {
-            private_key,
-            public_key,
-        } => {
-            generate_builder_keypair(&private_key, &public_key)?;
-            println!("created Ed25519 builder key pair");
-        }
-        Command::BuilderPublicKey {
-            private_key,
-            output,
-        } => {
-            write_builder_public_key(&private_key, &output)?;
-            println!("created Ed25519 public key");
         }
         Command::BuilderImportBase {
             generation,
             base_cache,
-            trusted_public_key,
         } => {
-            let trusted = verifying_key(&trusted_public_key)?;
-            let generation_id = verify_artifact(&generation, &trusted)?;
-            builder_server::import_base(&generation, &base_cache, generation_id, &trusted)?;
+            let manifest = verify_generation_contents(&generation, false)?;
+            verify_platform_compatibility(&manifest)?;
+            let generation_id = manifest.unsigned.id;
+            builder_server::import_base(&generation, &base_cache, generation_id)?;
             println!("imported verified base generation {generation_id}");
         }
         Command::Inspect { generation } => println!("{}", fs::read_to_string(generation)?),
         Command::Verify {
             generation,
-            trusted_public_key,
+            installed_root,
         } => {
-            let id = verify_artifact(&generation, &verifying_key(&trusted_public_key)?)?;
+            let id = if let Some(root) = installed_root {
+                verify_generation_for_runtime(&root, &generation)?
+            } else {
+                verify_artifact(&generation)?
+            };
             println!("verified {id}");
         }
-        Command::Install {
-            generation,
-            root,
-            trusted_public_key,
-        } => {
-            let trusted = verifying_key(&trusted_public_key)?;
-            let id = install_generation(&root, &generation, &trusted)?;
+        Command::Install { generation, root } => {
+            let id = install_generation(&root, &generation)?;
             println!("installed {id}")
         }
         Command::Activate {
@@ -4528,7 +4736,6 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn plugin_source(
         id: &str,
@@ -4543,6 +4750,12 @@ mod tests {
             version: version.into(),
             kind: ExternalPluginKind::Wasm,
             payload: PathBuf::from("plugin.wasm"),
+            source_repository: "example-owner/example-plugin".into(),
+            source_commit: "a".repeat(40),
+            source_manifest_path: "plugin.json".into(),
+            source_payload_path: "plugin.wasm".into(),
+            source_manifest_sha256: None,
+            source_payload_sha256: None,
             export: Some("run".into()),
             invocation_abi_version: None,
             input_schema: None,
@@ -4569,6 +4782,11 @@ mod tests {
             payload_path: format!("packages/demo.plugin/{version}/plugin.wasm"),
             payload_sha256: "b".repeat(64),
             payload_size_bytes: 8,
+            source_repository: "example-owner/example-plugin".into(),
+            source_commit: "a".repeat(40),
+            source_manifest_path: "plugin.json".into(),
+            source_manifest_sha256: "c".repeat(64),
+            source_payload_path: "plugin.wasm".into(),
         };
         let requirement = semver::VersionReq::parse("*").unwrap();
         let packages = vec![package("1.2.3+blue"), package("1.2.3+green")];
@@ -4581,15 +4799,6 @@ mod tests {
                 .to_string()
                 .contains("ambiguous equal-precedence versions")
         );
-    }
-
-    fn write_registry_source(root: &Path, source: &ExternalPluginSource) -> PathBuf {
-        let directory = root.join(format!("{}-{}", source.id, source.version));
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join("plugin.wasm"), b"plugin payload").unwrap();
-        let manifest_path = directory.join("plugin.json");
-        fs::write(&manifest_path, serde_json::to_vec(source).unwrap()).unwrap();
-        manifest_path
     }
 
     #[test]
@@ -4626,69 +4835,35 @@ mod tests {
     }
 
     #[test]
-    fn registry_publish_creates_signed_deterministic_package_tree_without_overwrite() {
-        let root = temp_dir("plugin-registry-publish");
-        let source_dir = root.join("source");
-        fs::create_dir_all(&source_dir).unwrap();
-        let payload = b"\0asm\x01\0\0\0";
-        fs::write(source_dir.join("plugin.wasm"), payload).unwrap();
-        let manifest = plugin_source("demo.plugin", "1.2.3", &[]);
-        let manifest_path = source_dir.join("plugin.json");
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-
-        let signing = SigningKey::from_bytes(&[17; 32]);
-        let output = root.join("published");
-        publish_plugin_registry(&[manifest_path], &signing, &output, 3600).unwrap();
-
-        let index_bytes = fs::read(output.join("index.json")).unwrap();
-        let registry = verify_signed_plugin_registry(
-            &index_bytes,
-            &[signing.verifying_key()],
-            registry_now_unix().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(registry.packages.len(), 1);
-        let package = &registry.packages[0];
-        assert_eq!(package.id, "demo.plugin");
-        assert_eq!(package.version, "1.2.3");
-        let manifest_bytes = fs::read(output.join(&package.manifest_path)).unwrap();
-        assert_eq!(
-            hex(&Sha256::digest(&manifest_bytes)),
-            package.manifest_sha256
-        );
-        let published_manifest: ExternalPluginSource =
-            serde_json::from_slice(&manifest_bytes).unwrap();
-        assert_eq!(
-            published_manifest.payload.to_string_lossy(),
-            package.payload_path
-        );
-        assert_eq!(
-            fs::read(output.join(&package.payload_path)).unwrap(),
-            payload
-        );
-        assert_eq!(
-            digest_file(
-                &output.join(&package.payload_path),
-                MAX_PLUGIN_PAYLOAD_BYTES
-            )
-            .unwrap(),
-            (package.payload_size_bytes, package.payload_sha256.clone())
-        );
-
-        assert!(
-            publish_plugin_registry(&[source_dir.join("plugin.json")], &signing, &output, 3600)
-                .is_err()
-        );
-        assert_eq!(fs::read(output.join("index.json")).unwrap(), index_bytes);
-        fs::remove_dir_all(root).unwrap();
+    fn plugin_catalog_metadata_is_unsigned_but_digest_bound() {
+        let now = registry_now_unix().unwrap();
+        let package = PluginRegistryPackage {
+            id: "demo.plugin".into(),
+            version: "1.2.3".into(),
+            manifest_path: "packages/demo.plugin/1.2.3/plugin.json".into(),
+            manifest_sha256: "a".repeat(64),
+            payload_path: "packages/demo.plugin/1.2.3/payload".into(),
+            payload_sha256: "b".repeat(64),
+            payload_size_bytes: 8,
+            source_repository: "DrapNard/HomeKhelper".into(),
+            source_commit: "c".repeat(40),
+            source_manifest_path: "plugin.json".into(),
+            source_manifest_sha256: "d".repeat(64),
+            source_payload_path: "plugin.wasm".into(),
+        };
+        let catalog = PluginRegistryUnsigned {
+            format_version: REGISTRY_FORMAT_VERSION,
+            generated_at_unix: now,
+            expires_at_unix: now + 3600,
+            packages: vec![package],
+        };
+        let bytes = serde_json::to_vec(&catalog).unwrap();
+        let verified = verify_plugin_catalog(&bytes, now).unwrap();
+        assert_eq!(verified.packages.len(), 1);
+        assert!(!String::from_utf8(bytes).unwrap().contains("signature"));
     }
-
     #[test]
-    fn native_v4_operation_contract_survives_registry_and_signed_generation() {
-        let root = temp_dir("native-v4-contract-package");
-        let source_dir = root.join("source");
-        fs::create_dir_all(&source_dir).unwrap();
-        fs::write(source_dir.join("plugin.so"), b"native payload").unwrap();
+    fn native_v4_operation_contract_survives_manifest_roundtrip() {
         let mut source = plugin_source("demo.native", "1.0.0", &[]);
         source.kind = ExternalPluginKind::Native;
         source.payload = PathBuf::from("plugin.so");
@@ -4710,106 +4885,22 @@ mod tests {
             }),
             authorization_requirements: Vec::new(),
         }];
-        assert!(validate_publish_source(&source).is_ok());
-        let mut mismatched_primary_action = source.clone();
-        mismatched_primary_action.operations[0]
-            .primary_resource
-            .as_mut()
-            .unwrap()
-            .action = "app.open".into();
-        assert!(validate_publish_source(&mismatched_primary_action).is_err());
-
-        let source_manifest = source_dir.join("plugin.json");
-        fs::write(&source_manifest, serde_json::to_vec(&source).unwrap()).unwrap();
-        let registry_key = SigningKey::from_bytes(&[29; 32]);
-        let registry_dir = root.join("registry");
-        publish_plugin_registry(
-            std::slice::from_ref(&source_manifest),
-            &registry_key,
-            &registry_dir,
-            3600,
-        )
-        .unwrap();
-        let registry = verify_signed_plugin_registry(
-            &fs::read(registry_dir.join("index.json")).unwrap(),
-            &[registry_key.verifying_key()],
-            registry_now_unix().unwrap(),
-        )
-        .unwrap();
-        let package = &registry.packages[0];
-        let package_manifest_path = registry_dir.join(&package.manifest_path);
-        let published: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(&package_manifest_path).unwrap()).unwrap();
+        validate_publish_source(&source).unwrap();
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let published: ExternalPluginSource = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(published.operations.len(), 1);
         assert_eq!(
             serde_json::to_value(&published.operations).unwrap(),
             serde_json::to_value(&source.operations).unwrap()
         );
-        let mut mismatched_binding = published.clone();
-        mismatched_binding.operations[0]
+        let mut mismatched = published;
+        mismatched.operations[0]
             .primary_resource
             .as_mut()
             .unwrap()
             .action = "app.restart".into();
-        assert!(validate_publish_source(&mismatched_binding).is_err());
-
-        let legacy_manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(&package_manifest_path).unwrap()).unwrap();
-        let mut legacy_manifest = legacy_manifest;
-        legacy_manifest
-            .as_object_mut()
-            .unwrap()
-            .remove("operations");
-        let legacy: ExternalPluginSource = serde_json::from_value(legacy_manifest).unwrap();
-        assert!(legacy.operations.is_empty());
-
-        let daemon = root.join("homekhelperd");
-        fs::write(&daemon, b"daemon").unwrap();
-        let web = root.join("web");
-        fs::create_dir(&web).unwrap();
-        fs::write(web.join("index.html"), b"ui").unwrap();
-        let generation = root.join("generation");
-        let installed_package = root.join("installed-package");
-        fs::create_dir(&installed_package).unwrap();
-        fs::copy(
-            registry_dir.join(&package.payload_path),
-            installed_package.join("plugin.so"),
-        )
-        .unwrap();
-        let mut installed_manifest = published.clone();
-        installed_manifest.payload = PathBuf::from("plugin.so");
-        let installed_manifest_path = installed_package.join("plugin.json");
-        fs::write(
-            &installed_manifest_path,
-            serde_json::to_vec(&installed_manifest).unwrap(),
-        )
-        .unwrap();
-        assemble_generation_from(&daemon, &web, &generation, &[installed_manifest_path], &[])
-            .unwrap();
-        let bundled_path = generation.join("plugins/demo.native.json");
-        let bundled: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(&bundled_path).unwrap()).unwrap();
-        assert_eq!(
-            serde_json::to_value(&bundled.operations).unwrap(),
-            serde_json::to_value(&source.operations).unwrap()
-        );
-        let generation_key = SigningKey::from_bytes(&[31; 32]);
-        build(&generation, &generation_key, false).unwrap();
-        let signed = verify_generation(&generation, &generation_key.verifying_key()).unwrap();
-        assert!(
-            signed
-                .unsigned
-                .payload_sha256
-                .contains_key("plugins/demo.native.json")
-        );
-
-        let mut wasm_with_native_contract = source;
-        wasm_with_native_contract.kind = ExternalPluginKind::Wasm;
-        wasm_with_native_contract.export = Some("run".into());
-        assert!(validate_publish_source(&wasm_with_native_contract).is_err());
-        fs::remove_dir_all(root).unwrap();
+        assert!(validate_publish_source(&mismatched).is_err());
     }
-
     #[test]
     fn plugin_manifests_select_only_supported_wasm_invocation_abis() {
         let mut manifest = plugin_source("demo.plugin", "1.2.3", &[]);
@@ -4933,431 +5024,53 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("real.wasm", source_dir.join("payload-link")).unwrap();
 
-        let signing = SigningKey::from_bytes(&[18; 32]);
         let output = root.join("published");
         assert!(
-            publish_plugin_registry(
-                std::slice::from_ref(&manifest_path),
-                &signing,
-                &output,
-                3600
-            )
-            .is_err()
+            publish_plugin_registry(std::slice::from_ref(&manifest_path), &output, 3600).is_err()
         );
         #[cfg(unix)]
         {
             fs::remove_file(source_dir.join("payload-link")).unwrap();
             fs::write(source_dir.join("payload-link"), b"\0asm\x01\0\0\0").unwrap();
         }
-        assert!(publish_plugin_registry(&[manifest_path], &signing, &output, 0).is_err());
+        assert!(publish_plugin_registry(&[manifest_path], &output, 0).is_err());
         assert!(!output.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn registry_publish_rejects_unsatisfied_plugin_dependencies() {
-        let root = temp_dir("plugin-registry-unsatisfied-dependency");
-        let app_directory = root.join("app");
-        let provider_directory = root.join("provider");
-        fs::create_dir_all(&app_directory).unwrap();
-        fs::create_dir_all(&provider_directory).unwrap();
-        fs::write(app_directory.join("plugin.wasm"), b"app payload").unwrap();
-        fs::write(provider_directory.join("plugin.wasm"), b"provider payload").unwrap();
-
         let app = plugin_source("demo.app", "1.0.0", &[("demo.provider", ">=2.0.0, <3.0.0")]);
         let provider = plugin_source("demo.provider", "1.4.0", &[]);
-        let app_manifest = app_directory.join("plugin.json");
-        let provider_manifest = provider_directory.join("plugin.json");
-        fs::write(&app_manifest, serde_json::to_vec(&app).unwrap()).unwrap();
-        fs::write(&provider_manifest, serde_json::to_vec(&provider).unwrap()).unwrap();
-
-        let output = root.join("published");
-        let signing = SigningKey::from_bytes(&[19; 32]);
-        let error = publish_plugin_registry(
-            &[app_manifest.clone(), provider_manifest.clone()],
-            &signing,
-            &output,
-            3600,
-        )
-        .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("no globally coherent dependency resolution")
+        let mut registry = BTreeMap::new();
+        registry.insert((app.id.clone(), app.version.clone()), app);
+        registry.insert((provider.id.clone(), provider.version.clone()), provider);
+        assert!(validate_registry_dependency_availability(&registry).is_err());
+        let compatible = plugin_source("demo.provider", "2.1.0", &[]);
+        registry.insert(
+            (compatible.id.clone(), compatible.version.clone()),
+            compatible,
         );
-        assert!(!output.exists());
-
-        let compatible_provider = plugin_source("demo.provider", "2.1.0", &[]);
-        fs::write(
-            &provider_manifest,
-            serde_json::to_vec(&compatible_provider).unwrap(),
-        )
-        .unwrap();
-        let valid_output = root.join("published-compatible");
-        publish_plugin_registry(
-            &[app_manifest, provider_manifest],
-            &signing,
-            &valid_output,
-            3600,
-        )
-        .unwrap();
-        let index: SignedPluginRegistry =
-            serde_json::from_slice(&fs::read(valid_output.join("index.json")).unwrap()).unwrap();
-        assert_eq!(index.unsigned.packages.len(), 2);
-        fs::remove_dir_all(root).unwrap();
+        assert!(validate_registry_dependency_availability(&registry).is_ok());
     }
-
     #[test]
-    fn registry_publish_requires_a_global_transitive_dependency_solution() {
-        let root = temp_dir("plugin-registry-global-dependency-resolution");
-        let sources_directory = root.join("sources");
-        fs::create_dir_all(&sources_directory).unwrap();
-
-        let app = plugin_source("demo.app", "1.0.0", &[]);
-        let mut app = app;
+    fn registry_dependency_validation_finds_a_global_transitive_solution() {
+        let mut app = plugin_source("demo.app", "1.0.0", &[]);
         app.dependencies.insert("demo.left".into(), "*".into());
         app.dependencies.insert("demo.right".into(), "*".into());
-
         let left_v2 = plugin_source("demo.left", "2.0.0", &[("demo.common", "^1.0")]);
+        let left_v1 = plugin_source("demo.left", "1.0.0", &[("demo.common", "^2.0")]);
         let right = plugin_source("demo.right", "1.0.0", &[("demo.common", "^2.0")]);
         let common_v1 = plugin_source("demo.common", "1.5.0", &[]);
         let common_v2 = plugin_source("demo.common", "2.5.0", &[]);
-        let mut manifests = vec![
-            write_registry_source(&sources_directory, &app),
-            write_registry_source(&sources_directory, &left_v2),
-            write_registry_source(&sources_directory, &right),
-            write_registry_source(&sources_directory, &common_v1),
-            write_registry_source(&sources_directory, &common_v2),
-        ];
-        let signing = SigningKey::from_bytes(&[20; 32]);
-        let impossible_output = root.join("impossible");
-        let error =
-            publish_plugin_registry(&manifests, &signing, &impossible_output, 3600).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("no globally coherent dependency resolution")
-        );
-        assert!(!impossible_output.exists());
-
-        // The resolver must backtrack from left 2.0.0 (which chooses common 1.x) to left 1.0.0
-        // so the app and right-hand branch can consistently share common 2.x.
-        let left_v1 = plugin_source("demo.left", "1.0.0", &[("demo.common", "^2.0")]);
-        manifests.push(write_registry_source(&sources_directory, &left_v1));
-        let valid_output = root.join("valid");
-        publish_plugin_registry(&manifests, &signing, &valid_output, 3600).unwrap();
-        let index: SignedPluginRegistry =
-            serde_json::from_slice(&fs::read(valid_output.join("index.json")).unwrap()).unwrap();
-        assert_eq!(index.unsigned.packages.len(), 6);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn signed_registry_fetch_verifies_index_manifest_and_payload_before_publish() {
-        let root = temp_dir("plugin-registry-fetch");
-        let source_dir = root.join("source");
-        fs::create_dir_all(&source_dir).unwrap();
-        let payload = b"\0asm\x01\0\0\0".to_vec();
-        fs::write(source_dir.join("plugin.wasm"), &payload).unwrap();
-        let source_manifest = source_dir.join("plugin.json");
-        fs::write(
-            &source_manifest,
-            serde_json::to_vec(&plugin_source("demo.plugin", "1.2.3", &[])).unwrap(),
-        )
-        .unwrap();
-        let signing = SigningKey::from_bytes(&[7; 32]);
-        let registry_root = root.join("registry");
-        publish_plugin_registry(
-            std::slice::from_ref(&source_manifest),
-            &signing,
-            &registry_root,
-            600,
-        )
-        .unwrap();
-        let index_bytes = fs::read(registry_root.join("index.json")).unwrap();
-        let signed: SignedPluginRegistry = serde_json::from_slice(&index_bytes).unwrap();
-        let package = signed.unsigned.packages[0].clone();
-        let manifest_bytes = fs::read(registry_root.join(&package.manifest_path)).unwrap();
-        let payload = fs::read(registry_root.join(&package.payload_path)).unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let responses = BTreeMap::from([
-            ("/registry/index.json".to_owned(), index_bytes),
-            (
-                format!("/registry/{}", package.manifest_path),
-                manifest_bytes,
-            ),
-            (
-                format!("/registry/{}", package.payload_path),
-                payload.clone(),
-            ),
-        ]);
-        let server = tokio::spawn(async move {
-            for _ in 0..3 {
-                let (mut socket, peer) = listener.accept().await.unwrap();
-                assert!(peer.ip().is_loopback());
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let count = socket.read(&mut chunk).await.unwrap();
-                    assert!(count > 0, "HTTP request ended before its headers");
-                    request.extend_from_slice(&chunk[..count]);
-                    assert!(request.len() <= 8192, "test HTTP headers exceeded bound");
-                }
-                let line = String::from_utf8_lossy(&request)
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .to_owned();
-                let path = line.split_ascii_whitespace().nth(1).unwrap();
-                let body = responses
-                    .get(path)
-                    .unwrap_or_else(|| panic!("unexpected path {path}"));
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                socket.write_all(headers.as_bytes()).await.unwrap();
-                socket.write_all(body).await.unwrap();
-            }
-        });
-
-        let trusted_key = root.join("registry.pub");
-        fs::write(&trusted_key, signing.verifying_key().as_bytes()).unwrap();
-        let previous_key = root.join("previous-registry.pub");
-        fs::write(
-            &previous_key,
-            SigningKey::from_bytes(&[8; 32]).verifying_key().as_bytes(),
-        )
-        .unwrap();
-        let output = root.join("fetched-plugin");
-        fetch_registry_package(
-            &format!("http://{address}/registry/index.json"),
-            &[previous_key, trusted_key],
-            "demo.plugin",
-            "^1.0.0",
-            &output,
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        server.await.unwrap();
-
-        let fetched: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(output.join("plugin.json")).unwrap()).unwrap();
-        assert_eq!(fetched.id, "demo.plugin");
-        assert_eq!(fetched.version, "1.2.3");
-        assert_eq!(
-            fs::read(output.join(&package.payload_path)).unwrap(),
-            payload
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&output).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
+        let mut registry = BTreeMap::new();
+        for source in [app, left_v2, right.clone(), common_v1, common_v2.clone()] {
+            registry.insert((source.id.clone(), source.version.clone()), source);
         }
-        fs::remove_dir_all(root).unwrap();
+        assert!(validate_registry_dependency_availability(&registry).is_err());
+        registry.insert((left_v1.id.clone(), left_v1.version.clone()), left_v1);
+        assert!(validate_registry_dependency_availability(&registry).is_ok());
     }
-
-    #[tokio::test]
-    async fn signed_registry_fetch_closure_backtracks_across_sibling_constraints() {
-        let root = temp_dir("plugin-registry-closure");
-        let app_dir = root.join("app-source");
-        let consumer_dir = root.join("consumer-source");
-        let library_dir = root.join("library-source");
-        let old_library_dir = root.join("old-library-source");
-        let runtime_dir = root.join("runtime-source");
-        let old_runtime_dir = root.join("old-runtime-source");
-        let app_payload = b"\0asm\x01\0\0\0 app";
-        let consumer_payload = b"\0asm\x01\0\0\0 consumer";
-        let library_payload = b"\0asm\x01\0\0\0 library";
-        let old_library_payload = b"\0asm\x01\0\0\0 old library";
-        let runtime_payload = b"\0asm\x01\0\0\0 runtime";
-        let old_runtime_payload = b"\0asm\x01\0\0\0 old runtime";
-        let write_package = |directory: &Path,
-                             id: &str,
-                             version: &str,
-                             dependencies: &[(&str, &str)],
-                             payload: &[u8]| {
-            fs::create_dir_all(directory).unwrap();
-            fs::write(directory.join("plugin.wasm"), payload).unwrap();
-            let manifest = directory.join("plugin.json");
-            fs::write(
-                &manifest,
-                serde_json::to_vec(&plugin_source(id, version, dependencies)).unwrap(),
-            )
-            .unwrap();
-            manifest
-        };
-        let app_manifest = write_package(
-            &app_dir,
-            "demo.app",
-            "2.1.0",
-            &[("demo.consumer", "^1.0"), ("demo.library", "*")],
-            app_payload,
-        );
-        let consumer_manifest = write_package(
-            &consumer_dir,
-            "demo.consumer",
-            "1.0.0",
-            &[("demo.runtime", "^2.0")],
-            consumer_payload,
-        );
-        let old_library_manifest = write_package(
-            &old_library_dir,
-            "demo.library",
-            "1.1.0",
-            &[("demo.runtime", "^2.0")],
-            old_library_payload,
-        );
-        let library_manifest = write_package(
-            &library_dir,
-            "demo.library",
-            "1.4.2",
-            &[("demo.runtime", "^3.0")],
-            library_payload,
-        );
-        let runtime_manifest =
-            write_package(&runtime_dir, "demo.runtime", "3.2.0", &[], runtime_payload);
-        let old_runtime_manifest = write_package(
-            &old_runtime_dir,
-            "demo.runtime",
-            "2.4.0",
-            &[],
-            old_runtime_payload,
-        );
-        let signing = SigningKey::from_bytes(&[27; 32]);
-        let registry_root = root.join("signed-registry");
-        publish_plugin_registry(
-            &[
-                app_manifest,
-                consumer_manifest,
-                old_library_manifest,
-                library_manifest,
-                runtime_manifest,
-                old_runtime_manifest,
-            ],
-            &signing,
-            &registry_root,
-            600,
-        )
-        .unwrap();
-        let index_bytes = fs::read(registry_root.join("index.json")).unwrap();
-        let signed: SignedPluginRegistry = serde_json::from_slice(&index_bytes).unwrap();
-        let mut responses = BTreeMap::from([("/registry/index.json".to_owned(), index_bytes)]);
-        for package in &signed.unsigned.packages {
-            responses.insert(
-                format!("/registry/{}", package.manifest_path),
-                fs::read(registry_root.join(&package.manifest_path)).unwrap(),
-            );
-            responses.insert(
-                format!("/registry/{}", package.payload_path),
-                fs::read(registry_root.join(&package.payload_path)).unwrap(),
-            );
-        }
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            // One signed index, five manifest reads (including the rejected higher library),
-            // then four selected payloads. This proves the resolver backtracks across sibling
-            // dependency constraints instead of failing after greedily selecting library 1.4.
-            for _ in 0..10 {
-                let (mut socket, peer) = listener.accept().await.unwrap();
-                assert!(peer.ip().is_loopback());
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let count = socket.read(&mut chunk).await.unwrap();
-                    assert!(count > 0, "HTTP request ended before its headers");
-                    request.extend_from_slice(&chunk[..count]);
-                    assert!(request.len() <= 8192, "test HTTP headers exceeded bound");
-                }
-                let line = String::from_utf8_lossy(&request)
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .to_owned();
-                let path = line.split_ascii_whitespace().nth(1).unwrap();
-                let body = responses
-                    .get(path)
-                    .unwrap_or_else(|| panic!("unexpected path {path}"));
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                socket.write_all(headers.as_bytes()).await.unwrap();
-                socket.write_all(body).await.unwrap();
-            }
-        });
-
-        let trusted_key = root.join("registry.pub");
-        fs::write(&trusted_key, signing.verifying_key().as_bytes()).unwrap();
-        let output = root.join("fetched-closure");
-        fetch_registry_closure(
-            &format!("http://{address}/registry/index.json"),
-            &[trusted_key],
-            "demo.app",
-            "^2.0",
-            &output,
-            true,
-            None,
-        )
-        .await
-        .unwrap();
-        server.await.unwrap();
-
-        let fetched_app_path = output.join("demo.app/2.1.0/plugin.json");
-        let fetched_consumer_path = output.join("demo.consumer/1.0.0/plugin.json");
-        let fetched_library_path = output.join("demo.library/1.1.0/plugin.json");
-        let fetched_runtime_path = output.join("demo.runtime/2.4.0/plugin.json");
-        let fetched_app: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(&fetched_app_path).unwrap()).unwrap();
-        let fetched_consumer: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(&fetched_consumer_path).unwrap()).unwrap();
-        let fetched_library: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(&fetched_library_path).unwrap()).unwrap();
-        let fetched_runtime: ExternalPluginSource =
-            serde_json::from_slice(&fs::read(&fetched_runtime_path).unwrap()).unwrap();
-        assert_eq!(fetched_app.dependencies.get("demo.library").unwrap(), "*");
-        assert_eq!(
-            fetched_consumer.dependencies.get("demo.runtime").unwrap(),
-            "^2.0"
-        );
-        assert_eq!(
-            fetched_library.dependencies.get("demo.runtime").unwrap(),
-            "^2.0"
-        );
-        assert_eq!(fetched_app.payload, PathBuf::from("payload"));
-        assert_eq!(fetched_library.payload, PathBuf::from("payload"));
-        assert_eq!(fetched_runtime.payload, PathBuf::from("payload"));
-        assert_eq!(
-            fs::read(output.join("demo.app/2.1.0/payload")).unwrap(),
-            app_payload
-        );
-        assert_eq!(
-            fs::read(output.join("demo.consumer/1.0.0/payload")).unwrap(),
-            consumer_payload
-        );
-        assert_eq!(
-            fs::read(output.join("demo.library/1.1.0/payload")).unwrap(),
-            old_library_payload
-        );
-        assert_eq!(
-            fs::read(output.join("demo.runtime/2.4.0/payload")).unwrap(),
-            old_runtime_payload
-        );
-        assert!(!output.join("demo.library/1.4.2").exists());
-        assert!(!output.join("demo.runtime/3.2.0").exists());
-        fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn registry_validation_rejects_expired_snapshots_and_unsafe_urls_or_paths() {
         let now = 10_000;
@@ -5369,6 +5082,11 @@ mod tests {
             payload_path: "plugins/example.wasm".into(),
             payload_sha256: "b".repeat(64),
             payload_size_bytes: 8,
+            source_repository: "example-owner/example-plugin".into(),
+            source_commit: "a".repeat(40),
+            source_manifest_path: "plugin.json".into(),
+            source_manifest_sha256: "c".repeat(64),
+            source_payload_path: "plugin.wasm".into(),
         };
         let registry = PluginRegistryUnsigned {
             format_version: REGISTRY_FORMAT_VERSION,
@@ -5385,16 +5103,12 @@ mod tests {
     }
 
     #[test]
-    fn registry_fetch_cli_accepts_overlapping_operator_trust_keys() {
+    fn registry_fetch_cli_has_no_local_signing_key_input() {
         let cli = Cli::try_parse_from([
             "corec",
             "registry-fetch",
             "--index-url",
             "https://plugins.example.test/index.json",
-            "--trusted-public-key",
-            "registry-old.pub",
-            "--trusted-public-key",
-            "registry-new.pub",
             "--plugin",
             "demo.plugin",
             "--output",
@@ -5404,20 +5118,12 @@ mod tests {
         ])
         .unwrap();
         let Command::RegistryFetch {
-            trusted_public_keys,
             registry_ca_certificate,
             ..
         } = cli.command
         else {
             panic!("expected registry-fetch command")
         };
-        assert_eq!(
-            trusted_public_keys,
-            [
-                PathBuf::from("registry-old.pub"),
-                PathBuf::from("registry-new.pub")
-            ]
-        );
         assert_eq!(
             registry_ca_certificate,
             Some(PathBuf::from("./test-ca.pem"))
@@ -5431,8 +5137,6 @@ mod tests {
             "build",
             "--plugin-closure",
             "./dist/example-app-closure",
-            "--signing-key",
-            "generation.key",
         ])
         .unwrap();
         let Command::Build {
@@ -5475,16 +5179,12 @@ mod tests {
     }
 
     #[test]
-    fn registry_fetch_closure_cli_accepts_overlapping_trust_keys() {
+    fn registry_fetch_closure_cli_has_no_local_signing_key_input() {
         let cli = Cli::try_parse_from([
             "corec",
             "registry-fetch-closure",
             "--index-url",
             "https://plugins.example.test/index.json",
-            "--trusted-public-key",
-            "registry-old.pub",
-            "--trusted-public-key",
-            "registry-new.pub",
             "--plugin",
             "demo.app",
             "--version",
@@ -5496,7 +5196,6 @@ mod tests {
         ])
         .unwrap();
         let Command::RegistryFetchClosure {
-            trusted_public_keys,
             plugin,
             version,
             registry_ca_certificate,
@@ -5505,7 +5204,6 @@ mod tests {
         else {
             panic!("expected registry-fetch-closure command")
         };
-        assert_eq!(trusted_public_keys.len(), 2);
         assert_eq!(plugin, "demo.app");
         assert_eq!(version, "^2.0");
         assert_eq!(
@@ -5529,18 +5227,12 @@ mod tests {
             "/etc/homekhelper-builder/auth.token",
             "--registry-url",
             "https://registry.example.test/index.json",
-            "--registry-public-key",
-            "/etc/homekhelper-builder/registry.pub",
-            "--generation-signing-key",
-            "/etc/homekhelper-builder/generation.key",
-            "--response-signing-key",
-            "/etc/homekhelper-builder/response.key",
         ])
         .unwrap();
         let Command::BuilderServe {
             bind,
             base_cache,
-            registry_public_keys,
+            registry_url,
             ..
         } = cli.command
         else {
@@ -5551,10 +5243,7 @@ mod tests {
             base_cache,
             PathBuf::from("/var/cache/homekhelper-builder/bases")
         );
-        assert_eq!(
-            registry_public_keys,
-            [PathBuf::from("/etc/homekhelper-builder/registry.pub")]
-        );
+        assert_eq!(registry_url, "https://registry.example.test/index.json");
 
         let import = Cli::try_parse_from([
             "corec",
@@ -5562,17 +5251,14 @@ mod tests {
             "generation",
             "--base-cache",
             "/var/cache/homekhelper-builder/bases",
-            "--trusted-public-key",
-            "generation.pub",
         ])
         .unwrap();
         assert!(matches!(import.command, Command::BuilderImportBase { .. }));
     }
 
     #[test]
-    fn registry_signature_authenticates_package_digests_and_expiry() {
+    fn plugin_catalog_requires_pinned_public_github_source_identity() {
         let now = registry_now_unix().unwrap();
-        let signing = SigningKey::from_bytes(&[9; 32]);
         let package = PluginRegistryPackage {
             id: "example.plugin".into(),
             version: "1.0.0".into(),
@@ -5581,6 +5267,11 @@ mod tests {
             payload_path: "plugins/example.wasm".into(),
             payload_sha256: "b".repeat(64),
             payload_size_bytes: 8,
+            source_repository: "example-owner/example-plugin".into(),
+            source_commit: "a".repeat(40),
+            source_manifest_path: "plugin.json".into(),
+            source_manifest_sha256: "c".repeat(64),
+            source_payload_path: "plugin.wasm".into(),
         };
         let unsigned = PluginRegistryUnsigned {
             format_version: REGISTRY_FORMAT_VERSION,
@@ -5588,28 +5279,20 @@ mod tests {
             expires_at_unix: now + 600,
             packages: vec![package],
         };
-        let signature = hex(&signing
-            .sign(&serde_json::to_vec(&unsigned).unwrap())
-            .to_bytes());
-        let signed = SignedPluginRegistry {
-            unsigned: unsigned.clone(),
-            signature,
-        };
-        let trusted = [signing.verifying_key()];
-        let signed_bytes = serde_json::to_vec(&signed).unwrap();
-        assert!(verify_signed_plugin_registry(&signed_bytes, &trusted, now).is_ok());
+        let catalog_bytes = serde_json::to_vec(&unsigned).unwrap();
+        assert!(verify_plugin_catalog(&catalog_bytes, now).is_ok());
 
-        let mut altered = signed;
-        altered.unsigned.packages[0].payload_sha256 = "c".repeat(64);
-        assert!(
-            verify_signed_plugin_registry(&serde_json::to_vec(&altered).unwrap(), &trusted, now)
-                .is_err()
-        );
-        let revoked_key = [SigningKey::from_bytes(&[10; 32]).verifying_key()];
-        assert!(
-            verify_signed_plugin_registry(&signed_bytes, &revoked_key, now).is_err(),
-            "an old signing key must stop authenticating the registry once removed from trust"
-        );
+        let mut altered = unsigned;
+        altered.packages[0].source_repository = "evil.example/plugin".into();
+        assert!(verify_plugin_catalog(&serde_json::to_vec(&altered).unwrap(), now).is_err());
+
+        let mut altered = verify_plugin_catalog(&catalog_bytes, now).unwrap();
+        altered.packages[0].source_commit = "main".into();
+        assert!(verify_plugin_catalog(&serde_json::to_vec(&altered).unwrap(), now).is_err());
+
+        let mut altered = verify_plugin_catalog(&catalog_bytes, now).unwrap();
+        altered.packages[0].payload_sha256 = "c".repeat(64);
+        assert!(verify_plugin_catalog(&serde_json::to_vec(&altered).unwrap(), now).is_ok());
     }
 
     #[test]
@@ -6197,16 +5880,9 @@ mod tests {
         assert!(validate_state_migration(&invalid).is_err());
     }
 
-    fn rewrite_manifest(
-        root: &Path,
-        key: &SigningKey,
-        mutate: impl FnOnce(&mut GenerationManifest),
-    ) {
+    fn rewrite_manifest(root: &Path, mutate: impl FnOnce(&mut GenerationManifest)) {
         let mut generation = manifest(root).unwrap();
         mutate(&mut generation);
-        generation.signature = hex(&key
-            .sign(&signed_bytes(&generation.unsigned).unwrap())
-            .to_bytes());
         fs::write(
             root.join("generation.json"),
             serde_json::to_vec(&generation).unwrap(),
@@ -6215,19 +5891,19 @@ mod tests {
     }
 
     #[test]
-    fn signed_generation_verifies_and_detects_payload_tampering() {
-        let root = temp_dir("signature");
+    fn hash_manifest_verifies_and_detects_payload_tampering() {
+        let root = temp_dir("hash-manifest");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("daemon"), b"first payload").unwrap();
         build(&root, &key(), false).unwrap();
-        verify_generation(&root, &key().verifying_key()).unwrap();
+        verify_generation_contents(&root, false).unwrap();
         fs::write(root.join("daemon"), b"tampered payload").unwrap();
-        assert!(verify_generation(&root, &key().verifying_key()).is_err());
+        assert!(verify_generation_contents(&root, false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn reproducible_builds_produce_identical_signed_manifests() {
+    fn reproducible_builds_produce_identical_manifests() {
         let first = temp_dir("reproducible-first");
         let second = temp_dir("reproducible-second");
         let changed = temp_dir("reproducible-changed");
@@ -6249,9 +5925,9 @@ mod tests {
             fs::read(first.join("generation.json")).unwrap(),
             fs::read(second.join("generation.json")).unwrap()
         );
-        verify_generation(&first, &signing_key.verifying_key()).unwrap();
-        verify_generation(&second, &signing_key.verifying_key()).unwrap();
-        verify_generation(&changed, &signing_key.verifying_key()).unwrap();
+        verify_generation_contents(&first, false).unwrap();
+        verify_generation_contents(&second, false).unwrap();
+        verify_generation_contents(&changed, false).unwrap();
 
         fs::remove_dir_all(first).unwrap();
         fs::remove_dir_all(second).unwrap();
@@ -6266,11 +5942,11 @@ mod tests {
 
         fs::write(root.join("payload"), b"payload").unwrap();
         build(&root, &key(), false).unwrap();
-        rewrite_manifest(&root, &key(), |generation| {
+        rewrite_manifest(&root, |generation| {
             generation.unsigned.payload_sha256.clear();
         });
         fs::remove_file(root.join("payload")).unwrap();
-        assert!(verify_generation(&root, &key().verifying_key()).is_err());
+        assert!(verify_generation_contents(&root, false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -6325,7 +6001,7 @@ mod tests {
 
         assemble_generation_from(&daemon, &web, &output, &[], &[source]).unwrap();
         build(&output, &key(), false).unwrap();
-        verify_generation(&output, &key().verifying_key()).unwrap();
+        verify_generation_contents(&output, false).unwrap();
         assert!(output.join("migrations/001-default.json").is_file());
         fs::remove_dir_all(root).unwrap();
     }
@@ -6353,6 +6029,12 @@ mod tests {
                 version: "1.0.0".into(),
                 kind: ExternalPluginKind::Wasm,
                 payload: PathBuf::from("example.wasm"),
+                source_repository: "example-owner/example-plugin".into(),
+                source_commit: "a".repeat(40),
+                source_manifest_path: "plugin.json".into(),
+                source_payload_path: "example.wasm".into(),
+                source_manifest_sha256: None,
+                source_payload_sha256: None,
                 export: Some("run".into()),
                 invocation_abi_version: Some(2),
                 input_schema: Some(serde_json::json!({
@@ -6387,7 +6069,7 @@ mod tests {
 
         assemble_generation_from(&daemon, &web, &output, &[source_manifest], &[]).unwrap();
         build(&output, &key(), false).unwrap();
-        verify_generation(&output, &key().verifying_key()).unwrap();
+        verify_generation_contents(&output, false).unwrap();
         assert_eq!(
             fs::read(output.join("plugins/payloads/example.wasm.wasm")).unwrap(),
             b"\0asm\x01\0\0\0"
@@ -6429,6 +6111,12 @@ mod tests {
                 version: "1.0.0".into(),
                 kind: ExternalPluginKind::Wasm,
                 payload: PathBuf::from("../daemon-source"),
+                source_repository: "example-owner/example-plugin".into(),
+                source_commit: "a".repeat(40),
+                source_manifest_path: "plugin.json".into(),
+                source_payload_path: "example.wasm".into(),
+                source_manifest_sha256: None,
+                source_payload_sha256: None,
                 export: Some("run".into()),
                 invocation_abi_version: None,
                 input_schema: None,
@@ -6527,7 +6215,7 @@ mod tests {
         assert_eq!(manifests.len(), 2);
         assemble_generation_from(&daemon, &web, &output, &manifests, &[]).unwrap();
         build(&output, &key(), true).unwrap();
-        verify_generation(&output, &key().verifying_key()).unwrap();
+        verify_generation_contents(&output, false).unwrap();
 
         let app: ExternalPluginSource =
             serde_json::from_slice(&fs::read(output.join("plugins/example.app.json")).unwrap())
@@ -6565,13 +6253,14 @@ mod tests {
     }
 
     #[test]
-    fn signed_generation_rejects_an_untrusted_signer() {
+    fn hash_only_generation_does_not_require_a_signer() {
         let root = temp_dir("untrusted");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("payload"), b"payload").unwrap();
         build(&root, &key(), false).unwrap();
         let other = SigningKey::from_bytes(&[8; 32]);
-        assert!(verify_generation(&root, &other.verifying_key()).is_err());
+        assert!(verify_generation_contents(&root, false).is_ok());
+        drop(other);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -6581,9 +6270,9 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("payload"), b"payload").unwrap();
         let id = build(&root, &key(), false).unwrap();
-        assert_eq!(verify_artifact(&root, &key().verifying_key()).unwrap(), id);
+        assert_eq!(verify_artifact(&root).unwrap(), id);
         fs::write(root.join("payload"), b"tampered").unwrap();
-        assert!(verify_artifact(&root, &key().verifying_key()).is_err());
+        assert!(verify_artifact(&root).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -6602,16 +6291,16 @@ mod tests {
     }
 
     #[test]
-    fn install_and_activation_refuse_a_signed_foreign_platform_generation() {
+    fn install_and_activation_refuse_a_foreign_platform_generation() {
         let source = temp_dir("foreign-source");
         let install_root = temp_dir("foreign-install");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("daemon"), b"payload").unwrap();
         let id = build(&source, &key(), false).unwrap();
-        rewrite_manifest(&source, &key(), |generation| {
+        rewrite_manifest(&source, |generation| {
             generation.unsigned.target_os = "unsupported-test-os".into();
         });
-        assert!(install_generation(&install_root, &source, &key().verifying_key()).is_err());
+        assert!(install_generation(&install_root, &source).is_err());
         assert!(!install_root.join(id.to_string()).exists());
         assert!(!install_root.join(format!(".{id}.installing")).exists());
         fs::remove_dir_all(source).unwrap();
@@ -6631,7 +6320,7 @@ mod tests {
         build(&source, &key(), false).unwrap();
         fs::set_permissions(&install_root, fs::Permissions::from_mode(0o777)).unwrap();
 
-        assert!(install_generation(&install_root, &source, &key().verifying_key()).is_err());
+        assert!(install_generation(&install_root, &source).is_err());
 
         fs::set_permissions(&install_root, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(source).unwrap();
@@ -6650,7 +6339,7 @@ mod tests {
         fs::write(source.join("nested/asset"), b"asset").unwrap();
         fs::set_permissions(source.join("payload"), fs::Permissions::from_mode(0o755)).unwrap();
         let id = build(&source, &key(), false).unwrap();
-        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &source).unwrap();
 
         let installed = install_root.join(id.to_string());
         for path in [
@@ -6669,50 +6358,34 @@ mod tests {
             0o111
         );
         activate(&install_root, id).unwrap();
-        for path in [
-            install_root.join("current"),
-            install_root.join("trusted-generation-public-key"),
-        ] {
-            assert_eq!(
-                fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o644
-            );
-        }
+        let current = install_root.join("current");
+        assert_eq!(
+            fs::metadata(current).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
 
         fs::remove_dir_all(source).unwrap();
         remove_install_root(&install_root);
     }
 
     #[test]
-    fn installation_recovers_after_interrupted_metadata_or_staging_steps() {
+    fn installation_recovers_after_interrupted_generation_or_staging_steps() {
         let source = temp_dir("recover-install-source");
         let install_root = temp_dir("recover-install-root");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("daemon"), b"payload").unwrap();
         let id = build(&source, &key(), false).unwrap();
 
-        // This is the durable state of a power loss after the generation directory was renamed
-        // but before its trust anchor was published.
-        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
-        fs::remove_file(trusted_key_path(&install_root)).unwrap();
-        assert_eq!(
-            install_generation(&install_root, &source, &key().verifying_key()).unwrap(),
-            id
-        );
-        assert_eq!(
-            stored_trusted_key(&install_root).unwrap().as_bytes(),
-            key().verifying_key().as_bytes()
-        );
+        // This is the durable state of a power loss after the generation directory was renamed.
+        install_generation(&install_root, &source).unwrap();
+        assert_eq!(install_generation(&install_root, &source).unwrap(), id);
 
         let second_root = temp_dir("recover-staging-root");
         fs::create_dir_all(&second_root).unwrap();
         let stale = second_root.join(format!(".{id}.installing"));
         fs::create_dir(&stale).unwrap();
         fs::write(stale.join("partial"), b"partial").unwrap();
-        assert_eq!(
-            install_generation(&second_root, &source, &key().verifying_key()).unwrap(),
-            id
-        );
+        assert_eq!(install_generation(&second_root, &source).unwrap(), id);
         assert!(!stale.exists());
         assert!(second_root.join(id.to_string()).is_dir());
 
@@ -6737,7 +6410,7 @@ mod tests {
                 "child process must observe the first process's advisory lock"
             );
             fs::write(root.join("child-observed-lock"), b"blocked").unwrap();
-            install_generation(&root, &source, &key().verifying_key()).unwrap();
+            install_generation(&root, &source).unwrap();
             return;
         }
 
@@ -6835,8 +6508,8 @@ mod tests {
         fs::write(second.join("daemon"), b"second").unwrap();
         let first_id = build(&first, &key(), false).unwrap();
         let second_id = build(&second, &key(), false).unwrap();
-        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
-        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &first).unwrap();
+        install_generation(&install_root, &second).unwrap();
         activate(&install_root, first_id).unwrap();
         activate(&install_root, second_id).unwrap();
         assert_eq!(
@@ -6863,8 +6536,8 @@ mod tests {
         fs::write(second.join("daemon"), b"second").unwrap();
         let first_id = build(&first, &key(), false).unwrap();
         let second_id = build(&second, &key(), false).unwrap();
-        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
-        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &first).unwrap();
+        install_generation(&install_root, &second).unwrap();
         activate(&install_root, first_id).unwrap();
 
         let installed_payload = install_root.join(first_id.to_string()).join("daemon");
@@ -6897,8 +6570,8 @@ mod tests {
         fs::write(second.join("daemon"), b"second").unwrap();
         let first_id = build(&first, &key(), false).unwrap();
         let second_id = build(&second, &key(), false).unwrap();
-        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
-        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &first).unwrap();
+        install_generation(&install_root, &second).unwrap();
         activate(&install_root, first_id).unwrap();
 
         let mut hooks = TestActivationHooks {
@@ -6979,8 +6652,8 @@ mod tests {
         fs::write(target_source.join("daemon"), b"target").unwrap();
         let prior = build(&prior_source, &key(), false).unwrap();
         let target = build(&target_source, &key(), false).unwrap();
-        install_generation(&root, &prior_source, &key().verifying_key()).unwrap();
-        install_generation(&root, &target_source, &key().verifying_key()).unwrap();
+        install_generation(&root, &prior_source).unwrap();
+        install_generation(&root, &target_source).unwrap();
         activate(&root, prior).unwrap();
         activate(&root, target).unwrap();
 
@@ -7020,9 +6693,9 @@ mod tests {
         let prior = build(&prior_source, &key(), false).unwrap();
         let target = build(&target_source, &key(), false).unwrap();
         let unexpected = build(&unexpected_source, &key(), false).unwrap();
-        install_generation(&root, &prior_source, &key().verifying_key()).unwrap();
-        install_generation(&root, &target_source, &key().verifying_key()).unwrap();
-        install_generation(&root, &unexpected_source, &key().verifying_key()).unwrap();
+        install_generation(&root, &prior_source).unwrap();
+        install_generation(&root, &target_source).unwrap();
+        install_generation(&root, &unexpected_source).unwrap();
         activate(&root, prior).unwrap();
         activate(&root, target).unwrap();
         write_pointer(&root, "current", unexpected).unwrap();
@@ -7058,8 +6731,8 @@ mod tests {
         fs::write(target_source.join("daemon"), b"target").unwrap();
         let prior = build(&prior_source, &key(), false).unwrap();
         let target = build(&target_source, &key(), false).unwrap();
-        install_generation(&root, &prior_source, &key().verifying_key()).unwrap();
-        install_generation(&root, &target_source, &key().verifying_key()).unwrap();
+        install_generation(&root, &prior_source).unwrap();
+        install_generation(&root, &target_source).unwrap();
         activate(&root, prior).unwrap();
 
         let mut hooks = TestActivationHooks {
@@ -7094,8 +6767,8 @@ mod tests {
         fs::write(second.join("daemon"), b"second").unwrap();
         let first_id = build(&first, &key(), false).unwrap();
         let second_id = build(&second, &key(), false).unwrap();
-        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
-        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &first).unwrap();
+        install_generation(&install_root, &second).unwrap();
         activate(&install_root, first_id).unwrap();
 
         let mut hooks = TestActivationHooks {
@@ -7133,8 +6806,8 @@ mod tests {
         fs::write(second.join("daemon"), b"second").unwrap();
         let first_id = build(&first, &key(), false).unwrap();
         let second_id = build(&second, &key(), false).unwrap();
-        install_generation(&install_root, &first, &key().verifying_key()).unwrap();
-        install_generation(&install_root, &second, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &first).unwrap();
+        install_generation(&install_root, &second).unwrap();
         activate(&install_root, first_id).unwrap();
 
         let mut hooks = TestActivationHooks::default();
@@ -7172,7 +6845,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("daemon"), b"payload").unwrap();
         let id = build(&source, &key(), false).unwrap();
-        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &source).unwrap();
 
         let mut hooks = TestActivationHooks {
             fail_migrations: true,
@@ -7206,7 +6879,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("daemon"), b"payload").unwrap();
         let id = build(&source, &key(), false).unwrap();
-        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &source).unwrap();
         activate(&install_root, id).unwrap();
 
         let mut hooks = TestActivationHooks {
@@ -7237,7 +6910,7 @@ mod tests {
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("daemon"), b"payload").unwrap();
         let id = build(&source, &key(), false).unwrap();
-        install_generation(&install_root, &source, &key().verifying_key()).unwrap();
+        install_generation(&install_root, &source).unwrap();
         activate(&install_root, id).unwrap();
 
         let mut hooks = TestActivationHooks {

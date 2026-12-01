@@ -31,7 +31,7 @@ const MAX_GENERATION_ARTIFACT_DEPTH: usize = 128;
 #[derive(Parser)]
 #[command(
     name = "homekhelper-buildd",
-    about = "HomeKhelper signed generation deployment worker"
+    about = "HomeKhelper generation deployment worker"
 )]
 struct Cli {
     /// Opaque UUID identifying the one job in the inbox to process.
@@ -42,11 +42,6 @@ struct Cli {
     generation_root: PathBuf,
     #[arg(long, default_value = default_corec())]
     corec: PathBuf,
-    #[arg(
-        long,
-        default_value = default_trusted_public_key()
-    )]
-    trusted_public_key: PathBuf,
     #[arg(long, default_value = default_state_directory())]
     state_subvolume: PathBuf,
     #[arg(long, default_value = default_result_directory())]
@@ -98,15 +93,6 @@ const fn default_corec() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-const fn default_trusted_public_key() -> &'static str {
-    "/Library/Application Support/HomeKhelper/generations/trusted-generation-public-key"
-}
-#[cfg(not(target_os = "macos"))]
-const fn default_trusted_public_key() -> &'static str {
-    "/var/lib/homekhelper-generations/trusted-generation-public-key"
-}
-
-#[cfg(target_os = "macos")]
 const fn default_state_directory() -> &'static str {
     "/Library/Application Support/HomeKhelper/state"
 }
@@ -150,7 +136,7 @@ struct BuildJob {
     state: Option<String>,
     #[serde(default)]
     generation_id: Option<Uuid>,
-    /// Daemon-owned retry pinning metadata carried with the signed install job.
+    /// Daemon-owned retry pinning metadata carried with the authorized install job.
     #[serde(default)]
     builder_base_generation_id: Option<Uuid>,
     #[serde(default)]
@@ -180,7 +166,7 @@ fn main() -> Result<()> {
                 "completed",
                 Some(generation_id),
             )?;
-            println!("processed signed generation {generation_id}");
+            println!("processed generation {generation_id}");
             Ok(())
         }
         Err(error) => {
@@ -248,15 +234,7 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
             bail!("build job generation ID does not match its artifact")
         }
 
-        run_corec(
-            cli,
-            [
-                OsStr::new("verify"),
-                staging.as_os_str(),
-                OsStr::new("--trusted-public-key"),
-                cli.trusted_public_key.as_os_str(),
-            ],
-        )?;
+        run_corec(cli, [OsStr::new("verify"), staging.as_os_str()])?;
         run_corec(
             cli,
             [
@@ -264,8 +242,6 @@ fn process_job(cli: &Cli) -> Result<Uuid> {
                 staging.as_os_str(),
                 OsStr::new("--root"),
                 cli.generation_root.as_os_str(),
-                OsStr::new("--trusted-public-key"),
-                cli.trusted_public_key.as_os_str(),
             ],
         )?;
         if job.activate {
@@ -320,7 +296,6 @@ fn validate_cli_paths(cli: &Cli) -> Result<()> {
         ("inbox", &cli.inbox),
         ("generation root", &cli.generation_root),
         ("corec", &cli.corec),
-        ("trusted public key", &cli.trusted_public_key),
         ("state subvolume", &cli.state_subvolume),
         ("result directory", &cli.result_directory),
         ("managed parent", &cli.managed_parent),

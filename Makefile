@@ -97,7 +97,7 @@ install-vm-e2e:
 verified-install-vm-e2e:
 	tools/verified_install_vm_e2e.sh
 
-# Signed Debian 13 ARM64/QEMU TCG test. Requires a prepared native artifact directory and QCOW2.
+# Debian 13 ARM64/QEMU TCG install test. Requires a prepared native artifact directory and QCOW2.
 verified-install-aarch64-qemu-e2e:
 	tools/verified_install_aarch64_qemu_e2e.sh
 
@@ -302,9 +302,8 @@ run daemon:
 	cargo run -p homekhelperd
 
 generation:
-	test -n "$(SIGNING_KEY)"
 	cargo build --release -p homekhelperd
-	cargo run -p corec -- build --signing-key "$(SIGNING_KEY)"
+	cargo run -p corec -- build
 
 perf:
 	cargo build --release -p homekhelperd

@@ -62,7 +62,6 @@ sha_for_candidate_path() {
 } > "$local_root/installed-inputs.sha256"
 sha_for_candidate_path target/debug/homekhelperd > "$local_root/candidate-daemon.sha256"
 
-openssl rand -out "$local_root/signing.key" 32
 cat > "$local_root/healthy-migration.json" <<EOF
 {"format_version":1,"id":"buildd-activation-$run_id-healthy","operations":[{"op":"set_if_absent","namespace":"buildd-activation-e2e","key":"healthy-$run_id","value":"committed"}]}
 EOF
@@ -72,21 +71,14 @@ EOF
 (
     cd -- "$local_root"
     ./target/debug/corec build --output base --daemon ./target/release/homekhelperd \
-        --signing-key signing.key >/dev/null
+        >/dev/null
     ./target/debug/corec build --output healthy --daemon ./target/release/homekhelperd \
-        --signing-key signing.key --migration healthy-migration.json >/dev/null
+        --migration healthy-migration.json >/dev/null
     ./target/debug/corec build --output rollback --daemon ./target/release/homekhelperd \
-        --signing-key signing.key --migration rollback-migration.json >/dev/null
+        --migration rollback-migration.json >/dev/null
 )
-python3 - "$local_root/base/generation.json" "$local_root/trusted-generation-public-key" <<'PY'
-import json
-import pathlib
-import sys
-manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
-pathlib.Path(sys.argv[2]).write_text(manifest["signing_public_key"] + "\n")
-PY
 tar --create --file "$local_root/generations.tar" --directory "$local_root" \
-    base healthy rollback trusted-generation-public-key installed-inputs.sha256 candidate-daemon.sha256
+    base healthy rollback installed-inputs.sha256 candidate-daemon.sha256
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
@@ -307,7 +299,7 @@ EOF
 cat > "$buildd_dropin" <<EOF
 [Service]
 ExecStart=
-ExecStart=/usr/bin/homekhelper-buildd %i --inbox $inbox --generation-root $generation_root --trusted-public-key $generation_root/trusted-generation-public-key --state-subvolume $state_root --result-directory $results --managed-parent /var/lib --snapshot-dir homekhelper-snapshots/buildd-activation-$token
+ExecStart=/usr/bin/homekhelper-buildd %i --inbox $inbox --generation-root $generation_root --state-subvolume $state_root --result-directory $results --managed-parent /var/lib --snapshot-dir homekhelper-snapshots/buildd-activation-$token
 EOF
 systemd-analyze verify /etc/systemd/system/homekhelperd.service \
   /etc/systemd/system/homekhelper-buildd@.service
@@ -316,10 +308,8 @@ systemctl daemon-reload
 [[ $(systemctl show "homekhelper-buildd@$healthy_job.service" -p ReadWritePaths --value) == /var/lib ]]
 
 install --directory --owner root --group root --mode 0755 "$generation_root"
-/usr/bin/corec install "$transfer_root/base" --root "$generation_root" \
-  --trusted-public-key "$transfer_root/trusted-generation-public-key" >/dev/null
-/usr/bin/corec install "$transfer_root/healthy" --root "$generation_root" \
-  --trusted-public-key "$transfer_root/trusted-generation-public-key" >/dev/null
+/usr/bin/corec install "$transfer_root/base" --root "$generation_root" >/dev/null
+/usr/bin/corec install "$transfer_root/healthy" --root "$generation_root" >/dev/null
 HOMEKHELPER_ALLOW_UNSAFE_POINTER_SWITCH=1 /usr/bin/corec activate "$base_id" \
   --root "$generation_root" --unsafe-pointer-switch >/dev/null
 systemctl restart homekhelperd.service
@@ -398,5 +388,5 @@ assert connection.execute(
     ("buildd-activation-e2e", f"rollback-{token}"),
 ).fetchone() is None
 PY
-printf '%s\n' 'PASS: installed buildd activated a signed generation and Btrfs-rolled back the real HomeKhelper state subvolume after a failed daemon.'
+printf '%s\n' 'PASS: installed buildd activated a hash-verified generation and Btrfs-rolled back the real HomeKhelper state subvolume after a failed daemon.'
 REMOTE

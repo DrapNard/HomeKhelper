@@ -8,7 +8,7 @@ than mutation of an unknown collection of files.
 ``` text
 download/receive generation
         ↓
-verify manifest and signatures
+verify manifest and payload SHA-256 digests
         ↓
 validate compatibility
         ↓
@@ -27,14 +27,15 @@ health checks
 
 On Linux, the authenticated daemon accepts the job and asks its fixed privileged helper to start
 `homekhelper-buildd@<job-id>.service`. This is a root-owned, oneshot systemd worker: it reads only
-the bounded job inbox, verifies the signed generation again, and invokes fixed `corec` operations.
+the bounded job inbox, verifies the generation manifest, payload SHA-256 digests and target again,
+and invokes fixed `corec` operations.
 It does not poll, fetch arbitrary URLs, or build caller-provided source. The optional remote
 `homekhelper-builder.service` is a separate service that resolves and builds signed plugin
 generations; the admin UI requests work through the daemon API and displays the durable job state.
 
-The Debian 13 and Fedora signed release installer installs the worker binary and its systemd unit
-alongside HomeKhelper. A fresh install still needs a signed release and an operator-provisioned
-release trust key; there is no public apt/dnf repository or embedded release key in this checkout.
+The Debian 13 release installer installs the worker binary and its systemd unit alongside
+HomeKhelper. Local generation manifests do not use a signing authority; official release assets
+are checked against the SHA-256 digest published by GitHub Releases.
 
 ## Requirements
 
@@ -56,12 +57,12 @@ above.
 On systemd systems, `homekhelper-generation-resolver` runs as a root-only `ExecStartPre` step.
 It rejects symlinked roots/pointers and atomically resolves the root-owned
 `/var/lib/homekhelper-generations/current` file to `/run/homekhelper/current-daemon` before the
-unprivileged daemon starts. The package daemon is used only until the first signed generation is
+unprivileged daemon starts. The package daemon is used only until the first managed generation is
 installed; thereafter the systemd service executes the selected immutable generation.
 
 ## Controlled state migrations
 
-Generations may contain signed JSON documents under `migrations/`. They are not scripts and
+Generations may contain declarative JSON documents under `migrations/`. They are not scripts and
 cannot run arbitrary SQL, shells, or programs. Version 1 supports only bounded namespaced KV
 operations: `set_if_absent`, `rename`, and `delete`. `corec activate-systemd` validates every
 document, applies all previously unseen migration IDs in one SQLite transaction, and records the

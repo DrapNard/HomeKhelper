@@ -35,7 +35,7 @@ for relative in \
     if [[ $relative == usr/bin/corec ]]; then
         cat > "$diagnostics_root/$relative" <<'COREC_STUB'
 #!/usr/bin/env bash
-[[ $1 == verify && $3 == --trusted-public-key ]] || exit 2
+[[ $1 == verify && $# == 2 ]] || exit 2
 [[ ${TEST_COREC_VERIFY_FAILURE:-false} == false ]] || exit 1
 generation_id=${TEST_COREC_VERIFY_ID:-${2##*/}}
 printf 'verified %s\n' "$generation_id"
@@ -165,20 +165,19 @@ grep -Fq 'installed artifact inventory omits etc/systemd/system/homekhelper-inst
     "$temporary_directory/missing-recovery-unit.out"
 mv -- "$inventory_backup" "$inventory"
 
-# A selected generation must be signature-verified and match the systemd runtime link.
+# A selected generation must pass payload/platform verification and match the systemd runtime link.
 generation_id=12345678-1234-1234-1234-123456789abc
 generation_root="$diagnostics_root/var/lib/homekhelper-generations"
 generation_directory="$generation_root/$generation_id"
 install -d "$generation_directory/bin"
 printf '%s\n' "$generation_id" > "$generation_root/current"
-printf '%s\n' 'test-only public key' > "$generation_root/trusted-generation-public-key"
 printf '%s\n' 'generation daemon fixture' > "$generation_directory/bin/homekhelperd"
-chmod 0644 "$generation_root/current" "$generation_root/trusted-generation-public-key"
+chmod 0644 "$generation_root/current"
 ln -s "$generation_directory/bin/homekhelperd" "$temporary_directory/generation-daemon-link"
 mv -Tf "$temporary_directory/generation-daemon-link" "$runtime_root/current-daemon"
 TEST_COREC_VERIFY_FAILURE=false HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation.out"
-grep -Fxq "generation: $generation_id (signature, payloads and selection verified)" \
+grep -Fxq "generation: $generation_id (payloads and selection verified)" \
     "$temporary_directory/generation.out"
 
 # A durable activation journal means a daemon restart may still need to restore the previous
@@ -238,12 +237,12 @@ grep -Fq 'resolved daemon runtime link does not match the selected installation'
 ln -s "$generation_directory/bin/homekhelperd" "$temporary_directory/generation-daemon-link"
 mv -Tf "$temporary_directory/generation-daemon-link" "$runtime_root/current-daemon"
 if TEST_COREC_VERIFY_FAILURE=true HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
-    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation-invalid-signature.out" 2>&1; then
+    "$root_directory/tools/installed_diagnostics.sh" > "$temporary_directory/generation-invalid-manifest.out" 2>&1; then
     printf '%s\n' 'diagnostics accepted a generation rejected by corec verification' >&2
     exit 1
 fi
-grep -Fq 'selected generation failed signature, payload or platform verification' \
-    "$temporary_directory/generation-invalid-signature.out"
+grep -Fq 'selected generation failed payload or platform verification' \
+    "$temporary_directory/generation-invalid-manifest.out"
 rm -rf -- "$generation_root"
 ln -s "$diagnostics_root/usr/bin/homekhelperd" "$temporary_directory/package-daemon-link"
 mv -Tf "$temporary_directory/package-daemon-link" "$runtime_root/current-daemon"

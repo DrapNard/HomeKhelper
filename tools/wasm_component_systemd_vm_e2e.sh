@@ -19,7 +19,6 @@ readonly ssh_key="$vm_root/id_ed25519"
 readonly known_hosts="$vm_root/known_hosts"
 readonly vm_target="root@127.0.0.1"
 readonly remote_root='/tmp/homekhelper-wasm-systemd-e2e'
-readonly signing_key="$artifact_root/generation-signing.key"
 
 cpu2() { nice -n 19 taskset -c 2 "$@"; }
 
@@ -84,16 +83,12 @@ cat > "$source_plugin_root/plugin.json" <<'PLUGIN'
 }
 PLUGIN
 install --mode 0644 "$artifact_root/component.wasm" "$source_plugin_root/component.wasm"
-cpu2 openssl rand -out "$signing_key" 32
 cpu2 target/debug/corec build --output "$generation_root" \
     --daemon "$source_root/target/release/homekhelperd" \
-    --signing-key "$signing_key" --plugin "$source_plugin_root/plugin.json"
+    --plugin "$source_plugin_root/plugin.json"
 generation_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' \
     "$generation_root/generation.json")
-trusted_key=$(python3 -c \
-    'import json,sys; print(json.load(open(sys.argv[1]))["signing_public_key"])' \
-    "$generation_root/generation.json")
-[[ $generation_id =~ ^[0-9a-f-]{36}$ && $trusted_key =~ ^[0-9a-f]{64}$ ]]
+[[ $generation_id =~ ^[0-9a-f-]{36}$ ]]
 
 HOMEKHELPER_PROVISION_VM=1 HOMEKHELPER_VM_ROOT="$vm_root" \
     HOMEKHELPER_VM_NAME="hkwasm$(printf '%04x' $$)" HOMEKHELPER_VM_SSH_PORT="$ssh_port" \
@@ -117,20 +112,17 @@ cpu2 ssh "${ssh_args[@]}" "$vm_target" \
     "install --directory --mode 0700 '$remote_root' && test ! -e '$remote_root/generation'"
 cpu2 scp "${scp_args[@]}" -r "$generation_root" "$artifact_root/component.wasm" \
     "$source_root/tools/wasm_component_systemd_api_e2e.py" "$vm_target:$remote_root/"
-cpu2 ssh "${ssh_args[@]}" "$vm_target" "bash -s -- '$generation_id' '$trusted_key'" <<'REMOTE'
+cpu2 ssh "${ssh_args[@]}" "$vm_target" "bash -s -- '$generation_id'" <<'REMOTE'
 set -Eeuo pipefail
 readonly generation_id=$1
-readonly trusted_key=$2
 readonly generation_root=/var/lib/homekhelper-generations
 readonly generation_directory="$generation_root/$generation_id"
 test ! -e "$generation_root/current"
-test ! -e "$generation_root/trusted-generation-public-key"
 install --directory --owner root --group root --mode 0755 "$generation_root"
 install --directory --owner root --group root --mode 0755 "$generation_directory"
 cp -a /tmp/homekhelper-wasm-systemd-e2e/generation/. "$generation_directory/"
-printf '%s\n' "$trusted_key" > "$generation_root/trusted-generation-public-key"
 printf '%s\n' "$generation_id" > "$generation_root/current"
-chmod 0644 "$generation_root/trusted-generation-public-key" "$generation_root/current"
+chmod 0644 "$generation_root/current"
 systemctl is-active --quiet homekhelper-wasm-component-worker.socket
 if systemctl is-active --quiet homekhelper-wasm-component-worker.service; then
   echo 'component worker unexpectedly started before the first invocation' >&2

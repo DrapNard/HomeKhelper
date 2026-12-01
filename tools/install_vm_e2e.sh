@@ -200,8 +200,6 @@ printf 'E2E daemon SHA-256 source=%s artifact=%s\n' \
 if [[ $signed_candidate_mode != true ]]; then
     install --mode 0755 tools/installed_diagnostics.sh \
         "$packaging_directory/homekhelper-diagnostics.sh"
-    install --mode 0755 tools/release_attest.sh \
-        "$packaging_directory/homekhelper-release-attest.sh"
     install --mode 0755 packaging/verify-release.sh "$packaging_directory/verify-release.sh"
     install --mode 0755 packaging/install-verified-debian.sh \
         "$packaging_directory/install-verified-debian.sh"

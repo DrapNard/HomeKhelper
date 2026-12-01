@@ -25,7 +25,6 @@ mkdir -p -- "$fixture/tools" "$fixture/target/debug" \
     "$fixture/target/release" "$fixture/web" "$output" "$stubs"
 cp -- "$source_root/tools/candidate_artifact.sh" \
     "$source_root/tools/reproducible_archive.sh" \
-    "$source_root/tools/release_attest.sh" \
     "$source_root/tools/installed_diagnostics.sh" "$fixture/tools/"
 cp -a -- "$source_root/packaging" "$fixture/packaging"
 cp -- "$source_root/LICENSE" "$fixture/"
@@ -131,7 +130,7 @@ for asset in web/index.html web/app.js web/style.css web/favicon.svg; do
     grep -Fxq "$asset" "$temporary_root/archive.list"
     cmp --silent "$fixture/$asset" "$temporary_root/extracted/$asset"
 done
-grep -Fxq 'packaging/homekhelper-release-attest.sh' "$temporary_root/archive.list"
+grep -Fxq 'packaging/github-release-download.py' "$temporary_root/archive.list"
 grep -Fxq 'packaging/homekhelper-diagnostics.sh' "$temporary_root/archive.list"
 grep -Fxq 'packaging/homekhelper-reproducible-archive.sh' "$temporary_root/archive.list"
 grep -Fxq 'packaging/release-inputs.sh' "$temporary_root/archive.list"
@@ -161,7 +160,6 @@ candidate_override_block=$(sed -n \
     || { printf '%s\n' 'VM installer does not isolate worktree packaging overrides' >&2; exit 1; }
 for override in \
     'install --mode 0755 tools/installed_diagnostics.sh' \
-    'install --mode 0755 tools/release_attest.sh' \
     'install --mode 0755 packaging/verify-release.sh' \
     'install --mode 0755 packaging/install-verified-debian.sh'; do
     grep -Fq -- "$override" <<<"$candidate_override_block" \

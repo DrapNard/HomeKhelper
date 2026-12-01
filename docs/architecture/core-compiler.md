@@ -10,7 +10,8 @@ Its purpose is to hide build complexity from users.
 
 -   resolve module and plugin versions;
 -   fetch signed plugin packages or a complete dependency closure from one registry snapshot;
--   verify hashes and signatures;
+-   verify signed plugin-registry snapshots and plugin package hashes;
+-   hash every generation payload using SHA-256;
 -   validate platform compatibility;
 -   generate bindings;
 -   compile compile-time Rust modules;
@@ -19,7 +20,7 @@ Its purpose is to hide build complexity from users.
 -   bundle plugin UI components;
 -   run compatibility and integration tests;
 -   generate manifests;
--   sign build artifacts;
+-   attach source, schema, and platform metadata;
 -   produce an installable generation.
 
 ## Declarative input
@@ -93,8 +94,10 @@ The server receives a verified generation artifact rather than requiring
 a complete Rust toolchain.
 
 `corec build --reproducible` derives the generation UUID from the source digest, target,
-signing key, and sorted payload digests. With the same inputs and signing key, the signed
-generation manifest is byte-identical. This does not make compiler outputs reproducible by
+and sorted payload digests. With the same inputs, the hash-only generation manifest is byte-identical.
+The immutable root-owned generation directory and its payload digests are rechecked on installation
+and activation. Release distribution trust is handled separately by the GitHub-published asset
+digest. This does not make compiler outputs reproducible by
 itself; builders still need pinned toolchains, hermetic dependency inputs, and independent
 artifact comparison. Source digesting opens each file relative to pinned workspace and parent
 directory descriptors, rejects symlinked parent/final components and filesystem-boundary changes,

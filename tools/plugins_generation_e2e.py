@@ -154,8 +154,6 @@ def main() -> None:
                 }
             )
         )
-        signing_key = root / "generation.key"
-        signing_key.write_bytes(os.urandom(32))
         generation = root / "generation"
         subprocess.run(
             [
@@ -163,8 +161,6 @@ def main() -> None:
                 "build",
                 "--output",
                 str(generation),
-                "--signing-key",
-                str(signing_key),
                 "--plugin",
                 str(source / "generation.wasm.json"),
                 "--plugin",
@@ -175,10 +171,7 @@ def main() -> None:
             stdout=subprocess.DEVNULL,
         )
         manifest = json.loads((generation / "generation.json").read_text())
-        public_key = root / "generation.public"
-        public_key.write_text(manifest["signing_public_key"] + "\n")
-
-        # A package payload change must invalidate the signed generation before the valid
+        # A package payload change must invalidate the generation before the valid
         # artifact is installed or invoked. Keep the tamper isolated to a disposable copy.
         tampered_generation = root / "generation-tampered"
         shutil.copytree(generation, tampered_generation)
@@ -190,8 +183,6 @@ def main() -> None:
                 str(COREC),
                 "verify",
                 str(tampered_generation),
-                "--trusted-public-key",
-                str(public_key),
             ],
             cwd=ROOT,
             capture_output=True,
@@ -199,12 +190,12 @@ def main() -> None:
         )
         if verification.returncode == 0 or "payload hashes do not match" not in verification.stderr:
             raise RuntimeError(
-                "corec did not reject a plugin payload changed after generation signing"
+                "corec did not reject a plugin payload changed after generation creation"
             )
 
         generation_root = root / "installed"
         subprocess.run(
-            [str(COREC), "install", str(generation), "--root", str(generation_root), "--trusted-public-key", str(public_key)],
+            [str(COREC), "install", str(generation), "--root", str(generation_root)],
             cwd=ROOT,
             check=True,
             stdout=subprocess.DEVNULL,
@@ -219,7 +210,7 @@ def main() -> None:
         )
         installed_wasm = generation_root / manifest["id"] / "plugins/payloads/generation.wasm.wasm"
         if hashlib.sha256(installed_wasm.read_bytes()).hexdigest() != manifest["payload_sha256"]["plugins/payloads/generation.wasm.wasm"]:
-            raise RuntimeError("installed WASM payload digest differs from signed generation")
+            raise RuntimeError("installed WASM payload digest differs from the generation manifest")
 
         reservation = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         reservation.bind(("127.0.0.1", 0))

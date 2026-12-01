@@ -54,22 +54,14 @@ else
     install --mode 0755 target/debug/homekhelper-privileged "$privileged_payload"
     install --mode 0755 target/debug/corec "$corec_payload"
 fi
-openssl rand -out "$artifact_root/signing.key" 32
-"$corec_payload" build --output "$artifact_root/generation" \
-    --signing-key "$artifact_root/signing.key" >/dev/null
-python3 - "$artifact_root/generation/generation.json" "$artifact_root/trusted.public" <<'PY'
-import json
-import sys
-manifest = json.load(open(sys.argv[1], encoding='utf-8'))
-open(sys.argv[2], 'w', encoding='ascii').write(manifest['signing_public_key'] + '\n')
-PY
+"$corec_payload" build --output "$artifact_root/generation" >/dev/null
 
 ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" \
     "rm -rf -- '$remote_root' && install --directory --mode 0700 '$remote_root'"
 scp -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$ssh_known_hosts" -i "$ssh_key" -P "$ssh_port" \
-    -r "$artifact_root/generation" "$artifact_root/trusted.public" "$daemon_payload" \
+    -r "$artifact_root/generation" "$daemon_payload" \
     "$worker_payload" "$privileged_payload" "$corec_payload" \
     "$ssh_target:$remote_root/"
 
@@ -144,7 +136,7 @@ EOF
 cat > "$worker_override" <<EOF
 [Service]
 ExecStart=
-ExecStart=$worker_binary %i --inbox $state_root/build-inbox --generation-root $generation_root --trusted-public-key $generation_root/trusted-generation-public-key --state-subvolume $state_root --result-directory $results_root --corec $corec_binary
+ExecStart=$worker_binary %i --inbox $state_root/build-inbox --generation-root $generation_root --state-subvolume $state_root --result-directory $results_root --corec $corec_binary
 TimeoutStartSec=15min
 ReadWritePaths=$state_root $generation_root $results_root
 EOF
@@ -192,8 +184,6 @@ PY
   return 1
 }
 
-# Trust material is root-owned and installed before the daemon uploads the untrusted artifact.
-install --owner root --group root --mode 0644 "$root/trusted.public" "$generation_root/trusted-generation-public-key"
 password=$(openssl rand -hex 24)
 payload=$(printf '%s' "$password" | python3 -c 'import json,sys; print(json.dumps({"username":"buildd-e2e-admin","display_name":"Buildd E2E Admin","password":sys.stdin.read()}))')
 curl --fail --silent --output /dev/null --header 'content-type: application/json' --data "$payload" http://127.0.0.1:9080/api/v1/auth/bootstrap
@@ -228,8 +218,7 @@ with urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar)).open(r
 PY
 # Validate the exact files accepted by the API before asking the privileged worker to copy them.
 # This makes transfer or staging corruption distinct from a worker/corec verification failure.
-"$corec_binary" verify "$state_root/build-inbox/$job_id/generation" \
-  --trusted-public-key "$generation_root/trusted-generation-public-key"
+"$corec_binary" verify "$state_root/build-inbox/$job_id/generation" >/dev/null
 start_response="$root/start-response-$job_id.json"
 start_status=$(curl --silent --show-error --output "$start_response" \
   --write-out '%{http_code}' --cookie "$cookie_jar" \

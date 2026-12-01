@@ -27,26 +27,18 @@ fi
 
 mkdir -p -- "$fixture/tools" "$fixture/packaging/systemd" "$fixture/packaging/launchd" \
     "$fixture/packaging/reverse-proxy/nginx" \
-    "$artifact_directory" "$extraction_directory" "$temporary_directory/trust"
-if "$root_directory/packaging/install-from-url.sh" \
-    --base-url http://releases.example.invalid/v1.2.3 \
-    --version 1.2.3 --trust-directory "$temporary_directory/trust" \
-    > "$temporary_directory/insecure-url.out" 2> "$temporary_directory/insecure-url.err"; then
-    printf '%s\n' 'online installer accepted an insecure HTTP release URL' >&2
-    exit 1
-fi
-grep --fixed-strings --quiet 'base URL must be an HTTPS URL' \
-    "$temporary_directory/insecure-url.err"
+    "$artifact_directory" "$extraction_directory"
+python3 "$root_directory/tools/github_release_download_test.py"
 python3 "$root_directory/tools/install_from_url_test.py"
 cp -- "$root_directory/tools/release_package.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/reproducible_archive.sh" "$fixture/tools/"
-cp -- "$root_directory/tools/release_attest.sh" "$fixture/tools/"
 cp -- "$root_directory/tools/installed_diagnostics.sh" "$fixture/tools/"
 cp -- "$root_directory/LICENSE" "$fixture/"
 cp -- "$root_directory/packaging/install-debian.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/install-fedora.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/install-verified-debian.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/install-from-url.sh" "$fixture/packaging/"
+cp -- "$root_directory/packaging/github-release-download.py" "$fixture/packaging/"
 cp -- "$root_directory/packaging/installer-health.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/release-inputs.sh" "$fixture/packaging/"
 cp -- "$root_directory/packaging/recover-debian-install.sh" "$fixture/packaging/"
@@ -78,6 +70,19 @@ git -C "$fixture" tag -a v1.2.3 -m 'HomeKhelper v1.2.3'
 cmp --silent -- "$temporary_directory/first.tar" "$temporary_directory/second.tar"
 tar --extract --file "$temporary_directory/first.tar" --directory "$extraction_directory"
 readonly extracted_package="$extraction_directory/homekhelper-1.2.3-linux-x86_64"
+verify_archive() {
+    local archive=$1 destination=$2 verifier=${3:-$extracted_package/packaging/verify-release.sh}
+    local digest canonical_directory canonical_archive
+    canonical_directory=$(mktemp -d "$temporary_directory/canonical.XXXXXXXX")
+    canonical_archive="$canonical_directory/homekhelper-v1.2.3-linux-x86_64.tar"
+    cp -- "$archive" "$canonical_archive"
+    digest=$(sha256sum -- "$canonical_archive")
+    digest=${digest%% *}
+    "$verifier" "$canonical_archive" "$digest" "$destination"
+    local result=$?
+    rm -rf -- "$canonical_directory"
+    return "$result"
+}
 grep -Fxq 'target linux-x86_64' "$extracted_package/RELEASE-METADATA.txt"
 test -x "$extracted_package/packaging/homekhelper-diagnostics.sh"
 test -x "$extracted_package/packaging/install-verified-debian.sh"
@@ -89,7 +94,7 @@ test -x "$extracted_package/packaging/recover-debian-install.sh"
 test -x "$extracted_package/packaging/verify-release.sh"
 test -x "$extracted_package/packaging/homekhelper-builder-setup.sh"
 test -f "$extracted_package/packaging/reverse-proxy/nginx/homekhelper-builder.conf"
-test -x "$extracted_package/packaging/homekhelper-release-attest.sh"
+test -x "$extracted_package/packaging/github-release-download.py"
 test -f "$extracted_package/packaging/systemd/homekhelper-luks-boot@.service"
 test -f "$extracted_package/packaging/systemd/homekhelper-installer-recovery.service"
 grep --fixed-strings --quiet 'ExecStart=/usr/lib/homekhelper/recover-debian-install.sh --recover --boot-recover --skip-if-locked' \
@@ -108,44 +113,20 @@ test -f "$extracted_package/LICENSE"
     sha256sum --check --strict ARTIFACTS.sha256 >/dev/null
 )
 
-openssl genpkey -algorithm ED25519 -out "$temporary_directory/release-key.pem"
-chmod 0600 "$temporary_directory/release-key.pem"
-openssl pkey -in "$temporary_directory/release-key.pem" -pubout \
-    -out "$temporary_directory/release-key.pub.pem"
-"$fixture/tools/release_attest.sh" trust-add "$temporary_directory/release-key.pub.pem" \
-    release-test "$temporary_directory/trust" \
-    "$("$fixture/tools/release_attest.sh" fingerprint "$temporary_directory/release-key.pub.pem")"
-readonly commit=$(git -C "$fixture" rev-parse HEAD)
-"$fixture/tools/release_attest.sh" sign "$temporary_directory/first.tar" \
-    "$temporary_directory/release.manifest" "$temporary_directory/release.sig" \
-    "$temporary_directory/release-key.pem" release-test 1.2.3 linux-x86_64 "$commit"
-"$fixture/tools/release_attest.sh" verify "$temporary_directory/first.tar" \
-    "$temporary_directory/release.manifest" "$temporary_directory/release.sig" \
-    "$temporary_directory/trust" >/dev/null
 mkdir -- "$temporary_directory/verified"
 chmod 0700 "$temporary_directory/verified"
-readonly verified_package=$("$extracted_package/packaging/verify-release.sh" \
-    "$temporary_directory/first.tar" "$temporary_directory/release.manifest" \
-    "$temporary_directory/release.sig" "$temporary_directory/trust" \
-    "$temporary_directory/verified")
+readonly verified_package=$(verify_archive "$temporary_directory/first.tar" "$temporary_directory/verified")
 test -x "$verified_package/packaging/install-debian.sh"
 cmp --silent "$verified_package/ARTIFACTS.sha256" \
     "$extracted_package/ARTIFACTS.sha256"
 cp -- "$temporary_directory/first.tar" "$temporary_directory/tampered.tar"
 printf x >> "$temporary_directory/tampered.tar"
-if "$fixture/tools/release_attest.sh" verify "$temporary_directory/tampered.tar" \
-    "$temporary_directory/release.manifest" "$temporary_directory/release.sig" \
-    "$temporary_directory/trust" >/dev/null 2>&1; then
-    printf '%s\n' 'signed release bundle verification accepted a tampered package' >&2
-    exit 1
-fi
 mkdir -- "$temporary_directory/verified-tampered"
 chmod 0700 "$temporary_directory/verified-tampered"
 if "$extracted_package/packaging/verify-release.sh" \
-    "$temporary_directory/tampered.tar" "$temporary_directory/release.manifest" \
-    "$temporary_directory/release.sig" "$temporary_directory/trust" \
+    "$temporary_directory/tampered.tar" "$(sha256sum "$temporary_directory/first.tar" | cut -d ' ' -f1)" \
     "$temporary_directory/verified-tampered" >/dev/null 2>&1; then
-    printf '%s\n' 'verified extraction accepted a package with an invalid signature' >&2
+    printf '%s\n' 'verified extraction accepted a package with a mismatching GitHub digest' >&2
     exit 1
 fi
 [[ -z $(find "$temporary_directory/verified-tampered" -mindepth 1 -maxdepth 1 -print -quit) ]]
@@ -159,12 +140,7 @@ printf '%s\n' 'changed payload' >> \
     "$temporary_directory/bad-inventory-source/homekhelper-1.2.3-linux-x86_64/artifacts/corec"
 tar --create --file "$temporary_directory/bad-inventory.tar" \
     --directory "$temporary_directory/bad-inventory-source" homekhelper-1.2.3-linux-x86_64
-"$fixture/tools/release_attest.sh" sign "$temporary_directory/bad-inventory.tar" \
-    "$temporary_directory/bad-inventory.manifest" "$temporary_directory/bad-inventory.sig" \
-    "$temporary_directory/release-key.pem" release-test 1.2.3 linux-x86_64 "$commit"
-if "$extracted_package/packaging/verify-release.sh" \
-    "$temporary_directory/bad-inventory.tar" "$temporary_directory/bad-inventory.manifest" \
-    "$temporary_directory/bad-inventory.sig" "$temporary_directory/trust" \
+if verify_archive "$temporary_directory/bad-inventory.tar" \
     "$temporary_directory/bad-inventory-destination" >/dev/null 2>&1; then
     printf '%s\n' 'verified extraction accepted an artifact inconsistent with its inventory' >&2
     exit 1
@@ -189,15 +165,10 @@ readonly legacy_package="$legacy_extraction_directory/homekhelper-1.2.3-linux-x8
     && ! -e $legacy_package/packaging/systemd/homekhelper-wasm-component-worker.service \
     && ! -e $legacy_package/packaging/systemd/homekhelper-wasm-component-worker.socket ]]
 [[ $(wc -l < "$legacy_package/ARTIFACTS.sha256") -eq 7 ]]
-"$fixture/tools/release_attest.sh" sign "$temporary_directory/legacy.tar" \
-    "$temporary_directory/legacy.manifest" "$temporary_directory/legacy.sig" \
-    "$temporary_directory/release-key.pem" release-test 1.2.3 linux-x86_64 "$commit"
 mkdir -- "$temporary_directory/legacy-verified"
 chmod 0700 "$temporary_directory/legacy-verified"
-"$legacy_package/packaging/verify-release.sh" \
-    "$temporary_directory/legacy.tar" "$temporary_directory/legacy.manifest" \
-    "$temporary_directory/legacy.sig" "$temporary_directory/trust" \
-    "$temporary_directory/legacy-verified" >/dev/null
+verify_archive "$temporary_directory/legacy.tar" "$temporary_directory/legacy-verified" \
+    "$legacy_package/packaging/verify-release.sh" >/dev/null
 
 # A worker executable, its service unit and its activation socket form one installable feature.
 mkdir -- "$temporary_directory/incomplete-source" "$temporary_directory/incomplete-destination"
@@ -206,32 +177,22 @@ cp -a -- "$extracted_package" "$temporary_directory/incomplete-source/"
 rm -- "$temporary_directory/incomplete-source/homekhelper-1.2.3-linux-x86_64/packaging/systemd/homekhelper-wasm-component-worker.socket"
 tar --create --file "$temporary_directory/incomplete-worker.tar" \
     --directory "$temporary_directory/incomplete-source" homekhelper-1.2.3-linux-x86_64
-"$fixture/tools/release_attest.sh" sign "$temporary_directory/incomplete-worker.tar" \
-    "$temporary_directory/incomplete-worker.manifest" "$temporary_directory/incomplete-worker.sig" \
-    "$temporary_directory/release-key.pem" release-test 1.2.3 linux-x86_64 "$commit"
-if "$extracted_package/packaging/verify-release.sh" \
-    "$temporary_directory/incomplete-worker.tar" "$temporary_directory/incomplete-worker.manifest" \
-    "$temporary_directory/incomplete-worker.sig" "$temporary_directory/trust" \
+if verify_archive "$temporary_directory/incomplete-worker.tar" \
     "$temporary_directory/incomplete-destination" >/dev/null 2>&1; then
     printf '%s\n' 'verified release accepted an incomplete component worker feature set' >&2
     exit 1
 fi
 
-# Even an archive signed by a trusted test key must not extract links or special files.
+# An archive with a matching expected digest must not extract links or special files.
 mkdir -- "$temporary_directory/unsafe-source" "$temporary_directory/unsafe-destination"
 chmod 0700 "$temporary_directory/unsafe-source" "$temporary_directory/unsafe-destination"
 cp -a -- "$extracted_package" "$temporary_directory/unsafe-source/"
 ln -s /etc/passwd "$temporary_directory/unsafe-source/homekhelper-1.2.3-linux-x86_64/packaging/unsafe-link"
 tar --create --file "$temporary_directory/unsafe.tar" \
     --directory "$temporary_directory/unsafe-source" homekhelper-1.2.3-linux-x86_64
-"$fixture/tools/release_attest.sh" sign "$temporary_directory/unsafe.tar" \
-    "$temporary_directory/unsafe.manifest" "$temporary_directory/unsafe.sig" \
-    "$temporary_directory/release-key.pem" release-test 1.2.3 linux-x86_64 "$commit"
-if "$extracted_package/packaging/verify-release.sh" \
-    "$temporary_directory/unsafe.tar" "$temporary_directory/unsafe.manifest" \
-    "$temporary_directory/unsafe.sig" "$temporary_directory/trust" \
+if verify_archive "$temporary_directory/unsafe.tar" \
     "$temporary_directory/unsafe-destination" >/dev/null 2>&1; then
-    printf '%s\n' 'verified extraction accepted a signed package containing a symlink' >&2
+    printf '%s\n' 'verified extraction accepted a release package containing a symlink' >&2
     exit 1
 fi
 [[ -z $(find "$temporary_directory/unsafe-destination" -mindepth 1 -maxdepth 1 -print -quit) ]]
@@ -242,14 +203,9 @@ readonly malicious_name='$(printf x)'
 touch -- "$temporary_directory/unsafe-source/homekhelper-1.2.3-linux-x86_64/$malicious_name"
 tar --create --file "$temporary_directory/malicious-name.tar" \
     --directory "$temporary_directory/unsafe-source" homekhelper-1.2.3-linux-x86_64
-"$fixture/tools/release_attest.sh" sign "$temporary_directory/malicious-name.tar" \
-    "$temporary_directory/malicious-name.manifest" "$temporary_directory/malicious-name.sig" \
-    "$temporary_directory/release-key.pem" release-test 1.2.3 linux-x86_64 "$commit"
 mkdir -- "$temporary_directory/malicious-name-destination"
 chmod 0700 "$temporary_directory/malicious-name-destination"
-if "$extracted_package/packaging/verify-release.sh" \
-    "$temporary_directory/malicious-name.tar" "$temporary_directory/malicious-name.manifest" \
-    "$temporary_directory/malicious-name.sig" "$temporary_directory/trust" \
+if verify_archive "$temporary_directory/malicious-name.tar" \
     "$temporary_directory/malicious-name-destination" >/dev/null 2>&1; then
     printf '%s\n' 'verified extraction accepted a shell-metacharacter archive path' >&2
     exit 1

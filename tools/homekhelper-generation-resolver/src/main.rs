@@ -64,19 +64,17 @@ fn verify_selected_generation(root: &Path, generation: &Path) -> Result<()> {
     protected_generation_tree(generation)?;
     protected_path(&generation.join("bin/homekhelperd"))?;
     protected_path(&generation.join("generation.json"))?;
-    let trust = root.join("trusted-generation-public-key");
-    protected_path(&trust)?;
     protected_path(Path::new(COREC))?;
     let output = Command::new(COREC)
         .env_clear()
         .arg("verify")
         .arg(generation)
-        .arg("--trusted-public-key")
-        .arg(trust)
+        .arg("--installed-root")
+        .arg(root)
         .output()
-        .context("verify selected signed generation with corec")?;
+        .context("verify selected generation payload hashes and platform with corec")?;
     if !output.status.success() {
-        bail!("selected generation failed signature, payload or platform verification")
+        bail!("selected generation failed payload or platform verification")
     }
     let verified_id: Uuid = std::str::from_utf8(&output.stdout)?
         .trim()
@@ -126,7 +124,7 @@ struct Cli {
     /// Link atomically replaced with the selected daemon executable.
     #[arg(long, default_value = "/run/homekhelper/current-daemon")]
     runtime_link: PathBuf,
-    /// OS-package daemon used only before the first signed generation is installed.
+    /// OS-package daemon used only before the first managed generation is installed.
     #[arg(long, default_value = "/usr/bin/homekhelperd")]
     fallback_daemon: PathBuf,
     /// Execute the already root-resolved runtime daemon link. This is used by the unprivileged
