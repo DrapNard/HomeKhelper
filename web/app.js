@@ -74,10 +74,10 @@ function createBloom({ state = 'idle', label = '', progress } = {}) {
   const gradient = document.createElementNS(namespace, 'linearGradient');
   gradient.id = `${instanceId}-gradient`;
   gradient.setAttribute('gradientUnits', 'userSpaceOnUse');
-  gradient.setAttribute('x1', '19');
-  gradient.setAttribute('y1', '19');
-  gradient.setAttribute('x2', '121');
-  gradient.setAttribute('y2', '121');
+  gradient.setAttribute('x1', '-51');
+  gradient.setAttribute('y1', '-51');
+  gradient.setAttribute('x2', '51');
+  gradient.setAttribute('y2', '51');
   for (const [offset, color] of [
     ['0%', 'var(--bloom-start)'],
     ['50%', 'var(--bloom-middle)'],

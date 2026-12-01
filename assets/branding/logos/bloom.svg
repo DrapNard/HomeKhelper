@@ -5,7 +5,7 @@
   aria-label="HomeKhelper Bloom"
 >
   <defs>
-    <linearGradient id="bloom-gradient" gradientUnits="userSpaceOnUse" x1="19" y1="19" x2="121" y2="121">
+    <linearGradient id="bloom-gradient" gradientUnits="userSpaceOnUse" x1="-51" y1="-51" x2="51" y2="51">
       <stop offset="0%" stop-color="#A5CAFA" />
       <stop offset="50%" stop-color="#B9AFF5" />
       <stop offset="100%" stop-color="#D8B4F4" />
