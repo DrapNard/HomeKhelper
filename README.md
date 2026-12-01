@@ -31,7 +31,23 @@ The four-petal Bloom mark represents separate modules connected as one personal 
 
 See the [Bloom design reference](docs/design/bloom.md) for the mark, palette, motion rules and accessibility requirements.
 
-The repository includes reusable [gradient and monochrome marks](assets/branding/logos/) and a [social preview graphic](assets/branding/social/homekhelper-social.svg). Product screenshots and interaction demos will be added from a running, sanitized build; the social graphic is artwork, not a screenshot of the UI.
+The repository includes reusable [gradient and monochrome marks](assets/branding/logos/) and a [social preview graphic](assets/branding/social/homekhelper-social.svg). The social graphic is artwork; the real interface captures are shown below.
+
+## Interface preview
+
+These are real browser captures from a local HomeKhelper development instance. The launcher cards and file entries are temporary demo data; the external app URLs are examples, and no container workloads were started. The short tour is assembled from the captures rather than recorded as a live installation walkthrough.
+
+<p align="center">
+  <img src="docs/media/screenshots/home-dashboard.png" alt="HomeKhelper home dashboard with app shortcuts and system widgets" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/media/screenshots/apps.png" alt="HomeKhelper app launcher management" width="100%" />
+</p>
+
+[![Short HomeKhelper interface tour](docs/media/demos/homekhelper-ui-tour.gif)](docs/media/demos/homekhelper-ui-tour.webm)
+
+The tour is also available as [WebM video](docs/media/demos/homekhelper-ui-tour.webm).
 
 ## How it is built
 
@@ -52,7 +68,7 @@ The core owns shared infrastructure such as identity, policy enforcement, plugin
 
 The repository contains a working development build and foundations for local accounts, groups, central ACL checks, cookie/CSRF sessions, OIDC, app and file workflows, plugin operations, Linux installation and generation management. The exact support level differs by provider and platform; consult the [implementation status](IMPLEMENTATION_STATUS.md) and [roadmap](ROADMAP.md) before relying on a feature.
 
-The Debian installation and update path is being aligned with public GitHub Releases and their published asset digests. Until a release is published and the Debian qualification is complete, this README does not present a one-line production install command.
+The Debian bootstrap and installer now verify downloads against SHA-256 digests published by the fixed public GitHub Releases API. The repository has not published a release yet, so the one-line install command becomes usable after the first Linux release assets are built and published from an annotated version tag.
 
 ## Getting started
 
