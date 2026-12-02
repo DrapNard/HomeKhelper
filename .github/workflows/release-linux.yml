@@ -50,6 +50,11 @@ jobs:
               "$release_version" "$workspace_version" >&2
             exit 1
           }
+          # checkout pins the detached HEAD by commit SHA, which can replace the annotated
+          # local tag ref with its peeled commit. Re-fetch the actual remote ref before checking
+          # its object type so lightweight tags are still rejected reliably.
+          git fetch --force --no-tags origin \
+            "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
           [[ $(uname -m) == "$EXPECTED_ARCH" ]] || {
             printf 'wrong native runner: expected %s, got %s\n' "$EXPECTED_ARCH" "$(uname -m)" >&2
             exit 1

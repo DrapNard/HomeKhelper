@@ -875,6 +875,7 @@ def check_verified_debian_release_path() -> None:
         "tools/release_package.sh",
         "packaging/verify-release.sh",
         'cmp --silent "$payload_manifest" "$package_root/CORE-PAYLOADS.json"',
+        'git fetch --force --no-tags origin',
         'sha256sum --check --strict "$(basename "$payload_checksum")"',
         "gh release create",
         "gh release upload",
