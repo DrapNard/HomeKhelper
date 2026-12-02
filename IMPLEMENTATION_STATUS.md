@@ -12,7 +12,7 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   the public `DrapNard/HomeKhelper` GitHub Releases API over HTTPS. This trusts GitHub and that
   repository for the published bytes; it is not an independent builder-provenance proof. Release
   `v0.0.1-alpha.3` has published x86-64 and ARM64 archives with SHA-256 assets and core payload
-  manifests. The forthcoming `v0.0.1-alpha.4` includes the updated cross-distro bootstrap and
+  manifests. Release `v0.0.1-alpha.4` includes the updated cross-distro bootstrap and
   minimal/max built-in plugin profiles.
 - The plugin catalog format can bind entries to exact public GitHub repositories/commits and
   compare declared source/payload hashes. The official catalog and plugin packages are not

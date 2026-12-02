@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/main/packaging
 Source mode builds the selected public GitHub tag locally. The `v0.0.1-alpha.3` source predates the
 Arch installer and plugin profiles, so use it with `--profile max` on Debian 13 or Fedora.
 
-The upcoming `v0.0.1-alpha.4` release adds the current installer and binary installation path:
+The published `v0.0.1-alpha.4` release adds the current installer and binary installation path:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/v0.0.1-alpha.4/packaging/bootstrap-linux.sh \

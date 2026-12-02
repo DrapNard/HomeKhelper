@@ -29,7 +29,7 @@ Run only the capabilities you need, keep control over your data, and extend the 
 ## Getting started
 
 > [!IMPORTANT]
-> HomeKhelper is currently **pre-alpha**. Interfaces and formats may change. The latest published build is `v0.0.1-alpha.3`; this release remains experimental. Use an isolated development environment and maintain independent backups of important data.
+> HomeKhelper is currently **pre-alpha**. Interfaces and formats may change. The latest published build is [`v0.0.1-alpha.4`](https://github.com/DrapNard/HomeKhelper/releases/tag/v0.0.1-alpha.4); this release remains experimental. Use an isolated development environment and maintain independent backups of important data.
 
 ### Install HomeKhelper
 
