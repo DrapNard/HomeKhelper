@@ -622,6 +622,10 @@ if [[ $boot_recovery != true ]]; then
                 # enablement is sufficient; restarting it here would recurse into this helper.
                 continue
             else
+                # A failed candidate may have exhausted systemd's restart limit before rollback.
+                # Clear that transient failure state so the restored unit can start normally.
+                systemctl reset-failed "$unit" >/dev/null 2>&1 \
+                    || fail "cannot clear failed state for restored $unit"
                 systemctl restart "$unit" >/dev/null 2>&1 || fail "cannot restart restored $unit"
             fi
             systemctl is-active --quiet "$unit" || fail "restored service did not remain active: $unit"

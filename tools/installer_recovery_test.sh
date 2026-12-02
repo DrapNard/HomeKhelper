@@ -293,7 +293,11 @@ grep -Fxq 'previous artifact inventory' \
 [[ ! -e $success_root/usr/bin/homekhelper-generation-resolver ]]
 [[ ! -e $success_root/var/tmp/$success_transaction ]]
 grep -Fxq 'daemon-reload' "$TEST_SYSTEMCTL_LOG"
+grep -Fxq 'reset-failed homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq 'restart homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
+reset_failed_line=$(grep -nFx 'reset-failed homekhelperd.service' "$TEST_SYSTEMCTL_LOG" | cut -d: -f1)
+restart_line=$(grep -nFx 'restart homekhelperd.service' "$TEST_SYSTEMCTL_LOG" | cut -d: -f1)
+(( reset_failed_line < restart_line ))
 grep -Fxq 'enable homekhelperd.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq 'stop homekhelper-privileged.service' "$TEST_SYSTEMCTL_LOG"
 grep -Fxq -- "-f -- $success_root/usr/bin/homekhelperd" "$TEST_SYNC_LOG"
