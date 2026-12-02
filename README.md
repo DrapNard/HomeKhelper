@@ -33,21 +33,16 @@ Run only the capabilities you need, keep control over your data, and extend the 
 
 ### Install HomeKhelper
 
-For a Debian 13 test server with `/var/lib` already on Btrfs, install the minimal profile from the
-latest pre-release:
+On a Linux host with `/var/lib` already on Btrfs, launch the small installer menu:
 
 ```bash
-curl --proto '=https' --proto-redir '=https' -fsSL \
-  https://raw.githubusercontent.com/DrapNard/HomeKhelper/v0.0.1-alpha.4/packaging/bootstrap-linux.sh \
-  | sudo bash -s -- --version 0.0.1-alpha.4 --mode binary --profile minimal --enable
+curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/main/install.sh | sudo bash
 ```
 
-> [!NOTE]
-> Binary mode verifies the archive against the SHA-256 digest returned by GitHub's HTTPS Releases
-> API. Source mode installs Rust 1.97.1 in a temporary build account, builds the selected tag,
-> installs HomeKhelper, then removes the temporary toolchain and account. Review the
-> [bootstrap script](packaging/bootstrap-linux.sh) and [package setup](packaging/linux-package-manager.sh)
-> before running them as root.
+Choose a prebuilt install or a source build, then select the minimal or full built-in plugin
+profile. With no terminal attached, it uses the prebuilt minimal profile and enables the services.
+Prebuilt downloads are checked against GitHub's HTTPS release SHA-256 digest. Source builds use a
+temporary unprivileged account and the pinned Rust 1.97.1 toolchain.
 
 The bootstrap detects Debian 13, Fedora or Arch and uses `apt`, `dnf` or `pacman` for the required
 packages. Debian 13 is the current validation target; Fedora and Arch support in the new bootstrap

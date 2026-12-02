@@ -2,6 +2,18 @@
 
 ## Linux bootstrap
 
+For the short interactive installer, use the platform-neutral repository entry point:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/main/install.sh | sudo bash
+```
+
+It detects the latest public release and presents a small menu for prebuilt binaries or a local
+source build, minimal or full built-in plugins, and whether to enable the service. In a noninteractive
+shell it defaults to prebuilt binaries, the minimal profile, and enabling the service. It dispatches
+to the tagged Linux bootstrap for Debian 13, Fedora, or Arch. All require systemd and Btrfs on
+`/var/lib`; the bootstrap never formats or converts a disk.
+
 The current bootstrap supports Debian 13, Fedora and Arch Linux on a systemd host with `/var/lib`
 already on Btrfs. It detects the distribution and installs prerequisites through `apt`, `dnf`, or
 `pacman`. The published `v0.0.1-alpha.3` source tag can be built on Debian 13 or Fedora:
