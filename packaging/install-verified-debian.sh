@@ -10,13 +10,13 @@ usage() {
     help=$(cat <<'EOF'
 Usage: sudo packaging/install-verified-debian.sh \
   --archive RELEASE.tar --expected-sha256 SHA256 [--enable] \
-  [--allow-unsupported-filesystem] [--verify-only]
+  [--profile minimal|max] [--allow-unsupported-filesystem] [--verify-only]
 
 For online installs, the expected digest is obtained from the fixed GitHub Releases API over HTTPS.
 For offline installs, obtain the expected digest independently and verify it before proceeding.
 The archive is checked before extraction.
-The verified package must contain a Debian or Fedora installer. Fedora support requires a release
-that includes a reviewed SELinux policy; until then this installer fails closed under enforcing SELinux.
+The verified package must contain an installer for Debian, Fedora or Arch Linux. This installer
+fails closed under enforcing SELinux until a reviewed HomeKhelper policy is shipped.
 The filesystem override is only for disposable integration tests and development systems.
 --verify-only validates and extracts the release in a private temporary directory, then exits
 without checking the host distribution or invoking its installer. It does not require root.
@@ -31,17 +31,21 @@ expected_sha256=''
 enable_services=false
 allow_unsupported_filesystem=false
 verify_only=false
+plugin_profile=''
 while (($#)); do
     case "$1" in
         --archive) (($# >= 2)) || fail '--archive requires a file'; archive=$2; shift 2 ;;
         --expected-sha256) (($# >= 2)) || fail '--expected-sha256 requires a SHA-256 digest'; expected_sha256=$2; shift 2 ;;
         --enable) enable_services=true; shift ;;
+        --profile) (($# >= 2)) || fail '--profile requires minimal or max'; plugin_profile=$2; shift 2 ;;
         --allow-unsupported-filesystem) allow_unsupported_filesystem=true; shift ;;
         --verify-only) verify_only=true; shift ;;
         --help) usage 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
 done
+[[ -z $plugin_profile || $plugin_profile == minimal || $plugin_profile == max ]] \
+    || fail '--profile must be either minimal or max'
 
 if [[ $verify_only == true ]]; then
     [[ $enable_services == false ]] || fail '--verify-only cannot be combined with --enable'
@@ -105,7 +109,8 @@ fi
 case "${ID:-}" in
     debian) installer="$package_root/packaging/install-debian.sh" ;;
     fedora) installer="$package_root/packaging/install-fedora.sh" ;;
-    *) fail "unsupported Linux distribution: ${ID:-unknown}; supported distributions are Debian 13 and Fedora" ;;
+    arch) installer="$package_root/packaging/install-arch.sh" ;;
+    *) fail "unsupported Linux distribution: ${ID:-unknown}; supported distributions are Debian 13, Fedora and Arch Linux" ;;
 esac
 artifacts="$package_root/artifacts"
 [[ -f $installer && ! -L $installer && -x $installer ]] || fail 'verified installer for this distribution is missing'
@@ -113,14 +118,21 @@ artifacts="$package_root/artifacts"
 
 if [[ $enable_services == true ]]; then
     if [[ $allow_unsupported_filesystem == true ]]; then
-        "$installer" --artifacts "$artifacts" --enable --allow-unsupported-filesystem
+        installer_arguments=(--artifacts "$artifacts" --enable --allow-unsupported-filesystem)
     else
-        "$installer" --artifacts "$artifacts" --enable
+        installer_arguments=(--artifacts "$artifacts" --enable)
     fi
 else
     if [[ $allow_unsupported_filesystem == true ]]; then
-        "$installer" --artifacts "$artifacts" --allow-unsupported-filesystem
+        installer_arguments=(--artifacts "$artifacts" --allow-unsupported-filesystem)
     else
-        "$installer" --artifacts "$artifacts"
+        installer_arguments=(--artifacts "$artifacts")
     fi
 fi
+if [[ -n $plugin_profile ]] \
+    && grep --fixed-strings --quiet -- '--profile)' "$installer"; then
+    installer_arguments+=(--profile "$plugin_profile")
+elif [[ $plugin_profile == minimal ]]; then
+    fail "the selected release installer does not support the minimal plugin profile"
+fi
+"$installer" "${installer_arguments[@]}"

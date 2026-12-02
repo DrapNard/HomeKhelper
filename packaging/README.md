@@ -1,26 +1,61 @@
 # Service installation templates
 
-## Debian bootstrap
+## Linux bootstrap
 
-For a Debian 13 host whose `/var/lib` is already on Btrfs, install a published version with one
-command (replace `1.0.0` with an existing public GitHub Release tag):
+The current bootstrap supports Debian 13, Fedora and Arch Linux on a systemd host with `/var/lib`
+already on Btrfs. It detects the distribution and installs prerequisites through `apt`, `dnf`, or
+`pacman`. The published `v0.0.1-alpha.3` source tag can be built on Debian 13 or Fedora:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/main/packaging/bootstrap-debian.sh \
-  | sudo bash -s -- --version 1.0.0 --enable
+curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/main/packaging/bootstrap-linux.sh \
+  | sudo bash -s -- --version 0.0.1-alpha.3 --mode source --profile max --enable
 ```
 
-The bootstrap checks `/var/lib` is already Btrfs before installing prerequisites, installs only
-missing `acl`, `btrfs-progs`, `ca-certificates`, `curl` and `python3` packages from configured APT
-sources, and fetches its small helper scripts from the exact selected tag over HTTPS. It never
-formats or converts a disk. Review the bootstrap source before running it as root.
+Source mode builds the selected public GitHub tag locally. The `v0.0.1-alpha.3` source predates the
+Arch installer and plugin profiles, so use it with `--profile max` on Debian 13 or Fedora.
 
-**No public release is published yet.** The command will work after a maintainer pushes an annotated
-`vVERSION` tag and the release workflow publishes the Debian/Linux archives. The workflow builds
-native x86-64 and ARM64 artifacts, verifies each package, creates a draft release, uploads the
-archives and SHA-256 files, then publishes it. The installer checks the archive against the
-SHA-256 digest returned by GitHub's HTTPS Releases API; it does not depend on a separate signing
-authority. Existing releases are never overwritten by the workflow.
+The upcoming `v0.0.1-alpha.4` release adds the current installer and binary installation path:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/v0.0.1-alpha.4/packaging/bootstrap-linux.sh \
+  | sudo bash -s -- --version 0.0.1-alpha.4 --mode binary --profile minimal --enable
+```
+
+Binary mode downloads the matching release archive and checks its SHA-256 against the digest
+returned by GitHub's HTTPS Releases API.
+`--profile minimal` loads only `system.core`, `apps.core`,
+`files.core`, and `audit.core`. Use `--profile max` to keep the full built-in plugin set available,
+subject to host support and each provider's explicit runtime configuration. This does not install
+or start optional services such as Docker, VPN, DNS, or a reverse proxy. External generation
+plugins remain available in either profile. The default profile is `max`.
+
+For a newer tag that includes the current installer, the source-build command is:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DrapNard/HomeKhelper/main/packaging/bootstrap-linux.sh \
+  | sudo bash -s -- --version VERSION --mode source --profile max --enable
+```
+
+Source mode installs native build prerequisites through `apt`, `dnf`, or `pacman`, then installs
+the pinned Rust 1.97.1 toolchain in a temporary unprivileged build account. It clones the exact
+`vVERSION` GitHub tag and uses all CPUs available to the process by default. To limit parallel
+compilation, use `--build-jobs 4` (replace `4` with the desired number); `--use-all-cpus` explicitly
+selects the default. Only the final system installation is performed as root. The temporary
+source tree, Rust toolchain, and build account are removed afterward. On Arch, pacman performs its
+normal full system sync/upgrade when adding packages to avoid a partial upgrade. Prebuilt mode is
+recommended when a published archive is available.
+
+Both modes check that `/var/lib` is already Btrfs before installing packages or changing the
+system. The read-only `check-compatibility.sh` preflight reports the distribution and checks CPU
+architecture, Btrfs, systemd and the OpenSSL 3 runtime. It also reports CPU count, detected RAM and
+free space as informational figures; it does not guess a minimum requirement or run disk tests.
+The bootstrap never formats or converts a disk. Review the bootstrap and source-build scripts
+before running them as root.
+
+The release workflow builds native x86-64 and ARM64 artifacts, verifies each package, and refuses
+to publish until a curated `docs/releases/vVERSION.md` patch-note file exists. Release descriptions
+are for users; build logs, test transcripts, internal task instructions, and prompt text stay out of
+them. Releases are pre-releases when their tag contains a prerelease suffix.
 
 The online installer asks the fixed `DrapNard/HomeKhelper` GitHub Releases API for the exact tag
 and platform asset. It checks the HTTPS response, exact tag, canonical download URL, asset size,
@@ -39,8 +74,9 @@ sudo packaging/install-verified-debian.sh \
   --expected-sha256 64_CHARACTER_SHA256_DIGEST --enable
 ```
 
-The wrapper dispatches to the Debian or Fedora installer selected from `/etc/os-release`. The Linux
-release package contains the HTTPS entry point and target-matching binaries. One invocation installs
+The wrapper dispatches to the Debian, Fedora or Arch installer selected from `/etc/os-release` when
+the selected tag includes that platform's installer. The Linux release package contains the HTTPS
+entry point and target-matching binaries. One invocation installs
 the complete HomeKhelper service set, including `/usr/bin/homekhelper-buildd` and
 `homekhelper-buildd@.service`; no separate build-worker installer is needed. The daemon's restricted
 privileged helper starts it with an opaque job ID; the browser never calls systemd directly.
@@ -51,6 +87,9 @@ repository or a previously installed release, never from an unverified archive.
 This installs the daemon and its isolated `homekhelper-buildd@.service` worker. The **Server
 settings → Updates** page submits system generations and trusted plugin builds through the daemon
 API; it never invokes shell commands from the browser.
+The worker also exposes a read-only host check, available after installation as
+`homekhelper-buildd --compatibility-check` or `homekhelper-buildd --compatibility-check --json`.
+It runs without root for this command and exits non-zero if a required compatibility check fails.
 For core updates, the page first refreshes the root-pinned GitHub digest snapshot, downloads and
 stages the matching release as a hash-only generation, then presents a separate **Install
 generation** action. Activation remains the administrator's explicit choice and uses the existing
@@ -87,7 +126,7 @@ The raw installer separately checks the systemd, Btrfs, and ACL tools
 needed by the selected host configuration.
 
 The lower-level `install-debian.sh` accepts an artifact directory for development and VM testing on
-Debian 13 or Fedora (`install-fedora.sh` is the Fedora entry point);
+Debian 13, Fedora or Arch Linux (`install-fedora.sh` and `install-arch.sh` are distribution entry points);
 calling it directly does not authenticate a release archive. It
 creates the dedicated `homekhelper` service account, private Btrfs state subvolume, and service units;
 `homekhelperd` never runs as root. The installer refuses non-Btrfs managed state by default. Its
@@ -123,7 +162,7 @@ paths untouched and preserves snapshots whose manifest is missing or invalid for
 
 ## Linux / systemd
 
-On Debian 13 and Fedora, the production path is the GitHub-digest release wrapper above. Fedora's
+On Debian 13, Fedora and Arch Linux, the production path is the GitHub-digest release wrapper above. Fedora's
 default SELinux enforcing configuration remains unsupported until a reviewed HomeKhelper policy is published.
 For isolated development
 or VM integration tests only, the raw installer can accept local build artifacts:

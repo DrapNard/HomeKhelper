@@ -164,7 +164,12 @@ jobs:
           fi
           release_flags=(--draft --verify-tag --title "HomeKhelper $RELEASE_TAG")
           if [[ $release_version == *-* ]]; then release_flags+=(--prerelease); fi
+          notes_file="docs/releases/$RELEASE_TAG.md"
+          [[ -f $notes_file && ! -L $notes_file && -s $notes_file ]] || {
+            printf 'curated patch notes are required before publishing: %s\n' "$notes_file" >&2
+            exit 1
+          }
           gh release create "$RELEASE_TAG" "${release_flags[@]}" \
-            --notes "Linux release for Debian 13 and compatible systemd hosts. Each archive is published as a GitHub Release asset; the installer verifies GitHub's HTTPS SHA-256 asset digest before extraction. No separate signing authority is used. Read the installation and recovery notes in the repository before installing."
+            --notes-file "$notes_file"
           gh release upload "$RELEASE_TAG" "$assets_directory"/*
           gh release edit "$RELEASE_TAG" --draft=false

@@ -2,7 +2,7 @@
 
 HomeKhelper remains **pre-alpha**. This file tracks verified implementation evidence; it is not a release promise. A passing unit/build test does not imply production readiness.
 
-## Current artifact trust and Linux scope — 2026-12-01
+## Current artifact trust and Linux scope — 2026-12-02
 
 - Current generation format v3 is hash-only: the manifest records SHA-256 payload hashes and
   platform/source metadata, and the installer/runtime recheck those payloads. There is no
@@ -10,8 +10,10 @@ HomeKhelper remains **pre-alpha**. This file tracks verified implementation evid
   from the protected managed root for local rollback compatibility; imported v2 bundles are refused.
 - The Debian online installer checks the downloaded system archive against the digest supplied by
   the public `DrapNard/HomeKhelper` GitHub Releases API over HTTPS. This trusts GitHub and that
-  repository for the published bytes; it is not an independent builder-provenance proof. No public
-  release asset has been published, so there is not yet a release-backed one-command installation.
+  repository for the published bytes; it is not an independent builder-provenance proof. Release
+  `v0.0.1-alpha.3` has published x86-64 and ARM64 archives with SHA-256 assets and core payload
+  manifests. The forthcoming `v0.0.1-alpha.4` includes the updated cross-distro bootstrap and
+  minimal/max built-in plugin profiles.
 - The plugin catalog format can bind entries to exact public GitHub repositories/commits and
   compare declared source/payload hashes. The official catalog and plugin packages are not
   published, plugin installation is not wired as a supported admin path, and the GitHub release
@@ -24,8 +26,8 @@ Older dated entries below preserve what was tested and what remained open at tha
 particular, statements that production signing keys, signer provisioning, or a signed current
 candidate were still required describe the former acceptance-signature workflow; they are not
 current release requirements. Current release integrity uses GitHub's HTTPS release digest and
-the hash-only generation format described above. Debian single-node release qualification and
-publication of a public release asset are still open.
+the hash-only generation format described above. Debian single-node release qualification remains
+in progress; the published pre-release is experimental and does not imply production readiness.
 
 ## Compose runtime aliases — `e62fca9` — 2026-12-01
 

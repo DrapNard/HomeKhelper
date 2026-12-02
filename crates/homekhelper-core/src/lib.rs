@@ -11,7 +11,7 @@ use homekhelper_state::StateStore;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -1725,6 +1725,7 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
 pub struct PluginManager {
     // Plugin registration is an administrative operation, not a hot path.
     plugins: RwLock<HashMap<String, Arc<dyn Plugin>>>,
+    builtin_plugin_allowlist: RwLock<Option<HashSet<String>>>,
     events: EventBus,
     state: StateStore,
     host_os: String,
@@ -1742,14 +1743,44 @@ impl PluginManager {
     ) -> Self {
         Self {
             plugins: RwLock::new(HashMap::new()),
+            builtin_plugin_allowlist: RwLock::new(None),
             events,
             state,
             host_os: host_os.into(),
         }
     }
 
+    /// Restrict built-in modules registered after this call. External generation plugins use
+    /// `register_external` and remain independent of the installation profile.
+    pub fn set_builtin_plugin_allowlist(&self, plugin_ids: impl IntoIterator<Item = String>) {
+        *self
+            .builtin_plugin_allowlist
+            .write()
+            .expect("plugin profile lock poisoned") = Some(plugin_ids.into_iter().collect());
+    }
+
     pub async fn register(&self, plugin: Arc<dyn Plugin>) -> Result<()> {
+        self.register_with_profile(plugin, false).await
+    }
+
+    /// Register an independently installed plugin, regardless of the built-in installation
+    /// profile. The caller must enforce the generation's own integrity and dependency checks.
+    pub async fn register_external(&self, plugin: Arc<dyn Plugin>) -> Result<()> {
+        self.register_with_profile(plugin, true).await
+    }
+
+    async fn register_with_profile(&self, plugin: Arc<dyn Plugin>, external: bool) -> Result<()> {
         let meta = plugin.metadata();
+        if !external
+            && self
+                .builtin_plugin_allowlist
+                .read()
+                .expect("plugin profile lock poisoned")
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&meta.id))
+        {
+            return Ok(());
+        }
         if meta.plugin_api_version != PLUGIN_API_VERSION {
             return Err(anyhow!(
                 "plugin {} requires unsupported host API version {}",

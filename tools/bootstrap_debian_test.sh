@@ -23,13 +23,17 @@ if PATH="$temporary_directory/bin:$PATH" "$root_directory/packaging/bootstrap-de
 fi
 # shellcheck source=/dev/null
 source /etc/os-release
-if [[ ${ID:-} == debian ]]; then
-    grep --fixed-strings --quiet 'requires Btrfs on /var/lib' "$temporary_directory/output" \
-        || { cat "$temporary_directory/output" >&2; exit 1; }
-else
-    grep --fixed-strings --quiet 'supports Debian only' "$temporary_directory/output" \
-        || { cat "$temporary_directory/output" >&2; exit 1; }
-fi
+case "${ID:-}" in
+    debian|fedora|arch)
+        grep --fixed-strings --quiet 'requires Btrfs on /var/lib' "$temporary_directory/output" \
+            || { cat "$temporary_directory/output" >&2; exit 1; }
+        ;;
+    *)
+        grep --fixed-strings --quiet 'supported distributions: Debian 13, Fedora, Arch Linux' \
+            "$temporary_directory/output" \
+            || { cat "$temporary_directory/output" >&2; exit 1; }
+        ;;
+esac
 [[ ! -e $temporary_directory/apt-was-called ]] \
     || { printf '%s\n' 'bootstrap attempted package installation before filesystem preflight' >&2; exit 1; }
 
@@ -38,8 +42,8 @@ if "$root_directory/packaging/bootstrap-debian.sh" --version '../latest' \
     printf '%s\n' 'expected invalid release version rejection' >&2
     exit 1
 fi
-grep --fixed-strings --quiet 'Usage: sudo packaging/bootstrap-debian.sh' "$temporary_directory/invalid-version"
+grep --fixed-strings --quiet 'Usage: sudo packaging/bootstrap-linux.sh' "$temporary_directory/invalid-version"
 
-"$root_directory/packaging/bootstrap-debian.sh" --help \
+"$root_directory/packaging/bootstrap-linux.sh" --help \
     | grep --fixed-strings --quiet -- '--version VERSION'
 printf '%s\n' 'Debian bootstrap preflight tests passed.'

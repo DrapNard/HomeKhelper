@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install pre-built HomeKhelper artifacts on Debian 13 or Fedora. It never builds software,
-# formats disks, installs providers, or exposes a network listener.
+# Shared systemd installer for Debian 13, Fedora and Arch Linux. Source builds are handled by the
+# Linux bootstrap before this privileged installer is invoked.
 set -euo pipefail
 umask 022
 
@@ -21,10 +21,11 @@ artifacts=''
 enable_services=false
 allow_unsupported_filesystem=false
 recover_only=false
+plugin_profile=''
 
 usage() {
     cat <<'USAGE'
-Usage: sudo packaging/install-debian.sh --artifacts DIRECTORY [--enable] [--allow-unsupported-filesystem]
+Usage: sudo packaging/install-debian.sh --artifacts DIRECTORY [--profile minimal|max] [--enable] [--allow-unsupported-filesystem]
        sudo packaging/install-debian.sh --recover
 
 DIRECTORY must contain executable homekhelperd, homekhelper-privileged,
@@ -135,6 +136,7 @@ wait_for_daemon_health() {
 while (($#)); do
     case "$1" in
         --artifacts) (($# >= 2)) || fail '--artifacts requires a directory'; artifacts=$2; shift 2 ;;
+        --profile) (($# >= 2)) || fail '--profile requires minimal or max'; plugin_profile=$2; shift 2 ;;
         --enable) enable_services=true; shift ;;
         --recover) recover_only=true; shift ;;
         --allow-unsupported-filesystem) allow_unsupported_filesystem=true; shift ;;
@@ -144,6 +146,8 @@ while (($#)); do
 done
 
 [[ $EUID -eq 0 ]] || fail 'run this installer as root'
+[[ -z $plugin_profile || $plugin_profile == minimal || $plugin_profile == max ]] \
+    || fail '--profile must be either minimal or max'
 command -v flock >/dev/null || fail 'flock is required to serialize installer and recovery transactions'
 command -v python3 >/dev/null \
     || fail 'python3 is required for structured health checks and installation diagnostics'
@@ -175,7 +179,8 @@ recovery_helper="$template_directory/recover-debian-install.sh"
 [[ -f $recovery_helper && ! -L $recovery_helper && -x $recovery_helper ]] \
     || fail 'installer recovery helper is missing'
 if [[ $recover_only == true ]]; then
-    [[ -z $artifacts && $enable_services == false && $allow_unsupported_filesystem == false ]] \
+    [[ -z $artifacts && $enable_services == false && $allow_unsupported_filesystem == false \
+        && -z $plugin_profile ]] \
         || fail '--recover cannot be combined with install options'
     "$recovery_helper" --recover --lock-held
     exit 0
@@ -198,38 +203,40 @@ done
 case "${ID:-}" in
     debian) [[ ${VERSION_ID:-} == 13* ]] || fail 'this installer supports Debian 13 only' ;;
     fedora) [[ ${VERSION_ID:-} =~ ^[0-9]+$ ]] || fail 'could not determine Fedora release version' ;;
-    *) fail 'this installer supports Debian 13 and Fedora only' ;;
+    arch) ;;
+    *) fail 'this installer supports Debian 13, Fedora and Arch Linux only' ;;
 esac
 command -v systemctl >/dev/null || fail 'systemd is required'
 command -v systemd-analyze >/dev/null || fail 'systemd-analyze is required'
 command -v findmnt >/dev/null || fail 'findmnt is required'
 command -v timeout >/dev/null || fail 'coreutils timeout is required for bounded daemon health checks'
-command -v setfacl >/dev/null || fail 'the ACL tools are required for managed Btrfs backup snapshots (install acl on Debian or acl on Fedora)'
+command -v setfacl >/dev/null || fail 'the ACL tools are required for managed Btrfs backup snapshots (install the acl package)'
 
-# The packaged Linux binaries link against OpenSSL 3. Fedora 45 has moved its default OpenSSL
-# runtime to 4 and ships the ABI-compatible OpenSSL 3 libraries as `openssl3-libs`; older Fedora
-# releases commonly provide libssl.so.3 through `openssl-libs`. Check the actual ABI before any
-# installation changes, rather than relying on a package name that differs by Fedora release.
-if [[ ${ID:-} == fedora ]]; then
-    command -v ldconfig >/dev/null || fail 'ldconfig is required to check the Fedora OpenSSL runtime'
-    if ! ldconfig -p 2>/dev/null | awk '$1 == "libssl.so.3" { found = 1 } END { exit !found }'; then
-        fail 'Fedora OpenSSL 3 runtime is missing; install openssl-libs (Fedora 45 provides it as openssl3-libs)'
-    fi
+openssl3_runtime_found=false
+if command -v ldconfig >/dev/null \
+    && ldconfig -p 2>/dev/null | awk '$1 == "libssl.so.3" { found = 1 } END { exit !found }'; then
+    openssl3_runtime_found=true
+elif [[ -e /usr/lib/x86_64-linux-gnu/libssl.so.3 \
+    || -e /usr/lib/aarch64-linux-gnu/libssl.so.3 \
+    || -e /usr/lib64/libssl.so.3 ]]; then
+    openssl3_runtime_found=true
 fi
+[[ $openssl3_runtime_found == true ]] \
+    || fail 'the HomeKhelper release requires the OpenSSL 3 runtime (libssl.so.3)'
 
-# Fedora normally runs SELinux in enforcing mode. HomeKhelper does not yet ship a reviewed,
-# versioned SELinux policy module; never disable or weaken SELinux as an installer side effect.
-# A Fedora release is supported only where SELinux is absent or explicitly non-enforcing until
-# that policy is part of a signed release.
-if [[ ${ID:-} == fedora ]]; then
-    command -v selinuxenabled >/dev/null \
-        || fail 'policycoreutils is required to check Fedora SELinux state'
-    if selinuxenabled; then
-        command -v getenforce >/dev/null \
-            || fail 'could not determine Fedora SELinux mode; refusing installation'
-        [[ $(getenforce) != Enforcing ]] \
-            || fail 'Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy, which has not passed Fedora service integration validation or shipped in this release; SELinux was left unchanged'
-    fi
+# No supported distro may install into an enforcing SELinux host until a reviewed HomeKhelper
+# policy exists. Detect SELinux by its userspace tool or kernel interface and never weaken it.
+selinux_active=false
+if command -v selinuxenabled >/dev/null 2>&1; then
+    selinuxenabled && selinux_active=true
+elif [[ -r /sys/fs/selinux/enforce && $(< /sys/fs/selinux/enforce) == 1 ]]; then
+    selinux_active=true
+fi
+if [[ $selinux_active == true ]]; then
+    command -v getenforce >/dev/null \
+        || fail 'cannot determine SELinux mode; refusing installation'
+    [[ $(getenforce) != Enforcing ]] \
+        || fail 'SELinux enforcing mode needs a reviewed HomeKhelper policy, which is not shipped in this release; SELinux was left unchanged'
 fi
 
 filesystem=$(findmnt --noheadings --output FSTYPE --target "$(dirname "$state_directory")" | tr -d '[:space:]')
@@ -425,6 +432,7 @@ cleanup_staging() {
     local status=$?
     trap - EXIT
     [[ -z $inventory_source ]] || rm -f -- "$inventory_source"
+    [[ -z $profile_source ]] || rm -f -- "$profile_source"
     if [[ $transaction_started != true ]]; then
         if [[ $rollback_published == true ]]; then
             rm -rf -- "$rollback_directory"
@@ -435,6 +443,28 @@ cleanup_staging() {
     exit "$status"
 }
 trap cleanup_staging EXIT
+profile_source=''
+if [[ -z $plugin_profile ]]; then
+    existing_profile_file='/etc/homekhelper/plugin-profile.env'
+    if [[ -e $existing_profile_file || -L $existing_profile_file ]]; then
+        [[ -f $existing_profile_file && ! -L $existing_profile_file ]] \
+            || fail 'existing plugin profile must be a regular non-symlink file'
+        profile_line=$(cat -- "$existing_profile_file")
+        case "$profile_line" in
+            HOMEKHELPER_PLUGIN_PROFILE=minimal) plugin_profile=minimal ;;
+            HOMEKHELPER_PLUGIN_PROFILE=max) plugin_profile=max ;;
+            *) fail 'existing plugin profile is invalid; choose --profile minimal or --profile max explicitly' ;;
+        esac
+    else
+        plugin_profile=max
+    fi
+fi
+profile_source=$(mktemp "$install_lock_directory/plugin-profile.XXXXXXXX")
+printf 'HOMEKHELPER_PLUGIN_PROFILE=%s\n' "$plugin_profile" > "$profile_source"
+chmod 0600 "$profile_source"
+plugin_profile_target='/etc/homekhelper/plugin-profile.env'
+install_targets+=("$plugin_profile_target")
+target_sources[$plugin_profile_target]="$profile_source"
 declare -A target_was_present=()
 declare -A active_before=()
 declare -A enabled_before=()
@@ -681,6 +711,13 @@ finish_install() {
         }
         inventory_source=''
     fi
+    if [[ -n $profile_source ]]; then
+        rm -f -- "$profile_source" || {
+            printf '%s\n' 'Could not remove the plugin profile staging file.' >&2
+            if (( status == 0 )); then status=1; fi
+        }
+        profile_source=''
+    fi
     if [[ $rollback_failed == true ]]; then
         printf 'Preserved recovery snapshot: %s\n' "$rollback_directory" >&2
     else
@@ -733,6 +770,7 @@ done
 for unit in "${managed_units[@]}"; do
     install_atomically "$template_directory/systemd/$unit" "$unit_directory/$unit" 0644
 done
+install_atomically "$profile_source" "$plugin_profile_target" 0644
 install_atomically "$inventory_source" "$installed_inventory" 0644
 
 # OpenVPN is an optional provider. Its template units are installed so an explicit provider

@@ -422,10 +422,9 @@ def check_debian_installer() -> None:
         "btrfs-progs is required for a Btrfs installation",
         "the ACL tools are required for managed Btrfs backup snapshots",
         "libssl.so.3",
-        "Fedora OpenSSL 3 runtime is missing; install openssl-libs (Fedora 45 provides it as openssl3-libs)",
-        "this installer supports Debian 13 only",
-        "this installer supports Debian 13 and Fedora only",
-        "Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy",
+        "the HomeKhelper release requires the OpenSSL 3 runtime (libssl.so.3)",
+        "this installer supports Debian 13, Fedora and Arch Linux only",
+        "SELinux enforcing mode needs a reviewed HomeKhelper policy, which is not shipped in this release",
         "python3 is required for structured health checks and installation diagnostics",
         "--artifacts must be a non-symbolic-link directory",
         "missing executable artifact",
@@ -534,18 +533,20 @@ def check_debian_installer() -> None:
 
 
 def check_fedora_selinux_and_runtime_preflight() -> None:
-    """Keep Fedora preflight fail-closed and free of guessed SELinux grants."""
+    """Keep Linux SELinux preflight fail-closed and free of guessed grants."""
     installer = (ROOT / "packaging/install-debian.sh").read_text()
-    runtime_check = 'if ! ldconfig -p 2>/dev/null | awk \'$1 == "libssl.so.3"'
+    runtime_check = "openssl3_runtime_found=false"
     first_system_mutation = 'install --directory --owner root --group root --mode 0755 "$generation_directory"'
     if runtime_check not in installer:
         raise RuntimeError("Fedora installer must check the OpenSSL 3 runtime ABI")
     if installer.index(runtime_check) > installer.index(first_system_mutation):
         raise RuntimeError("Fedora OpenSSL runtime check must precede system changes")
     for required in (
-        "if selinuxenabled; then",
+        "if command -v selinuxenabled >/dev/null 2>&1; then",
+        "elif [[ -r /sys/fs/selinux/enforce",
+        "command -v getenforce",
         "$(getenforce) != Enforcing",
-        "Fedora SELinux enforcing mode needs the signed HomeKhelper SELinux policy",
+        "SELinux enforcing mode needs a reviewed HomeKhelper policy, which is not shipped in this release",
     ):
         if required not in installer:
             raise RuntimeError(f"Fedora enforcing-mode guard is missing: {required}")
@@ -841,7 +842,7 @@ def check_verified_debian_release_path() -> None:
     wrapper = (ROOT / "packaging/install-verified-debian.sh").read_text()
     online_installer = (ROOT / "packaging/install-from-url.sh").read_text()
     verifier = (ROOT / "packaging/verify-release.sh").read_text()
-    bootstrap = (ROOT / "packaging/bootstrap-debian.sh").read_text()
+    bootstrap = (ROOT / "packaging/bootstrap-linux.sh").read_text()
     for expected in (
         "--archive RELEASE.tar --expected-sha256 SHA256",
         "homekhelper_validate_release_inputs",
@@ -861,10 +862,12 @@ def check_verified_debian_release_path() -> None:
             raise RuntimeError(f"GitHub online installer is missing: {expected}")
     for expected in (
         "--version VERSION",
+        "--mode binary|source",
         'online_installer="$script_directory/install-from-url.sh"',
-        "btrfs-progs ca-certificates curl python3",
-        "https://raw.githubusercontent.com/DrapNard/HomeKhelper/v$version/packaging",
-        "install-from-url.sh install-verified-debian.sh github-release-download.py verify-release.sh release-inputs.sh",
+        'readonly raw_root="https://raw.githubusercontent.com/DrapNard/HomeKhelper/v$version/packaging"',
+        'support_files=(install-from-url.sh install-verified-debian.sh github-release-download.py verify-release.sh release-inputs.sh)',
+        'install_arguments=(--version "$version")',
+        'source "$package_manager_helper"',
     ):
         if expected not in bootstrap:
             raise RuntimeError(f"Debian bootstrap is missing: {expected}")

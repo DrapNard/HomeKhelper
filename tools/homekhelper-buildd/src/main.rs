@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs,
@@ -35,7 +35,13 @@ const MAX_GENERATION_ARTIFACT_DEPTH: usize = 128;
 )]
 struct Cli {
     /// Opaque UUID identifying the one job in the inbox to process.
-    job_id: Uuid,
+    job_id: Option<Uuid>,
+    /// Print a read-only assessment of the current host and exit.
+    #[arg(long)]
+    compatibility_check: bool,
+    /// Emit the compatibility report as JSON.
+    #[arg(long, requires = "compatibility_check")]
+    json: bool,
     #[arg(long, default_value = default_inbox())]
     inbox: PathBuf,
     #[arg(long, default_value = default_generation_root())]
@@ -162,19 +168,244 @@ struct GenerationIdentity {
     id: Uuid,
 }
 
+#[derive(Serialize)]
+struct CompatibilityReport {
+    compatible: bool,
+    checks: Vec<CompatibilityCheck>,
+}
+
+#[derive(Serialize)]
+struct CompatibilityCheck {
+    category: &'static str,
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+    required: bool,
+}
+
+fn compatibility_report() -> CompatibilityReport {
+    let mut checks = Vec::new();
+    let operating_system = read_os_release("PRETTY_NAME").unwrap_or_else(|| "unknown".into());
+    let is_linux = cfg!(target_os = "linux");
+    add_check(
+        &mut checks,
+        "software",
+        "Operating system",
+        if is_linux { "ok" } else { "fail" },
+        format!(
+            "{operating_system}; a Linux system with the required host configuration is needed"
+        ),
+        true,
+    );
+
+    let architecture = std::env::consts::ARCH;
+    let supported_architecture = matches!(architecture, "x86_64" | "aarch64");
+    add_check(
+        &mut checks,
+        "hardware",
+        "CPU architecture",
+        if supported_architecture { "ok" } else { "fail" },
+        format!("{architecture}; supported release targets are x86_64 and aarch64"),
+        true,
+    );
+
+    let filesystem = command_output(
+        "findmnt",
+        &["--noheadings", "--output", "FSTYPE", "--target", "/var/lib"],
+    )
+    .unwrap_or_else(|| "unavailable".into());
+    let filesystem = filesystem.trim().to_owned();
+    add_check(
+        &mut checks,
+        "software",
+        "Managed-state filesystem",
+        if filesystem == "btrfs" { "ok" } else { "fail" },
+        format!(
+            "/var/lib is on {}; HomeKhelper requires Btrfs here",
+            if filesystem.is_empty() {
+                "unknown"
+            } else {
+                &filesystem
+            }
+        ),
+        true,
+    );
+
+    let systemd = command_output("systemctl", &["--version"]).is_some();
+    add_check(
+        &mut checks,
+        "software",
+        "Service manager",
+        if systemd { "ok" } else { "fail" },
+        if systemd {
+            "systemd is available".into()
+        } else {
+            "systemctl was not found or systemd is unavailable".into()
+        },
+        true,
+    );
+
+    let openssl3 = command_output("ldconfig", &["-p"])
+        .is_some_and(|output| output.contains("libssl.so.3"))
+        || [
+            "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+            "/usr/lib/aarch64-linux-gnu/libssl.so.3",
+            "/usr/lib64/libssl.so.3",
+        ]
+        .iter()
+        .any(|path| Path::new(path).exists());
+    add_check(
+        &mut checks,
+        "software",
+        "OpenSSL runtime",
+        if openssl3 { "ok" } else { "fail" },
+        if openssl3 {
+            "OpenSSL 3 runtime library found".into()
+        } else {
+            "libssl.so.3 is required by the Linux release binaries".into()
+        },
+        true,
+    );
+
+    let cpu_count = std::thread::available_parallelism().map(usize::from).ok();
+    add_check(
+        &mut checks,
+        "hardware",
+        "Available CPU threads",
+        "info",
+        cpu_count.map_or_else(
+            || "could not determine CPU count".into(),
+            |count| format!("{count} available"),
+        ),
+        false,
+    );
+    let memory = read_meminfo_bytes("MemTotal");
+    add_check(
+        &mut checks,
+        "hardware",
+        "Physical memory",
+        "info",
+        memory.map_or_else(
+            || "could not determine memory".into(),
+            format_bytes,
+        ),
+        false,
+    );
+    let free_bytes = command_output("df", &["-Pk", "/var/lib"])
+        .and_then(|output| output.lines().nth(1).map(str::to_owned))
+        .and_then(|line| line.split_whitespace().nth(3)?.parse::<u64>().ok())
+        .map(|kib| kib.saturating_mul(1024));
+    add_check(
+        &mut checks,
+        "hardware",
+        "Free space for managed state",
+        "info",
+        free_bytes.map_or_else(
+            || "could not determine free space".into(),
+            |bytes| format!("{} available on /var/lib", format_bytes(bytes)),
+        ),
+        false,
+    );
+
+    let compatible = checks
+        .iter()
+        .all(|check| !check.required || check.status == "ok");
+    CompatibilityReport { compatible, checks }
+}
+
+fn add_check(
+    checks: &mut Vec<CompatibilityCheck>,
+    category: &'static str,
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+    required: bool,
+) {
+    checks.push(CompatibilityCheck {
+        category,
+        name,
+        status,
+        detail,
+        required,
+    });
+}
+
+fn command_output(program: &str, arguments: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(arguments).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn read_os_release(key: &str) -> Option<String> {
+    let contents = fs::read_to_string("/etc/os-release").ok()?;
+    contents.lines().find_map(|line| {
+        let value = line.strip_prefix(key)?.strip_prefix('=')?;
+        Some(value.trim_matches('"').to_owned())
+    })
+}
+
+fn read_meminfo_bytes(key: &str) -> Option<u64> {
+    let contents = fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = contents.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name == key).then(|| value.split_whitespace().next()?.parse::<u64>().ok())?
+    })?;
+    Some(kib.saturating_mul(1024))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    format!("{:.1} GiB", bytes as f64 / GIB as f64)
+}
+
+fn print_compatibility_report(report: &CompatibilityReport) {
+    println!(
+        "HomeKhelper host compatibility: {}",
+        if report.compatible {
+            "compatible"
+        } else {
+            "not compatible"
+        }
+    );
+    for check in &report.checks {
+        println!(
+            "[{:<4}] {:<13} {:<27} {}",
+            check.status, check.category, check.name, check.detail
+        );
+    }
+    println!("Hardware figures are informational; no storage devices are modified or tested.");
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if cli.compatibility_check {
+        let report = compatibility_report();
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_compatibility_report(&report);
+        }
+        if !report.compatible {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let job_id = cli
+        .job_id
+        .context("a job UUID is required unless --compatibility-check is used")?;
     require_root()?;
     validate_cli_paths(&cli)?;
     validate_result_directory(&cli.result_directory)?;
     // The daemon lock prevents concurrent starts in one process. This root-owned file lock also
     // serializes separate buildd units and survives a daemon restart during activation.
     let _generation_lock = acquire_generation_lock(&cli.generation_root)?;
-    match process_job(&cli) {
+    match process_job(&cli, job_id) {
         Ok(generation_id) => {
             publish_result(
                 &cli.result_directory,
-                cli.job_id,
+                job_id,
                 "completed",
                 Some(generation_id),
             )?;
@@ -182,7 +413,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Err(error) => {
-            publish_result(&cli.result_directory, cli.job_id, "failed", None)
+            publish_result(&cli.result_directory, job_id, "failed", None)
                 .context("publish restart-safe failed deployment receipt")?;
             Err(error)
         }
@@ -225,20 +456,18 @@ fn acquire_generation_lock(generation_root: &Path) -> Result<fs::File> {
     Ok(lock)
 }
 
-fn process_job(cli: &Cli) -> Result<Uuid> {
-    let job = read_job(&cli.inbox, cli.job_id)?;
+fn process_job(cli: &Cli, job_id: Uuid) -> Result<Uuid> {
+    let job = read_job(&cli.inbox, job_id)?;
     let prepared_release = job.core_release_prepared.then(|| {
         PathBuf::from("/var/lib/homekhelper-privileged/core-release-prepared")
-            .join(cli.job_id.to_string())
+            .join(job_id.to_string())
             .join(ARTIFACT_DIRECTORY)
     });
-    let source = prepared_release.clone().unwrap_or_else(|| {
-        cli.inbox
-            .join(cli.job_id.to_string())
-            .join(ARTIFACT_DIRECTORY)
-    });
+    let source = prepared_release
+        .clone()
+        .unwrap_or_else(|| cli.inbox.join(job_id.to_string()).join(ARTIFACT_DIRECTORY));
     let staging_parent = cli.generation_root.join(".buildd-staging");
-    let staging = staging_parent.join(cli.job_id.to_string());
+    let staging = staging_parent.join(job_id.to_string());
     fs::create_dir_all(&staging_parent).context("create build staging parent")?;
     prepare_job_staging(&staging)?;
     let result = (|| {

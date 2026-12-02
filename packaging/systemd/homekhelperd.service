@@ -17,6 +17,9 @@ UMask=0077
 Environment=HOMEKHELPER_STATE_PATH=/var/lib/homekhelper/homekhelper.db HOMEKHELPER_MANAGED_SHARE_ROOT=/srv/homekhelper/shares HOMEKHELPER_PRIVILEGED_SOCKET=/run/homekhelper/privileged.sock HOMEKHELPER_WASM_COMPONENT_SOCKET=/run/homekhelper/wasm-component.sock HOMEKHELPER_POWER_RUNTIME=true
 # Optional signed remote-builder client configuration. The file is absent on default installs.
 EnvironmentFile=-/etc/homekhelper/builder-client.env
+# Selects which built-in plugin modules are loaded. The installer writes `minimal` or `max`;
+# external generation plugins remain available in either profile.
+EnvironmentFile=-/etc/homekhelper/plugin-profile.env
 # Recover any durable interrupted-activation record with systemd's full service-manager
 # privileges before the daemon is dropped to `homekhelper`. The resolver then selects the
 # verified generation, or the package-provided daemon as a bootstrap fallback.

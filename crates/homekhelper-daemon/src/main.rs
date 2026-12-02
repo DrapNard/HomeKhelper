@@ -154,6 +154,40 @@ use tracing::{error, info};
 
 const GENERATION_ROOT: &str = "/var/lib/homekhelper-generations";
 const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
+const MINIMAL_PLUGIN_PROFILE: &[&str] = &["system.core", "apps.core", "files.core", "audit.core"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuiltinPluginProfile {
+    Minimal,
+    Max,
+}
+
+impl BuiltinPluginProfile {
+    fn from_environment() -> Result<Self> {
+        match std::env::var("HOMEKHELPER_PLUGIN_PROFILE")
+            .unwrap_or_else(|_| "max".to_owned())
+            .as_str()
+        {
+            "minimal" => Ok(Self::Minimal),
+            "max" => Ok(Self::Max),
+            other => anyhow::bail!(
+                "HOMEKHELPER_PLUGIN_PROFILE must be either `minimal` or `max`, got {other:?}"
+            ),
+        }
+    }
+
+    fn apply(self, core: &Core) {
+        if self == Self::Max {
+            return;
+        }
+        core.plugins.set_builtin_plugin_allowlist(
+            MINIMAL_PLUGIN_PROFILE
+                .iter()
+                .map(|plugin_id| (*plugin_id).to_owned()),
+        );
+        info!("selected minimal built-in plugin profile");
+    }
+}
 
 /// Managed files must live beside the daemon state. A relative `data` directory may resolve to
 /// `/data` under systemd, which is deliberately read-only for the unprivileged daemon.
@@ -1111,10 +1145,10 @@ async fn register_generation_plugin(
             }
             let plugin = Arc::new(plugin);
             if manifest.operations.is_empty() {
-                core.plugins.register(plugin).await?;
+                core.plugins.register_external(plugin).await?;
             } else {
                 let adapter = NativePluginAdapter::new(plugin, manifest.operations)?;
-                core.plugins.register(Arc::new(adapter)).await?;
+                core.plugins.register_external(Arc::new(adapter)).await?;
             }
         }
         ExternalPluginKind::Wasm => {
@@ -1154,7 +1188,7 @@ async fn register_generation_plugin(
             let plugin = plugin
                 .with_authorization_requirements(manifest.authorization_requirements)?
                 .with_ui_contributions(manifest.ui)?;
-            core.plugins.register(Arc::new(plugin)).await?;
+            core.plugins.register_external(Arc::new(plugin)).await?;
         }
     }
     Ok(id)
@@ -2587,6 +2621,7 @@ async fn main() -> Result<()> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let config = Config::from_environment()?;
+    let plugin_profile = BuiltinPluginProfile::from_environment()?;
     let host_access_policy = HostAccessPolicy::from_environment()?;
     let managed_files_root = managed_files_root(&config.state_path);
     let generation = verified_current_generation(
@@ -2596,6 +2631,7 @@ async fn main() -> Result<()> {
     )?;
     let state_store = StateStore::open(&config.state_path)?;
     let core = Arc::new(Core::new(state_store.clone()));
+    plugin_profile.apply(&core);
     scheduler_dispatch::recover_abandoned(&core)?;
     let external_plugins = match generation {
         Some(generation) => Some(Arc::new(GenerationPluginController::new(
@@ -3241,6 +3277,8 @@ async fn main() -> Result<()> {
         core.policy.register(tailnet.clone());
         core.plugins.register(tailnet).await?;
     }
+    // Load independently installed community plugins after built-in registrations. The profile
+    // allowlist does not apply to their separately validated generation packages.
     if let Some(controller) = external_plugins.as_ref() {
         register_generation_plugins(&core, &controller.generation).await?;
     }
