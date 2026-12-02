@@ -6607,6 +6607,7 @@ function attachFileLongPressContextMenu(row, openMenu) {
   let timer = null;
   let startX = 0;
   let startY = 0;
+  let activeLongPressPointer = null;
   let suppressClick = false;
   let suppressNativeContextMenu = false;
   let contextMenuReset = null;
@@ -6619,6 +6620,7 @@ function attachFileLongPressContextMenu(row, openMenu) {
   row.addEventListener('pointerdown', (event) => {
     if (event.pointerType === 'mouse' || event.button !== 0 || event.isPrimary === false) return;
     cancel();
+    activeLongPressPointer = event.pointerType;
     startX = event.clientX;
     startY = event.clientY;
     timer = window.setTimeout(() => {
@@ -6637,9 +6639,25 @@ function attachFileLongPressContextMenu(row, openMenu) {
       cancel();
     }
   });
-  row.addEventListener('pointerup', cancel);
-  row.addEventListener('pointercancel', cancel);
+  row.addEventListener('pointerup', (event) => {
+    cancel();
+    if (event.pointerType === activeLongPressPointer) activeLongPressPointer = null;
+  });
+  row.addEventListener('pointercancel', (event) => {
+    cancel();
+    if (event.pointerType === activeLongPressPointer) activeLongPressPointer = null;
+  });
   row.addEventListener('contextmenu', (event) => {
+    // Mobile browsers can dispatch contextmenu before the 550 ms fallback timer. Handle that
+    // native event here so the row's oncontextmenu handler and timer cannot open two menus.
+    if (activeLongPressPointer && timer !== null) {
+      cancel();
+      suppressClick = true;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openMenu(event);
+      return;
+    }
     if (timer !== null) cancel();
     if (!suppressNativeContextMenu) return;
     event.preventDefault();
