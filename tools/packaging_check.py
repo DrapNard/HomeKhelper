@@ -883,6 +883,9 @@ def check_verified_debian_release_path() -> None:
     ):
         if expected not in release_workflow:
             raise RuntimeError(f"Linux GitHub release workflow is incomplete: {expected}")
+    publish_job = release_workflow.split("  publish-release:", 1)[1]
+    if publish_job.index("actions/checkout@") > publish_job.index("actions/download-artifact@"):
+        raise RuntimeError("release publishing must check out the repository before verifying its tag")
     sidecar_check = release_workflow.index(
         'cmp --silent "$payload_manifest" "$package_root/CORE-PAYLOADS.json"'
     )
