@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the signed candidate's Traefik adapter in a loopback-only Debian QCOW2 guest.
+# Exercise the verified candidate's Traefik adapter in a loopback-only Debian QCOW2 guest.
 # This runner never creates a VM, edits host network state, or touches a host disk.
 set -euo pipefail
 umask 077
@@ -11,7 +11,7 @@ umask 077
 }
 : "${HOMEKHELPER_VM_ROOT:?set the root of the disposable Debian QCOW2 guest}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the disposable VM administrator password}"
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the signed candidate already installed in the guest}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the verified candidate already installed in the guest}"
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root=$(cd -- "$HOMEKHELPER_VM_ROOT" && pwd -P)
@@ -35,7 +35,7 @@ ssh_vm() {
 [[ -r $ssh_key && -r $known_hosts ]] || fail 'the selected disposable VM credentials are missing'
 compgen -G "$vm_root/*.qcow2" >/dev/null || fail 'VM root must contain its Debian QCOW2 guest'
 [[ -d $candidate_directory && ! -L $candidate_directory ]] \
-    || fail 'signed candidate directory must be a real directory'
+    || fail 'verified candidate directory must be a real directory'
 
 cpu2 "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
 candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
@@ -225,4 +225,4 @@ printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
         'IFS= read -r -d "" HOMEKHELPER_VM_ADMIN_PASSWORD; export HOMEKHELPER_VM_ADMIN_PASSWORD; exec bash -s'
 
 cpu2 "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
-printf 'Traefik provider E2E passed on signed candidate %s.\n' "$candidate_commit"
+printf 'Traefik provider E2E passed on verified candidate %s.\n' "$candidate_commit"

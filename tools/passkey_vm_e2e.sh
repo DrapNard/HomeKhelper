@@ -25,19 +25,19 @@ trap cleanup_candidate_stage EXIT
 
 if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
   [[ -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
-    printf '%s\n' 'signed candidate path must be a real directory' >&2
+    printf '%s\n' 'verified candidate path must be a real directory' >&2
     exit 2
   }
   readonly candidate_directory="$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)"
   readonly candidate_commit="$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")"
   [[ -n $candidate_commit && $candidate_commit == "$(git -C "$source_root" rev-parse HEAD)" ]] || {
-    printf '%s\n' 'signed candidate commit does not match the current checkout' >&2
+    printf '%s\n' 'verified candidate commit does not match the current checkout' >&2
     exit 2
   }
   readonly allowed_cpus="$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status)"
   readonly verify_cpu="${allowed_cpus%%[-,]*}"
   [[ $verify_cpu =~ ^[0-9]+$ ]] || {
-    printf '%s\n' 'cannot select one allowed CPU for signed candidate verification' >&2
+    printf '%s\n' 'cannot select one allowed CPU for verified candidate verification' >&2
     exit 2
   }
   nice -n 19 taskset -c "$verify_cpu" "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"
@@ -50,7 +50,7 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
     expected_digest="$(awk -v path="$artifact_path" '$2 == path { print $1 }' \
       "$candidate_directory/artifacts.sha256")"
     [[ $expected_count == 1 && $expected_digest =~ ^[0-9a-f]{64}$ ]] || {
-      printf 'signed candidate inventory must contain one digest for %s\n' "$artifact_path" >&2
+      printf 'verified candidate inventory must contain one digest for %s\n' "$artifact_path" >&2
       exit 2
     }
     extracted_binary="$candidate_stage/$binary"
@@ -58,7 +58,7 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
       > "$extracted_binary"
     actual_digest="$(sha256sum -- "$extracted_binary" | cut -d ' ' -f 1)"
     [[ $actual_digest == "$expected_digest" ]] || {
-      printf 'signed candidate payload digest mismatch for %s\n' "$artifact_path" >&2
+      printf 'verified candidate payload digest mismatch for %s\n' "$artifact_path" >&2
       exit 2
     }
     # The enclosing staging directory is private; preserve executable mode for the exact
@@ -67,7 +67,7 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
   done
   daemon_binary="$candidate_stage/homekhelperd"
   homectl_binary="$candidate_stage/homectl"
-  printf 'Running passkey and browser-recovery flow against signed candidate %s\n' "$candidate_commit"
+  printf 'Running passkey and browser-recovery flow against verified candidate %s\n' "$candidate_commit"
 else
   env CARGO_BUILD_JOBS=1 cargo build -p homekhelperd -p homectl
 fi

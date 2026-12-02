@@ -23,6 +23,10 @@ verify_linux_install_inventory() {
         etc/systemd/system/homekhelper-webdav.service
         etc/systemd/system/homekhelper-buildd@.service
         etc/systemd/system/homekhelper-builder.service
+        etc/systemd/system/homekhelper-core-release-refresh@.service
+        etc/systemd/system/homekhelper-core-release-refresh-arm64@.service
+        etc/systemd/system/homekhelper-core-release-prepare@.service
+        etc/systemd/system/homekhelper-core-release-prepare-arm64@.service
         etc/systemd/system/homekhelper-installer-recovery.service
         etc/systemd/system/homekhelper-openvpn@.service
         etc/systemd/system/homekhelper-openvpn-client@.service
@@ -55,6 +59,10 @@ verify_linux_install_inventory() {
             etc/systemd/system/homekhelper-webdav.service|\
             etc/systemd/system/homekhelper-buildd@.service|\
             etc/systemd/system/homekhelper-builder.service|\
+            etc/systemd/system/homekhelper-core-release-refresh@.service|\
+            etc/systemd/system/homekhelper-core-release-refresh-arm64@.service|\
+            etc/systemd/system/homekhelper-core-release-prepare@.service|\
+            etc/systemd/system/homekhelper-core-release-prepare-arm64@.service|\
             etc/systemd/system/homekhelper-installer-recovery.service|\
             etc/systemd/system/homekhelper-openvpn@.service|\
             etc/systemd/system/homekhelper-openvpn-client@.service|\

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise signed Btrfs-backed generation activation and automatic rollback in the disposable VM.
+# Exercise Btrfs-backed generation activation and automatic rollback in the disposable VM.
 set -euo pipefail
 
 : "${HOMEKHELPER_RUN_GENERATION_VM_E2E:?set to 1 to run the disposable generation VM test}"
@@ -8,7 +8,7 @@ set -euo pipefail
     exit 2
 }
 
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the directory containing the signed release candidate}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the directory containing the release candidate}"
 : "${HOMEKHELPER_CANDIDATE_SHA256:?set the release-record SHA-256 of candidate-artifact.tar}"
 [[ $HOMEKHELPER_CANDIDATE_SHA256 =~ ^[a-f0-9]{64}$ ]] || {
     printf '%s\n' 'HOMEKHELPER_CANDIDATE_SHA256 must be a 64-character lowercase SHA-256 digest' >&2
@@ -17,20 +17,20 @@ set -euo pipefail
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly candidate_directory=$(realpath -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR")
 [[ -d $candidate_directory && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
-    printf '%s\n' 'signed candidate directory must be a real directory, not a symlink' >&2
+    printf '%s\n' 'verified candidate directory must be a real directory, not a symlink' >&2
     exit 2
 }
 for evidence_file in candidate-artifact.tar candidate-artifact.manifest \
-    candidate-artifact.pub.pem candidate-artifact.sig artifacts.sha256 candidate-package.sha256; do
+    artifacts.sha256 candidate-package.sha256 worktree.txt; do
     [[ -f $candidate_directory/$evidence_file && ! -L $candidate_directory/$evidence_file ]] || {
-        printf 'signed candidate evidence is missing or unsafe: %s\n' "$evidence_file" >&2
+        printf 'verified candidate evidence is missing or unsafe: %s\n' "$evidence_file" >&2
         exit 2
     }
 done
 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"
 readonly actual_candidate_sha256=$(sha256sum -- "$candidate_directory/candidate-artifact.tar" | cut -d ' ' -f1)
 [[ $actual_candidate_sha256 == "$HOMEKHELPER_CANDIDATE_SHA256" ]] || {
-    printf 'signed candidate digest does not match the release record\n  expected: %s\n  actual:   %s\n' \
+    printf 'candidate digest does not match the release record\n  expected: %s\n  actual:   %s\n' \
         "$HOMEKHELPER_CANDIDATE_SHA256" "$actual_candidate_sha256" >&2
     exit 1
 }
@@ -126,9 +126,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Use the exact daemon and compiler covered by the signed candidate digest. The guest receives no
-# source tree and does not compile; the test-only key below signs only its synthetic generation
-# manifests so activation/rollback can be tested without exposing the release signing key.
+# Use the exact daemon and compiler covered by the candidate digest. The guest receives no source
+# tree and does not compile; synthetic generations use the production hash-only manifest format.
 install --directory --mode 0755 "$artifact_root/target/release"
 tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
     -- target/release/homekhelperd > "$artifact_root/target/release/homekhelperd"
@@ -139,7 +138,7 @@ tar --extract --file "$candidate_directory/candidate-artifact.tar" \
 chmod 0755 "$artifact_root/target/release/homekhelperd" "$artifact_root/corec"
 printf '%s\n' "$actual_candidate_sha256" > "$artifact_root/candidate-artifact.sha256"
 
-# Build the two signed releases before transfer.  The VM must receive only immutable release
+# Build two hash-verified generations before transfer. The VM receives only immutable payloads:
 # payloads: it neither has this source tree nor runs Cargo.  This prevents the gate from merely
 # proving that a checkout can be rebuilt on the target host.
 mkdir "$artifact_root/generation-one" "$artifact_root/generation-two" "$artifact_root/migrations"
@@ -486,5 +485,5 @@ PY
 printf '%s\n' 'recovered the interrupted activation from its Btrfs snapshot during systemd startup'
 REMOTE
 
-printf 'Signed candidate %s passed Btrfs generation activation and rollback VM integration.\n' \
+printf 'Verified candidate %s passed Btrfs generation activation and rollback VM integration.\n' \
     "$actual_candidate_sha256"

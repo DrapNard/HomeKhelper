@@ -298,7 +298,7 @@ def compose_browser_expression(
     publish_proxy: bool = False,
     remove_service: str | None = None,
 ) -> str:
-    """Build one browser step for the signed-candidate Compose acceptance flow."""
+    """Build one browser step for the verified-candidate Compose acceptance flow."""
     parameters = {
         "stage": stage,
         "prefix": prefix,
@@ -5164,7 +5164,7 @@ def main() -> None:
                     if compose_hostname in route_config:
                         raise RuntimeError("Compose removal left its Caddy route installed")
                     print(
-                        "Signed-candidate Compose import, deploy, image/port update, live Caddy routing, and service removal passed.",
+                        "Verified-candidate Compose import, deploy, image/port update, live Caddy routing, and service removal passed.",
                         file=sys.stderr,
                         flush=True,
                     )

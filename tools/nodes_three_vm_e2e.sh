@@ -261,7 +261,7 @@ if [[ $offline_mode == 1 ]]; then
     fi
 fi
 
-# All three guests consume one exact signed candidate. The default path creates a candidate for
+# All three guests consume one exact verified candidate. The default path creates a candidate for
 # standalone use; acceptance can supply its already verified record to keep every gate on the
 # identical artifact.
 if [[ -n $supplied_candidate_directory ]]; then

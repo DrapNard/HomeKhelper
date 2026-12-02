@@ -117,10 +117,10 @@ installation; it fails closed if the NIC, forward, disk, or pidfile differs from
 disposable-VM profile.
 
 The offline host preflight aggregates missing inputs before making a VM: the QCOW2 path and
-matching digest, a signed candidate for the current checkout, and the host QEMU/SSH/Chromium tools.
+matching digest, a hash-checked candidate for the current checkout, and the host QEMU/SSH/Chromium tools.
 It prints the guest package and image inventory needed in **both** Docker and Podman. To prepare
 the inputs, place a preloaded Debian 13 QCOW2 on disk, set its path and digest, and create/verify a
-signed candidate for the same checkout with `tools/candidate_artifact.sh create /path/to/candidate`
+hash-checked candidate for the same checkout with `tools/candidate_artifact.sh create /path/to/candidate`
 and `tools/candidate_artifact.sh verify /path/to/candidate`. Then run:
 
 ```bash
@@ -136,7 +136,7 @@ HOMEKHELPER_RUN_CONTAINER_CADDY_VM_E2E=1 \
 
 The preflight test deliberately clears those inputs and confirms that the harness exits before
 creating a VM. Run it without preparing or launching a guest to check the diagnostic path. If the
-QCOW2 or current signed candidate is unavailable, the full E2E cannot be completed offline; do not
+QCOW2 or current candidate is unavailable, the full E2E cannot be completed offline; do not
 enable guest egress just to make the test green.
 
 External guest networking is a separate, deliberate opt-in. To permit it, set both

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only Caddy precondition for the signed-candidate browser integration gate.
+# Read-only Caddy precondition for the verified-candidate browser integration gate.
 
 ui_candidate_caddy_preflight() {
     local ssh_runner=${1:?provide the loopback VM ssh function}

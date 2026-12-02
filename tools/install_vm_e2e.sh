@@ -105,7 +105,7 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
     readonly candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
     readonly source_commit=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")/.." rev-parse HEAD)
     [[ $candidate_commit == "$source_commit" ]] || {
-        printf 'signed candidate commit %s does not match installer test source %s; run the gate from the candidate checkout\n' \
+        printf 'verified candidate commit %s does not match installer test source %s; run the gate from the candidate checkout\n' \
             "$candidate_commit" "$source_commit" >&2
         exit 1
     }
@@ -127,17 +127,17 @@ if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
         worker_candidate_present=true
     fi
     # Candidate archives also carry release binaries and build metadata that this VM installer
-    # path never uses. Extract only the signed package inputs so the E2E harness stays within the
+    # path never uses. Extract only the verified package inputs so the E2E harness stays within the
     # machine's temporary-disk quota.
     tar --extract --file "$candidate_directory/candidate-artifact.tar" \
         --directory "$candidate_unpack_directory" --no-same-owner --no-same-permissions \
         "${candidate_members[@]}"
     daemon_source_binary="$candidate_unpack_directory/target/debug/homekhelperd"
     cp -a -- "$candidate_unpack_directory/packaging" "$packaging_directory"
-    # The signed archive's member list determines whether this optional feature exists. Tar may
-    # mask executable bits while extracting under the caller's umask, so do not infer package
-    # membership from the temporary extraction mode; `install --mode 0755` below restores the
-    # packaged executable bit after the signed bytes have been extracted.
+    # The verified candidate archive's member list determines whether this optional feature
+    # exists. Tar may mask executable bits while extracting under the caller's umask, so do not
+    # infer package membership from the temporary extraction mode; `install --mode 0755` below
+    # restores the packaged executable bit after the verified bytes have been extracted.
     if [[ $worker_candidate_present == true ]]; then
         binaries+=(homekhelper-wasm-component-worker)
     fi
@@ -194,7 +194,7 @@ printf 'E2E daemon SHA-256 source=%s artifact=%s\n' \
     printf '%s\n' 'the HomeKhelper daemon changed while staging VM install artifacts' >&2
     exit 1
 }
-# A signed candidate is already a complete, immutable package input. Only the source-build path
+# A verified candidate is already a complete, immutable package input. Only the source-build path
 # may fill these files from the live checkout; replacing them in candidate mode would make the
 # guest test a mixed artifact even though the candidate archive itself still verifies.
 if [[ $signed_candidate_mode != true ]]; then
@@ -205,7 +205,7 @@ if [[ $signed_candidate_mode != true ]]; then
         "$packaging_directory/install-verified-debian.sh"
 fi
 
-# Catch an incomplete optional feature before copying it into the guest. A signed candidate may
+# Catch an incomplete optional feature before copying it into the guest. A verified candidate may
 # contain both worker systemd units and the executable; the guest installer correctly rejects
 # a mismatched pair.
 worker_artifact="$artifacts_directory/homekhelper-wasm-component-worker"

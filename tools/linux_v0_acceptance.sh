@@ -34,14 +34,14 @@ readonly skip_release_preflight="${HOMEKHELPER_SKIP_RELEASE_PREFLIGHT:-0}"
     exit 2
 }
 [[ $skip_release_preflight == 0 || -n $supplied_candidate_directory ]] || {
-    printf '%s\n' 'skipping the preflight requires an existing signed candidate directory' >&2
+    printf '%s\n' 'skipping the preflight requires an existing verified candidate directory' >&2
     exit 2
 }
 readonly record_root_directory="${HOMEKHELPER_ACCEPTANCE_RECORD_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/homekhelper/acceptance}"
 mkdir -p -- "$record_root_directory"
 if [[ -n $supplied_candidate_directory ]]; then
     [[ -d $supplied_candidate_directory && ! -L $supplied_candidate_directory ]] || {
-        printf '%s\n' 'supplied signed candidate directory must be a real directory' >&2
+        printf '%s\n' 'supplied verified candidate directory must be a real directory' >&2
         exit 2
     }
     readonly candidate_directory=$(cd -- "$supplied_candidate_directory" && pwd -P)
@@ -120,7 +120,7 @@ run() {
     command_label=$(format_command_label "$@")
     printf '\n==> %s\n' "$command_label"
     if "$@" 2>&1 | tee "$log_file"; then
-        # Every integration gate verifies the signed candidate manifest and archive digest,
+        # Every integration gate verifies the candidate manifest and archive digest,
         # then rechecks every runtime binary against that signed inventory. This catches both
         # tampering and any later Cargo invocation that silently replaces the tested candidate.
         if [[ ${candidate_artifact_ready:-0} == 1 ]] && \
@@ -146,12 +146,12 @@ run() {
 }
 
 record_candidate_evidence() {
-    local candidate_commit source_commit archive_digest manifest_digest signature_digest
+    local candidate_commit source_commit archive_digest manifest_digest
     candidate_commit=$(sed -n 's/^commit //p' \
         "$candidate_directory/candidate-artifact.manifest")
     source_commit=$(git rev-parse HEAD)
     [[ $candidate_commit == "$source_commit" ]] || {
-        printf 'signed candidate commit %s does not match source checkout %s\n' \
+        printf 'candidate commit %s does not match source checkout %s\n' \
             "$candidate_commit" "$source_commit" >&2
         return 1
     }
@@ -159,14 +159,11 @@ record_candidate_evidence() {
         | cut -d ' ' -f 1)
     manifest_digest=$(sha256sum -- "$candidate_directory/candidate-artifact.manifest" \
         | cut -d ' ' -f 1)
-    signature_digest=$(sha256sum -- "$candidate_directory/candidate-artifact.sig" \
-        | cut -d ' ' -f 1)
     {
         printf 'format homekhelper-acceptance-candidate-v1\n'
         printf 'candidate-commit %s\n' "$candidate_commit"
         printf 'candidate-archive-sha256 %s\n' "$archive_digest"
         printf 'candidate-manifest-sha256 %s\n' "$manifest_digest"
-        printf 'candidate-signature-sha256 %s\n' "$signature_digest"
     } > "$record_directory/candidate-evidence.txt"
     candidate_artifact_ready=1
 }
@@ -249,7 +246,7 @@ run env HOMEKHELPER_RUN_VERIFIED_INSTALL_VM_E2E=1 \
     HOMEKHELPER_VM_SSH_PORT="$vm_ssh_port" \
     HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
     make verified-install-vm-e2e
-printf '%s\n' 'Verified signed candidate artifact and runtime binary digests:'
+printf '%s\n' 'Verified verified candidate artifact and runtime binary digests:'
 cat "$candidate_directory/artifacts.sha256"
 if [[ -f "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" ]]; then
     sha512sum "$HOMEKHELPER_VM_ROOT/debian-13-genericcloud-amd64.qcow2" > "$record_directory/debian-image.sha512"

@@ -8,7 +8,7 @@ umask 077
 [[ $HOMEKHELPER_RUN_PODMAN_COMPOSE_MIGRATION_UI_VM_E2E == 1 ]] || exit 2
 : "${HOMEKHELPER_VM_ROOT:?set the disposable Debian VM directory}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the disposable VM administrator password}"
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the installed signed candidate directory}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the installed verified candidate directory}"
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root=$(cd -- "$HOMEKHELPER_VM_ROOT" && pwd -P)
@@ -65,9 +65,9 @@ for raw_path in sorted(changed | untracked):
     records.append(f"{kind} {raw_path.hex()} {mode} {digest}\n")
 
 if inventory_path.is_symlink() or not inventory_path.is_file():
-    raise SystemExit("signed candidate worktree inventory is missing or unsafe")
+    raise SystemExit("verified candidate worktree inventory is missing or unsafe")
 if inventory_path.read_text(encoding="ascii") != "".join(records):
-    raise SystemExit("signed candidate worktree inventory does not exactly match this checkout")
+    raise SystemExit("verified candidate worktree inventory does not exactly match this checkout")
 PY
 }
 
@@ -82,7 +82,7 @@ PY
 [[ -d $candidate_directory && ! -L $candidate_directory ]] || exit 2
 candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
 [[ -n $candidate_commit && $candidate_commit == "$(git -C "$project_root" rev-parse HEAD)" ]] || {
-    printf '%s\n' 'Signed candidate commit does not match the checkout.' >&2
+    printf '%s\n' 'Verified candidate commit does not match the checkout.' >&2
     exit 2
 }
 
@@ -319,11 +319,11 @@ verify_candidate_worktree
 ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13'
 ssh_vm 'command -v podman >/dev/null && command -v chromium >/dev/null && command -v mkfs.btrfs >/dev/null && systemctl is-active --quiet homekhelperd.service && systemctl is-active --quiet homekhelper-privileged.service'
 
-# Install the exact cryptographically verified candidate before running Chromium. Checking only
-# the archive signature is insufficient: the VM may still be serving its previous daemon and its
+# Install the exact hash-checked candidate before running Chromium. Checking only
+# the archive digest is insufficient: the VM may still be serving its previous daemon and its
 # compile-time-embedded web assets. This installer consumes the candidate artifacts and does not
 # run Cargo in the repository; offline mode prevents it from reaching the external network.
-printf 'Installing signed candidate %s in the disposable Debian guest before browser testing.\n' "$candidate_commit"
+printf 'Installing verified candidate %s in the disposable Debian guest before browser testing.\n' "$candidate_commit"
 HOMEKHELPER_VM_ROOT="$vm_root" \
 HOMEKHELPER_VM_SSH_PORT="$ssh_port" \
 HOMEKHELPER_VM_SSH_HOST=127.0.0.1 \
@@ -338,7 +338,7 @@ expected_daemon_sha256=$(awk '$2 == "target/debug/homekhelperd" { print $1 }' \
 expected_app_sha256=$(tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
     web/app.js | sha256sum | cut -d ' ' -f 1)
 [[ $expected_daemon_sha256 =~ ^[0-9a-f]{64}$ && $expected_app_sha256 =~ ^[0-9a-f]{64}$ ]] || {
-    printf '%s\n' 'Signed candidate omitted a valid daemon or web application digest.' >&2
+    printf '%s\n' 'Verified candidate omitted a valid daemon or web application digest.' >&2
     exit 2
 }
 ssh_vm "set -eu
@@ -453,7 +453,7 @@ PY
             "$ssh_target" "python3 -c $(printf '%q' "$remote_script")"
 }
 
-printf 'Running Podman multi-service migration against signed candidate %s. The image must already be present in the guest.\n' "$candidate_commit"
+printf 'Running Podman multi-service migration against verified candidate %s. The image must already be present in the guest.\n' "$candidate_commit"
 prepare_podman_runtime
 ensure_integration_admin
 remote_started=true
@@ -464,4 +464,4 @@ printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
 remote_completed=true
 nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
 verify_candidate_worktree
-printf 'Podman multi-service Compose migration passed on signed candidate %s.\n' "$candidate_commit"
+printf 'Podman multi-service Compose migration passed on verified candidate %s.\n' "$candidate_commit"

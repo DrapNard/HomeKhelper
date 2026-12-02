@@ -37,7 +37,7 @@ assert.ok(runner.includes('candidate_commit == "$(git -C "$project_root" rev-par
 assert.ok(
   runner.indexOf('tools/install_vm_e2e.sh') <
     runner.indexOf('podman_compose_migration_ui_browser_e2e.py'),
-  'the signed candidate is installed before the browser harness is uploaded and launched',
+  'the verified candidate is installed before the browser harness is uploaded and launched',
 );
 assert.ok(runner.includes('HOMEKHELPER_VM_OFFLINE=1'));
 assert.ok(runner.includes('target/debug/homekhelperd'));

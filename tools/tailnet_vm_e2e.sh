@@ -28,7 +28,7 @@ trap cleanup EXIT
 
 if [[ -n ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
     [[ -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
-        printf '%s\n' 'signed candidate directory must be a real directory' >&2
+        printf '%s\n' 'verified candidate directory must be a real directory' >&2
         exit 2
     }
     readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)

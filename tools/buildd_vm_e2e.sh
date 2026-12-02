@@ -309,4 +309,4 @@ PY
 test ! -e "$generation_root/current"
 REMOTE
 
-printf '%s\n' 'Signed generation buildd VM integration test passed.'
+printf '%s\n' 'Hash-checked generation buildd VM integration test passed.'

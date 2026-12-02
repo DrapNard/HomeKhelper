@@ -28,6 +28,10 @@ for relative in \
     etc/systemd/system/homekhelper-webdav.service \
     etc/systemd/system/homekhelper-buildd@.service \
     etc/systemd/system/homekhelper-builder.service \
+    etc/systemd/system/homekhelper-core-release-refresh@.service \
+    etc/systemd/system/homekhelper-core-release-refresh-arm64@.service \
+    etc/systemd/system/homekhelper-core-release-prepare@.service \
+    etc/systemd/system/homekhelper-core-release-prepare-arm64@.service \
     etc/systemd/system/homekhelper-installer-recovery.service \
     etc/systemd/system/homekhelper-openvpn@.service \
     etc/systemd/system/homekhelper-openvpn-client@.service \
@@ -139,7 +143,7 @@ HOMEKHELPER_DIAGNOSTICS_ROOT="$diagnostics_root" PATH="$stubs:$PATH" \
     "$root_directory/tools/installed_diagnostics.sh" \
     > "$temporary_directory/linux.out"
 grep -Fxq 'health: ok' "$temporary_directory/linux.out"
-grep -Fxq 'installed artifacts: verified (20 files)' "$temporary_directory/linux.out"
+grep -Fxq 'installed artifacts: verified (24 files)' "$temporary_directory/linux.out"
 grep -Fxq 'generation: package daemon (no activated generation)' "$temporary_directory/linux.out"
 grep -Fxq 'generation runtime link: verified' "$temporary_directory/linux.out"
 grep -Fxq 'optional remote builder service: disabled' "$temporary_directory/linux.out"

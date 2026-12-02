@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise candidate packaging/signature flow with stub binaries and a fake Cargo command.
+# Exercise candidate packaging and hash-manifest flow with stub binaries and fake Cargo.
 set -Eeuo pipefail
 
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -24,6 +24,7 @@ grep -Fq '"$root_directory"/*|/tmp/*|/var/tmp/*)' \
 mkdir -p -- "$fixture/tools" "$fixture/target/debug" \
     "$fixture/target/release" "$fixture/web" "$output" "$stubs"
 cp -- "$source_root/tools/candidate_artifact.sh" \
+    "$source_root/tools/create_core_payload_manifest.py" \
     "$source_root/tools/reproducible_archive.sh" \
     "$source_root/tools/installed_diagnostics.sh" "$fixture/tools/"
 cp -a -- "$source_root/packaging" "$fixture/packaging"
@@ -83,7 +84,9 @@ test ! -e "$stale_output/candidate-artifact.tar"
 
 PATH="$stubs:$PATH" CARGO_TARGET_DIR="$fixture/target" CARGO_BUILD_JOBS=1 \
     "$fixture/tools/candidate_artifact.sh" create "$output"
-test ! -e "$output/.candidate-signing-key.pem"
+test ! -e "$output/candidate-artifact.sig"
+test ! -e "$output/candidate-artifact.pub.pem"
+grep -Fxq 'format homekhelper-candidate-v2' "$output/candidate-artifact.manifest"
 grep -Fxq 'format homekhelper-worktree-inventory-v1' "$output/worktree.txt"
 grep -Fxq 'file 7061636b6167696e672f696e7374616c6c2d64656269616e2e7368 0755' \
     <(sed -E 's/ [0-9a-f]{64}$//' "$output/worktree.txt")
@@ -100,7 +103,7 @@ if HOMEKHELPER_RUN_GENERATION_VM_E2E=1 \
     printf '%s\n' 'generation gate accepted a candidate digest that differs from the release record' >&2
     exit 1
 fi
-grep -Fq 'signed candidate digest does not match the release record' "$temporary_root/wrong-digest.log"
+grep -Fq 'candidate digest does not match the release record' "$temporary_root/wrong-digest.log"
 if HOMEKHELPER_RUN_GENERATION_VM_E2E=1 \
     HOMEKHELPER_SIGNED_CANDIDATE_DIR="$output" \
     HOMEKHELPER_CANDIDATE_SHA256="$candidate_sha256" \
@@ -133,7 +136,10 @@ done
 grep -Fxq 'packaging/github-release-download.py' "$temporary_root/archive.list"
 grep -Fxq 'packaging/homekhelper-diagnostics.sh' "$temporary_root/archive.list"
 grep -Fxq 'packaging/homekhelper-reproducible-archive.sh' "$temporary_root/archive.list"
+grep -Fxq 'packaging/create_core_payload_manifest.py' "$temporary_root/archive.list"
 grep -Fxq 'packaging/release-inputs.sh' "$temporary_root/archive.list"
+cmp --silent "$fixture/tools/create_core_payload_manifest.py" \
+    "$temporary_root/extracted/packaging/create_core_payload_manifest.py"
 for payload in \
     packaging/install-debian.sh \
     packaging/install-fedora.sh \
@@ -144,16 +150,16 @@ for payload in \
     packaging/systemd/homekhelper-privileged.service \
     packaging/systemd/homekhelper-luks-boot@.service; do
     [[ -f $temporary_root/extracted/$payload && ! -L $temporary_root/extracted/$payload ]] \
-        || { printf 'signed candidate omitted required install/recovery input: %s\n' "$payload" >&2; exit 1; }
+        || { printf 'candidate omitted required install/recovery input: %s\n' "$payload" >&2; exit 1; }
     cmp --silent -- "$fixture/$payload" "$temporary_root/extracted/$payload" \
-        || { printf 'signed candidate changed required install/recovery input: %s\n' "$payload" >&2; exit 1; }
+        || { printf 'candidate changed required install/recovery input: %s\n' "$payload" >&2; exit 1; }
 done
 cmp --silent -- "$fixture/tools/installed_diagnostics.sh" \
     "$temporary_root/extracted/packaging/homekhelper-diagnostics.sh" \
-    || { printf '%s\n' 'signed candidate diagnostics differ from the release source' >&2; exit 1; }
+    || { printf '%s\n' 'candidate diagnostics differ from the release source' >&2; exit 1; }
 readonly install_vm_script="$source_root/tools/install_vm_e2e.sh"
 grep -Fq 'signed_candidate_mode=true' "$install_vm_script" \
-    || { printf '%s\n' 'VM installer does not mark its signed-candidate path' >&2; exit 1; }
+    || { printf '%s\n' 'VM installer does not mark its verified-candidate path' >&2; exit 1; }
 candidate_override_block=$(sed -n \
     '/^if \[\[ \$signed_candidate_mode != true \]\]; then$/,/^fi$/p' "$install_vm_script")
 [[ -n $candidate_override_block ]] \
@@ -172,16 +178,15 @@ for payload in \
     packaging/recover-debian-install.sh \
     packaging/homekhelper-diagnostics.sh; do
     [[ $(stat --format=%a "$temporary_root/extracted/$payload") == 755 ]] \
-        || { printf 'signed candidate executable mode is wrong: %s\n' "$payload" >&2; exit 1; }
+        || { printf 'candidate executable mode is wrong: %s\n' "$payload" >&2; exit 1; }
 done
 for payload in \
     packaging/systemd/homekhelperd.service \
     packaging/systemd/homekhelper-privileged.service \
     packaging/systemd/homekhelper-luks-boot@.service; do
     [[ $(stat --format=%a "$temporary_root/extracted/$payload") == 644 ]] \
-        || { printf 'signed candidate systemd unit mode is wrong: %s\n' "$payload" >&2; exit 1; }
+        || { printf 'candidate systemd unit mode is wrong: %s\n' "$payload" >&2; exit 1; }
 done
-[[ -f $output/candidate-artifact.pub.pem && -f $output/candidate-artifact.sig ]]
 mv -- "$fixture/target" "$fixture/target-unavailable"
 PATH="$stubs:$PATH" CARGO_TARGET_DIR="$fixture/target" \
     "$fixture/tools/candidate_artifact.sh" verify "$output"
@@ -190,14 +195,14 @@ mv -- "$fixture/target-unavailable" "$fixture/target"
 cp -- "$candidate_archive" "$temporary_root/tampered.tar"
 printf x >> "$temporary_root/tampered.tar"
 mv -- "$temporary_root/tampered.tar" "$candidate_archive"
-# An attacker can rewrite the adjacent checksum file, but cannot update the signed manifest.
+# Rewriting only the adjacent checksum cannot override the package digest in the manifest.
 (
     cd -- "$output"
     sha256sum candidate-artifact.tar > candidate-package.sha256
 )
 if PATH="$stubs:$PATH" CARGO_TARGET_DIR="$fixture/target" \
     "$fixture/tools/candidate_artifact.sh" verify "$output" >/dev/null 2>&1; then
-    printf '%s\n' 'candidate verification accepted an archive whose rewritten checksum was not signed' >&2
+    printf '%s\n' 'candidate verification accepted an archive whose rewritten checksum was not bound by the manifest' >&2
     exit 1
 fi
 readonly mutation_output="$temporary_root/mutated-source-candidate"
@@ -210,7 +215,7 @@ if HOMEKHELPER_CANDIDATE_TEST_MUTATE_SOURCE=1 \
     printf '%s\n' 'candidate builder accepted source mutation during Cargo build' >&2
     exit 1
 fi
-grep -Fq 'source checkout changed while building the signed candidate' \
+grep -Fq 'source checkout changed while building the candidate' \
     "$temporary_root/mutated-source.log"
 test ! -e "$mutation_output/candidate-artifact.tar"
-printf '%s\n' 'candidate builder covered changed, deleted and untracked inputs; rejected build-time mutation and archive tampering; and omitted private-key evidence.'
+printf '%s\n' 'candidate builder covered changed, deleted and untracked inputs; rejected build-time mutation and archive tampering; and emitted no signing keys or signatures.'

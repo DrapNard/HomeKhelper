@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a fresh source candidate under a configurable temp root, then run the signed
+# Build a fresh source candidate under a configurable temp root, then run the verified
 # installer/recovery guest check.
 set -Eeuo pipefail
 
@@ -55,8 +55,8 @@ ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=y
     || { printf '%s\n' 'preflight requires the loopback Debian 13 guest with curl, acl and no active generation'; exit 1; }
 df -h "$target_directory" "$record_directory"
 
-# This creates only an ephemeral acceptance signing key. The candidate builder deletes its private
-# key on exit; the public key and signature remain alongside the temporary evidence for review.
+# This local candidate gate is hash-only. GitHub Release API SHA-256 digests remain the
+# production download trust source; this VM path checks source and payload consistency only.
 cpu env CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$target_directory" \
     "$root_directory/tools/candidate_artifact.sh" create "$record_directory" 2>&1 \
     | cpu tee "$record_directory/candidate-create.log"
@@ -71,4 +71,4 @@ cpu env CARGO_TARGET_DIR="$target_directory" \
 
 cpu env CARGO_TARGET_DIR="$target_directory" \
     "$root_directory/tools/candidate_artifact.sh" verify "$record_directory"
-printf 'Fresh signed candidate and installer recovery evidence: %s\n' "$record_directory"
+printf 'Fresh verified candidate and installer recovery evidence: %s\n' "$record_directory"

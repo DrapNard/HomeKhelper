@@ -128,7 +128,7 @@ def verify_daemon_head() -> None:
     process_hash = sha256_file(Path("/proc") / str(pid) / "exe")
     if package_hash != EXPECTED_DAEMON_SHA256 or process_hash != EXPECTED_DAEMON_SHA256:
         raise RuntimeError(
-            "active daemon SHA-256 does not match the expected signed candidate "
+            "active daemon SHA-256 does not match the expected verified candidate "
             f"(expected={EXPECTED_DAEMON_SHA256}, package={package_hash}, running={process_hash})"
         )
 
@@ -433,7 +433,7 @@ def main() -> None:
     if not password:
         raise SystemExit("HOMEKHELPER_UI_PASSWORD is required")
     if not re.fullmatch(r"[0-9a-fA-F]{64}", EXPECTED_DAEMON_SHA256):
-        raise SystemExit("HOMEKHELPER_EXPECTED_DAEMON_SHA256 must contain the signed candidate daemon SHA-256")
+        raise SystemExit("HOMEKHELPER_EXPECTED_DAEMON_SHA256 must contain the verified candidate daemon SHA-256")
     verify_daemon_head()
     if DROPIN_PATH.exists():
         raise SystemExit(f"refusing LUKS E2E: temporary drop-in already exists at {DROPIN_PATH}")

@@ -194,7 +194,7 @@ fi
 "$source_root/tools/reproducible_archive.sh" \
     "$temporary_root/stage" "$release_archive" "$package_name"
 
-# A separately signed daemon that exits immediately exercises rollback of an actual update.
+# A daemon that exits immediately exercises rollback of an actual update.
 cp -a -- "$package_root/." "$broken_root/"
 cat > "$broken_root/artifacts/homekhelperd" <<'BROKEN_DAEMON'
 #!/bin/sh
@@ -292,7 +292,7 @@ wait_for_health() {
 chmod 0755 "$bootstrap/install-verified-debian.sh" "$bootstrap/verify-release.sh" \
     "$bootstrap/release-inputs.sh" "$bootstrap/github-release-download.py"
 if [[ -e /var/lib/homekhelper-generations/current || -L /var/lib/homekhelper-generations/current ]]; then
-    printf '%s\n' 'signed installer E2E requires no active generation' >&2
+    printf '%s\n' 'verified installer E2E requires no active generation' >&2
     exit 1
 fi
 "$wrapper" --archive "$input/$release_archive" \

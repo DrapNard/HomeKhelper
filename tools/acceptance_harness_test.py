@@ -398,14 +398,14 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('candidate_artifact.sh" verify "$candidate_directory"', gate)
         self.assertIn("verify_candidate_worktree() {", gate)
         self.assertIn('candidate_directory/worktree.txt', gate)
-        self.assertIn("signed candidate worktree inventory does not exactly match this checkout", gate)
+        self.assertIn("verified candidate worktree inventory does not exactly match this checkout", gate)
         self.assertEqual(gate.count("verify_candidate_worktree\n"), 2)
         self.assertIn('git_bytes("status", "--porcelain=v1", "-z", "--untracked-files=all")', gate)
         self.assertIn('hashlib.sha256(path.read_bytes()).hexdigest()', gate)
 
-    def _create_signed_archive_only_candidate(self, candidate: Path) -> bytes:
+    def _create_hash_checked_archive_candidate(self, candidate: Path) -> bytes:
         payloads = {
-            "target/debug/homekhelperd": b"signed archive-only daemon fixture\n",
+            "target/debug/homekhelperd": b"hash-checked archive-only daemon fixture\n",
             "target/debug/homekhelper-privileged": b"helper fixture\n",
             "target/debug/homekhelper-webdav": b"webdav fixture\n",
             "target/debug/homekhelper-generation-resolver": b"resolver fixture\n",
@@ -449,43 +449,22 @@ class AcceptanceHarnessTests(unittest.TestCase):
             text=True,
             cwd=Path(__file__).parents[1],
         ).strip()
-        (candidate / "candidate-artifact.manifest").write_text(
-            "format homekhelper-candidate-v1\n"
+        worktree_inventory = (
+            "format homekhelper-worktree-inventory-v1\n"
             f"commit {commit}\n"
+            f"status-sha256 {hashlib.sha256(b'').hexdigest()}\n"
+        )
+        (candidate / "worktree.txt").write_text(worktree_inventory)
+        (candidate / "candidate-artifact.manifest").write_text(
+            "format homekhelper-candidate-v2\n"
+            f"commit {commit}\n"
+            "worktree-inventory-sha256 "
+            f"{hashlib.sha256(worktree_inventory.encode()).hexdigest()}\n"
             "source-artifact-digests\n"
             f"{inventory}"
-            "signed-package-digest\n"
+            "candidate-package-digest\n"
             f"{package_digest}  candidate-artifact.tar\n"
         )
-        private_key = candidate / ".candidate-test-key.pem"
-        public_key = candidate / "candidate-artifact.pub.pem"
-        subprocess.run(
-            ["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(private_key)],
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            ["openssl", "pkey", "-in", str(private_key), "-pubout", "-out", str(public_key)],
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            [
-                "openssl",
-                "pkeyutl",
-                "-sign",
-                "-rawin",
-                "-inkey",
-                str(private_key),
-                "-in",
-                str(candidate / "candidate-artifact.manifest"),
-                "-out",
-                str(candidate / "candidate-artifact.sig"),
-            ],
-            check=True,
-            capture_output=True,
-        )
-        private_key.unlink()
         return daemon_bytes
 
     def _run_ui_preflight(
@@ -559,12 +538,12 @@ class AcceptanceHarnessTests(unittest.TestCase):
         )
         return result
 
-    def test_ui_preflight_accepts_signed_archive_only_candidate_and_cleans_temp_daemon(self) -> None:
+    def test_ui_preflight_accepts_hash_checked_archive_candidate_and_cleans_temp_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             candidate = root / "candidate"
             candidate.mkdir()
-            daemon_bytes = self._create_signed_archive_only_candidate(candidate)
+            daemon_bytes = self._create_hash_checked_archive_candidate(candidate)
             self.assertFalse((candidate / "target/debug/homekhelperd").exists())
             required_free_bytes = len(daemon_bytes) + 104857600
             available_kib = (required_free_bytes + 1023) // 1024
@@ -576,9 +555,9 @@ class AcceptanceHarnessTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertIn("candidate signature and payload digests verify", result.stdout)
+            self.assertIn("candidate source inventory and payload digests verify", result.stdout)
             self.assertIn(
-                f"signed candidate daemon extracted and digest verified ({len(daemon_bytes)} bytes)",
+                f"candidate daemon extracted and digest verified ({len(daemon_bytes)} bytes)",
                 result.stdout,
             )
             self.assertIn("guest /tmp has room for the candidate daemon", result.stdout)
@@ -590,7 +569,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             root = Path(temporary_directory)
             candidate = root / "candidate"
             candidate.mkdir()
-            self._create_signed_archive_only_candidate(candidate)
+            self._create_hash_checked_archive_candidate(candidate)
 
             result = self._run_ui_preflight(
                 candidate,
@@ -600,7 +579,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
-            self.assertIn("signed candidate archive does not contain a readable debug daemon", result.stderr)
+            self.assertIn("verified candidate archive does not contain a readable debug daemon", result.stderr)
             self.assertIn("Preflight failed", result.stderr)
             self.assertEqual(list((root / "tmp").iterdir()), [])
 
@@ -609,7 +588,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             root = Path(temporary_directory)
             candidate = root / "candidate"
             candidate.mkdir()
-            daemon_bytes = self._create_signed_archive_only_candidate(candidate)
+            daemon_bytes = self._create_hash_checked_archive_candidate(candidate)
 
             result = self._run_ui_preflight(
                 candidate,
@@ -625,14 +604,14 @@ class AcceptanceHarnessTests(unittest.TestCase):
             self.assertIn("Preflight failed", result.stderr)
             self.assertEqual(list((root / "tmp").iterdir()), [])
 
-    def test_ui_preflight_rejects_tampered_candidate_signature_without_temp_files(self) -> None:
+    def test_ui_preflight_rejects_tampered_candidate_archive_without_temp_files(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             candidate = root / "candidate"
             candidate.mkdir()
-            self._create_signed_archive_only_candidate(candidate)
-            signature = candidate / "candidate-artifact.sig"
-            signature.write_bytes(signature.read_bytes() + b"tampered")
+            self._create_hash_checked_archive_candidate(candidate)
+            archive = candidate / "candidate-artifact.tar"
+            archive.write_bytes(archive.read_bytes() + b"tampered")
 
             result = self._run_ui_preflight(
                 candidate,
@@ -641,7 +620,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             )
 
             self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
-            self.assertIn("candidate signature or payload digest verification failed", result.stderr)
+            self.assertIn("candidate manifest or payload digest verification failed", result.stderr)
             self.assertNotIn("guest /tmp has room", result.stdout)
             self.assertEqual(list((root / "tmp").iterdir()), [])
 
@@ -682,7 +661,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             PASSKEY_VM_GATE,
         )
         self.assertIn("trap cleanup EXIT", PASSKEY_VM_GATE)
-        self.assertIn("Running passkey and browser-recovery flow against signed candidate", PASSKEY_VM_GATE)
+        self.assertIn("Running passkey and browser-recovery flow against verified candidate", PASSKEY_VM_GATE)
 
     def test_passkey_https_proxy_preserves_nonstandard_origin_port(self) -> None:
         self.assertIn("proxy_set_header Host \\$http_host;", PASSKEY_VM_GATE)
@@ -1310,7 +1289,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
 
     def test_acceptance_can_reuse_a_preflighted_signed_candidate(self) -> None:
         self.assertIn('HOMEKHELPER_SKIP_RELEASE_PREFLIGHT:-0', SOURCE)
-        self.assertIn('skipping the preflight requires an existing signed candidate directory', SOURCE)
+        self.assertIn('skipping the preflight requires an existing verified candidate directory', SOURCE)
         self.assertIn('run tools/candidate_artifact.sh verify "$candidate_directory"', SOURCE)
         self.assertIn('readonly record_directory=$(mktemp -d', SOURCE)
         self.assertIn('HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory"', SOURCE)
@@ -1383,7 +1362,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
             self.assertIn("--password REDACTED", result.stdout)
             self.assertIn("--token REDACTED", result.stdout)
 
-    def test_candidate_evidence_binds_commit_archive_and_signature_digests(self) -> None:
+    def test_candidate_evidence_binds_commit_archive_and_manifest_digests(self) -> None:
         recorder = shell_function(
             "record_candidate_evidence", "\n# The non-mutating candidate checks"
         )
@@ -1398,10 +1377,8 @@ class AcceptanceHarnessTests(unittest.TestCase):
             ).strip()
             manifest = candidate / "candidate-artifact.manifest"
             archive = candidate / "candidate-artifact.tar"
-            signature = candidate / "candidate-artifact.sig"
             manifest.write_text(f"commit {source_commit}\n")
-            archive.write_bytes(b"signed candidate archive")
-            signature.write_bytes(b"candidate signature")
+            archive.write_bytes(b"hash-checked candidate archive")
             script = (
                 "set -euo pipefail\n"
                 f"candidate_directory={shlex.quote(str(candidate))}\n"
@@ -1426,8 +1403,8 @@ class AcceptanceHarnessTests(unittest.TestCase):
                 evidence,
             )
             self.assertIn(
-                "candidate-signature-sha256 "
-                + hashlib.sha256(signature.read_bytes()).hexdigest(),
+                "candidate-manifest-sha256 "
+                + hashlib.sha256(manifest.read_bytes()).hexdigest(),
                 evidence,
             )
 
@@ -1442,7 +1419,7 @@ class AcceptanceHarnessTests(unittest.TestCase):
         ):
             with self.subTest(relative_path=relative_path):
                 self.assertIn(relative_path, CANDIDATE_ARTIFACT_TEST)
-        self.assertIn("signed candidate diagnostics differ from the release source", CANDIDATE_ARTIFACT_TEST)
+        self.assertIn("candidate diagnostics differ from the release source", CANDIDATE_ARTIFACT_TEST)
         self.assertIn("candidate_artifact_test.sh", (Path(__file__).parents[1] / "Makefile").read_text())
 
     def test_candidate_evidence_rejects_a_different_source_commit(self) -> None:
@@ -1459,7 +1436,6 @@ class AcceptanceHarnessTests(unittest.TestCase):
                 "commit " + ("0" * 40) + "\n"
             )
             (candidate / "candidate-artifact.tar").write_bytes(b"archive")
-            (candidate / "candidate-artifact.sig").write_bytes(b"signature")
             script = (
                 "set -euo pipefail\n"
                 f"candidate_directory={shlex.quote(str(candidate))}\n"
@@ -1497,9 +1473,39 @@ class AcceptanceHarnessTests(unittest.TestCase):
         self.assertIn('"$candidate_packaging/install-debian.sh"', VERIFIED_INSTALL_VM)
         self.assertIn('candidate="$artifact_directory/$binary"', VERIFIED_INSTALL_VM)
         self.assertIn('--expected-sha256', VERIFIED_INSTALL_VM)
+        self.assertIn('"$candidate_packaging/create_core_payload_manifest.py"', VERIFIED_INSTALL_VM)
+        self.assertIn('"$candidate_root/web/." "$package_root/web/"', VERIFIED_INSTALL_VM)
+        self.assertIn('write_core_payload_manifest "$package_root" "v$version" "$version"', VERIFIED_INSTALL_VM)
         self.assertNotIn('"$release_attester" sign', VERIFIED_INSTALL_VM)
         self.assertIn('diagnostics-pending.log', VERIFIED_INSTALL_VM)
         self.assertIn('"$candidate_directory"', VERIFIED_INSTALL_VM)
+
+    def test_verified_upgrade_archive_parent_is_created_before_packaging(self) -> None:
+        create_parent = VERIFIED_INSTALL_VM.index(
+            'mkdir -- "$(dirname -- "$upgrade_archive")"'
+        )
+        package_upgrade = VERIFIED_INSTALL_VM.index(
+            '"$upgrade_stage" "$upgrade_archive" "$upgrade_package_name"'
+        )
+        self.assertLess(create_parent, package_upgrade)
+        self.assertIn('"$input/upgrade/upgrade-release.sha256"', VERIFIED_INSTALL_VM)
+        self.assertNotIn('"$input/upgrade-release.sha256"', VERIFIED_INSTALL_VM)
+        self.assertIn('"$input/upgrade/$upgrade_archive"', VERIFIED_INSTALL_VM)
+
+    def test_verified_install_failure_preserves_guest_and_host_diagnostics(self) -> None:
+        self.assertIn(
+            "verified installer VM E2E failed; preserving host evidence", VERIFIED_INSTALL_VM
+        )
+        self.assertIn('"$temporary_root" "$remote_root" >&2', VERIFIED_INSTALL_VM)
+
+    def test_verified_installer_fixture_rebinds_core_manifest_for_each_archive(self) -> None:
+        self.assertIn("write_core_payload_manifest()", VERIFIED_INSTALL_VM)
+        for call in (
+            'write_core_payload_manifest "$package_root" "v$version" "$version"',
+            'write_core_payload_manifest "$temporary_root/broken-stage/$package_name" \\\n    "v$version" "$version"',
+            'write_core_payload_manifest "$upgrade_stage/$upgrade_package_name" \\\n    "v$upgrade_version" "$upgrade_version"',
+        ):
+            self.assertIn(call, VERIFIED_INSTALL_VM)
 
     def test_signed_installer_candidate_detects_optional_worker_from_archive_members(self) -> None:
         self.assertIn('candidate_commit == "$source_commit"', INSTALL_VM_GATE)

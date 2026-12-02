@@ -1721,7 +1721,7 @@ fn validate_plugin_dependency_graph(
 
 /// A recoverable solver condition. A malformed manifest, failed digest, or failed registry
 /// request must never be treated as a reason to silently downgrade; only an incompatible version
-/// bound or a dependency cycle may cause the resolver to try the next signed candidate.
+/// bound or a dependency cycle may cause the resolver to try the next digest-verified candidate.
 #[derive(Debug)]
 struct RegistryDependencyConflict(String);
 

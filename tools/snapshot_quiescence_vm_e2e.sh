@@ -6,7 +6,7 @@ umask 077
 
 : "${HOMEKHELPER_RUN_SNAPSHOT_QUIESCENCE_VM_E2E:?set to 1 to run the disposable snapshot recovery gate}"
 [[ $HOMEKHELPER_RUN_SNAPSHOT_QUIESCENCE_VM_E2E == 1 ]] || exit 2
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set to the signed candidate for the exact worktree}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set to the verified candidate for the exact worktree}"
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly fixture_root="${HOMEKHELPER_SNAPSHOT_VM_FIXTURE_ROOT:-/var/tmp/homekhelper-runtime-cc6efc0-btrfs-20261126}"
@@ -36,7 +36,7 @@ success=false
     exit 2
 }
 [[ -d $candidate_directory && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
-    printf '%s\n' 'The signed candidate directory must be a real directory.' >&2
+    printf '%s\n' 'The verified candidate directory must be a real directory.' >&2
     exit 2
 }
 [[ -f $fixture_system && ! -L $fixture_system && -f $fixture_data && ! -L $fixture_data ]] || {
@@ -48,11 +48,11 @@ success=false
     exit 2
 }
 [[ $candidate_commit == "$(git -C "$project_root" rev-parse HEAD)" ]] || {
-    printf '%s\n' 'Signed candidate commit does not match the current HEAD.' >&2
+    printf '%s\n' 'Verified candidate commit does not match the current HEAD.' >&2
     exit 2
 }
 [[ $candidate_helper_sha256 =~ ^[0-9a-f]{64}$ ]] || {
-    printf '%s\n' 'Signed candidate does not contain a privileged helper digest.' >&2
+    printf '%s\n' 'Verified candidate does not contain a privileged helper digest.' >&2
     exit 2
 }
 
@@ -225,7 +225,7 @@ tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
     -- target/debug/homekhelper-privileged > "$helper_binary"
 chmod 0700 "$helper_binary"
 [[ $(sha256sum "$helper_binary" | cut -d ' ' -f 1) == "$candidate_helper_sha256" ]] || {
-    printf '%s\n' 'Extracted helper does not match its signed candidate digest.' >&2
+    printf '%s\n' 'Extracted helper does not match its verified candidate digest.' >&2
     exit 2
 }
 qemu-img create --quiet -f qcow2 -F qcow2 -b "$fixture_system" "$system_overlay"
@@ -308,5 +308,5 @@ ssh_vm "test -d /var/tmp/homekhelper-snapshot-quiescence-$token && test ! -L /va
 verify_candidate_worktree
 "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
 success=true
-printf 'Snapshot quiescence crash recovery passed for signed candidate %s in one-vCPU Btrfs guest.\n' \
+printf 'Snapshot quiescence crash recovery passed for verified candidate %s in one-vCPU Btrfs guest.\n' \
     "$candidate_commit"

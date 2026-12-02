@@ -10,7 +10,7 @@ readonly ssh_target="${HOMEKHELPER_VM_SSH_TARGET:-root@${ssh_host}}"
 readonly ssh_known_hosts="${HOMEKHELPER_VM_KNOWN_HOSTS:-${vm_root}/known_hosts}"
 cpu2() { nice -n 19 taskset -c 2 "$@"; }
 
-# Read-only gate for checking that the signed candidate and disposable Debian guest are ready.
+# Read-only gate for checking that the verified candidate and disposable Debian guest are ready.
 # Unlike the E2E paths below, preflight never installs packages, copies files, or starts services.
 if [[ ${HOMEKHELPER_UI_VM_PREFLIGHT:-0} == 1 ]]; then
     readonly source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -53,34 +53,32 @@ if [[ ${HOMEKHELPER_UI_VM_PREFLIGHT:-0} == 1 ]]; then
     if [[ -z ${HOMEKHELPER_SIGNED_CANDIDATE_DIR:-} ]]; then
         fail 'HOMEKHELPER_SIGNED_CANDIDATE_DIR is not set'
     elif [[ ! -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR || -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]]; then
-        fail 'signed candidate path must be an existing real directory'
+        fail 'verified candidate path must be an existing real directory'
     else
         candidate_directory="$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)"
         if [[ ! -f $candidate_directory/candidate-artifact.manifest \
             || -L $candidate_directory/candidate-artifact.manifest \
             || ! -f $candidate_directory/candidate-artifact.tar \
             || -L $candidate_directory/candidate-artifact.tar \
-            || ! -f $candidate_directory/candidate-artifact.pub.pem \
-            || -L $candidate_directory/candidate-artifact.pub.pem \
-            || ! -f $candidate_directory/candidate-artifact.sig \
-            || -L $candidate_directory/candidate-artifact.sig \
             || ! -f $candidate_directory/artifacts.sha256 \
-            || -L $candidate_directory/artifacts.sha256 ]]; then
-            fail 'signed candidate archive or verification evidence is missing or unsafe'
+            || -L $candidate_directory/artifacts.sha256 \
+            || ! -f $candidate_directory/worktree.txt \
+            || -L $candidate_directory/worktree.txt ]]; then
+            fail 'candidate archive or hash evidence is missing or unsafe'
         else
             candidate_commit="$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")"
             checkout_commit="$(git -C "$source_root" rev-parse HEAD)"
             if [[ -n $candidate_commit && $candidate_commit == "$checkout_commit" ]]; then
                 pass "candidate commit matches checkout ($checkout_commit)"
                 if cpu2 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"; then
-                    pass 'candidate signature and payload digests verify'
+                    pass 'candidate source inventory and payload digests verify'
                     candidate_daemon_digest_count="$(awk '$2 == "target/debug/homekhelperd" { count += 1 } END { print count + 0 }' \
                         "$candidate_directory/artifacts.sha256")"
                     candidate_daemon_digest="$(awk '$2 == "target/debug/homekhelperd" { print $1 }' \
                         "$candidate_directory/artifacts.sha256")"
                     if [[ $candidate_daemon_digest_count != 1 \
                         || ! $candidate_daemon_digest =~ ^[0-9a-f]{64}$ ]]; then
-                        fail 'signed candidate inventory must contain one valid debug daemon digest'
+                        fail 'verified candidate inventory must contain one valid debug daemon digest'
                     else
                         candidate_preflight_stage="$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-ui-preflight.XXXXXXXX")"
                         chmod 0700 "$candidate_preflight_stage"
@@ -93,16 +91,16 @@ if [[ ${HOMEKHELPER_UI_VM_PREFLIGHT:-0} == 1 ]]; then
                                 | cut -d ' ' -f 1)"
                             if [[ $extracted_candidate_daemon_digest == "$candidate_daemon_digest" ]]; then
                                 candidate_daemon_bytes="$(wc -c < "$candidate_daemon")"
-                                pass "signed candidate daemon extracted and digest verified ($candidate_daemon_bytes bytes)"
+                                pass "candidate daemon extracted and digest verified ($candidate_daemon_bytes bytes)"
                             else
-                                fail 'extracted candidate daemon digest differs from the signed artifact inventory'
+                            fail 'extracted candidate daemon digest differs from the artifact inventory'
                             fi
                         else
-                            fail 'signed candidate archive does not contain a readable debug daemon'
+                            fail 'verified candidate archive does not contain a readable debug daemon'
                         fi
                     fi
                 else
-                    fail 'candidate signature or payload digest verification failed'
+                    fail 'candidate manifest or payload digest verification failed'
                 fi
             else
                 fail "candidate commit (${candidate_commit:-missing}) does not match checkout ($checkout_commit); skipping expensive artifact digest verification"
@@ -145,15 +143,15 @@ if [[ ${HOMEKHELPER_UI_VM_PREFLIGHT:-0} == 1 ]]; then
         printf 'Preflight failed with %d unmet prerequisite(s); no VM or host state was changed.\n' "$failures" >&2
         exit 1
     fi
-    printf '%s\n' 'Preflight passed; the signed-candidate browser E2E may now be started explicitly.'
+    printf '%s\n' 'Preflight passed; the verified-candidate browser E2E may now be started explicitly.'
     exit 0
 fi
 
 if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
-    : "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the freshly built signed candidate directory}"
+    : "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the freshly built verified candidate directory}"
     readonly source_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
     [[ -d $HOMEKHELPER_SIGNED_CANDIDATE_DIR && ! -L $HOMEKHELPER_SIGNED_CANDIDATE_DIR ]] || {
-        printf '%s\n' 'signed candidate directory must be a real directory' >&2
+        printf '%s\n' 'verified candidate directory must be a real directory' >&2
         exit 2
     }
     readonly candidate_directory="$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)"
@@ -188,20 +186,20 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
     cpu2 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"
     readonly candidate_commit="$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")"
     [[ -n $candidate_commit && $candidate_commit == "$(git -C "$source_root" rev-parse HEAD)" ]] || {
-        printf '%s\n' 'signed candidate commit does not match the current checkout' >&2
+        printf '%s\n' 'verified candidate commit does not match the current checkout' >&2
         exit 2
     }
     [[ -f $candidate_directory/candidate-artifact.tar \
         && ! -L $candidate_directory/candidate-artifact.tar \
         && -f $candidate_directory/artifacts.sha256 \
         && ! -L $candidate_directory/artifacts.sha256 ]] || {
-        printf '%s\n' 'signed candidate archive or artifact inventory is missing or unsafe' >&2
+        printf '%s\n' 'verified candidate archive or artifact inventory is missing or unsafe' >&2
         exit 2
     }
     readonly candidate_artifact_sha256="$(awk '$2 == "target/debug/homekhelperd" { print $1 }' \
         "$candidate_directory/artifacts.sha256")"
     [[ $candidate_artifact_sha256 =~ ^[0-9a-f]{64}$ ]] || {
-        printf '%s\n' 'signed candidate artifact inventory omits the debug daemon digest' >&2
+        printf '%s\n' 'verified candidate artifact inventory omits the debug daemon digest' >&2
         exit 2
     }
     tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
@@ -209,7 +207,7 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
     chmod 0700 "$candidate_daemon"
     readonly candidate_sha256="$(sha256sum -- "$candidate_daemon" | cut -d ' ' -f 1)"
     [[ $candidate_sha256 == "$candidate_artifact_sha256" ]] || {
-        printf '%s\n' 'extracted candidate daemon digest differs from the signed artifact inventory' >&2
+        printf '%s\n' 'extracted candidate daemon digest differs from the candidate artifact inventory' >&2
         exit 2
     }
     ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13' \
@@ -226,7 +224,7 @@ if [[ ${HOMEKHELPER_RUN_UI_CANDIDATE_VM_E2E:-0} == 1 ]]; then
         "$candidate_daemon" tools/ui_isolated_vm_e2e.py tools/ui_browser_vm_e2e.py \
         "$ssh_target:$remote_root/"
     ssh_vm "test \"\$(sha256sum '$remote_root/homekhelperd' | cut -d ' ' -f 1)\" = '$candidate_sha256'"
-    printf 'Running Debian browser suite on signed candidate commit %s, daemon SHA-256 %s\n' \
+    printf 'Running Debian browser suite on verified candidate commit %s, daemon SHA-256 %s\n' \
         "$candidate_commit" "$candidate_sha256"
     ssh_vm "python3 '$remote_root/ui_isolated_vm_e2e.py' --daemon '$remote_root/homekhelperd' --browser-test '$remote_root/ui_browser_vm_e2e.py'"
     cpu2 "$source_root/tools/candidate_artifact.sh" verify "$candidate_directory"

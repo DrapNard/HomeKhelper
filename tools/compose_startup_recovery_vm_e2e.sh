@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the exact signed candidate into a loopback-only Debian 13 guest and test Podman
+# Install the exact verified candidate into a loopback-only Debian 13 guest and test Podman
 # Compose journal recovery after SIGKILL and systemd restart of homekhelperd. No images are pulled and
 # the guest workload has no network or volumes.
 set -euo pipefail
@@ -8,7 +8,7 @@ umask 077
 : "${HOMEKHELPER_RUN_COMPOSE_STARTUP_RECOVERY_VM_E2E:?set to 1 to run the disposable VM acceptance gate}"
 [[ $HOMEKHELPER_RUN_COMPOSE_STARTUP_RECOVERY_VM_E2E == 1 ]] || exit 2
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the disposable VM integration administrator password}"
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the signed candidate directory}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the verified candidate directory}"
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root="${HOMEKHELPER_VM_ROOT:-/tmp/homekhelper-debian13}"
@@ -34,11 +34,11 @@ remote_test_started=false
     exit 2
 }
 [[ -d $candidate_directory && ! -L $candidate_directory && -n $candidate_commit ]] || {
-    printf '%s\n' 'A valid signed candidate directory is required.' >&2
+    printf '%s\n' 'A valid verified candidate directory is required.' >&2
     exit 2
 }
 [[ $candidate_commit == "$(git -C "$project_root" rev-parse HEAD)" ]] || {
-    printf '%s\n' 'Signed candidate commit does not match the current checkout.' >&2
+    printf '%s\n' 'Verified candidate commit does not match the current checkout.' >&2
     exit 2
 }
 
@@ -78,7 +78,7 @@ nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" \
     "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
 ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13; command -v podman >/dev/null; systemctl is-active --quiet homekhelperd.service'
 
-printf 'Installing exact signed candidate %s into the disposable Debian guest.\n' "$candidate_commit"
+printf 'Installing exact verified candidate %s into the disposable Debian guest.\n' "$candidate_commit"
 HOMEKHELPER_VM_ROOT="$vm_root" \
 HOMEKHELPER_VM_SSH_PORT="$ssh_port" \
 HOMEKHELPER_VM_SSH_HOST=127.0.0.1 \
@@ -91,7 +91,7 @@ HOMEKHELPER_SIGNED_CANDIDATE_DIR="$candidate_directory" \
 expected_daemon_sha256=$(awk '$2 == "target/debug/homekhelperd" { print $1 }' \
     "$candidate_directory/artifacts.sha256")
 [[ $expected_daemon_sha256 =~ ^[0-9a-f]{64}$ ]] || {
-    printf '%s\n' 'Signed candidate omitted a valid daemon digest.' >&2
+    printf '%s\n' 'Verified candidate omitted a valid daemon digest.' >&2
     exit 2
 }
 ssh_vm "set -eu
@@ -107,7 +107,7 @@ ssh_vm "test ! -e '$remote_root' && test ! -L '$remote_root' && install -d -o ro
 remote_stage_created=true
 scp_vm "$project_root/tools/compose_startup_recovery_vm_e2e.py" "$ssh_target:$remote_root/"
 remote_test_started=true
-printf 'Running two-container daemon-restart recovery on signed candidate %s. Image must already be present in the guest.\n' \
+printf 'Running two-container daemon-restart recovery on verified candidate %s. Image must already be present in the guest.\n' \
     "$candidate_commit"
 ssh_vm "HOMEKHELPER_RUN_COMPOSE_STARTUP_RECOVERY_VM_E2E=1 HOMEKHELPER_E2E_PASSWORD_BASE64='$password_base64' python3 - '$remote_root/compose_startup_recovery_vm_e2e.py'" <<'REMOTE'
 import base64
@@ -123,4 +123,4 @@ REMOTE
 
 nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" \
     "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
-printf 'Compose startup recovery passed on signed candidate %s.\n' "$candidate_commit"
+printf 'Compose startup recovery passed on verified candidate %s.\n' "$candidate_commit"

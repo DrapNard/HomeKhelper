@@ -12,7 +12,7 @@ umask 077
 : "${HOMEKHELPER_VM_ROOT:?set the root containing the disposable VM SSH key and known_hosts}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the disposable VM administrator password}"
 : "${HOMEKHELPER_UI_CONTAINER_IMAGE:?set a preloaded digest-pinned OCI image}"
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the exact signed candidate installed in the guest}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the exact verified candidate installed in the guest}"
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly candidate_directory=$(cd -- "$HOMEKHELPER_SIGNED_CANDIDATE_DIR" && pwd -P)
@@ -59,7 +59,7 @@ scp_vm() {
 ssh_vm 'virt=$(systemd-detect-virt --vm); case "$virt" in qemu|kvm) ;; *) exit 1 ;; esac; . /etc/os-release; test "$ID" = debian && test "$VERSION_ID" = 13'
 candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
 [[ -n $candidate_commit && $candidate_commit == "$(git -C "$project_root" rev-parse HEAD)" ]] || {
-    printf '%s\n' 'signed candidate commit must match the current checkout' >&2
+    printf '%s\n' 'verified candidate commit must match the current checkout' >&2
     exit 2
 }
 nice -n 19 taskset -c "${HOMEKHELPER_VERIFY_CPU:-2}" \
@@ -100,7 +100,7 @@ tar --extract --to-stdout --file "$candidate_directory/candidate-artifact.tar" \
     printf '%s\n' 'extracted candidate daemon digest differs from the signed inventory' >&2
     exit 1
 }
-printf 'Installed guest daemon matches signed candidate artifact: %s\n' "$candidate_daemon_path"
+printf 'Installed guest daemon matches verified candidate artifact: %s\n' "$candidate_daemon_path"
 ssh_vm 'command -v chromium >/dev/null' \
     || { printf '%s\n' 'Chromium must already be installed in the disposable guest; this runner never installs packages' >&2; exit 1; }
 ssh_vm "command -v '$runtime' >/dev/null" \

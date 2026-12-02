@@ -159,7 +159,7 @@ def assert_guest(token: str, expected_helper_digest: str) -> str:
     if not TOKEN_PATTERN.fullmatch(token):
         raise RuntimeError("runner token is invalid")
     if not re.fullmatch(r"[0-9a-f]{64}", expected_helper_digest):
-        raise RuntimeError("signed candidate helper digest is invalid")
+        raise RuntimeError("verified candidate helper digest is invalid")
     if os.cpu_count() != 1:
         raise RuntimeError("snapshot recovery acceptance requires exactly one guest vCPU")
     if command(["systemd-detect-virt", "--vm"]) not in {"qemu", "kvm"}:
@@ -200,7 +200,7 @@ def install_candidate_helper(token: str, guest_stage: Path, digest: str) -> Path
     helper_source = guest_stage / "homekhelper-privileged"
     actual = hashlib.sha256(helper_source.read_bytes()).hexdigest()
     if actual != digest:
-        raise RuntimeError("copied privileged helper differs from the signed candidate digest")
+        raise RuntimeError("copied privileged helper differs from the verified candidate digest")
     REAL_HELPER.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     shutil.copyfile(helper_source, REAL_HELPER)
     REAL_HELPER.chmod(0o755)
@@ -226,7 +226,7 @@ def install_candidate_helper(token: str, guest_stage: Path, digest: str) -> Path
     if Path(f"/proc/{pid}/exe").resolve() != REAL_HELPER.resolve():
         raise RuntimeError("helper service is not running the candidate binary")
     if hashlib.sha256(Path(f"/proc/{pid}/exe").read_bytes()).hexdigest() != digest:
-        raise RuntimeError("running helper executable does not match the signed candidate")
+        raise RuntimeError("running helper executable does not match the verified candidate")
     return override
 
 

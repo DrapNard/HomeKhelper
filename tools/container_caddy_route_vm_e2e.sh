@@ -102,11 +102,11 @@ print("; ".join(issues))
     offline_preflight_missing+=('HOMEKHELPER_VM_BASE_IMAGE_SHA256: configured digest does not match the QCOW2')
   fi
   if [[ -z $candidate_directory ]]; then
-    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: signed candidate built from the current HEAD')
+    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: verified candidate built from the current HEAD')
   elif [[ ! -d $candidate_directory || -L $candidate_directory ]]; then
     offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: must name a regular candidate directory')
   elif ! tools/candidate_artifact.sh verify "$candidate_directory" >/dev/null 2>&1; then
-    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: signature or payload verification failed')
+    offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: manifest or payload digest verification failed')
   elif [[ $(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest") != "$(git -C "$root_directory" rev-parse HEAD)" ]]; then
     offline_preflight_missing+=('HOMEKHELPER_SIGNED_CANDIDATE_DIR: verified candidate commit does not match the current checkout HEAD')
   fi
@@ -142,7 +142,7 @@ readonly candidate_directory_absolute=$(cd -- "$candidate_directory" && pwd -P)
 tools/candidate_artifact.sh verify "$candidate_directory_absolute"
 readonly candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory_absolute/candidate-artifact.manifest")
 [[ $candidate_commit == "$(git -C "$root_directory" rev-parse HEAD)" ]] || {
-  printf '%s\n' 'Signed candidate does not match the current HEAD.' >&2
+  printf '%s\n' 'Verified candidate does not match the current HEAD.' >&2
   exit 2
 }
 if [[ -e $vm_root ]]; then
@@ -167,7 +167,7 @@ fi
 cleanup() {
   local status=$? guest_pid command_line
   if ! tools/candidate_artifact.sh verify "$candidate_directory_absolute" >/dev/null; then
-    printf '%s\n' 'The signed candidate changed or failed verification during the Compose/Caddy gate.' >&2
+    printf '%s\n' 'The verified candidate changed or failed verification during the Compose/Caddy gate.' >&2
     status=1
   fi
   if [[ $(git -C "$root_directory" rev-parse HEAD) != "$candidate_commit" ]]; then
@@ -243,7 +243,7 @@ tar --extract --file "$candidate_directory_absolute/candidate-artifact.tar" \
   --directory "$helper_candidate_root" --no-same-owner --no-same-permissions \
   target/debug/homekhelper-privileged
 [[ -x $helper_candidate_root/target/debug/homekhelper-privileged ]] || {
-  printf '%s\n' 'Signed candidate does not contain the privileged helper required by the firewall fixture.' >&2
+  printf '%s\n' 'Verified candidate does not contain the privileged helper required by the firewall fixture.' >&2
   exit 2
 }
 
@@ -444,7 +444,7 @@ else
   guest_ssh 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 install --yes --quiet caddy; test -f /etc/caddy/Caddyfile; test ! -L /etc/caddy/Caddyfile'
 fi
 
-# Reuse this already-installed, signed-candidate VM and the Podman image preloaded by the
+# Reuse this already-installed, verified-candidate VM and the Podman image preloaded by the
 # container UI gate. The migration harness creates and formats only guest-local loop images;
 # its browser, API, and SSH traffic stay on guest/host loopback.
 verify_qemu_network_argv 'Podman Compose Btrfs migration'

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and attest the exact runtime/package inputs used by the Linux acceptance matrix.
+# Build and checksum the exact runtime/package inputs used by the Linux acceptance matrix.
 set -euo pipefail
 
 readonly root_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -78,8 +78,7 @@ PY
 case "$command_name" in
     create)
         mkdir -p -- "$output_directory"
-        for file in candidate-artifact.tar candidate-artifact.manifest \
-            candidate-artifact.pub.pem candidate-artifact.sig artifacts.sha256 \
+        for file in candidate-artifact.tar candidate-artifact.manifest artifacts.sha256 \
             candidate-package.sha256; do
             [[ ! -e $output_directory/$file ]] || {
                 printf 'refusing to replace candidate evidence: %s\n' "$output_directory/$file" >&2
@@ -88,9 +87,7 @@ case "$command_name" in
         done
 
         readonly stage_directory=$(mktemp -d "${TMPDIR:-/var/tmp}/homekhelper-candidate.XXXXXXXX")
-        readonly signing_key="$stage_directory/.candidate-signing-key.pem"
         cleanup() {
-            rm -f -- "$signing_key"
             rm -rf -- "$stage_directory"
         }
         trap cleanup EXIT
@@ -134,7 +131,7 @@ case "$command_name" in
         [[ $(git -C "$root_directory" rev-parse HEAD) == "$source_commit" ]] \
             && cmp -s -- "$stage_directory/worktree.before.txt" \
                 "$stage_directory/worktree.after.txt" || {
-                printf '%s\n' 'source checkout changed while building the signed candidate' >&2
+                printf '%s\n' 'source checkout changed while building the candidate' >&2
                 exit 1
             }
 
@@ -153,6 +150,8 @@ case "$command_name" in
         install --mode 0755 "$target_directory/release/homekhelperd" \
             "$stage_directory/target/release/homekhelperd"
         cp -a -- "$root_directory/packaging" "$stage_directory/packaging"
+        install --mode 0644 "$root_directory/tools/create_core_payload_manifest.py" \
+            "$stage_directory/packaging/create_core_payload_manifest.py"
         install --mode 0755 "$root_directory/tools/installed_diagnostics.sh" \
             "$stage_directory/packaging/homekhelper-diagnostics.sh"
         install --mode 0755 "$root_directory/tools/reproducible_archive.sh" \
@@ -183,40 +182,27 @@ case "$command_name" in
         )
 
         {
-            printf 'format homekhelper-candidate-v1\n'
+            printf 'format homekhelper-candidate-v2\n'
             printf 'commit %s\n' "$source_commit"
             printf 'worktree-inventory-sha256 '
             sha256sum "$output_directory/worktree.txt" | cut -d ' ' -f 1
             printf 'source-artifact-digests\n'
             cat "$output_directory/artifacts.sha256"
-            printf 'signed-package-digest\n'
+            printf 'candidate-package-digest\n'
             cat "$output_directory/candidate-package.sha256"
         } > "$output_directory/candidate-artifact.manifest"
 
-        openssl genpkey -algorithm ED25519 -out "$signing_key"
-        chmod 0600 "$signing_key"
-        openssl pkey -in "$signing_key" -pubout \
-            -out "$output_directory/candidate-artifact.pub.pem"
-        openssl pkeyutl -sign -rawin -inkey "$signing_key" \
-            -in "$output_directory/candidate-artifact.manifest" \
-            -out "$output_directory/candidate-artifact.sig"
         "$0" verify "$output_directory"
-        printf '%s\n' "Created signed candidate artifact: $output_directory/candidate-artifact.tar"
+        printf '%s\n' "Created hash-checked candidate artifact: $output_directory/candidate-artifact.tar"
         ;;
     verify)
         [[ -f $output_directory/candidate-artifact.tar \
             && -f $output_directory/candidate-artifact.manifest \
-            && -f $output_directory/candidate-artifact.pub.pem \
-            && -f $output_directory/candidate-artifact.sig \
             && -f $output_directory/artifacts.sha256 \
             && -f $output_directory/candidate-package.sha256 ]] || {
             printf 'candidate artifact evidence is incomplete: %s\n' "$output_directory" >&2
             exit 1
         }
-        openssl pkeyutl -verify -rawin -pubin \
-            -inkey "$output_directory/candidate-artifact.pub.pem" \
-            -in "$output_directory/candidate-artifact.manifest" \
-            -sigfile "$output_directory/candidate-artifact.sig" >/dev/null
         mapfile -t candidate_manifest_lines < "$output_directory/candidate-artifact.manifest"
         mapfile -t package_digest_lines < "$output_directory/candidate-package.sha256"
         mapfile -t artifact_digest_lines < "$output_directory/artifacts.sha256"
@@ -235,13 +221,13 @@ case "$command_name" in
         for asset in web/index.html web/app.js web/style.css web/favicon.svg; do
             tar --list --file "$output_directory/candidate-artifact.tar" -- "$asset" \
                 >/dev/null 2>&1 || {
-                printf 'signed candidate archive omits required UI asset: %s\n' "$asset" >&2
+                printf 'candidate archive omits required UI asset: %s\n' "$asset" >&2
                 exit 1
             }
         done
         ((${#candidate_manifest_lines[@]} >= 6)) \
             || { printf '%s\n' 'candidate artifact manifest is incomplete' >&2; exit 1; }
-        [[ ${candidate_manifest_lines[0]} == 'format homekhelper-candidate-v1' \
+        [[ ${candidate_manifest_lines[0]} == 'format homekhelper-candidate-v2' \
             && ${candidate_manifest_lines[1]} =~ ^commit\ ([0-9a-f]{40}|[0-9a-f]{64})$ ]] || {
             printf '%s\n' 'candidate artifact manifest header is malformed' >&2
             exit 1
@@ -254,17 +240,17 @@ case "$command_name" in
             }
             worktree_digest=${candidate_manifest_lines[2]#worktree-inventory-sha256 }
             [[ -f $output_directory/worktree.txt && ! -L $output_directory/worktree.txt ]] || {
-                printf '%s\n' 'signed candidate worktree inventory is missing or unsafe' >&2
+                printf '%s\n' 'candidate worktree inventory is missing or unsafe' >&2
                 exit 1
             }
             actual_worktree_digest=$(sha256sum -- "$output_directory/worktree.txt" | cut -d ' ' -f 1)
             [[ $actual_worktree_digest == "$worktree_digest" ]] || {
-                printf '%s\n' 'candidate worktree inventory does not match its signed digest' >&2
+                printf '%s\n' 'candidate worktree inventory does not match its recorded digest' >&2
                 exit 1
             }
             manifest_header_count=3
         elif [[ -e $output_directory/worktree.txt || -L $output_directory/worktree.txt ]]; then
-            printf '%s\n' 'candidate worktree inventory is not bound by the signed manifest' >&2
+            printf '%s\n' 'candidate worktree inventory is not bound by the manifest' >&2
             exit 1
         fi
         [[ ${candidate_manifest_lines[$manifest_header_count]} == source-artifact-digests ]] || {
@@ -273,7 +259,7 @@ case "$command_name" in
         }
         artifact_section_start=$((manifest_header_count + 1))
         artifact_section_end=$((artifact_section_start + ${#artifact_digest_lines[@]}))
-        [[ ${candidate_manifest_lines[$artifact_section_end]:-} == signed-package-digest \
+        [[ ${candidate_manifest_lines[$artifact_section_end]:-} == candidate-package-digest \
             && ${#candidate_manifest_lines[@]} -eq $((artifact_section_end + 2)) \
             && ${candidate_manifest_lines[$((artifact_section_end + 1))]} == "${package_digest_lines[0]}" ]] || {
             printf '%s\n' 'candidate manifest does not bind its external digest records' >&2
@@ -282,7 +268,7 @@ case "$command_name" in
         for index in "${!artifact_digest_lines[@]}"; do
             [[ ${candidate_manifest_lines[$((artifact_section_start + index))]} \
                 == "${artifact_digest_lines[$index]}" ]] || {
-                printf '%s\n' 'candidate artifact inventory differs from its signed manifest' >&2
+                printf '%s\n' 'candidate artifact inventory differs from its manifest' >&2
                 exit 1
             }
         done

@@ -55,30 +55,30 @@ temporary state database and restores the normal daemon configuration afterwards
 | --- | --- | --- |
 | Build, lint, dependency audit, docs, package inspection and idle budget | Candidate source passes strict preflight without optional services | `make release-preflight` |
 | Unprivileged daemon and typed privileged helper | Debian install rejects ext4 by default; units, socket ownership, peer check and health are verified | `make install-vm-e2e` |
-| Signed production installer | Fresh worktree candidate under `/tmp`; ephemeral acceptance signer; signed install health, tamper rejection, failed-upgrade rollback and interrupted-update recovery/diagnostics in a disposable Debian guest | `HOMEKHELPER_RUN_VERIFIED_INSTALL_CANDIDATE_VM_E2E=1 HOMEKHELPER_VM_ROOT=/path/to/disposable-vm make verified-install-candidate-vm-e2e` |
+| Hash-only candidate installer transaction | Fresh worktree candidate under `/tmp`; payload hashes and tamper rejection, failed-upgrade rollback and interrupted-update recovery/diagnostics in a disposable Debian guest. This local gate does not replace an install from a published GitHub Release digest. | `HOMEKHELPER_RUN_VERIFIED_INSTALL_CANDIDATE_VM_E2E=1 HOMEKHELPER_VM_ROOT=/path/to/disposable-vm make verified-install-candidate-vm-e2e` |
 | Local accounts, sessions, CSRF, ACL deny precedence and trusted request context | Browser/API policy test uses real cookies and proves spoofed source headers cannot grant access | `make policy-vm-e2e` and `make api-e2e` |
 | OIDC baseline | Pinned Keycloak and Kanidm containers exercise HTTPS authorization-code + PKCE browser flows, group mapping and no external-admin elevation | `HOMEKHELPER_RUN_KEYCLOAK_VM_E2E=1 make keycloak-oidc-vm-e2e` and `HOMEKHELPER_RUN_KANIDM_VM_E2E=1 make kanidm-oidc-vm-e2e` |
-| Users, groups, role changes, group/app visibility, file ACLs, customization and mobile/keyboard behavior | Chromium on the disposable Debian guest. The candidate-specific target verifies and hashes the signed daemon, then runs this same browser suite against it in an isolated temporary state directory; it does not duplicate the scenario or use the installed daemon's state. | Installed service: `make ui-vm-e2e`. Fresh signed candidate: `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm make ui-candidate-vm-e2e` |
+| Users, groups, role changes, group/app visibility, file ACLs, customization and mobile/keyboard behavior | Chromium on the disposable Debian guest. The candidate-specific target verifies the hash-only candidate, then runs this same browser suite against it in an isolated temporary state directory; it does not duplicate the scenario or use the installed daemon's state. | Installed service: `make ui-vm-e2e`. Fresh candidate: `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm make ui-candidate-vm-e2e` |
 | Passkeys | HTTPS WebAuthn registration and authentication through Chromium's virtual authenticator | `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
 | Local account recovery | Root-only CLI reset and HTTPS browser reset using a short-lived, one-time root-issued code revoke sessions; browser E2E verifies sign-in with the replacement password | `HOMEKHELPER_RUN_RECOVERY_VM_E2E=1 HOMEKHELPER_VM_ADMIN_PASSWORD='...' make recovery-vm-e2e` and `HOMEKHELPER_RUN_PASSKEY_VM_E2E=1 make passkey-vm-e2e` |
 | SecretStore fallback, permissions and rotation | Installed daemon account writes and rotates opaque secrets | `make secrets-vm-e2e` |
 | Managed files and SnapshotFS | Real Btrfs snapshot lifecycle on the explicitly named guest disk | `HOMEKHELPER_RUN_BTRFS_VM_E2E=1 make btrfs-vm-e2e` |
 | Destructive storage boundary | Exact erase confirmation and typed Btrfs formatting of a temporary guest loop device; a mismatched confirmation is refused before `mkfs` | `HOMEKHELPER_RUN_STORAGE_FORMAT_VM_E2E=1 tools/storage_format_vm_e2e.sh` |
-| LUKS encryption and recovery | Format a new guest loop image, reject mismatched confirmations, enroll and retry a recovery key, prove recovery unlock before/after primary-key rotation, and clean up the guest mapper/image. The helper binary is taken from the signed candidate archive. | `HOMEKHELPER_RUN_LUKS_VM_E2E=1 make luks-vm-e2e` |
-| Generation trust and recovery | Signed source-free archive, tamper rejection, migration, health failure and Btrfs rollback | `HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e` |
-| Generation deployment intake | Authenticated cookie/CSRF import of a signed release artifact, root-worker verification/install and durable completed status; the test never activates the candidate | `HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e` |
+| LUKS encryption and recovery | Format a new guest loop image, reject mismatched confirmations, enroll and retry a recovery key, prove recovery unlock before/after primary-key rotation, and clean up the guest mapper/image. The helper binary is taken from the hash-checked candidate archive. | `HOMEKHELPER_RUN_LUKS_VM_E2E=1 make luks-vm-e2e` |
+| Generation integrity and recovery | Hash-only source-free archive, tamper rejection, migration, health failure and Btrfs rollback | `HOMEKHELPER_RUN_GENERATION_VM_E2E=1 make release-upgrade-vm-e2e` |
+| Generation deployment intake | Authenticated cookie/CSRF import of a hash-checked release artifact, root-worker verification/install and durable completed status; the test never activates the candidate | `HOMEKHELPER_RUN_BUILDD_VM_E2E=1 make buildd-vm-e2e` |
 | Optional remote builder server bootstrap | **Not VM-tested.** Static packaging checks validate the current hash-only CLI contract. A replacement disposable-Debian setup/rollback E2E is still needed. | `python3 tools/packaging_check.py` |
 | Hash-only remote plugin install and activation | **Not covered by the legacy VM fixtures.** The remaining builder-service and activation fixtures construct signed v2 registries, responses, and generations; they do not prove the current daemon-side GitHub Release digest checks or hash-only setup flow. Rewrite and run a disposable Debian E2E before claiming this path validated. | Pending |
 | SMB / NFS / WebDAV | Real guest services, helper render/validate/reload/rollback paths and unsafe input rejection | `make shares-vm-e2e` and `make webdav-vm-e2e` |
 | Local backup and SFTP | Local versions, retention and non-overwriting restore; plus a real pinned OpenSSH SFTP transfer via session + CSRF | `HOMEKHELPER_BACKUP_VM_E2E=1 tools/backup_vm_e2e.sh` and `HOMEKHELPER_SFTP_VM_E2E=1 make sftp-vm-e2e` |
 | Container runtime boundary | Docker and Podman plan/lifecycle tests; Btrfs managed volume retention, purge confirmation and compression | `make docker-vm-e2e`, `tools/podman_vm_e2e.sh`, `HOMEKHELPER_RUN_CONTAINER_BTRFS_VM_E2E=1 tools/container_btrfs_vm_e2e.sh` |
-| Compose daemon-crash recovery | On the exact signed candidate, create two named Podman fixtures from an image already cached in the Debian guest, stop and rename them as migration backups, checkpoint a `staging` journal, then send `SIGKILL` only to `homekhelperd`'s main PID. The gate verifies systemd starts a new daemon PID, the privileged helper remains active, both original runtime IDs are running under their original names, and the journal is terminal. Fixtures use `--network none`, no volumes, no image pulls, and cleanup is runtime-ID-bound; failed runs preserve fixtures and the journal for review. This covers pre-apply private-backup recovery only; published volume copies, applying/proxy changes, storage rollback and browser elevation are not exercised. | `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make compose-startup-recovery-vm-e2e` |
+| Compose daemon-crash recovery | On the exact hash-checked candidate, create two named Podman fixtures from an image already cached in the Debian guest, stop and rename them as migration backups, checkpoint a `staging` journal, then send `SIGKILL` only to `homekhelperd`'s main PID. The gate verifies systemd starts a new daemon PID, the privileged helper remains active, both original runtime IDs are running under their original names, and the journal is terminal. Fixtures use `--network none`, no volumes, no image pulls, and cleanup is runtime-ID-bound; failed runs preserve fixtures and the journal for review. This covers pre-apply private-backup recovery only; published volume copies, applying/proxy changes, storage rollback and browser elevation are not exercised. | `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make compose-startup-recovery-vm-e2e` |
 | Snapshot-helper SIGKILL recovery | The exact signed worktree is installed into a fresh one-vCPU QCOW2 overlay over the prepared Debian/Btrfs fixture. One cached-image Podman workload uses one managed Btrfs app-volume subvolume. After the helper writes its durable exact-runtime-ID journal and enters the Btrfs snapshot operation, the gate SIGKILLs only the helper service cgroup. It verifies systemd restarts the exact candidate helper, only the original Podman ID resumes, the journal clears, and a retry of the same lease produces a read-only snapshot that can be released. No host block device is opened or formatted, guest egress is disabled, and no image is downloaded or pulled. Failure preserves the overlays and guest evidence. **Passed 2026-11-27** on signed candidate `7e248dcc` with its exact dirty-worktree inventory. | `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate make snapshot-quiescence-vm-e2e` |
-| Managed Btrfs volume migration UI | Browser creates and migrates app volumes against the already-installed signed daemon/helper; the gate verifies the candidate before and after, and creates loop-backed images only inside the disposable guest | `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make storage-migration-ui-vm-e2e` |
+| Managed Btrfs volume migration UI | Browser creates and migrates app volumes against the already-installed candidate daemon/helper; the gate verifies the candidate before and after, and creates loop-backed images only inside the disposable guest | `HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make storage-migration-ui-vm-e2e` |
 | VPN and DNS providers | WireGuard two-node tunnel, OpenVPN rollback, Tailnet identity and both private DNS adapters | `tools/wireguard_tunnel_vm_e2e.sh`, `tools/openvpn_vm_e2e.sh`, `make tailnet-vm-e2e`, `tools/dnsmasq_vm_e2e.sh`, `tools/unbound_vm_e2e.sh` |
-| Compose, editor and Caddy integration | Chromium exercises app edits and route reconciliation through Docker and Podman, OpenVSCode workspace permissions, and Caddy proxy flow on a fresh loopback-only guest; installer consumes the exact signed candidate | `HOMEKHELPER_RUN_CONTAINER_CADDY_VM_E2E=1 HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_CONTAINER_CADDY_VM_ROOT="/var/tmp/homekhelper-container-caddy-v0-$$" tools/container_caddy_route_vm_e2e.sh` |
+| Compose, editor and Caddy integration | Chromium exercises app edits and route reconciliation through Docker and Podman, OpenVSCode workspace permissions, and Caddy proxy flow on a fresh loopback-only guest; installer consumes the exact hash-checked candidate | `HOMEKHELPER_RUN_CONTAINER_CADDY_VM_E2E=1 HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_CONTAINER_CADDY_VM_ROOT="/var/tmp/homekhelper-container-caddy-v0-$$" tools/container_caddy_route_vm_e2e.sh` |
 | Reverse proxy helper rollback | Caddy typed apply/validation/rollback on a disposable guest; no firewall/NAT/public exposure implication | `tools/caddy_vm_e2e.sh` |
-| Traefik runtime provider | On the installed signed candidate in the disposable Debian guest, validate static config, apply routes through the privileged helper, probe live HTTPS routing, edit a route, then force a guest-only reload failure and prove byte-for-byte config rollback and route recovery | `HOMEKHELPER_RUN_TRAEFIK_VM_E2E=1 HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make traefik-vm-e2e` |
+| Traefik runtime provider | On the installed hash-checked candidate in the disposable Debian guest, validate static config, apply routes through the privileged helper, probe live HTTPS routing, edit a route, then force a guest-only reload failure and prove byte-for-byte config rollback and route recovery | `HOMEKHELPER_RUN_TRAEFIK_VM_E2E=1 HOMEKHELPER_SIGNED_CANDIDATE_DIR=/path/to/candidate HOMEKHELPER_VM_ROOT=/path/to/disposable-vm HOMEKHELPER_VM_ADMIN_PASSWORD='test password' make traefik-vm-e2e` |
 
 ## Distributed three-node mandatory matrix
 
@@ -126,28 +126,28 @@ were added after that recorded run and remain unverified until the updated three
 
 After release preflight, the orchestrator performs one locked workspace build,
 stages the runtime executables and packaging files into a deterministic,
-source-free `candidate-artifact.tar`, and signs a manifest containing the
-archive digest, source commit, dirty-tree inventory digest, and runtime binary
-digests with Ed25519. It verifies the signature before installing that archive
-in the disposable VM and exports its record directory so every subsequent
-installer (including the multi-VM WireGuard and three-node gates) consumes the
-same archive instead of rebuilding from the worktree. After candidate setup,
-the orchestrator verifies the manifest signature, archive digest and embedded
-runtime binary digests after each successful gate; a mismatch fails the matrix.
-This integrity check proves the recorded archive stayed intact. Each gate that
+source-free `candidate-artifact.tar`, and writes a hash-only manifest containing
+the archive digest, source commit, dirty-tree inventory digest, and runtime
+binary digests. The disposable VM receives that archive and its verification
+evidence; every subsequent installer consumes the same archive instead of
+rebuilding from the worktree. After candidate setup, the orchestrator rechecks
+the manifest, archive digest and embedded runtime binary digests after each
+successful gate; a mismatch fails the matrix. These local hashes detect
+accidental candidate drift but do not authenticate a builder or archive source.
+Production downloads use the SHA-256 digest published by GitHub Releases over
+HTTPS. Each gate that
 executes a release binary must also extract it from that archive or verify the
 installed guest inventory; checking the archive after a gate alone does not prove
-which executable the gate used. `corec` is
-included in the signed installer archive, while later generation gates may
-rebuild the build-time utility to create signed fixtures, so its mutable build
-output is not compared with the installed runtime binary inventory. The
-generation-upgrade gate separately exercises signed generation health-check
-rollback. The matrix's ephemeral acceptance key proves artifact continuity for
-that run; it is not a production trust root or a clean release-signing ceremony.
-The installed-daemon preflight stages diagnostics, release attestation and verified-installer
-helpers from the signed candidate too; it only copies those helpers from the live checkout when
-running outside candidate mode.
-The full 33-step matrix passed with this signed-artifact path on 2026-10-30; see
+which executable the gate used. `corec` is included in the candidate archive,
+while later generation gates may rebuild the build-time utility to create
+fixtures, so its mutable build output is not compared with the installed runtime
+binary inventory. The generation-upgrade gate separately exercises generation
+health-check rollback. The installed-daemon preflight stages diagnostics,
+release metadata and verified-installer helpers from the candidate too; it only
+copies those helpers from the live checkout when running outside candidate mode.
+The full 33-step matrix passed with the former ephemeral-signature candidate
+format on 2026-10-30; that historical evidence predates the current hash-only
+candidate and GitHub Release digest trust model. See
 the recorded release evidence below.
 
 Run it explicitly:

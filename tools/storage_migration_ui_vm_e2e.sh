@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the app-editor Btrfs volume migration against the installed signed candidate in a
+# Exercise the app-editor Btrfs volume migration against the installed verified candidate in a
 # disposable Debian QCOW2 guest. The test creates/formats only guest-local sparse image files.
 set -euo pipefail
 umask 077
@@ -11,7 +11,7 @@ umask 077
 }
 : "${HOMEKHELPER_VM_ROOT:?set the root of the disposable Debian QCOW2 guest}"
 : "${HOMEKHELPER_VM_ADMIN_PASSWORD:?set the disposable VM administrator password}"
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the exact signed candidate installed in the guest}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the exact verified candidate installed in the guest}"
 
 readonly project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly vm_root=$(cd -- "$HOMEKHELPER_VM_ROOT" && pwd -P)
@@ -38,7 +38,7 @@ compgen -G "$vm_root/*.qcow2" >/dev/null || {
     exit 2
 }
 [[ -d $candidate_directory && ! -L $candidate_directory ]] || {
-    printf '%s\n' 'signed candidate directory must be a real directory' >&2
+    printf '%s\n' 'verified candidate directory must be a real directory' >&2
     exit 2
 }
 
@@ -55,7 +55,7 @@ scp_vm() {
 
 candidate_commit=$(sed -n 's/^commit //p' "$candidate_directory/candidate-artifact.manifest")
 [[ -n $candidate_commit && $candidate_commit == "$(git -C "$project_root" rev-parse HEAD)" ]] || {
-    printf '%s\n' 'signed candidate commit does not match this checkout' >&2
+    printf '%s\n' 'verified candidate commit does not match this checkout' >&2
     exit 2
 }
 nice -n 19 taskset -c 2 "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
@@ -79,7 +79,7 @@ cleanup_upload() {
 }
 trap cleanup_upload EXIT
 
-printf 'Running browser migration against installed signed candidate %s\n' "$candidate_commit"
+printf 'Running browser migration against installed verified candidate %s\n' "$candidate_commit"
 remote_started=true
 printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
     ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes \
@@ -88,4 +88,4 @@ printf '%s\0' "$HOMEKHELPER_VM_ADMIN_PASSWORD" |
 
 remote_completed=true
 nice -n 19 taskset -c 2 "$project_root/tools/candidate_artifact.sh" verify "$candidate_directory"
-printf 'Browser Btrfs migration passed on signed candidate %s\n' "$candidate_commit"
+printf 'Browser Btrfs migration passed on verified candidate %s\n' "$candidate_commit"

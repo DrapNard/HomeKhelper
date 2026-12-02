@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 : "${HOMEKHELPER_VM_ROOT:?set HOMEKHELPER_VM_ROOT to the disposable VM directory}"
-: "${HOMEKHELPER_EXPECTED_DAEMON_SHA256:?set the signed candidate daemon SHA-256}"
+: "${HOMEKHELPER_EXPECTED_DAEMON_SHA256:?set the verified candidate daemon SHA-256}"
 
 [[ $HOMEKHELPER_EXPECTED_DAEMON_SHA256 =~ ^[[:xdigit:]]{64}$ ]] || {
   printf '%s\n' 'HOMEKHELPER_EXPECTED_DAEMON_SHA256 must be a 64-character SHA-256 digest.' >&2

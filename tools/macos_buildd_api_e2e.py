@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise signed generation intake on a prepared, loopback-only macOS test daemon.
+"""Exercise hash-checked generation intake on a prepared, loopback-only macOS test daemon.
 
 The generation signer must already be trusted by the root-owned build worker. This test
 installs a generation without activating it. Credentials stay in the supplied private file.

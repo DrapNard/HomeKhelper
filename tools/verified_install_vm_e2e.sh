@@ -40,8 +40,14 @@ ssh_vm() {
         -o UserKnownHostsFile="$known_hosts" -i "$ssh_key" -p "$ssh_port" "$ssh_target" "$@"
 }
 cleanup() {
-    rm -rf -- "$temporary_root"
-    ssh_vm "rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
+    local status=$?
+    if ((status == 0)); then
+        rm -rf -- "$temporary_root"
+        ssh_vm "rm -rf -- '$remote_root'" >/dev/null 2>&1 || true
+    else
+        printf 'verified installer VM E2E failed; preserving host evidence %s and guest evidence %s\n' \
+            "$temporary_root" "$remote_root" >&2
+    fi
 }
 [[ $ssh_host == 127.0.0.1 && $ssh_target == root@127.0.0.1 ]] \
     || { rm -rf -- "$temporary_root"; fail 'this test permits SSH only through the VM loopback forward'; }
@@ -99,10 +105,14 @@ for relative_path in packaging/install-debian.sh packaging/install-fedora.sh \
     packaging/install-verified-debian.sh packaging/install-from-url.sh \
     packaging/github-release-download.py \
     packaging/release-inputs.sh packaging/recover-debian-install.sh \
-    packaging/verify-release.sh packaging/installer-health.sh packaging/README.md; do
+    packaging/verify-release.sh packaging/installer-health.sh \
+    packaging/README.md; do
     cmp --silent -- "$source_root/$relative_path" "$candidate_root/$relative_path" \
         || fail "candidate packaging differs from the current worktree: $relative_path"
 done
+cmp --silent -- "$source_root/tools/create_core_payload_manifest.py" \
+    "$candidate_packaging/create_core_payload_manifest.py" \
+    || fail 'candidate core payload manifest generator differs from the current worktree'
 for unit_file in "$source_root"/packaging/systemd/*; do
     [[ -f $unit_file && ! -L $unit_file ]] || continue
     unit_name=${unit_file##*/}
@@ -122,8 +132,9 @@ cmp --silent -- "$source_root/tools/reproducible_archive.sh" \
 cmp --silent -- "$source_root/LICENSE" "$candidate_root/LICENSE" \
     || fail 'candidate license differs from the current worktree'
 
-mkdir -p -- "$package_root/artifacts" "$package_root/packaging/systemd"
+mkdir -p -- "$package_root/artifacts" "$package_root/packaging/systemd" "$package_root/web"
 cp -- "$candidate_root/LICENSE" "$package_root/"
+cp -R -- "$candidate_root/web/." "$package_root/web/"
 cp -- "$candidate_packaging/install-debian.sh" \
     "$candidate_packaging/install-fedora.sh" \
     "$candidate_packaging/install-verified-debian.sh" \
@@ -133,6 +144,7 @@ cp -- "$candidate_packaging/install-debian.sh" \
     "$candidate_packaging/recover-debian-install.sh" \
     "$candidate_packaging/verify-release.sh" \
     "$candidate_packaging/installer-health.sh" \
+    "$candidate_packaging/create_core_payload_manifest.py" \
     "$candidate_packaging/README.md" \
     "$candidate_packaging/homekhelper-diagnostics.sh" \
     "$candidate_packaging/homekhelper-reproducible-archive.sh" "$package_root/packaging/"
@@ -169,11 +181,21 @@ done
     cpu2 sha256sum artifacts/* > ARTIFACTS.sha256
 )
 readonly source_commit=$candidate_commit
+write_core_payload_manifest() {
+    local manifest_package_root=$1 manifest_tag=$2 manifest_version=$3
+    python3 "$candidate_packaging/create_core_payload_manifest.py" \
+        "$manifest_package_root" "$manifest_tag" "$manifest_version" \
+        linux-x86_64 "$source_commit" \
+        > "$manifest_package_root/CORE-PAYLOADS.json.new"
+    mv -fT -- "$manifest_package_root/CORE-PAYLOADS.json.new" \
+        "$manifest_package_root/CORE-PAYLOADS.json"
+}
 {
     printf 'format homekhelper-release-package-v1\n'
     printf 'version %s\ntarget linux-x86_64\ncommit %s\ntag v%s' \
         "$version" "$source_commit" "$version"
 } > "$package_root/RELEASE-METADATA.txt"
+write_core_payload_manifest "$package_root" "v$version" "$version"
 cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
     "$temporary_root/stage" "$release_archive" "$package_name"
 
@@ -186,6 +208,8 @@ cat > "$temporary_root/broken-stage/$package_name/artifacts/homekhelperd" <<'BRO
 exit 42
 BROKEN_DAEMON
 chmod 0755 "$temporary_root/broken-stage/$package_name/artifacts/homekhelperd"
+write_core_payload_manifest "$temporary_root/broken-stage/$package_name" \
+    "v$version" "$version"
 (
     cd -- "$temporary_root/broken-stage/$package_name"
     cpu2 sha256sum artifacts/* > ARTIFACTS.sha256
@@ -208,8 +232,11 @@ cp -al -- "$package_root" "$upgrade_stage/$upgrade_package_name"
 } > "$upgrade_stage/RELEASE-METADATA.txt"
 mv -fT -- "$upgrade_stage/RELEASE-METADATA.txt" \
     "$upgrade_stage/$upgrade_package_name/RELEASE-METADATA.txt"
+write_core_payload_manifest "$upgrade_stage/$upgrade_package_name" \
+    "v$upgrade_version" "$upgrade_version"
 cmp --silent -- "$package_root/ARTIFACTS.sha256" \
     "$upgrade_stage/$upgrade_package_name/ARTIFACTS.sha256"
+mkdir -- "$(dirname -- "$upgrade_archive")"
 cpu2 "$candidate_packaging/homekhelper-reproducible-archive.sh" \
     "$upgrade_stage" "$upgrade_archive" "$upgrade_package_name"
 
@@ -277,7 +304,7 @@ wait_for_health() {
 chmod 0755 "$bootstrap/install-verified-debian.sh" "$bootstrap/verify-release.sh" \
     "$bootstrap/github-release-download.py"
 if [[ -e /var/lib/homekhelper-generations/current || -L /var/lib/homekhelper-generations/current ]]; then
-    printf '%s\n' 'signed installer E2E requires no active generation so the packaged daemon is the service fallback' >&2
+    printf '%s\n' 'verified installer E2E requires no active generation so the packaged daemon is the service fallback' >&2
     exit 1
 fi
 command -v setfacl >/dev/null \
@@ -354,8 +381,8 @@ fi
 # Validate the digest-checked upgrade package before the negative-update rollback case. It carries the
 # same candidate binaries and systemd files as the first install, under a monotonically newer
 # release version.
-"$wrapper" --archive "$input/$upgrade_archive" \
-    --expected-sha256 "$(cat "$input/upgrade-release.sha256")" --enable \
+"$wrapper" --archive "$input/upgrade/$upgrade_archive" \
+    --expected-sha256 "$(cat "$input/upgrade/upgrade-release.sha256")" --enable \
     --allow-unsupported-filesystem > "$root/successful-upgrade.log" 2>&1
 grep --fixed-strings --quiet 'HomeKhelper installation completed.' "$root/successful-upgrade.log"
 for binary in "${binaries[@]}"; do
@@ -397,7 +424,7 @@ printf x >> "$input/tampered/$release_archive"
 if "$wrapper" --archive "$input/tampered/$release_archive" \
     --expected-sha256 "$(cat "$input/release.sha256")" --enable \
     --allow-unsupported-filesystem >"$root/tampered.log" 2>&1; then
-    printf '%s\n' 'signed installer accepted a tampered archive' >&2
+    printf '%s\n' 'verified installer accepted a tampered archive' >&2
     exit 1
 fi
 grep --fixed-strings --quiet 'release archive SHA-256 does not match expected digest' "$root/tampered.log"
@@ -541,4 +568,4 @@ test -z "$(find /var/tmp -mindepth 1 -maxdepth 1 -name 'homekhelper-installer-ro
 printf '%s\n' 'candidate install, digest-checked upgrade, diagnostics, tamper rejection, failed-upgrade rollback and interrupted-update recovery passed'
 REMOTE
 
-printf '%s\n' 'Signed verified installer Debian VM E2E passed.'
+printf '%s\n' 'Verified GitHub-digest installer Debian VM E2E passed.'

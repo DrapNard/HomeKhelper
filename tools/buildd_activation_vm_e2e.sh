@@ -6,7 +6,7 @@ umask 077
 
 : "${HOMEKHELPER_RUN_BUILDD_ACTIVATION_VM_E2E:?set to 1 to run the disposable VM acceptance test}"
 [[ $HOMEKHELPER_RUN_BUILDD_ACTIVATION_VM_E2E == 1 ]] || exit 2
-: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the signed candidate directory installed in the VM}"
+: "${HOMEKHELPER_SIGNED_CANDIDATE_DIR:?set the verified candidate directory installed in the VM}"
 : "${HOMEKHELPER_VM_ROOT:?set the disposable Debian VM root}"
 
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -228,7 +228,7 @@ fi
 (cd "$transfer_root" && sha256sum --check installed-inputs.sha256)
 sha256sum --check --status <(printf '%s  %s\n' \
   "$(cat "$transfer_root/candidate-daemon.sha256")" /usr/bin/homekhelperd) || {
-  printf '%s\n' 'Installed daemon does not match target/debug/homekhelperd in the signed candidate.' >&2; exit 2;
+  printf '%s\n' 'Installed daemon does not match target/debug/homekhelperd in the verified candidate.' >&2; exit 2;
 }
 daemon_pid=$(systemctl show homekhelperd.service -p MainPID --value)
 [[ $daemon_pid =~ ^[1-9][0-9]*$ && $(readlink -f "/proc/$daemon_pid/exe") == /usr/bin/homekhelperd ]] || {
