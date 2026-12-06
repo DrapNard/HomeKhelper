@@ -5,6 +5,7 @@ mod openvscode;
 mod openvscode_gateway;
 mod plugin_builder;
 mod scheduler_dispatch;
+mod ssh_terminal;
 
 use anyhow::{Context, Result};
 use application_proxy::NodeApplicationProxy;
@@ -107,6 +108,7 @@ use homekhelper_module_storage_mount::{StorageMountPlugin, UnixSocketStorageMoun
 use homekhelper_module_sync::SyncPlugin;
 use homekhelper_module_system::{
     SystemPlugin, UnixSocketPodmanRuntimeController, UnixSocketPowerController,
+    UnixSocketSystemPackageController,
 };
 use homekhelper_module_tailnet_policy::TailnetPolicyPlugin;
 #[cfg(target_os = "linux")]
@@ -139,6 +141,7 @@ use openvscode::{
 use openvscode_gateway::{OpenVsCodeGateway, OpenVsCodeGatewaySessions};
 use plugin_builder::PluginBuilderClient;
 use sha2::Digest;
+use ssh_terminal::SshTerminalService;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileTypeExt;
 use std::{
@@ -155,6 +158,20 @@ use tracing::{error, info};
 const GENERATION_ROOT: &str = "/var/lib/homekhelper-generations";
 const EXTERNAL_PLUGIN_API_VERSION: u32 = 1;
 const MINIMAL_PLUGIN_PROFILE: &[&str] = &["system.core", "apps.core", "files.core", "audit.core"];
+
+#[cfg(target_os = "linux")]
+fn debian_package_backend_available() -> bool {
+    let Ok(release) = fs::read_to_string("/etc/os-release") else {
+        return false;
+    };
+    let id = release
+        .lines()
+        .find_map(|line| line.strip_prefix("ID="))
+        .map(|value| value.trim().trim_matches('"').trim_matches('\''));
+    id == Some("debian")
+        && Path::new("/usr/bin/apt-get").is_file()
+        && Path::new("/usr/bin/dpkg-query").is_file()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BuiltinPluginProfile {
@@ -2661,6 +2678,11 @@ async fn main() -> Result<()> {
                 config.podman_runtime,
                 PodmanPlugin::is_available(),
             )));
+        if debian_package_backend_available() {
+            system_plugin = system_plugin.with_package_controller(Arc::new(
+                UnixSocketSystemPackageController::new(helper_socket),
+            ));
+        }
     }
     let system_plugin: Arc<dyn Plugin> = Arc::new(system_plugin);
     core.plugins.register(system_plugin).await?;
@@ -3268,12 +3290,26 @@ async fn main() -> Result<()> {
         }
     }
     if config.tailnet_policy {
-        let tailnet = Arc::new(TailnetPolicyPlugin::with_status_command(
-            config
-                .tailnet_status_command
-                .as_ref()
-                .expect("validated Tailnet configuration includes a status command"),
-        ));
+        let mut tailnet = config
+            .tailnet_status_command
+            .as_ref()
+            .map(|path| TailnetPolicyPlugin::with_status_command(path.clone()))
+            .unwrap_or_default();
+        if (docker_runtime_available || podman_runtime_available)
+            && let Some(socket) = config.privileged_socket.clone()
+        {
+            let secrets_root = config
+                .state_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("secrets");
+            tailnet = tailnet.with_container_provisioning(
+                socket,
+                Arc::from(platform_default(secrets_root)),
+                Arc::new(homekhelper_module_docker_hub::HttpDockerHubApi::new()?),
+            );
+        }
+        let tailnet = Arc::new(tailnet);
         core.policy.register(tailnet.clone());
         core.plugins.register(tailnet).await?;
     }
@@ -3330,6 +3366,18 @@ async fn main() -> Result<()> {
     if let Some(sessions) = openvscode_sessions.as_ref() {
         let controller: Arc<dyn OpenVsCodeApiController> = sessions.clone();
         api_state = api_state.with_openvscode(controller);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let secrets_root = config
+            .state_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("secrets");
+        let ssh_secrets: Arc<dyn SecretStore> = Arc::from(platform_default(secrets_root));
+        if let Some(controller) = SshTerminalService::new(state_store.clone(), ssh_secrets) {
+            api_state = api_state.with_ssh_terminal(Arc::new(controller));
+        }
     }
     if let Some(controller) = external_plugins {
         api_state = api_state.with_external_plugins(controller);

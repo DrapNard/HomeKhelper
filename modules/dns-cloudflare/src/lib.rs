@@ -801,9 +801,9 @@ impl Plugin for CloudflareDnsPlugin {
 
     fn ui(&self) -> Vec<UiContribution> {
         vec![UiContribution::WorkspacePage {
-            workspace_id: "network-access".into(),
-            workspace_title: "Network & access".into(),
-            workspace_icon: "network".into(),
+            workspace_id: "dns".into(),
+            workspace_title: "DNS".into(),
+            workspace_icon: "globe".into(),
             route: "/network/dns/cloudflare".into(),
             title: "Public DNS".into(),
             icon: "globe".into(),

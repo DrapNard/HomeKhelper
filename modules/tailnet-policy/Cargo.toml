@@ -13,6 +13,11 @@ tokio.workspace=true
 homekhelper-auth={path="../../crates/homekhelper-auth"}
 homekhelper-core={path="../../crates/homekhelper-core"}
 homekhelper-plugin-api={path="../../crates/homekhelper-plugin-api"}
+homekhelper-privileged={path="../../crates/homekhelper-privileged"}
+homekhelper-secrets={path="../../crates/homekhelper-secrets"}
+homekhelper-module-docker-hub={path="../docker-hub"}
+url.workspace=true
+zeroize.workspace=true
 
 [dev-dependencies]
 tokio.workspace=true

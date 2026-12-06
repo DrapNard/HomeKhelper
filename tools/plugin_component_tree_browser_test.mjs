@@ -37,7 +37,8 @@ try {
      };
      function toast() {}`,
     `function errorMessage(error, fallback) { return error?.message || fallback; }`,
-    `window.calls = [];
+    `window.confirm = () => true;
+     window.calls = [];
      window.pluginOperation = async (...args) => {
        window.calls.push(args);
        return { component_tree: { type: 'badge', text: 'Action complete', tone: 'success' } };

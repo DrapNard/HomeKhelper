@@ -84,6 +84,12 @@ pub struct UserRecord {
 pub struct GroupRecord {
     pub name: String,
     pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_data_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -339,6 +345,9 @@ impl AuthService {
         let group = GroupRecord {
             name: name.clone(),
             display_name: normalize_display_name(display_name)?,
+            icon: None,
+            color: None,
+            photo_data_url: None,
         };
         if !self
             .state
@@ -375,6 +384,35 @@ impl AuthService {
                 .context("group does not exist")?;
             let mut group: GroupRecord = serde_json::from_str(&value)?;
             group.display_name = display_name;
+            transaction.execute(
+                "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
+                (GROUPS_NAMESPACE, &name, serde_json::to_string(&group)?),
+            )?;
+            Ok(group)
+        })
+    }
+
+    /// Persist the administrator-selected group icon, accent color, and optional avatar.
+    pub fn update_group_appearance(
+        &self,
+        name: &str,
+        icon: Option<String>,
+        color: Option<String>,
+        photo_data_url: Option<String>,
+    ) -> Result<GroupRecord> {
+        let name = normalize_group(name)?;
+        self.state.transaction(|transaction| {
+            let value: String = transaction
+                .query_row(
+                    "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                    (GROUPS_NAMESPACE, &name),
+                    |row| row.get(0),
+                )
+                .context("group does not exist")?;
+            let mut group: GroupRecord = serde_json::from_str(&value)?;
+            group.icon = icon.filter(|value| !value.trim().is_empty());
+            group.color = color.filter(|value| !value.trim().is_empty());
+            group.photo_data_url = photo_data_url.filter(|value| !value.trim().is_empty());
             transaction.execute(
                 "UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2",
                 (GROUPS_NAMESPACE, &name, serde_json::to_string(&group)?),

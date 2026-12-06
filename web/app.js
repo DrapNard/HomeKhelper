@@ -1,7 +1,9 @@
 const navDefaults = [
   ['home', 'home', 'Home'],
+  ['network', 'network', 'Network'],
   ['files', 'folder', 'Files'],
   ['apps', 'grid', 'Apps'],
+  ['management', 'settings', 'Management'],
 ];
 const icons = {
   home: '<path d="m3 11 9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
@@ -31,8 +33,18 @@ const icons = {
   check: '<path d="m5 12 4 4L19 6"/>',
   network:
     '<circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="m10.4 6.2-4 10M13.6 6.2l4 10M7 18h10"/>',
+  activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  users:
+    '<path d="M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M10 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM20 8v6M23 11h-6"/>',
+  sync: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.5 9A7 7 0 0 1 18 7l2 5M4 12l2 5a7 7 0 0 0 12.5-2"/>',
+  storage:
+    '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+  globe:
+    '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/>',
   server:
     '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
+  terminal: '<path d="m4 17 6-5-6-5M12 19h8"/>',
 };
 
 function icon(name, label = '') {
@@ -257,6 +269,8 @@ let pluginUi = [];
 let serverGroups = [];
 let serverUsers = [];
 let serverDirectoryAccess = { users: false, groups: false };
+let activeDirectoryRoot = null;
+let activeDirectoryView = 'users';
 let installedApps = [];
 let commandSelection = 0;
 let fileBrowserPath = '';
@@ -294,9 +308,12 @@ let preferencesLoaded = false;
 let preferenceSaveTimer;
 let passkeysConfigured = false;
 let activeContainerDeviceGrantRequest = null;
-prefs.nav ??= Object.fromEntries(navDefaults.map(([id]) => [id, true]));
-prefs.navOrder ??= navDefaults.map(([id]) => id);
-prefs.widgetOrder ??= ['platform', 'plugins', 'performance', 'security', 'filesystem'];
+prefs.nav ??= {};
+for (const [id] of navDefaults) prefs.nav[id] ??= true;
+prefs.navOrder = [...new Set([...(prefs.navOrder || []), ...navDefaults.map(([id]) => id)])].filter(
+  (id) => navDefaults.some(([candidate]) => candidate === id),
+);
+prefs.widgetOrder ??= ['load', 'memory', 'uptime', 'platform'];
 prefs.widgetVisibility ??= Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
 prefs.theme ??= 'light';
 prefs.accent ??= 'violet';
@@ -306,6 +323,12 @@ prefs.colors ??= {};
 prefs.wallpaper ??= '';
 let activeView = 'home';
 let workspaceTabs = [{ id: 'home', route: 'home', label: 'Home', closable: false }];
+let activeWorkspaceSection = {
+  files: 'file',
+  apps: 'apps',
+  network: 'overview',
+  management: 'overview',
+};
 let removableBackupEventGeneration = 0;
 let removableBackupEventSocket = null;
 let removableBackupEventRetryTimer = null;
@@ -535,17 +558,31 @@ function save() {
 }
 async function loadPreferences() {
   const stored = await json('/api/v1/ui/preferences');
-  prefs.nav = stored.nav;
-  prefs.navOrder = stored.nav_order ?? navDefaults.map(([id]) => id);
-  prefs.widgetOrder = stored.widget_order;
-  prefs.widgetVisibility =
-    stored.widget_visibility ?? Object.fromEntries(stored.widget_order.map((id) => [id, true]));
+  prefs.nav = {
+    ...Object.fromEntries(navDefaults.map(([id]) => [id, true])),
+    ...(stored.nav || {}),
+  };
+  prefs.navOrder = [
+    ...new Set([...(stored.nav_order || []), ...navDefaults.map(([id]) => id)]),
+  ].filter((id) => navDefaults.some(([candidate]) => candidate === id));
+  const widgetIds = ['load', 'memory', 'uptime', 'platform'];
+  prefs.widgetOrder = [
+    ...new Set([
+      ...(stored.widget_order || []).filter((id) => widgetIds.includes(id)),
+      ...widgetIds,
+    ]),
+  ];
+  prefs.widgetVisibility = Object.fromEntries(
+    widgetIds.map((id) => [id, stored.widget_visibility?.[id] ?? true]),
+  );
   prefs.theme = stored.theme;
   prefs.accent = stored.accent ?? 'violet';
   prefs.motion = stored.motion ?? 'full';
+  prefs.profilePhoto = stored.profile_photo ?? null;
   localStorage.setItem(key, JSON.stringify(prefs));
   preferencesLoaded = true;
   applyTheme();
+  applyProfilePhoto();
   renderNav();
 }
 async function persistPreferences() {
@@ -560,6 +597,7 @@ async function persistPreferences() {
       theme: prefs.theme,
       accent: prefs.accent,
       motion: prefs.motion,
+      profile_photo: prefs.profilePhoto ?? null,
     }),
   });
 }
@@ -596,15 +634,29 @@ function applySidebarState() {
     if (srLabel) srLabel.textContent = label;
   }
 }
+function applyProfilePhoto() {
+  const username = currentSubject?.username || '';
+  const photo = prefs.profilePhoto;
+  for (const avatar of [
+    document.querySelector('.account-nav-avatar'),
+    document.querySelector('#account-avatar'),
+  ]) {
+    if (!avatar) continue;
+    avatar.textContent = photo ? '' : (username || '?').slice(0, 1).toUpperCase();
+    avatar.style.backgroundImage = photo ? `url("${photo}")` : '';
+    avatar.classList.toggle('has-profile-photo', Boolean(photo));
+  }
+  const remove = document.querySelector('#profile-photo-remove');
+  if (remove) remove.hidden = !photo;
+}
 function setCurrentSubject(subject) {
   currentSubject = subject;
   const account = document.querySelector('#logout');
   account.title = subject ? `Account: ${subject.username}` : 'Account';
   account.setAttribute('aria-label', account.title);
-  account.querySelector('.account-nav-avatar').textContent = (subject?.username || '?')
-    .slice(0, 1)
-    .toUpperCase();
+  applyProfilePhoto();
   account.querySelector('span:last-child').textContent = subject?.username || 'Account';
+  renderNav();
 }
 function resetPluginVisibilityReady() {
   pluginVisibilityReady = new Promise((resolve) => {
@@ -624,10 +676,16 @@ function resetWorkspaceForSession() {
   latestDashboard = null;
   fileTabStates.clear();
   activeView = 'home';
+  activeWorkspaceSection = {
+    files: 'file',
+    apps: 'apps',
+    network: 'overview',
+    management: 'overview',
+  };
   workspaceTabs = [{ id: 'home', route: 'home', label: 'Home', closable: false }];
   prefs.nav = Object.fromEntries(navDefaults.map(([id]) => [id, true]));
   prefs.navOrder = navDefaults.map(([id]) => id);
-  prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
+  prefs.widgetOrder = ['load', 'memory', 'uptime', 'platform'];
   prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
   prefs.theme = 'light';
   prefs.accent = 'violet';
@@ -636,21 +694,18 @@ function resetWorkspaceForSession() {
   const pluginPage = document.querySelector('#plugin-page');
   pluginPage.replaceChildren();
   pluginPage.hidden = true;
+  document.querySelector('#workspace-sections').hidden = true;
   document.querySelector('#dashboard-content').hidden = false;
   document.querySelector('#page-title').textContent = 'Home';
   document.querySelector('#page-kicker').textContent = homeKicker();
   document.querySelector('#apps').replaceChildren();
   document.querySelector('#widgets').replaceChildren();
-  document.querySelector('#plugin-tools').replaceChildren();
-  document.querySelector('#plugin-tools-section').hidden = true;
   renderNav();
   renderWorkspaceTabs();
 }
 function openAccountMenu() {
   if (!currentSubject) return;
-  document.querySelector('#account-avatar').textContent = currentSubject.username
-    .slice(0, 1)
-    .toUpperCase();
+  applyProfilePhoto();
   document.querySelector('#account-name').textContent = currentSubject.username;
   document.querySelector('#account-detail').textContent = currentSubject.roles.includes(
     'administrator',
@@ -658,6 +713,17 @@ function openAccountMenu() {
     ? 'Administrator account'
     : 'HomeKhelper account';
   document.querySelector('#account-dialog').showModal();
+  const passkeys = document.querySelector('#account-passkeys');
+  passkeys.replaceChildren();
+  if (passkeysConfigured && window.PublicKeyCredential) {
+    void renderPasskeyRegistration(passkeys);
+  } else {
+    const unavailable = document.createElement('p');
+    unavailable.className = 'hint';
+    unavailable.textContent = 'Passkey sign-in is not enabled on this server.';
+    passkeys.append(unavailable);
+  }
+  renderApiToken(document.querySelector('#account-api-token'));
   void renderAccountOidcConsents();
 }
 async function renderAccountOidcConsents() {
@@ -727,10 +793,11 @@ function renderNav() {
   const root = document.querySelector('#nav');
   root.innerHTML = '';
   for (const [id, iconName, label] of orderedNavDefaults()) {
-    if (!prefs.nav[id] || !defaultNavIsAvailable(id)) continue;
+    const requiredAdminEntry = id === 'management' && currentSubject?.roles?.includes('administrator');
+    if ((!prefs.nav[id] && !requiredAdminEntry) || !defaultNavIsAvailable(id)) continue;
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'nav-item' + (id === activeWorkspaceRoute() ? ' active' : '');
+    b.className = 'nav-item' + (id === navRootForCurrentView() ? ' active' : '');
     const text = document.createElement('span');
     text.textContent = label;
     b.title = label;
@@ -746,14 +813,30 @@ function renderNav() {
   }
 }
 function defaultNavIsAvailable(id) {
+  if (id === 'management') return currentSubject?.roles?.includes('administrator') === true;
   if (!visiblePluginIds) return true;
   const plugin = { files: 'files.core', apps: 'apps.core' }[id];
+  if (id === 'network') {
+    return [...visiblePluginIds].some(
+      (pluginId) => workspaceGroupForPlugin(pluginId) === 'network',
+    );
+  }
   return !plugin || visiblePluginIds.has(plugin);
 }
 function orderedNavDefaults() {
   return prefs.navOrder
     .map((id) => navDefaults.find(([candidate]) => candidate === id))
     .filter(Boolean);
+}
+
+function navRootForCurrentView() {
+  const route = activeWorkspaceRoute();
+  if (route.startsWith('plugin:')) {
+    const pluginId = route.slice('plugin:'.length);
+    return workspaceGroupForPlugin(pluginId) || 'management';
+  }
+  if (route.startsWith('workspace:')) return route.split(':')[1];
+  return route;
 }
 function renderSettings(
   themeOnly = false,
@@ -763,9 +846,10 @@ function renderSettings(
   root.innerHTML = '';
   for (const [id, , label] of orderedNavDefaults()) {
     if (!defaultNavIsAvailable(id)) continue;
+    const requiredAdminEntry = id === 'management' && currentSubject?.roles?.includes('administrator');
     const row = document.createElement('label');
     row.className = 'setting-row setting-row--control';
-    row.innerHTML = `<span>${label}</span><input type="checkbox" ${prefs.nav[id] ? 'checked' : ''}>`;
+    row.innerHTML = `<span>${label}${requiredAdminEntry ? ' · required for server administration' : ''}</span><input type="checkbox" ${prefs.nav[id] || requiredAdminEntry ? 'checked' : ''} ${requiredAdminEntry ? 'disabled' : ''}>`;
     row.querySelector('input').onchange = (e) => {
       prefs.nav[id] = e.target.checked;
       save();
@@ -805,11 +889,10 @@ function renderSettings(
   widgetsHeading.textContent = 'Dashboard widgets';
   root.append(widgetsHeading);
   const widgetLabels = {
-    platform: 'Platform',
-    plugins: 'Plugins',
-    performance: 'Core budget',
-    security: 'Security',
-    filesystem: 'SnapshotFS',
+    load: 'Server load',
+    memory: 'Memory',
+    uptime: 'Uptime',
+    platform: 'System',
   };
   for (const id of prefs.widgetOrder) {
     const row = document.createElement('label');
@@ -823,7 +906,7 @@ function renderSettings(
       prefs.widgetVisibility[id] = input.checked;
       save();
       if (latestDashboard) {
-        renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.performance);
+        renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.monitoring);
       }
     };
     row.append(label, input);
@@ -1023,10 +1106,9 @@ async function dashboardApps() {
 async function refresh() {
   setServerBloomState('loading');
   try {
-    const [health, plugins, performance, ui, apps, editorStatus] = await Promise.all([
+    const [health, plugins, ui, apps, editorStatus] = await Promise.all([
       json('/api/v1/health'),
       json('/api/v1/plugins'),
-      json('/api/v1/performance'),
       optionalJson('/api/v1/ui/contributions', []),
       dashboardApps(),
       optionalJson('/api/v1/openvscode/status', { ready: false, reason: 'unavailable' }),
@@ -1035,15 +1117,42 @@ async function refresh() {
     pluginUi = ui;
     visiblePluginIds = new Set(plugins.map((plugin) => plugin.id));
     finishPluginVisibilityReady();
+    renderNav();
+    const activeRoot = navRootForCurrentView();
+    if (workspaceSectionDefinitions[activeRoot]) renderWorkspaceSections(activeRoot);
+    if (
+      !document.querySelector('#plugin-page').hidden &&
+      activeView === activeRoot &&
+      (activeRoot === 'network' ||
+        (activeRoot === 'files' && activeWorkspaceSection.files !== 'file') ||
+        (activeRoot === 'apps' && activeWorkspaceSection.apps !== 'apps'))
+    ) {
+      renderPluginCategoryWorkspace(
+        activeRoot,
+        activeWorkspaceSection[activeRoot],
+        document.querySelector('#plugin-page'),
+      );
+    }
     installedApps = apps.filter((app) => app.enabled);
-    latestDashboard = { health, plugins, performance };
+    let monitoring = null;
+    if (
+      activeView === 'home' &&
+      !document.querySelector('#dashboard-content').hidden &&
+      visiblePluginIds.has('monitoring.core')
+    ) {
+      try {
+        monitoring = await pluginOperation('monitoring.core', 'snapshot', {});
+      } catch {
+        // A user may see the dashboard without monitoring.view. Keep the rest of Home usable.
+      }
+    }
+    latestDashboard = { health, plugins, monitoring };
     setServerBloomState('online');
     document.querySelector('#server-status').textContent = 'Server online';
     document.querySelector('#server-meta').textContent =
       `${health.platform.os} · ${health.platform.architecture} · ${plugins.length} plugin${plugins.length === 1 ? '' : 's'}`;
     renderApps(apps);
-    renderWidgets(health, plugins, performance);
-    renderPluginTools();
+    renderWidgets(health, plugins, monitoring);
   } catch (e) {
     if (visiblePluginIds === null) finishPluginVisibilityReady();
     setServerBloomState('offline');
@@ -1200,17 +1309,44 @@ document.querySelector('#embed-app-dialog').addEventListener('close', () => {
 });
 document.querySelector('[data-action="close-embed-app"]').onclick = () =>
   document.querySelector('#embed-app-dialog').close();
-function renderWidgets(health, plugins, performance) {
+function renderWidgets(health, plugins, monitoring) {
+  const memoryTotal = Number(monitoring?.memory_total_bytes);
+  const memoryAvailable = Number(monitoring?.memory_available_bytes);
+  const memoryUsed =
+    Number.isFinite(memoryTotal) && Number.isFinite(memoryAvailable)
+      ? Math.max(0, memoryTotal - memoryAvailable)
+      : null;
+  const memoryPercent = memoryUsed !== null && memoryTotal > 0 ? memoryUsed / memoryTotal : null;
+  const uptimeSeconds = Number(monitoring?.uptime_seconds);
+  const duration = (seconds) => {
+    if (!Number.isFinite(seconds) || seconds < 0) return 'Unavailable';
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor((seconds % 86400) / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : `${minutes}m`;
+  };
   const data = {
-    platform: ['Platform', health.platform.os, health.platform.architecture],
-    plugins: ['Plugins', String(plugins.length), 'Loaded by the core runtime'],
-    performance: [
-      'Core budget',
-      `< ${performance.budget.daemon_idle_rss_mib} MiB RAM`,
-      `${performance.background_metric_pollers} idle metric pollers`,
+    load: [
+      'Load · 1 min',
+      Number.isFinite(monitoring?.load_1) ? Number(monitoring.load_1).toFixed(2) : 'Unavailable',
+      'System load average',
     ],
-    security: ['Security', 'Policy API', 'Server-side enforcement'],
-    filesystem: ['SnapshotFS', health.platform.snapshot_fs, 'Required system filesystem'],
+    memory: [
+      'Memory',
+      memoryUsed === null
+        ? 'Unavailable'
+        : `${displayBytes(memoryUsed)} / ${displayBytes(memoryTotal)}`,
+      memoryPercent === null
+        ? 'Install or allow Monitoring to see live usage.'
+        : `${Math.round(memoryPercent * 100)}% in use`,
+      memoryPercent,
+    ],
+    uptime: ['Uptime', duration(uptimeSeconds), 'Since the server last started'],
+    platform: [
+      'System',
+      health.platform.os,
+      `${health.platform.architecture} · ${plugins.length} installed plugins`,
+    ],
   };
   const root = document.querySelector('#widgets');
   root.innerHTML = '';
@@ -1222,12 +1358,31 @@ function renderWidgets(health, plugins, performance) {
     root.append(empty);
   }
   for (const id of visibleWidgets) {
-    const [label, value, detail] = data[id];
+    const [label, value, detail, progress] = data[id] || [];
+    if (!label) continue;
     const el = document.createElement('article');
     el.className = 'widget';
     el.draggable = true;
     el.dataset.id = id;
-    el.innerHTML = `<div class="widget-label">${label}</div><div class="widget-value">${value}</div><div class="widget-detail">${detail}</div>`;
+    const labelNode = document.createElement('div');
+    labelNode.className = 'widget-label';
+    labelNode.textContent = label;
+    const valueNode = document.createElement('div');
+    valueNode.className = 'widget-value';
+    valueNode.textContent = value;
+    const detailNode = document.createElement('div');
+    detailNode.className = 'widget-detail';
+    detailNode.textContent = detail;
+    el.append(labelNode, valueNode, detailNode);
+    if (Number.isFinite(progress)) {
+      const meter = document.createElement('meter');
+      meter.className = 'widget-meter';
+      meter.min = 0;
+      meter.max = 1;
+      meter.value = Math.max(0, Math.min(1, progress));
+      meter.setAttribute('aria-label', `Memory use ${Math.round(progress * 100)} percent`);
+      el.append(meter);
+    }
     root.append(el);
   }
   wireDrag();
@@ -1289,7 +1444,7 @@ document.querySelector('[data-action="reset-customization"]').onclick = () => {
   }
   prefs.nav = Object.fromEntries(navDefaults.map(([id]) => [id, true]));
   prefs.navOrder = navDefaults.map(([id]) => id);
-  prefs.widgetOrder = ['platform', 'plugins', 'performance', 'security', 'filesystem'];
+  prefs.widgetOrder = ['load', 'memory', 'uptime', 'platform'];
   prefs.widgetVisibility = Object.fromEntries(prefs.widgetOrder.map((id) => [id, true]));
   prefs.theme = 'light';
   prefs.accent = 'violet';
@@ -1299,7 +1454,7 @@ document.querySelector('[data-action="reset-customization"]').onclick = () => {
   renderNav();
   renderSettings(false, undefined, false);
   if (latestDashboard) {
-    renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.performance);
+    renderWidgets(latestDashboard.health, latestDashboard.plugins, latestDashboard.monitoring);
   }
   toast('Personalization reset');
 };
@@ -1329,16 +1484,9 @@ function commandEntries() {
       open: () => openApplication(app),
     });
   }
-  for (const [plugin, item] of pluginUi) {
-    if (item.type !== 'page' && item.type !== 'workspace_page') continue;
-    entries.push({
-      kind: 'Plugin',
-      icon: 'plug',
-      label: item.title,
-      detail: item.workspace_title || plugin,
-      open: () => selectPluginPage(plugin, item.title),
-    });
-  }
+  // Plugin pages are navigated through their owning workspace category. Listing each
+  // plugin here repeats destinations already represented by Files, Apps, Network and
+  // Management, and turns the quick search into a second plugin sidebar.
   // The mobile bar intentionally keeps only primary pages visible. Its More button
   // opens this palette, so personal and account actions stay reachable on touch screens.
   entries.push(
@@ -1364,15 +1512,6 @@ function commandEntries() {
       open: openAccountMenu,
     },
   );
-  if (currentSubject?.roles?.includes('administrator')) {
-    entries.push({
-      kind: 'Workspace',
-      icon: 'settings',
-      label: 'Server settings',
-      detail: 'Users, access, extensions, and audit',
-      open: () => document.querySelector('[data-action="settings"]').click(),
-    });
-  }
   return entries;
 }
 
@@ -1476,11 +1615,18 @@ document.addEventListener('keydown', (event) => {
     openCommandPalette();
   }
 });
-function openAppDialog(app = null) {
+async function openAppDialog(app = null) {
   const dialog = document.querySelector('#add-app-dialog');
   const form = document.querySelector('#add-app-form');
   document.querySelector('#add-app-error').hidden = true;
   form.reset();
+  const access = document.querySelector('#app-access-assignment');
+  const subject = form.elements.access_subject;
+  const accessHelp = document.querySelector('#app-access-help');
+  access.hidden = true;
+  accessHelp.textContent = '';
+  subject.disabled = false;
+  subject.replaceChildren(new Option('Set access later', ''));
   const id = form.elements.id;
   id.readOnly = Boolean(app);
   if (app) {
@@ -1490,6 +1636,21 @@ function openAppDialog(app = null) {
     form.elements.embed_url.value = app.embed_url || '';
     form.elements.icon.value = app.icon || '';
     form.elements.enabled.checked = app.enabled;
+  }
+  if (currentSubject?.roles?.includes('administrator')) {
+    try {
+      await refreshServerDirectory();
+      for (const candidate of accessSubjects()) {
+        subject.add(new Option(candidate.label, `${candidate.kind}:${candidate.value}`));
+      }
+      access.hidden = false;
+      accessHelp.textContent =
+        'The selected person or group receives an app-specific rule. Existing deny rules still take precedence.';
+    } catch (error) {
+      accessHelp.textContent = errorMessage(error, 'Access assignment is unavailable right now.');
+      access.hidden = false;
+      subject.disabled = true;
+    }
   }
   dialog.showModal();
 }
@@ -1503,6 +1664,9 @@ document.querySelector('#add-app-form').onsubmit = async (event) => {
   const error = document.querySelector('#add-app-error');
   error.hidden = true;
   const icon = form.get('icon').trim();
+  const accessSubject = form.get('access_subject');
+  const accessLevel = form.get('access_level');
+  let launcherSaved = false;
   try {
     await json('/api/v1/plugins/apps.core/operations/upsert', {
       method: 'POST',
@@ -1516,14 +1680,91 @@ document.querySelector('#add-app-form').onsubmit = async (event) => {
         enabled: form.get('enabled') === 'on',
       }),
     });
+    launcherSaved = true;
+    if (accessSubject) {
+      const separator = accessSubject.indexOf(':');
+      const selected = {
+        kind: accessSubject.slice(0, separator),
+        value: accessSubject.slice(separator + 1),
+      };
+      await saveAppAccessAssignment(form.get('id').trim(), selected, accessLevel);
+    }
     document.querySelector('#add-app-dialog').close();
     toast('Application launcher saved');
     await refresh();
   } catch (reason) {
-    error.textContent = errorMessage(reason, 'The application launcher could not be saved.');
+    error.textContent = launcherSaved
+      ? `The launcher was saved, but its access rule could not be completed: ${errorMessage(reason, 'access assignment failed.')}`
+      : errorMessage(reason, 'The application launcher could not be saved.');
     error.hidden = false;
   }
 };
+
+async function saveAppAccessAssignment(appId, selected, accessLevel) {
+  if (!['user', 'group'].includes(selected.kind) || !selected.value) {
+    throw new Error('Choose a user or group for the app access rule.');
+  }
+  if (!['view', 'open'].includes(accessLevel)) {
+    throw new Error('Choose a valid app permission.');
+  }
+  const desired = [
+    { resource: 'plugin:apps.core', action: 'plugin.view' },
+    { resource: `app:${appId}`, action: 'app.view' },
+    ...(accessLevel === 'open' ? [{ resource: `app:${appId}`, action: 'app.open' }] : []),
+  ];
+  await saveAccessRulesForSubject(selected, desired);
+}
+
+async function saveAccessRulesForSubject(selected, desired) {
+  const rules = await json('/api/v1/policy/rules');
+  const subject = { [selected.kind]: selected.value };
+  for (const target of desired) {
+    const matches = rules
+      .filter(
+        (rule) =>
+          JSON.stringify(rule.subject) === JSON.stringify(subject) &&
+          rule.resource === target.resource &&
+          rule.action === target.action,
+      )
+      .sort((left, right) => right.priority - left.priority);
+    const topPriority = matches[0]?.priority;
+    const winningDeny = matches.find(
+      (rule) => rule.priority === topPriority && rule.effect === 'deny',
+    );
+    if (winningDeny) {
+      throw new Error(
+        `Access was not granted: the existing deny rule “${winningDeny.id}” still takes precedence for ${target.resource}.`,
+      );
+    }
+    const existing = matches.find((rule) => rule.effect === 'allow');
+    const rule = {
+      id:
+        existing?.id ||
+        quickAccessRuleId(
+          selected.kind,
+          selected.value,
+          {
+            id: target.resource.replace(/[^A-Za-z0-9._-]/g, '-'),
+            resource: target.resource,
+            action: target.action,
+          },
+          'allow',
+        ),
+      priority: existing?.priority ?? 100,
+      subject,
+      ...target,
+      effect: 'allow',
+    };
+    await json(
+      existing ? `/api/v1/policy/rules/${encodeURIComponent(existing.id)}` : '/api/v1/policy/rules',
+      {
+        method: existing ? 'PUT' : 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(rule),
+      },
+    );
+  }
+}
 function selectSettingsTab(name) {
   const targetTab = [...document.querySelectorAll('[data-settings-tab]')].find(
     (tab) => tab.dataset.settingsTab === name,
@@ -1762,7 +2003,8 @@ async function loadSettingsSection(root, label, load, render) {
   }
 }
 
-document.querySelector('[data-action="settings"]').onclick = async () => {
+const legacyServerSettingsButton = document.querySelector('[data-action="settings"]');
+if (legacyServerSettingsButton) legacyServerSettingsButton.onclick = async () => {
   const root = document.querySelector('#server-settings');
   const powerRoot = document.querySelector('#server-power');
   const usersRoot = document.querySelector('#server-users');
@@ -1817,8 +2059,7 @@ document.querySelector('[data-action="settings"]').onclick = async () => {
         body: JSON.stringify(packageData),
       });
       toast('Global theme imported');
-      document.querySelector('[data-action="settings"]').click();
-      selectSettingsTab('theme');
+      selectWorkspaceSection('management', 'appearance', 'Global appearance');
     } catch (error) {
       toast(errorMessage(error, 'Theme package could not be imported.'));
     }
@@ -2268,15 +2509,14 @@ async function retryPluginGenerationJob(root, job, retryButton) {
 }
 
 function watchGenerationJobStatus(root, notice, jobId) {
-  const dialog = document.querySelector('#server-settings-dialog');
   let delayMs = 2000;
 
   const poll = async () => {
-    if (!notice.isConnected || !dialog?.open) return;
+    if (!notice.isConnected) return;
 
     try {
       const jobs = await json('/api/v1/generations/jobs');
-      if (!notice.isConnected || !dialog.open) return;
+      if (!notice.isConnected) return;
 
       const job = jobs.find((candidate) => candidate.id === jobId);
       if (isTerminalGenerationJob(job)) {
@@ -2289,28 +2529,27 @@ function watchGenerationJobStatus(root, notice, jobId) {
         : 'System generation deployment status is not available yet; checking again.';
       delayMs = job ? 2000 : Math.min(delayMs * 2, 30_000);
     } catch (error) {
-      if (!notice.isConnected || !dialog.open) return;
+      if (!notice.isConnected) return;
       notice.textContent =
         `Deployment status check failed; retrying. ${errorMessage(error, '')}`.trim();
       delayMs = Math.min(delayMs * 2, 30_000);
     }
 
-    if (notice.isConnected && dialog.open) window.setTimeout(poll, delayMs);
+    if (notice.isConnected) window.setTimeout(poll, delayMs);
   };
 
   window.setTimeout(poll, delayMs);
 }
 
 function watchPluginInstallStatus(root, notice, jobId) {
-  const dialog = document.querySelector('#server-settings-dialog');
   let delayMs = 2000;
 
   const poll = async () => {
-    if (!notice.isConnected || !dialog?.open) return;
+    if (!notice.isConnected) return;
 
     try {
       const jobs = await json('/api/v1/generations/jobs');
-      if (!notice.isConnected || !dialog.open) return;
+      if (!notice.isConnected) return;
 
       const job = jobs.find((candidate) => candidate.id === jobId);
       if (isTerminalGenerationJob(job)) {
@@ -2325,13 +2564,13 @@ function watchPluginInstallStatus(root, notice, jobId) {
         : 'Plugin generation is waiting for the builder; checking automatically.';
       delayMs = 2000;
     } catch (error) {
-      if (!notice.isConnected || !dialog.open) return;
+      if (!notice.isConnected) return;
       notice.textContent =
         `Install status check failed; retrying automatically. ${errorMessage(error, '')}`.trim();
       delayMs = Math.min(delayMs * 2, 30_000);
     }
 
-    if (notice.isConnected && dialog.open) window.setTimeout(poll, delayMs);
+    if (notice.isConnected) window.setTimeout(poll, delayMs);
   };
 
   window.setTimeout(poll, delayMs);
@@ -2382,17 +2621,32 @@ function renderCoreReleaseRefresh(root) {
   form.className = 'settings-create-form';
   const label = document.createElement('label');
   label.className = 'ui-field';
-  label.textContent = 'Release tag';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'ui-field-control';
-  input.name = 'tag';
-  input.placeholder = 'v1.2.3';
-  input.autocomplete = 'off';
-  input.required = true;
-  input.maxLength = 128;
-  input.setAttribute('aria-label', 'HomeKhelper GitHub release tag');
-  label.append(input);
+  label.textContent = 'Available HomeKhelper releases';
+  const releaseSelect = document.createElement('select');
+  releaseSelect.className = 'ui-field-control';
+  releaseSelect.name = 'tag';
+  releaseSelect.required = true;
+  releaseSelect.setAttribute('aria-label', 'Select a HomeKhelper release to install');
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Loading GitHub releases…';
+  releaseSelect.append(placeholder);
+  label.append(releaseSelect);
+  const releaseMeta = document.createElement('p');
+  releaseMeta.className = 'hint';
+  releaseMeta.textContent =
+    'Release information is refreshed automatically when this section opens.';
+  releaseSelect.onchange = () => {
+    const release = releases.find((item) => item.tag === releaseSelect.value);
+    releaseMeta.textContent = release
+      ? `${release.prerelease ? 'Pre-release' : 'Stable release'} · ${release.target} · SHA-256 ${release.digest}`
+      : 'Choose a compatible release.';
+  };
+  let releases = [];
+  const refreshReleases = ui.button('Refresh release list', {
+    variant: 'secondary',
+    onClick: () => loadReleases(),
+  });
 
   const activateLabel = document.createElement('label');
   activateLabel.className = 'checkbox-label';
@@ -2410,17 +2664,17 @@ function renderCoreReleaseRefresh(root) {
   button.className = 'ui-button';
   button.textContent = 'Download and stage';
   button.type = 'submit';
-  form.append(label, activateLabel, button);
+  form.append(label, releaseMeta, refreshReleases, activateLabel, button);
 
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (button.disabled) return;
-    const tag = input.value.trim();
+    const tag = releaseSelect.value.trim();
     if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag)) {
       status.className = 'ui-alert ui-alert--danger';
       status.setAttribute('role', 'alert');
       status.textContent = 'Enter a semantic-version tag such as v1.2.3.';
-      input.focus();
+      releaseSelect.focus();
       return;
     }
 
@@ -2454,6 +2708,12 @@ function renderCoreReleaseRefresh(root) {
       install.className = 'ui-button';
       install.textContent = 'Install generation';
       install.onclick = async () => {
+        if (
+          !window.confirm(
+            `Install ${tag}${activate.checked ? ' and activate' : ''}? HomeKhelper will verify the staged generation and roll back if its health check fails.`,
+          )
+        )
+          return;
         install.disabled = true;
         status.textContent = 'Starting offline verification and installation…';
         try {
@@ -2490,9 +2750,56 @@ function renderCoreReleaseRefresh(root) {
   };
 
   section.append(heading, description, form, status);
+  void loadReleases();
   root.append(section);
+
+  async function loadReleases() {
+    refreshReleases.disabled = true;
+    releaseSelect.disabled = true;
+    releaseSelect.replaceChildren(
+      Object.assign(document.createElement('option'), {
+        value: '',
+        textContent: 'Checking GitHub releases…',
+      }),
+    );
+    try {
+      const snapshot = await json('/api/v1/generations/core-release/available');
+      releases = Array.isArray(snapshot.releases) ? snapshot.releases : [];
+      releaseSelect.replaceChildren();
+      const current = document.createElement('option');
+      current.value = '';
+      current.textContent = releases.length
+        ? `Select a version · current ${snapshot.current_version} · ${snapshot.target}`
+        : 'No compatible release is available';
+      releaseSelect.append(current);
+      for (const release of releases) {
+        const option = document.createElement('option');
+        option.value = release.tag;
+        const comparison = compareReleaseVersions(release.version, snapshot.current_version);
+        const direction =
+          comparison < 0 ? ' · downgrade' : comparison > 0 ? ' · update' : ' · installed';
+        const kind = release.prerelease ? ' · pre-release' : '';
+        option.textContent = `${release.tag}${kind}${direction}${release.published_at ? ` · ${new Date(release.published_at).toLocaleDateString()}` : ''}`;
+        releaseSelect.append(option);
+      }
+      const checked = new Date(snapshot.checked_at_unix * 1000).toLocaleTimeString();
+      releaseMeta.textContent = `Release list refreshed at ${checked}. Selecting a version only prepares it; installation remains a separate confirmed step.`;
+    } catch (error) {
+      releases = [];
+      releaseSelect.replaceChildren(
+        Object.assign(document.createElement('option'), {
+          value: '',
+          textContent: 'Release information unavailable',
+        }),
+      );
+      releaseMeta.textContent = errorMessage(error, 'Could not refresh releases from GitHub.');
+    } finally {
+      releaseSelect.disabled = false;
+      refreshReleases.disabled = false;
+    }
+  }
 }
-function renderGenerationJobs(root, jobs) {
+function renderGenerationJobs(root, jobs, { includeCoreRelease = true } = {}) {
   root.replaceChildren();
   const heading = document.createElement('div');
   heading.className = 'section-title';
@@ -2504,7 +2811,7 @@ function renderGenerationJobs(root, jobs) {
     'Import a generation folder. HomeKhelper copies it into protected staging and verifies every payload hash before activation.';
   heading.append(title);
   root.append(heading, intro);
-  renderCoreReleaseRefresh(root);
+  if (includeCoreRelease) renderCoreReleaseRefresh(root);
   renderPluginBuilderInstall(root);
 
   const pendingPluginJobs = pendingPluginInstallJobs();
@@ -3049,23 +3356,19 @@ async function renderServerNetwork(root) {
   const heading = document.createElement('div');
   heading.className = 'section-title';
   const title = document.createElement('h2');
-  title.textContent = 'Network and node providers';
+  title.textContent = 'Host firewall provider';
   heading.append(title);
   const intro = document.createElement('p');
   intro.className = 'access-intro';
   intro.textContent =
-    'Open only installed providers. Provider pages expose their declarative plans and privileged apply actions through the same server-side policy checks.';
+    'Choose the provider used for managed external HTTPS rules. Firewall changes still require a separate, explicitly confirmed apply action.';
   root.append(heading, intro);
   if (visiblePluginIds?.has('network.external-exposure')) {
     const firewall = document.createElement('section');
     firewall.className = 'firewall-provider-settings';
     const firewallHeading = document.createElement('h3');
     firewallHeading.textContent = 'Linux host firewall';
-    const firewallDescription = document.createElement('p');
-    firewallDescription.className = 'hint';
-    firewallDescription.textContent =
-      'Choose which provider HomeKhelper will use for future external HTTPS rules. Saving only selects the provider; host firewall rules change only after a separate, explicitly confirmed apply action.';
-    firewall.append(firewallHeading, firewallDescription);
+    firewall.append(firewallHeading);
     try {
       const status = await pluginOperation('network.external-exposure', 'firewall_status', {});
       const selected = status.provider?.split('.').at(-1);
@@ -3144,48 +3447,6 @@ async function renderServerNetwork(root) {
       firewall.append(unavailable);
     }
     root.append(firewall);
-  }
-  const providerNames = {
-    'vpn.tailnet': 'Tailscale / Headscale',
-    'vpn.wireguard': 'WireGuard',
-    'vpn.openvpn': 'OpenVPN',
-    'vpn.dns': 'VPN DNS',
-    'vpn.reverse-proxy.caddy': 'Caddy reverse proxy',
-    'nodes.core': 'Nodes',
-    'nodes.mesh': 'Mesh nodes',
-    'nodes.primary-secondary': 'Primary-secondary nodes',
-  };
-  const installed = Object.entries(providerNames).filter(([id]) => visiblePluginIds?.has(id));
-  if (!installed.length) {
-    const empty = document.createElement('p');
-    empty.className = 'hint';
-    empty.textContent = 'No network provider is installed for this generation.';
-    root.append(empty);
-    return;
-  }
-  for (const [id, name] of installed) {
-    const row = document.createElement('div');
-    row.className = 'setting-row';
-    const details = document.createElement('div');
-    const label = document.createElement('strong');
-    label.textContent = name;
-    const identity = document.createElement('span');
-    identity.textContent = id;
-    details.append(label, identity);
-    const open = settingsLaunchButton('Open provider', () => {
-      document.querySelector('#server-settings-dialog').close();
-      selectPluginPage(id, name);
-    });
-    const access = settingsLaunchButton('Access', () =>
-      openAccessRuleForResource({
-        id,
-        resource: `plugin:${id}`,
-        action: 'plugin.view',
-        label: name,
-      }),
-    );
-    row.append(details, access, open);
-    root.append(row);
   }
 }
 
@@ -3588,8 +3849,7 @@ function focusAdminError(error) {
   error.focus();
 }
 
-function renderServerUsers(users) {
-  const root = document.querySelector('#server-users');
+function renderServerUsers(users, root = document.querySelector('#server-users')) {
   root.replaceChildren();
   const heading = document.createElement('div');
   heading.className = 'section-title';
@@ -3898,8 +4158,7 @@ document.querySelector('#reset-user-password-form').onsubmit = async (event) => 
   }
 };
 
-function renderAuditLog(records) {
-  const root = document.querySelector('#server-audit');
+function renderAuditLog(records, root = document.querySelector('#server-audit')) {
   root.replaceChildren();
   const title = document.createElement('h2');
   title.textContent = 'Recent audit events';
@@ -3945,8 +4204,7 @@ function openMembershipEditor(user) {
   dialog.showModal();
 }
 
-function renderServerGroups(groups) {
-  const root = document.querySelector('#server-groups');
+function renderServerGroups(groups, root = document.querySelector('#server-groups')) {
   root.replaceChildren();
   const heading = document.createElement('div');
   heading.className = 'section-title';
@@ -3973,6 +4231,15 @@ function renderServerGroups(groups) {
       'aria-label',
       `Group ${group.display_name}, ${group.name}, ${members.length} member${members.length === 1 ? '' : 's'}`,
     );
+    const avatar = document.createElement('span');
+    avatar.className = 'directory-avatar';
+    avatar.style.backgroundColor = group.color || '';
+    if (group.photo_data_url) {
+      avatar.classList.add('has-profile-photo');
+      avatar.style.backgroundImage = `url("${group.photo_data_url}")`;
+    } else {
+      avatar.append(icon(group.icon || 'users'));
+    }
     const name = document.createElement('span');
     name.textContent = group.display_name;
     const id = document.createElement('strong');
@@ -4021,7 +4288,10 @@ function renderServerGroups(groups) {
       }
     };
     const details = document.createElement('div');
-    details.append(name, memberSummary);
+    details.className = 'directory-identity';
+    const labels = document.createElement('span');
+    labels.append(name, memberSummary);
+    details.append(avatar, labels);
     const actions = document.createElement('div');
     actions.className = 'ui-inline setting-row-actions';
     const identifier = document.createElement('span');
@@ -4061,6 +4331,829 @@ function openGroupMembersEditor(group) {
   dialog.showModal();
 }
 
+function showDirectoryContextMenu(event, actions) {
+  event.preventDefault();
+  document.querySelector('.directory-context-menu')?.remove();
+  const menu = document.createElement('div');
+  menu.className = 'directory-context-menu';
+  menu.setAttribute('role', 'menu');
+  for (const action of actions) {
+    const button = ui.button(action.label, {
+      variant: action.danger ? 'danger' : 'ghost',
+      onClick: () => {
+        menu.remove();
+        action.run();
+      },
+    });
+    button.setAttribute('role', 'menuitem');
+    menu.append(button);
+  }
+  document.body.append(menu);
+  const bounds = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(event.clientX, innerWidth - bounds.width - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(event.clientY, innerHeight - bounds.height - 8))}px`;
+  const close = (pointerEvent) => {
+    if (!menu.contains(pointerEvent.target)) menu.remove();
+  };
+  document.addEventListener('pointerdown', close, { once: true });
+  menu.addEventListener('keydown', (keyEvent) => {
+    if (keyEvent.key === 'Escape') menu.remove();
+  });
+  menu.querySelector('button')?.focus();
+}
+
+function createDirectorySearch(root, noun, onSearch) {
+  const search = ui.textField(`Search ${noun}`, `directory-${noun}-search`, {
+    type: 'search',
+    placeholder: `Search ${noun}…`,
+  });
+  search.classList.add('admin-directory-search');
+  search.querySelector('input').oninput = (event) => onSearch(event.currentTarget.value);
+  root.append(search);
+  return search;
+}
+
+function setDirectoryTableFilter(table, query) {
+  const normalized = query.trim().toLocaleLowerCase();
+  for (const row of table.tBodies[0]?.rows || []) {
+    row.hidden = normalized && !row.textContent.toLocaleLowerCase().includes(normalized);
+  }
+}
+
+function makeDirectoryPill(label, title, action) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'directory-pill';
+  button.textContent = label;
+  button.title = title;
+  button.onclick = action;
+  return button;
+}
+
+async function openSubjectAccessEditor(kind, value, displayName) {
+  document.querySelector('.subject-access-dialog')?.remove();
+  const subject = { [kind]: value };
+  const label = `${kind === 'user' ? 'User' : 'Group'} · ${displayName}`;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'ui-dialog subject-access-dialog';
+  const shell = document.createElement('div');
+  shell.className = 'manager-editor';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = `Permissions · ${displayName}`;
+  const close = ui.button('Close', { variant: 'ghost', onClick: () => dialog.close() });
+  heading.append(title, close);
+  const note = ui.alert(
+    'These rules are enforced by the server. A deny wins when priorities are equal; higher priority rules are evaluated first.',
+    { variant: 'info', icon: 'shield' },
+  );
+  const search = ui.textField('Search permissions', `permissions-${kind}-search`, {
+    type: 'search',
+    placeholder: 'Search resource or action…',
+  });
+  search.classList.add('admin-directory-search');
+  const tableWrap = document.createElement('div');
+  tableWrap.className = 'admin-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'admin-table';
+  table.innerHTML =
+    '<thead><tr><th>Effect</th><th>Resource</th><th>Action</th><th>Priority</th><th>Actions</th></tr></thead><tbody></tbody>';
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.setAttribute('role', 'alert');
+  feedback.hidden = true;
+  const form = document.createElement('form');
+  form.className = 'manager-form subject-access-form';
+  const formTitle = document.createElement('h3');
+  const resource = managerTextField('Resource', 'resource', '', {
+    required: true,
+    placeholder: 'app:jellyfin, file:/photos, plugin:backup.core',
+    maxLength: 512,
+  });
+  const action = managerTextField('Permission', 'action', '', {
+    required: true,
+    placeholder: 'app.open, file.read, backup.manage',
+    maxLength: 256,
+  });
+  const resourceOptions = document.createElement('datalist');
+  resourceOptions.id = `permission-resources-${kind}`;
+  const resourceValues = new Set([
+    'file:/',
+    'share:',
+    'system:power',
+    ...installedApps.map((app) => `app:${app.id}`),
+    ...[...(visiblePluginIds || [])].map((plugin) => `plugin:${plugin}`),
+  ]);
+  for (const resourceValue of resourceValues) resourceOptions.append(new Option('', resourceValue));
+  resource.querySelector('input').setAttribute('list', resourceOptions.id);
+  const actionOptions = document.createElement('datalist');
+  actionOptions.id = `permission-actions-${kind}`;
+  for (const actionValue of [
+    'app.view',
+    'app.open',
+    'app.restart',
+    'plugin.view',
+    'plugin.operate',
+    'file.read',
+    'file.write',
+    'share.connect',
+    'backup.manage',
+    'vpn.manage',
+    'network.manage',
+    'system.power',
+  ])
+    actionOptions.append(new Option('', actionValue));
+  action.querySelector('input').setAttribute('list', actionOptions.id);
+  const effectLabel = document.createElement('label');
+  effectLabel.className = 'ui-field';
+  effectLabel.append(document.createTextNode('Effect'));
+  const effect = document.createElement('select');
+  effect.className = 'ui-field-control';
+  effect.add(new Option('Allow', 'allow'));
+  effect.add(new Option('Deny', 'deny'));
+  effectLabel.append(effect);
+  const priority = managerTextField('Priority', 'priority', '100', {
+    required: true,
+    type: 'number',
+    min: '-2147483648',
+    max: '2147483647',
+  });
+  const formActions = document.createElement('div');
+  formActions.className = 'dialog-actions';
+  const cancelEdit = ui.button('Cancel edit', {
+    variant: 'ghost',
+    onClick: () => resetForm(),
+  });
+  const save = ui.button('Add permission', { variant: 'primary', type: 'submit' });
+  formActions.append(cancelEdit, save);
+  form.append(formTitle, resource, action, effectLabel, priority, feedback, formActions);
+  let rules = [];
+  let editing = null;
+  const rowMatchesSubject = (rule) => {
+    if (!rule.subject || typeof rule.subject !== 'object') return false;
+    const entries = Object.entries(rule.subject);
+    return entries.length === 1 && entries[0][0] === kind && entries[0][1] === value;
+  };
+  const resetForm = () => {
+    editing = null;
+    form.reset();
+    formTitle.textContent = 'Add a permission';
+    priority.querySelector('input').value = '100';
+    save.textContent = 'Add permission';
+    cancelEdit.hidden = true;
+    cancelEdit.style.display = 'none';
+    feedback.hidden = true;
+  };
+  const renderRules = () => {
+    const body = table.tBodies[0];
+    body.replaceChildren();
+    const query = search.querySelector('input').value.trim().toLocaleLowerCase();
+    const filtered = rules
+      .filter(rowMatchesSubject)
+      .filter((rule) =>
+        `${rule.effect} ${rule.resource} ${rule.action} ${rule.priority}`
+          .toLocaleLowerCase()
+          .includes(query),
+      );
+    for (const rule of filtered) {
+      const row = body.insertRow();
+      row.insertCell().textContent = rule.effect === 'deny' ? 'Denied' : 'Allowed';
+      row.insertCell().textContent = rule.resource;
+      row.insertCell().textContent = rule.action;
+      row.insertCell().textContent = String(rule.priority);
+      const controls = row.insertCell();
+      controls.append(
+        ui.button('Edit', {
+          variant: 'ghost',
+          onClick: () => {
+            editing = rule;
+            formTitle.textContent = 'Edit permission';
+            resource.querySelector('input').value = rule.resource;
+            action.querySelector('input').value = rule.action;
+            effect.value = rule.effect;
+            priority.querySelector('input').value = String(rule.priority);
+            save.textContent = 'Save permission';
+            cancelEdit.hidden = false;
+            cancelEdit.style.display = '';
+            feedback.hidden = true;
+            resource.querySelector('input').focus();
+          },
+        }),
+        ui.button('Remove', {
+          variant: 'danger',
+          onClick: async () => {
+            if (
+              !window.confirm(
+                `Remove this ${rule.effect} rule for ${rule.resource} · ${rule.action}?`,
+              )
+            )
+              return;
+            try {
+              await json(`/api/v1/policy/rules/${encodeURIComponent(rule.id)}`, {
+                method: 'DELETE',
+              });
+              rules = await json('/api/v1/policy/rules');
+              renderRules();
+              toast('Permission removed');
+            } catch (error) {
+              feedback.textContent = errorMessage(error, 'Permission could not be removed.');
+              feedback.hidden = false;
+            }
+          },
+        }),
+      );
+    }
+    if (!filtered.length) {
+      const row = body.insertRow();
+      const cell = row.insertCell();
+      cell.colSpan = 5;
+      cell.className = 'table-empty-state';
+      cell.textContent = query
+        ? 'No matching permissions.'
+        : 'No direct permissions for this subject yet.';
+    }
+  };
+  search.querySelector('input').oninput = renderRules;
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const resourceValue = resource.querySelector('input').value.trim();
+    const actionValue = action.querySelector('input').value.trim();
+    const priorityValue = Number(priority.querySelector('input').value);
+    if (!resourceValue || !actionValue || !Number.isInteger(priorityValue)) return;
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      const selected = { kind, value };
+      const currentMatch = rules.find(
+        (rule) =>
+          rowMatchesSubject(rule) &&
+          rule.resource === resourceValue &&
+          rule.action === actionValue &&
+          rule.effect === effect.value,
+      );
+      const targetRule = editing || currentMatch;
+      const isEditing = Boolean(targetRule);
+      const id =
+        targetRule?.id ||
+        quickAccessRuleId(
+          kind,
+          value,
+          {
+            id: resourceValue.replace(/[^A-Za-z0-9._-]/g, '-'),
+            resource: resourceValue,
+            action: actionValue,
+          },
+          effect.value,
+        );
+      const rule = {
+        id,
+        priority: priorityValue,
+        subject,
+        resource: resourceValue,
+        action: actionValue,
+        effect: effect.value,
+      };
+      await json(
+        isEditing ? `/api/v1/policy/rules/${encodeURIComponent(id)}` : '/api/v1/policy/rules',
+        {
+          method: isEditing ? 'PUT' : 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(rule),
+        },
+      );
+      rules = await json('/api/v1/policy/rules');
+      renderRules();
+      resetForm();
+      toast(isEditing ? 'Permission updated' : 'Permission added');
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Permission could not be saved.');
+      feedback.hidden = false;
+    } finally {
+      save.disabled = false;
+    }
+  };
+  resetForm();
+  shell.append(heading, note, search, tableWrap, resourceOptions, actionOptions, form);
+  tableWrap.append(table);
+  dialog.append(shell);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+  try {
+    rules = await json('/api/v1/policy/rules');
+    renderRules();
+  } catch (error) {
+    feedback.textContent = errorMessage(error, `Could not load permissions for ${label}.`);
+    feedback.hidden = false;
+    renderRules();
+  }
+}
+
+function renderDirectoryUsersTable(host, users) {
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Users';
+  const create = ui.button('+ Add user', {
+    variant: 'primary',
+    onClick: () => {
+      document.querySelector('#create-user-error').hidden = true;
+      document.querySelector('#create-user-form').reset();
+      document.querySelector('#create-user-dialog').showModal();
+    },
+  });
+  create.disabled = !serverDirectoryAccess.users;
+  heading.append(title, create);
+  host.append(heading);
+  const wrap = document.createElement('div');
+  wrap.className = 'admin-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'admin-table';
+  table.innerHTML =
+    '<thead><tr><th scope="col">User</th><th scope="col">Groups</th><th scope="col">Access</th></tr></thead><tbody></tbody>';
+  const body = table.tBodies[0];
+  for (const user of users) {
+    const row = body.insertRow();
+    row.dataset.username = user.username;
+    row.setAttribute('aria-label', `${user.display_name}, ${user.username}`);
+    const account = row.insertCell();
+    const identity = document.createElement('div');
+    identity.className = 'directory-identity';
+    const avatar = document.createElement('span');
+    avatar.className = 'directory-avatar';
+    if (user.profile_photo) {
+      avatar.classList.add('has-profile-photo');
+      avatar.style.backgroundImage = `url("${user.profile_photo}")`;
+    } else {
+      avatar.textContent = user.display_name.slice(0, 1).toUpperCase();
+    }
+    const labels = document.createElement('span');
+    const name = document.createElement('strong');
+    name.textContent = user.display_name;
+    const username = document.createElement('small');
+    username.textContent = user.username;
+    labels.append(name, username);
+    identity.append(avatar, labels);
+    account.append(identity);
+    const groups = row.insertCell();
+    const pills = document.createElement('div');
+    pills.className = 'directory-pills';
+    for (const groupName of [...user.groups].slice(0, 4)) {
+      const group = serverGroups.find((candidate) => candidate.name === groupName);
+      pills.append(
+        makeDirectoryPill(group?.display_name || groupName, 'Change this user’s groups', () =>
+          openMembershipEditor(user),
+        ),
+      );
+    }
+    if (user.groups.length > 4) {
+      pills.append(
+        makeDirectoryPill(`+${user.groups.length - 4}`, 'View all groups', () =>
+          openMembershipEditor(user),
+        ),
+      );
+    }
+    if (!user.groups.length) {
+      pills.append(
+        makeDirectoryPill('+ Add group', 'Choose groups for this user', () =>
+          openMembershipEditor(user),
+        ),
+      );
+    }
+    groups.append(pills);
+    const access = row.insertCell();
+    const badges = document.createElement('div');
+    badges.className = 'directory-pills';
+    const status = document.createElement('span');
+    status.className = 'ui-badge';
+    status.textContent = user.enabled ? 'Active' : 'Disabled';
+    badges.append(status);
+    if (user.roles.includes('administrator')) {
+      const role = document.createElement('span');
+      role.className = 'ui-badge';
+      role.textContent = 'Administrator';
+      badges.append(role);
+    }
+    badges.append(
+      ui.button('Permissions', {
+        variant: 'ghost',
+        icon: 'shield',
+        onClick: () => openSubjectAccessEditor('user', user.username, user.display_name),
+      }),
+    );
+    access.append(badges);
+    row.oncontextmenu = (event) =>
+      showDirectoryContextMenu(event, [
+        { label: 'Manage groups', run: () => openMembershipEditor(user) },
+        { label: 'Reset password', run: () => openPasswordReset(user) },
+        {
+          label: user.enabled ? 'Disable account' : 'Enable account',
+          run: async () => {
+            if (
+              user.enabled &&
+              !window.confirm(`Disable ${user.username} and revoke its sessions?`)
+            )
+              return;
+            try {
+              const nextEnabled = !user.enabled;
+              await patchUserAndConfirm(
+                user.username,
+                { enabled: nextEnabled },
+                (updated) => updated.enabled === nextEnabled,
+              );
+              toast(nextEnabled ? 'User enabled' : 'User disabled');
+            } catch (error) {
+              toast(errorMessage(error, 'The account could not be updated.'));
+            }
+          },
+        },
+        {
+          label: user.roles.includes('administrator')
+            ? 'Remove administrator'
+            : 'Make administrator',
+          run: async () => {
+            const next = !user.roles.includes('administrator');
+            if (
+              !window.confirm(
+                `${next ? 'Grant' : 'Remove'} administrator access ${next ? 'to' : 'from'} ${user.username}?`,
+              )
+            )
+              return;
+            try {
+              await patchUserAndConfirm(
+                user.username,
+                { administrator: next },
+                (updated) => updated.roles.includes('administrator') === next,
+              );
+              toast(next ? 'Administrator access granted' : 'Administrator access removed');
+            } catch (error) {
+              toast(errorMessage(error, 'The role could not be changed.'));
+            }
+          },
+        },
+        {
+          label: 'Edit display name',
+          run: () => openDirectoryDisplayNameEditor('user', user.username, user.display_name),
+        },
+        {
+          label: 'Delete user',
+          danger: true,
+          run: async () => {
+            if (
+              !window.confirm(
+                `Delete ${user.username}? This immediately revokes the account’s access.`,
+              )
+            )
+              return;
+            try {
+              await deleteDirectoryRecordAndConfirm('user', user.username);
+              toast('User deleted');
+            } catch (error) {
+              toast(errorMessage(error, 'The user could not be deleted.'));
+            }
+          },
+        },
+      ]);
+  }
+  wrap.append(table);
+  host.append(wrap);
+  return table;
+}
+
+function renderDirectoryGroupsTable(host, groups) {
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Groups';
+  const create = ui.button('+ Add group', {
+    variant: 'primary',
+    onClick: () => {
+      document.querySelector('#create-group-error').hidden = true;
+      document.querySelector('#create-group-form').reset();
+      document.querySelector('#create-group-dialog').showModal();
+    },
+  });
+  create.disabled = !serverDirectoryAccess.groups;
+  heading.append(title, create);
+  host.append(heading);
+  const wrap = document.createElement('div');
+  wrap.className = 'admin-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'admin-table';
+  table.innerHTML =
+    '<thead><tr><th scope="col">Group</th><th scope="col">Members</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
+  const body = table.tBodies[0];
+  for (const group of groups) {
+    const row = body.insertRow();
+    row.dataset.groupName = group.name;
+    const groupCell = row.insertCell();
+    const identity = document.createElement('div');
+    identity.className = 'directory-identity';
+    const avatar = document.createElement('span');
+    avatar.className = 'directory-avatar';
+    avatar.style.backgroundColor = group.color || '';
+    if (group.photo_data_url) {
+      avatar.classList.add('has-profile-photo');
+      avatar.style.backgroundImage = `url("${group.photo_data_url}")`;
+    } else {
+      avatar.append(icon(group.icon || 'users'));
+    }
+    const labels = document.createElement('span');
+    const name = document.createElement('strong');
+    name.textContent = group.display_name;
+    const key = document.createElement('small');
+    key.textContent = group.name;
+    labels.append(name, key);
+    identity.append(avatar, labels);
+    groupCell.append(identity);
+    const membersCell = row.insertCell();
+    const memberAvatars = document.createElement('div');
+    memberAvatars.className = 'directory-avatar-stack';
+    memberAvatars.setAttribute('role', 'group');
+    memberAvatars.setAttribute('aria-label', `Members of ${group.display_name}`);
+    const members = serverUsers.filter((user) => user.groups.includes(group.name));
+    for (const member of members.slice(0, 6)) {
+      const avatar = ui.button('', {
+        variant: 'ghost',
+        onClick: () => openGroupMembersEditor(group),
+      });
+      avatar.classList.add('directory-member-avatar');
+      avatar.title = member.display_name;
+      avatar.setAttribute('aria-label', `Manage ${member.display_name} in ${group.display_name}`);
+      if (member.profile_photo) {
+        avatar.classList.add('has-profile-photo');
+        avatar.style.backgroundImage = `url("${member.profile_photo}")`;
+      } else {
+        avatar.textContent = member.display_name.slice(0, 1).toUpperCase();
+      }
+      memberAvatars.append(avatar);
+    }
+    if (members.length > 6) {
+      memberAvatars.append(
+        makeDirectoryPill(`+${members.length - 6}`, 'View all members', () =>
+          openGroupMembersEditor(group),
+        ),
+      );
+    }
+    if (!members.length) {
+      memberAvatars.append(
+        makeDirectoryPill('+ Add user', 'Choose members of this group', () =>
+          openGroupMembersEditor(group),
+        ),
+      );
+    }
+    membersCell.append(memberAvatars);
+    const actions = row.insertCell();
+    actions.append(
+      ui.button('Permissions', {
+        variant: 'ghost',
+        icon: 'shield',
+        onClick: () => openSubjectAccessEditor('group', group.name, group.display_name),
+      }),
+      ui.button('Appearance', {
+        variant: 'ghost',
+        icon: 'settings',
+        onClick: () => openGroupAppearanceEditor(group),
+      }),
+    );
+    row.oncontextmenu = (event) =>
+      showDirectoryContextMenu(event, [
+        { label: 'Manage members', run: () => openGroupMembersEditor(group) },
+        {
+          label: 'Edit display name',
+          run: () => openDirectoryDisplayNameEditor('group', group.name, group.display_name),
+        },
+        { label: 'Edit icon, photo and color', run: () => openGroupAppearanceEditor(group) },
+        {
+          label: 'Delete group',
+          danger: true,
+          run: async () => {
+            if (
+              !window.confirm(
+                `Delete ${group.display_name}? Its membership and group access rules will be removed.`,
+              )
+            )
+              return;
+            try {
+              await deleteDirectoryRecordAndConfirm('group', group.name);
+              toast('Group deleted');
+            } catch (error) {
+              toast(errorMessage(error, 'The group could not be deleted.'));
+            }
+          },
+        },
+      ]);
+  }
+  wrap.append(table);
+  host.append(wrap);
+  return table;
+}
+
+async function openGroupAppearanceEditor(group) {
+  document.querySelector('#group-appearance-dialog')?.remove();
+  const dialog = document.createElement('dialog');
+  dialog.id = 'group-appearance-dialog';
+  dialog.className = 'ui-dialog group-appearance-dialog';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = `Group appearance · ${group.display_name}`;
+  const close = ui.button('Close', { variant: 'ghost', onClick: () => dialog.close() });
+  heading.append(title, close);
+
+  const preview = document.createElement('span');
+  preview.className = 'directory-avatar group-appearance-preview';
+  preview.style.backgroundColor = group.color || '';
+  if (group.photo_data_url) {
+    preview.classList.add('has-profile-photo');
+    preview.style.backgroundImage = `url("${group.photo_data_url}")`;
+  } else {
+    preview.append(icon(group.icon || 'users'));
+  }
+
+  const iconLabel = document.createElement('label');
+  iconLabel.className = 'ui-field';
+  iconLabel.append(document.createTextNode('Group icon'));
+  const iconSelect = document.createElement('select');
+  iconSelect.className = 'ui-field-control';
+  for (const name of [
+    'users',
+    'home',
+    'folder',
+    'grid',
+    'shield',
+    'network',
+    'server',
+    'archive',
+    'globe',
+  ]) {
+    iconSelect.add(new Option(name, name));
+  }
+  iconSelect.value = group.icon || 'users';
+  iconLabel.append(iconSelect);
+
+  const colorLabel = document.createElement('label');
+  colorLabel.className = 'ui-field';
+  colorLabel.append(document.createTextNode('Group color'));
+  const color = document.createElement('input');
+  color.type = 'color';
+  color.name = 'color';
+  color.value = group.color || '#7771e8';
+  colorLabel.append(color);
+
+  const photoLabel = document.createElement('label');
+  photoLabel.className = 'ui-field';
+  photoLabel.append(document.createTextNode('Or choose a group photo'));
+  const photo = document.createElement('input');
+  photo.type = 'file';
+  photo.accept = 'image/png,image/jpeg,image/webp';
+  photoLabel.append(photo);
+  let photoData = group.photo_data_url || null;
+  const updatePreview = () => {
+    preview.style.backgroundColor = color.value;
+    preview.style.backgroundImage = photoData ? `url("${photoData}")` : '';
+    preview.classList.toggle('has-profile-photo', Boolean(photoData));
+    preview.replaceChildren(photoData ? document.createElement('span') : icon(iconSelect.value));
+  };
+  photo.onchange = async () => {
+    const file = photo.files?.[0];
+    if (!file) return;
+    if (
+      !['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
+      file.size > 8 * 1024 * 1024
+    ) {
+      toast('Choose a JPG, PNG or WebP image smaller than 8 MiB.');
+      photo.value = '';
+      return;
+    }
+    try {
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement('canvas');
+      const scale = Math.min(1, 320 / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      bitmap.close();
+      photoData = canvas.toDataURL('image/jpeg', 0.82);
+      if (photoData.length > 180 * 1024) throw new Error('The resized photo is still too large.');
+      updatePreview();
+    } catch (error) {
+      toast(errorMessage(error, 'Could not process this group photo.'));
+    }
+  };
+  iconSelect.onchange = updatePreview;
+  color.oninput = updatePreview;
+
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const removePhoto = ui.button('Use icon instead', {
+    variant: 'ghost',
+    onClick: () => {
+      photoData = null;
+      photo.value = '';
+      updatePreview();
+    },
+  });
+  const save = ui.button('Save appearance', { variant: 'primary', type: 'submit' });
+  actions.append(removePhoto, save);
+  form.append(heading, preview, iconLabel, colorLabel, photoLabel, feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      const updated = await json(`/api/v1/groups/${encodeURIComponent(group.name)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          display_name: group.display_name,
+          icon: iconSelect.value,
+          color: color.value,
+          photo_data_url: photoData,
+        }),
+      });
+      serverGroups = serverGroups.map((candidate) =>
+        candidate.name === updated.name ? updated : candidate,
+      );
+      document.querySelector('#server-groups') && renderServerGroups(serverGroups);
+      if (activeDirectoryRoot?.isConnected)
+        renderDirectoryWorkspace(activeDirectoryRoot, serverUsers, serverGroups);
+      dialog.close();
+      toast('Group appearance saved');
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Group appearance could not be saved.');
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  dialog.append(form);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+}
+
+function renderDirectoryWorkspace(root, users, groups) {
+  if (!root) return;
+  root.replaceChildren();
+  const toolbar = document.createElement('div');
+  toolbar.className = 'admin-directory-toolbar';
+  const tabs = document.createElement('div');
+  tabs.className = 'admin-directory-switch';
+  tabs.setAttribute('role', 'tablist');
+  tabs.setAttribute('aria-label', 'User and group views');
+  const content = document.createElement('div');
+  let search = '';
+  const render = () => {
+    const tableHost = document.createElement('div');
+    const table =
+      activeDirectoryView === 'users'
+        ? renderDirectoryUsersTable(tableHost, users)
+        : renderDirectoryGroupsTable(tableHost, groups);
+    setDirectoryTableFilter(table, search);
+    content.replaceChildren(tableHost);
+  };
+  for (const [view, label] of [
+    ['users', 'Users'],
+    ['groups', 'Groups'],
+  ]) {
+    const button = ui.button(label, { variant: 'ghost' });
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-pressed', String(activeDirectoryView === view));
+    button.onclick = () => {
+      activeDirectoryView = view;
+      tabs
+        .querySelectorAll('button')
+        .forEach((tab) => tab.setAttribute('aria-pressed', String(tab === button)));
+      search = '';
+      render();
+      const field = toolbar.querySelector('.admin-directory-search');
+      const input = field?.querySelector('input');
+      if (input) {
+        input.value = '';
+        input.name = `directory-${view}-search`;
+        input.placeholder = `Search ${view}…`;
+        field.firstChild.textContent = `Search ${view}`;
+      }
+    };
+    tabs.append(button);
+  }
+  toolbar.append(tabs);
+  createDirectorySearch(toolbar, activeDirectoryView, (value) => {
+    search = value;
+    const table = content.querySelector('table');
+    if (table) setDirectoryTableFilter(table, search);
+  });
+  root.append(toolbar, content);
+  activeDirectoryRoot = root;
+  render();
+}
+
 async function refreshServerDirectory() {
   const [usersResult, groupsResult] = await Promise.allSettled([
     json('/api/v1/users'),
@@ -4086,6 +5179,13 @@ async function refreshServerDirectory() {
       'group management',
       groupsResult.reason,
     );
+  if (
+    activeDirectoryRoot?.isConnected &&
+    activeView === 'management' &&
+    activeWorkspaceSection.management === 'users-groups'
+  ) {
+    renderDirectoryWorkspace(activeDirectoryRoot, serverUsers, serverGroups);
+  }
   return {
     users: serverUsers,
     groups: serverGroups,
@@ -4944,6 +6044,15 @@ function selectView(id, label, tabId = id) {
   document.querySelector('#page-kicker').textContent =
     id === 'home' ? homeKicker() : `Workspace · ${label}`;
   document.querySelector('#main-content').classList.toggle('file-mode', id === 'files');
+  const sectionNav = document.querySelector('#workspace-sections');
+  if (['files', 'apps', 'network', 'management'].includes(id)) {
+    activeWorkspaceSection[id] =
+      id === 'files' ? 'file' : id === 'apps' ? 'apps' : activeWorkspaceSection[id] || 'overview';
+    renderWorkspaceSections(id);
+  } else {
+    sectionNav.hidden = true;
+    sectionNav.replaceChildren();
+  }
   renderNav();
   const dashboard = document.querySelector('#dashboard-content');
   const page = document.querySelector('#plugin-page');
@@ -4980,8 +6089,64 @@ function selectView(id, label, tabId = id) {
     renderAppsManager(page).catch((error) => renderPluginError(page, error));
     return;
   }
+  if (id === 'network') {
+    dashboard.hidden = true;
+    page.hidden = false;
+    renderPluginCategoryWorkspace('network', 'overview', page);
+    return;
+  }
+  if (id === 'management') {
+    dashboard.hidden = true;
+    page.hidden = false;
+    void renderManagementSection(activeWorkspaceSection.management || 'overview', page);
+    return;
+  }
   dashboard.hidden = false;
   page.hidden = true;
+}
+
+function selectWorkspaceSection(workspace, section, label) {
+  activeWorkspaceSection[workspace] = section;
+  renderWorkspaceSections(workspace);
+  if (workspace === 'management') {
+    activeView = workspace;
+    openWorkspaceTab(workspace, workspace, 'Management');
+    document.querySelector('#page-title').textContent = label || section;
+    document.querySelector('#page-kicker').textContent = 'Workspace · Management';
+    document.querySelector('#main-content').classList.remove('file-mode');
+    document.querySelector('#dashboard-content').hidden = true;
+    const page = document.querySelector('#plugin-page');
+    page.hidden = false;
+    renderWorkspaceSections(workspace);
+    renderNav();
+    renderWorkspaceTabs();
+    void renderManagementSection(section, page);
+    return;
+  }
+  if (workspace === 'files' && section === 'file') {
+    selectView('files', 'Files');
+    return;
+  }
+  if (workspace === 'apps' && section === 'apps') {
+    selectView('apps', 'Apps');
+    return;
+  }
+  activeView = workspace;
+  openWorkspaceTab(workspace, workspace, workspace[0].toUpperCase() + workspace.slice(1));
+  const heading = label || section;
+  document.querySelector('#page-title').textContent = heading;
+  document.querySelector('#page-kicker').textContent =
+    `Workspace · ${workspace[0].toUpperCase()}${workspace.slice(1)}`;
+  document.querySelector('#main-content').classList.toggle('file-mode', workspace === 'files');
+  document.querySelector('#dashboard-content').hidden = true;
+  const page = document.querySelector('#plugin-page');
+  page.classList.remove('file-workspace-page');
+  page.hidden = false;
+  renderWorkspaceSections(workspace);
+  renderNav();
+  renderWorkspaceTabs();
+  if (workspace === 'apps') renderPluginCategoryWorkspace('apps', section, page);
+  else renderPluginCategoryWorkspace(workspace, section, page);
 }
 function toast(message) {
   const node = document.querySelector('#toast');
@@ -4994,6 +6159,23 @@ function errorMessage(reason, fallback) {
   const message = String(reason.message || reason);
   if (!message || message === '[object Object]') return fallback;
   return message.replace(/^\"|\"$/g, '');
+}
+function compareReleaseVersions(left, right) {
+  const parse = (value) => {
+    const match = String(value).match(/^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+    return match
+      ? [Number(match[1]), Number(match[2]), Number(match[3]), match[4] || '']
+      : [0, 0, 0, ''];
+  };
+  const a = parse(left);
+  const b = parse(right);
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
+  }
+  if (a[3] === b[3]) return 0;
+  if (!a[3]) return 1;
+  if (!b[3]) return -1;
+  return a[3].localeCompare(b[3], undefined, { numeric: true });
 }
 applyTheme();
 applySidebarState();
@@ -5214,9 +6396,251 @@ document.querySelector('#bootstrap-form').onsubmit = async (event) => {
     if (!response.ok) throw new Error('The administrator could not be created.');
     await establishBrowserSession(form.get('username'), password);
     document.querySelector('#bootstrap-dialog').close();
+    document.querySelector('#setup-assistant-dialog').showModal();
+    await refreshSetupAssistantAvailability();
   } catch (reason) {
     error.textContent = errorMessage(reason, 'The administrator could not be created.');
     error.hidden = false;
+  }
+};
+
+document.querySelector('[data-action="close-setup-assistant"]').onclick = () =>
+  document.querySelector('#setup-assistant-dialog').close();
+async function refreshSetupAssistantAvailability() {
+  const feedback = document.querySelector('#setup-assistant-feedback');
+  const submit = document.querySelector('#setup-assistant-form [type="submit"]');
+  submit.disabled = true;
+  feedback.textContent = 'Checking whether HomeKhelper can prepare system packages…';
+  feedback.className = 'hint';
+  feedback.hidden = false;
+  try {
+    const operations = await json('/api/v1/plugins/system.core/operations');
+    if (!operations.some((operation) => operation.id === 'packages.install')) {
+      throw new Error(
+        'This server has no connected privileged system helper, or your account cannot manage system packages. No packages will be changed. On this local preview the helper is not running; package installation requires the installed HomeKhelper system service.',
+      );
+    }
+    feedback.hidden = true;
+    submit.disabled = false;
+  } catch (error) {
+    feedback.textContent = errorMessage(error, 'System package setup is unavailable.');
+    feedback.className = 'ui-alert ui-alert--warning';
+  }
+}
+const setupAssistantForm = document.querySelector('#setup-assistant-form');
+const setupAssistantVpn = setupAssistantForm.elements.vpn;
+const setupAssistantFields = document.createElement('div');
+setupAssistantFields.id = 'setup-assistant-fields';
+setupAssistantFields.className = 'stacked-form-fields';
+setupAssistantForm.insertBefore(
+  setupAssistantFields,
+  document.querySelector('#setup-assistant-feedback'),
+);
+function updateSetupAssistantFields() {
+  const host = setupAssistantFields;
+  if (!host) return;
+  host.replaceChildren();
+  const vpn = String(setupAssistantVpn.value || '');
+  const addField = (name, title, type, value, hint) => {
+    const label = document.createElement('label');
+    label.className = 'field-label';
+    label.append(document.createTextNode(title));
+    const input = document.createElement('input');
+    input.name = name;
+    input.type = type;
+    input.value = value;
+    input.autocomplete = type === 'password' ? 'new-password' : 'url';
+    input.spellcheck = false;
+    label.append(input);
+    host.append(label);
+    if (hint) {
+      const description = document.createElement('small');
+      description.className = 'hint';
+      description.textContent = hint;
+      host.append(description);
+    }
+    return input;
+  };
+  if (vpn === 'tailscale-client') {
+    addField(
+      'tailnet-login-server',
+      'Tailscale control URL',
+      'url',
+      'https://controlplane.tailscale.com',
+      'Use a single-use or ephemeral preauth key below. The container runs in userspace and exposes only a loopback SOCKS5 proxy.',
+    );
+    addField(
+      'tailnet-auth-secret',
+      'Single-use preauth key',
+      'password',
+      '',
+      'The key is saved directly to SecretStore, used for enrollment, then removed there. Container inspect metadata retains TS_AUTHKEY until you remove the container.',
+    );
+  } else if (vpn === 'headscale-tailscale') {
+    addField(
+      'headscale-server-url',
+      'Headscale HTTPS address',
+      'url',
+      '',
+      'Required for client enrollment later. Headscale will bind to loopback only; configure an authorized HTTPS reverse proxy and create a single-use preauth key before connecting clients.',
+    );
+  }
+}
+setupAssistantVpn.addEventListener('change', updateSetupAssistantFields);
+updateSetupAssistantFields();
+document.querySelector('[data-action="skip-setup-assistant"]').onclick = () => {
+  const username = currentSubject?.username || 'unknown';
+  localStorage.setItem(`homekhelper-setup-dismissed:${username}`, 'true');
+  document.querySelector('#setup-assistant-dialog').close();
+};
+setupAssistantForm.onsubmit = async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.currentTarget);
+  const runtime = String(form.get('runtime') || '');
+  const vpn = String(form.get('vpn') || '');
+  const tailnetChoice = ['tailscale-client', 'headscale-tailscale'].includes(vpn);
+  const feedback = document.querySelector('#setup-assistant-feedback');
+  const loginServer = String(form.get('tailnet-login-server') || '').trim();
+  const headscaleServerUrl = String(form.get('headscale-server-url') || '').trim();
+  const authInput = setupAssistantForm.elements['tailnet-auth-secret'];
+  if (tailnetChoice && !runtime) {
+    feedback.textContent = 'Choose Docker or Podman to run Tailscale and Headscale as containers.';
+    feedback.className = 'ui-alert ui-alert--warning';
+    feedback.hidden = false;
+    return;
+  }
+  if (vpn === 'tailscale-client' && (!loginServer || !authInput?.value.trim())) {
+    feedback.textContent = 'Enter the HTTPS control URL and a single-use Tailscale preauth key.';
+    feedback.className = 'ui-alert ui-alert--warning';
+    feedback.hidden = false;
+    return;
+  }
+  if (vpn === 'headscale-tailscale' && !headscaleServerUrl) {
+    feedback.textContent = 'Enter the HTTPS address clients will use for Headscale.';
+    feedback.className = 'ui-alert ui-alert--warning';
+    feedback.hidden = false;
+    return;
+  }
+  const vpnPackageSets = {
+    wireguard: ['wireguard'],
+    openvpn: ['openvpn'],
+  };
+  const packageSets = [runtime, ...(vpnPackageSets[vpn] || (vpn ? [vpn] : []))].filter(Boolean);
+  if (!packageSets.length) {
+    localStorage.setItem(
+      `homekhelper-setup-dismissed:${currentSubject?.username || 'unknown'}`,
+      'true',
+    );
+    document.querySelector('#setup-assistant-dialog').close();
+    return;
+  }
+  const labels = packageSets.map((id) => id[0].toUpperCase() + id.slice(1));
+  if (vpn === 'tailscale-client') labels.push('Tailscale client enrollment');
+  if (vpn === 'headscale-tailscale') labels.push('Headscale server preparation');
+  if (
+    !window.confirm(
+      `Prepare ${labels.join(' and ')} on this server now? This installs the selected packages and creates the requested container after the administrator confirmation.`,
+    )
+  )
+    return;
+  const submit = setupAssistantForm.querySelector('[type="submit"]');
+  submit.disabled = true;
+  feedback.textContent = 'Preparing the selected system components…';
+  feedback.className = 'hint';
+  feedback.hidden = false;
+  try {
+    const operations = await json('/api/v1/plugins/system.core/operations');
+    if (!operations.some((operation) => operation.id === 'packages.install')) {
+      throw new Error(
+        'Package setup is unavailable because this server has no connected privileged system helper. No packages were changed. Install and configure the HomeKhelper system helper, then restart the server.',
+      );
+    }
+    if (packageSets.length) {
+      const sorted = [...packageSets].sort();
+      await pluginOperation('system.core', 'packages.install', {
+        package_sets: packageSets,
+        confirmation: `INSTALL HOMEKHELPER DEBIAN PACKAGES ${sorted.join(',')}`,
+      });
+    }
+    if (
+      runtime === 'podman' &&
+      operations.some((operation) => operation.id === 'podman.configure')
+    ) {
+      await pluginOperation('system.core', 'podman.configure', { enabled: true });
+    }
+    if (tailnetChoice) {
+      const tailnetOperations = await json('/api/v1/plugins/vpn.tailnet/operations');
+      const required =
+        vpn === 'tailscale-client'
+          ? ['store_client_auth_key', 'setup_client']
+          : ['setup_headscale'];
+      if (!required.every((id) => tailnetOperations.some((operation) => operation.id === id))) {
+        throw new Error(
+          `${runtime[0].toUpperCase()}${runtime.slice(1)} packages were prepared, but the Tailnet container provider is not active in this daemon session. Enable the runtime and restart HomeKhelper, then reopen setup. No Tailnet container was created.`,
+        );
+      }
+      if (vpn === 'tailscale-client') {
+        let authSecret = authInput.value;
+        try {
+          await pluginOperation('vpn.tailnet', 'store_client_auth_key', {
+            auth_secret: authSecret,
+          });
+        } finally {
+          authSecret = '';
+          authInput.value = '';
+        }
+        await pluginOperation('vpn.tailnet', 'setup_client', {
+          runtime,
+          login_server: loginServer,
+          socks_port: 1055,
+        });
+        feedback.textContent =
+          'Tailscale userspace client is running. It provides a loopback SOCKS5 proxy only; it does not create a system VPN interface or host routes.';
+        feedback.className = 'ui-alert ui-alert--success';
+      } else {
+        await pluginOperation('vpn.tailnet', 'setup_headscale', {
+          runtime,
+          server_url: headscaleServerUrl,
+          host_port: 8080,
+        });
+        feedback.textContent =
+          'Headscale is prepared on a loopback-only port. To connect clients, publish it through the authorized HTTPS reverse proxy and create a single-use preauth key. No client has been enrolled yet.';
+        feedback.className = 'ui-alert ui-alert--warning';
+      }
+      feedback.hidden = false;
+      const continueToVpn = ui.button('Open VPN setup', {
+        variant: 'secondary',
+        onClick: () => {
+          document.querySelector('#setup-assistant-dialog').close();
+          selectWorkspaceSection('network', 'vpn', 'VPN');
+        },
+      });
+      feedback.append(continueToVpn);
+      if (vpn === 'tailscale-client') {
+        localStorage.setItem(
+          `homekhelper-setup-dismissed:${currentSubject?.username || 'unknown'}`,
+          'true',
+        );
+      }
+    } else if (vpn) {
+      feedback.textContent = `System packages for ${vpn} were prepared. VPN credentials and server settings still need to be configured in Network → VPN.`;
+      feedback.className = 'ui-alert ui-alert--warning';
+      feedback.hidden = false;
+    } else {
+      feedback.textContent = 'Selected runtime packages were prepared.';
+      feedback.className = 'ui-alert ui-alert--success';
+      feedback.hidden = false;
+      localStorage.setItem(
+        `homekhelper-setup-dismissed:${currentSubject?.username || 'unknown'}`,
+        'true',
+      );
+    }
+  } catch (error) {
+    feedback.textContent = errorMessage(error, 'The selected components could not be prepared.');
+    feedback.className = 'ui-alert ui-alert--danger';
+    feedback.hidden = false;
+  } finally {
+    submit.disabled = false;
   }
 };
 
@@ -5354,6 +6778,42 @@ async function signOut() {
 document.querySelector('#logout').onclick = openAccountMenu;
 document.querySelector('#account-close').onclick = () =>
   document.querySelector('#account-dialog').close();
+document.querySelector('#profile-photo-change').onclick = () =>
+  document.querySelector('#profile-photo-input').click();
+document.querySelector('#profile-photo-remove').onclick = () => {
+  prefs.profilePhoto = null;
+  applyProfilePhoto();
+  save();
+};
+document.querySelector('#profile-photo-input').onchange = async (event) => {
+  const file = event.currentTarget.files?.[0];
+  event.currentTarget.value = '';
+  if (!file || !currentSubject) return;
+  if (
+    !['image/jpeg', 'image/png', 'image/webp'].includes(file.type) ||
+    file.size > 8 * 1024 * 1024
+  ) {
+    toast('Choose a JPEG, PNG, or WebP image smaller than 8 MiB.');
+    return;
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 256 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const photo = canvas.toDataURL('image/jpeg', 0.82);
+    if (photo.length > 180 * 1024) throw new Error('The resized photo is still too large.');
+    prefs.profilePhoto = photo;
+    applyProfilePhoto();
+    save();
+    toast('Profile photo updated.');
+  } catch (error) {
+    toast(errorMessage(error, 'The profile photo could not be loaded.'));
+  }
+};
 document.querySelector('#account-change-password').onclick = () => {
   document.querySelector('#account-dialog').close();
   document.querySelector('#change-own-password-form').reset();
@@ -5408,9 +6868,8 @@ document.querySelector('#change-own-password-form').onsubmit = async (event) => 
 document.querySelector('#account-logout').onclick = signOut;
 
 function renderPluginNav() {
-  // Kept as a harmless compatibility shim for older callers. Plugin contributions are cards,
-  // commands, or detachable pages — never permanent sidebar entries.
-  renderPluginTools();
+  // Plugin pages are collected under the workspace groups instead of appearing as top-level tabs.
+  renderNav();
 }
 
 function pluginToolDescription(pluginId, title) {
@@ -5443,144 +6902,1448 @@ function pluginToolDescription(pluginId, title) {
   return descriptions[pluginId] || `${title} management`;
 }
 
-function renderPluginTools() {
-  const section = document.querySelector('#plugin-tools-section');
-  const root = document.querySelector('#plugin-tools');
-  root.replaceChildren();
-  const pages = pluginUi.filter(
-    ([, item]) => item.type === 'page' || item.type === 'workspace_page',
-  );
-  section.hidden = !pages.length;
-  const categoryFor = (plugin) => {
-    if (
-      plugin.startsWith('network.') ||
-      plugin.startsWith('vpn.') ||
-      plugin.startsWith('dns.') ||
-      plugin.startsWith('nodes.') ||
-      plugin.startsWith('reverse-proxy')
-    )
-      return { id: 'connectivity', title: 'Connectivity', icon: 'network', order: 10 };
-    if (
-      plugin.startsWith('storage.') ||
-      plugin === 'files.host' ||
-      ['devices.core', 'lvm.core', 'raid.core', 'smart.core', 'zfs.core'].includes(plugin)
-    )
-      return { id: 'storage', title: 'Storage', icon: 'folder', order: 20 };
-    if (
-      plugin.startsWith('apps.') ||
-      plugin.includes('docker') ||
-      plugin.includes('podman') ||
-      plugin.includes('container') ||
-      plugin.includes('openvscode')
-    )
-      return { id: 'apps', title: 'Applications', icon: 'grid', order: 30 };
-    if (plugin.includes('backup') || plugin.includes('sync'))
-      return { id: 'protection', title: 'Data protection', icon: 'archive', order: 40 };
-    return { id: 'server', title: 'Server', icon: 'server', order: 50 };
-  };
-  const groups = new Map();
-  for (const page of pages) {
-    const [plugin, item] = page;
-    // A plugin-owned workspace key takes precedence. The shell creates that category on the
-    // fly, so plugin installation order cannot determine the information architecture.
-    const workspace =
-      item.type === 'workspace_page'
-        ? {
-            id: item.workspace_id,
-            title: item.workspace_title,
-            icon: item.workspace_icon,
-          }
-        : categoryFor(plugin);
-    const group = groups.get(workspace.id) || { workspace, entries: [] };
-    group.entries.push(page);
-    groups.set(workspace.id, group);
-  }
-  const tabs = document.createElement('div');
-  tabs.className = 'plugin-tool-tabs';
-  tabs.setAttribute('role', 'tablist');
-  tabs.setAttribute('aria-label', 'Application categories');
-  tabs.setAttribute('aria-orientation', 'horizontal');
-  const panes = document.createElement('div');
-  panes.className = 'plugin-tool-panes';
-  let first = true;
-  const orderedGroups = [...groups.values()].sort(
-    (left, right) => (left.workspace.order || 0) - (right.workspace.order || 0),
-  );
-  orderedGroups.forEach(({ workspace, entries }, index) => {
-    entries.sort(([, left], [, right]) => left.title.localeCompare(right.title));
-    const tab = document.createElement('button');
-    tab.type = 'button';
-    tab.className = 'plugin-tool-tab ui-segmented-button' + (first ? ' active' : '');
-    tab.id = `plugin-category-tab-${index}`;
-    tab.setAttribute('role', 'tab');
-    tab.setAttribute('aria-selected', String(first));
-    tab.setAttribute('aria-controls', `plugin-category-panel-${index}`);
-    tab.tabIndex = first ? 0 : -1;
-    tab.append(icon(workspace.icon), document.createTextNode(workspace.title));
-    const pane = document.createElement('div');
-    pane.className = 'plugin-tools-grid';
-    pane.id = `plugin-category-panel-${index}`;
-    pane.setAttribute('role', 'tabpanel');
-    pane.setAttribute('aria-labelledby', tab.id);
-    pane.tabIndex = 0;
-    pane.hidden = !first;
-    tab.onclick = () => {
-      tabs.querySelectorAll('[role="tab"]').forEach((button) => {
-        const selected = button === tab;
-        button.classList.toggle('active', selected);
-        button.setAttribute('aria-selected', String(selected));
-        button.tabIndex = selected ? 0 : -1;
-      });
-      panes
-        .querySelectorAll(':scope > div')
-        .forEach((candidate) => (candidate.hidden = candidate !== pane));
-    };
-    tab.onkeydown = (event) => {
-      const destination = tabDestination(index, orderedGroups.length, event.key);
-      if (destination === undefined) return;
-      event.preventDefault();
-      const nextTab = tabs.querySelectorAll('[role="tab"]')[destination];
-      nextTab.focus();
-      nextTab.click();
-    };
-    tabs.append(tab);
-    panes.append(pane);
-    for (const [plugin, item] of entries) {
-      const card = ui.card([], {
-        interactive: true,
-        className: 'plugin-tool-card ui-animate-in',
-      });
-      const iconWrap = document.createElement('div');
-      iconWrap.className = 'plugin-tool-icon';
-      iconWrap.append(icon(item.icon || 'plug'));
-      const details = document.createElement('div');
-      const title = document.createElement('h3');
-      title.textContent = item.title;
-      const description = document.createElement('p');
-      description.textContent = pluginToolDescription(plugin, item.title);
-      details.append(title, description);
-      const open = ui.button('Open tool', {
-        variant: 'ghost',
-        icon: item.icon || 'plug',
-        onClick: () => selectPluginPage(plugin, item.title),
-      });
-      open.onauxclick = (event) => {
-        if (event.button !== 1) return;
-        event.preventDefault();
-        selectPluginPage(plugin, item.title, `plugin:${plugin}:${crypto.randomUUID()}`);
-      };
-      card.append(iconWrap, details, open);
-      pane.append(card);
-    }
-    first = false;
-  });
-  root.append(tabs, panes);
+const workspaceSectionDefinitions = {
+  files: [
+    { id: 'file', title: 'File browser', icon: 'folder', always: true },
+    { id: 'storage', title: 'Storage & volumes', icon: 'storage' },
+    { id: 'backup', title: 'Backup', icon: 'archive' },
+    { id: 'sync', title: 'Synchronization', icon: 'sync' },
+  ],
+  apps: [
+    { id: 'apps', title: 'Apps', icon: 'grid', always: true },
+    { id: 'published', title: 'Published services', icon: 'globe' },
+  ],
+  network: [
+    { id: 'overview', title: 'Overview', icon: 'network', always: true },
+    { id: 'dns', title: 'DNS', icon: 'globe' },
+    { id: 'vpn', title: 'VPN', icon: 'plug' },
+    { id: 'external', title: 'External access plan', icon: 'network' },
+  ],
+  management: [
+    { id: 'overview', title: 'Overview', icon: 'settings', always: true },
+    { id: 'system', title: 'System', icon: 'server', always: true },
+    { id: 'users-groups', title: 'Users & groups', icon: 'users', always: true },
+    { id: 'oidc', title: 'OIDC', icon: 'shield', always: true },
+    { id: 'security', title: 'Security', icon: 'warning', always: true },
+    { id: 'logs', title: 'Logs', icon: 'document', always: true },
+    { id: 'plugins', title: 'Plugins & updates', icon: 'plug', always: true },
+    { id: 'maintenance', title: 'Packages & maintenance', icon: 'settings', always: true },
+    { id: 'ssh-terminal', title: 'SSH terminal', icon: 'terminal', always: true },
+    { id: 'appearance', title: 'Global theme', icon: 'image', always: true },
+  ],
+};
+
+function workspaceGroupForPlugin(plugin) {
+  // Reverse proxy providers publish applications, even when their historical plugin IDs
+  // contain the `vpn.` prefix. Classify them before the general VPN/network rule.
+  if (
+    plugin === 'vpn.reverse-proxy' ||
+    plugin.startsWith('vpn.reverse-proxy.') ||
+    plugin === 'reverse-proxy' ||
+    plugin.startsWith('reverse-proxy.')
+  )
+    return 'apps';
+  if (
+    plugin.startsWith('dns.') ||
+    plugin === 'vpn.dns' ||
+    plugin.startsWith('vpn.') ||
+    plugin.startsWith('network.') ||
+    plugin.startsWith('nodes.') ||
+    plugin === 'tailnet.policy' ||
+    plugin === 'network.external-exposure'
+  )
+    return 'network';
+  if (
+    plugin.startsWith('files.') ||
+    plugin.startsWith('storage.') ||
+    plugin.startsWith('backup.') ||
+    plugin.startsWith('sync.') ||
+    plugin.startsWith('shares.') ||
+    ['devices.core', 'lvm.core', 'raid.core', 'smart.core', 'zfs.core'].includes(plugin)
+  )
+    return 'files';
+  if (
+    plugin.startsWith('apps.') ||
+    plugin.includes('docker') ||
+    plugin.includes('podman') ||
+    plugin.includes('container') ||
+    plugin.includes('openvscode')
+  )
+    return 'apps';
+  return 'management';
 }
 
-async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
+function pluginSectionForPlugin(plugin) {
+  if (
+    plugin === 'vpn.reverse-proxy' ||
+    plugin.startsWith('vpn.reverse-proxy.') ||
+    plugin === 'reverse-proxy' ||
+    plugin.startsWith('reverse-proxy.')
+  )
+    return 'published';
+  if (plugin === 'files.core' || plugin === 'files.host') return 'file';
+  if (plugin === 'apps.core' || plugin === 'docker-hub.store') return 'apps';
+  if (plugin.startsWith('audit.')) return 'logs';
+  if (plugin.includes('oidc') || plugin.startsWith('identity.')) return 'oidc';
+  if (
+    plugin.startsWith('users.') ||
+    plugin.startsWith('groups.') ||
+    plugin.startsWith('policy.') ||
+    plugin.startsWith('auth.')
+  )
+    return 'users-groups';
+  if (plugin.startsWith('generation.') || plugin.startsWith('plugins.')) return 'plugins';
+  if (plugin.startsWith('dns.') || plugin === 'vpn.dns') return 'dns';
+  if (plugin.startsWith('vpn.')) return 'vpn';
+  if (
+    plugin === 'network.external-exposure' ||
+    plugin.includes('external-exposure') ||
+    plugin.startsWith('network.') ||
+    plugin.startsWith('nodes.')
+  )
+    return 'external';
+  if (plugin.includes('raid')) return 'storage';
+  if (
+    plugin.startsWith('storage.') ||
+    plugin === 'backup.sftp' ||
+    plugin === 'backup.s3' ||
+    ['devices.core', 'lvm.core', 'smart.core', 'zfs.core'].includes(plugin)
+  )
+    return 'storage';
+  if (plugin.startsWith('backup.')) return 'backup';
+  if (plugin.startsWith('sync.')) return 'sync';
+  if (plugin.startsWith('shares.')) return 'shares';
+  return 'apps';
+}
+
+function pluginPages() {
+  return pluginUi.filter(
+    ([plugin, item]) =>
+      !plugin.startsWith('shares.') && (item.type === 'page' || item.type === 'workspace_page'),
+  );
+}
+
+function pluginSectionForEntry(plugin, item) {
+  if (item.type === 'workspace_page' && item.workspace_id) {
+    const declaredId = item.workspace_id.toLowerCase().replaceAll('_', '-');
+    if (
+      workspaceGroupForPlugin(plugin) === 'files' &&
+      ['raid', 'volumes', 'storage-volumes'].includes(declaredId)
+    ) {
+      return 'storage';
+    }
+    if (
+      workspaceSectionDefinitions[workspaceGroupForPlugin(plugin)]?.some(
+        (section) => section.id === declaredId,
+      )
+    ) {
+      return declaredId;
+    }
+    return `plugin:${item.workspace_id}`;
+  }
+  return pluginSectionForPlugin(plugin);
+}
+
+function workspaceSectionsFor(workspace) {
+  const sections = [...(workspaceSectionDefinitions[workspace] || [])];
+  const custom = new Map();
+  for (const [plugin, item] of pluginPages()) {
+    if (
+      item.type !== 'workspace_page' ||
+      workspaceGroupForPlugin(plugin) !== workspace ||
+      !item.workspace_id
+    )
+      continue;
+    const declaredId = item.workspace_id.toLowerCase().replaceAll('_', '-');
+    if (workspace === 'files' && ['raid', 'volumes', 'storage-volumes'].includes(declaredId))
+      continue;
+    if (sections.some((section) => section.id === declaredId)) continue;
+    const id = `plugin:${item.workspace_id}`;
+    if (!custom.has(id)) {
+      custom.set(id, {
+        id,
+        title: item.workspace_title,
+        icon: item.workspace_icon || item.icon || 'plug',
+      });
+    }
+  }
+  return [...sections, ...custom.values()];
+}
+
+function renderWorkspaceSections(workspace) {
+  const root = document.querySelector('#workspace-sections');
+  const sections = workspaceSectionsFor(workspace);
+  const pages = pluginPages();
+  const available = sections.filter(
+    (section) =>
+      section.always ||
+      pages.some(
+        ([plugin, item]) =>
+          workspaceGroupForPlugin(plugin) === workspace &&
+          pluginSectionForEntry(plugin, item) === section.id,
+      ),
+  );
+  root.replaceChildren();
+  root.hidden = available.length < 2;
+  for (const section of available) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `workspace-section${activeWorkspaceSection[workspace] === section.id ? ' active' : ''}`;
+    button.setAttribute(
+      'aria-current',
+      activeWorkspaceSection[workspace] === section.id ? 'page' : 'false',
+    );
+    button.append(icon(section.icon), document.createTextNode(section.title));
+    button.onclick = () => selectWorkspaceSection(workspace, section.id, section.title);
+    root.append(button);
+  }
+}
+
+function renderPluginCards(pages, root, refresh = null) {
+  if (!pages.length) {
+    root.append(
+      ui.emptyState(
+        'Nothing installed here yet',
+        'Install a provider from Management → Plugins & updates to make this section available.',
+        { icon: 'plug' },
+      ),
+    );
+    return;
+  }
+  const grid = document.createElement('div');
+  grid.className = 'plugin-inline-panels';
+  for (const [plugin, item] of pages) {
+    const panel = document.createElement('div');
+    panel.className = 'plugin-inline-panel ui-animate-in';
+    panel.dataset.pluginId = plugin;
+    panel.setAttribute('aria-label', `${item.title} controls`);
+    grid.append(panel);
+    renderEmbeddedPlugin(plugin, item, panel, refresh).catch((error) =>
+      renderPluginError(panel, error),
+    );
+  }
+  root.append(grid);
+}
+
+async function renderEmbeddedPlugin(pluginId, item, target, refresh = null) {
+  if (pluginId === 'shares.core') await renderSharesManager(target);
+  else if (pluginId === 'backup.core') await renderBackupsManager(target);
+  else if (pluginId === 'backup.sftp') await renderSftpBackupsManager(target);
+  else if (pluginId === 'backup.s3') await renderS3BackupDestinations(target, target, refresh);
+  else if (pluginId === 'backup.removable') await renderRemovableBackupsManager(target);
+  else if (pluginId === 'network.external-exposure') await renderExternalExposureWorkspace(target);
+  else if (pluginId === 'files.host') await renderHostFileBrowser(target);
+  else if (pluginId === 'storage.raid') await renderRaidWorkspace(target);
+  else await renderPluginWorkspace(pluginId, item.title, target, { embedded: true });
+  enhancePluginTables(target);
+}
+
+function renderPluginCategoryWorkspace(workspace, section, root) {
+  root.replaceChildren();
+  root.classList.remove('file-workspace-page');
+  const pages = pluginPages().filter(([plugin, item]) => {
+    if (workspaceGroupForPlugin(plugin) !== workspace) return false;
+    const pageSection = pluginSectionForEntry(plugin, item);
+    if (section === 'overview') return true;
+    // The device provider reports every USB peripheral (keyboards, cameras,
+    // sensors) as well as PCI topology. Keep that diagnostic inventory out of
+    // the storage workflow, which is about disks and mounted volumes.
+    if (workspace === 'files' && section === 'storage' && plugin === 'devices.core') {
+      return false;
+    }
+    if (workspace === 'files' && section === 'storage')
+      return ['storage', 'raid'].includes(pageSection);
+    return pageSection === section;
+  });
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  const descriptions = {
+    dns: 'Manage public and VPN-only records together. Public records are published only by an enabled DNS provider.',
+    vpn: 'Configure the VPN providers installed on this server. Provider setup and access policy stay connected.',
+    external:
+      'Review private and public access plans, published routes, and their network requirements.',
+    published: 'Manage app publications through the installed reverse proxy provider.',
+    storage: 'Manage disks, RAID, filesystems, volumes and backup destinations from one place.',
+    backup: 'Choose backup destinations and manage backup schedules and restores.',
+    sync: 'Manage folder synchronization and its access rules.',
+  };
+  intro.textContent =
+    descriptions[section] ||
+    'Network services and their providers, grouped by the task they perform.';
+  root.append(intro);
+  if (section === 'dns') {
+    renderDnsWorkspace(root, pages).catch((error) => renderPluginError(root, error));
+    return;
+  }
+  if (workspace === 'files' && section === 'backup') {
+    renderBackupsManager(root).catch((error) => renderPluginError(root, error));
+    return;
+  }
+  if (section === 'overview') {
+    // DNS already has a dedicated tab; do not repeat it as an overview shortcut.
+    const groups = ['vpn', 'external'];
+    for (const group of groups) {
+      const entries = pages.filter(
+        ([plugin, item]) => pluginSectionForEntry(plugin, item) === group,
+      );
+      if (!entries.length) continue;
+      if (group !== 'external') {
+        const heading = document.createElement('div');
+        heading.className = 'section-title workspace-group-title';
+        const title = document.createElement('h2');
+        title.textContent =
+          workspaceSectionsFor('network').find((item) => item.id === group)?.title || group;
+        heading.append(title);
+        root.append(heading);
+      }
+      if (entries.length) {
+        renderPluginCards(entries, root, () =>
+          renderPluginCategoryWorkspace(workspace, group, root),
+        );
+      }
+    }
+    return;
+  }
+  if (
+    workspace === 'network' &&
+    section === 'external' &&
+    visiblePluginIds?.has('network.external-exposure')
+  ) {
+    const firewallSettings = document.createElement('section');
+    firewallSettings.className = 'network-firewall-settings';
+    root.append(firewallSettings);
+    renderServerNetwork(firewallSettings).catch((error) =>
+      renderPluginError(firewallSettings, error),
+    );
+  }
+  renderPluginCards(pages, root, () => renderPluginCategoryWorkspace(workspace, section, root));
+}
+
+async function renderDnsWorkspace(root, pages) {
+  const shell = document.createElement('div');
+  shell.className = 'dns-workspace';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'DNS records';
+  const create = ui.button('+ Add DNS record', {
+    variant: 'primary',
+    icon: 'plus',
+    onClick: () => openDnsRecordEditor(shell),
+  });
+  heading.append(title, create);
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Choose whether each record is public or available through your VPN. Public records are sent to the configured provider only when you apply synchronization.';
+  const tableSection = document.createElement('section');
+  tableSection.className = 'plugin-inventory-section';
+  const search = ui.textField('Search DNS records', 'dns-record-search', {
+    type: 'search',
+    placeholder: 'Search DNS records…',
+  });
+  search.classList.add('admin-directory-search');
+  const wrap = document.createElement('div');
+  wrap.className = 'admin-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'admin-table';
+  table.dataset.hasSearch = 'true';
+  table.innerHTML =
+    '<thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Value / resolvers</th><th scope="col">Access</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
+  const tbody = table.tBodies[0];
+  const records = [];
+  const load = async (plugin, operation, scope) => {
+    if (!visiblePluginIds?.has(plugin)) return;
+    try {
+      const items = await pluginOperation(plugin, operation, {});
+      if (Array.isArray(items))
+        records.push(...items.map((record) => ({ ...record, scope, plugin })));
+    } catch (error) {
+      const alert = ui.alert(
+        `${scope} records could not be loaded: ${errorMessage(error, 'Access denied.')}`,
+        {
+          variant: error.status === 403 ? 'warning' : 'danger',
+          icon: 'warning',
+        },
+      );
+      tableSection.append(alert);
+    }
+  };
+  await Promise.all([load('dns.core', 'list', 'Public'), load('vpn.dns', 'list', 'VPN')]);
+  const renderRows = () => {
+    tbody.replaceChildren();
+    for (const record of records) {
+      const row = tbody.insertRow();
+      const name = row.insertCell();
+      const nameText = document.createElement('strong');
+      nameText.textContent = record.name || record.domain || record.id;
+      name.append(nameText);
+      row.insertCell().textContent = record.record_type || record.transport || '—';
+      row.insertCell().textContent = Array.isArray(record.resolvers)
+        ? record.resolvers.join(', ')
+        : record.value || '—';
+      const access = row.insertCell();
+      const badge = document.createElement('span');
+      badge.className = `ui-badge dns-scope-badge dns-scope-${record.scope.toLowerCase()}`;
+      badge.append(
+        icon(record.scope === 'Public' ? 'globe' : 'network'),
+        document.createTextNode(record.scope),
+      );
+      access.append(badge);
+      const actions = row.insertCell();
+      const edit = ui.button('Edit', {
+        variant: 'ghost',
+        onClick: () => openDnsRecordEditor(shell, record),
+      });
+      const remove = ui.button('Remove', {
+        variant: 'ghost',
+        onClick: async () => {
+          if (!window.confirm(`Remove DNS record ${record.name || record.domain || record.id}?`))
+            return;
+          try {
+            await pluginOperation(record.plugin, 'remove', { id: record.id });
+            const index = records.indexOf(record);
+            if (index >= 0) records.splice(index, 1);
+            renderRows();
+            toast('DNS record removed');
+          } catch (error) {
+            toast(errorMessage(error, 'DNS record could not be removed.'));
+          }
+        },
+      });
+      actions.append(edit, remove);
+      row.dataset.inventorySearch = JSON.stringify(record).toLocaleLowerCase();
+      row.oncontextmenu = (event) =>
+        showDirectoryContextMenu(event, [
+          { label: 'Edit record', run: () => edit.click() },
+          { label: 'Remove record', danger: true, run: () => remove.click() },
+        ]);
+    }
+  };
+  search.querySelector('input').oninput = (event) => {
+    const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+    for (const row of tbody.rows)
+      row.hidden = needle && !row.dataset.inventorySearch.includes(needle);
+  };
+  renderRows();
+  wrap.append(table);
+  tableSection.append(search, wrap);
+  shell.append(heading, help, tableSection);
+
+  const cloudflare = pluginUi.find(([plugin]) => plugin === 'dns.cloudflare');
+  if (cloudflare) {
+    const provider = document.createElement('details');
+    provider.className = 'dns-provider-settings ui-card';
+    const summary = document.createElement('summary');
+    summary.textContent = 'Public DNS provider · Cloudflare';
+    const panel = document.createElement('div');
+    panel.className = 'dns-provider-panel';
+    provider.append(summary, panel);
+    shell.append(provider);
+    await renderPluginWorkspace(cloudflare[0], cloudflare[1].title, panel);
+  }
+
+  if (visiblePluginIds?.has('vpn.dns')) {
+    const operations = await json('/api/v1/plugins/vpn.dns/operations');
+    const provider = document.createElement('details');
+    provider.className = 'dns-provider-settings ui-card';
+    const summary = document.createElement('summary');
+    summary.textContent = 'VPN DNS delivery settings';
+    const panel = document.createElement('div');
+    panel.className = 'plugin-inline-actions';
+    for (const operation of operations.filter((item) =>
+      [
+        'configure_tailscale',
+        'apply_tailscale',
+        'apply_tailnet_local',
+        'clear_tailnet_local',
+      ].includes(item.id),
+    )) {
+      const action = document.createElement('details');
+      action.className = 'plugin-inline-action';
+      const actionTitle = document.createElement('summary');
+      actionTitle.textContent = operation.title;
+      action.append(actionTitle);
+      const editor = document.createElement('div');
+      renderCleanOperationEditor('vpn.dns', 'VPN DNS', operation, editor, { inline: true });
+      action.append(editor);
+      panel.append(action);
+    }
+    provider.append(summary, panel);
+    shell.append(provider);
+  }
+  root.replaceChildren(shell);
+  enhancePluginTables(shell);
+}
+
+async function renderRaidWorkspace(root) {
+  root.replaceChildren();
+  const shell = document.createElement('section');
+  shell.className = 'raid-workspace ui-animate-in';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'RAID storage';
+  heading.append(title);
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Review the live disks in this server, select array members and monitor existing RAID arrays.';
+  const diskSection = document.createElement('section');
+  diskSection.className = 'raid-disk-bay';
+  const diskHeading = document.createElement('div');
+  diskHeading.className = 'section-title';
+  const diskTitle = document.createElement('h3');
+  diskTitle.textContent = 'Drive bays';
+  const selectedSummary = document.createElement('span');
+  selectedSummary.className = 'hint';
+  diskHeading.append(diskTitle, selectedSummary);
+  const bays = document.createElement('div');
+  bays.className = 'raid-drive-grid';
+  const selected = new Set();
+  const feedback = document.createElement('div');
+  const operations = await json('/api/v1/plugins/storage.raid/operations');
+  const canCreate = operations.some((operation) => operation.id === 'create_array');
+  let devices = [];
+  let arrays = [];
+  const errors = [];
+  try {
+    [devices, arrays] = await Promise.all([
+      pluginOperation('storage.core', 'list', {}),
+      pluginOperation('storage.raid', 'list_arrays', {}),
+    ]);
+  } catch (error) {
+    errors.push(error);
+  }
+  const minimum = (level) => ({ raid0: 2, raid1: 2, raid5: 3, raid6: 4, raid10: 4 })[level] || 2;
+  const levels = ['raid0', 'raid1', 'raid5', 'raid6', 'raid10'];
+  let level = 'raid1';
+  const maxArrayNumber = arrays.reduce(
+    (max, array) => Math.max(max, Number(String(array.id).match(/md(\d+)/)?.[1] || 0)),
+    -1,
+  );
+  let targetPath = `/dev/md${maxArrayNumber + 1}`;
+  const updateSelected = () => {
+    selectedSummary.textContent = `${selected.size} drive${selected.size === 1 ? '' : 's'} selected`;
+    create.disabled = !canCreate || selected.size < minimum(level);
+    confirmation.value = '';
+    confirmHint.textContent = selected.size
+      ? `Type exactly: ${createPhrase()}`
+      : 'Select drives to see the required confirmation.';
+  };
+  const createPhrase = () =>
+    `CREATE MD RAID${level.replace('raid', '')} ${targetPath} FROM ${[...selected]
+      .sort()
+      .map((id) => `/dev/${id}`)
+      .join(',')}`;
+  for (const device of devices) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'raid-drive-card ui-animate-in';
+    card.setAttribute('aria-pressed', 'false');
+    card.setAttribute(
+      'aria-label',
+      `Select drive ${device.id}, ${displayBytes(device.size_bytes)}`,
+    );
+    const disk = document.createElement('span');
+    disk.className = 'raid-drive-illustration';
+    disk.append(icon('storage'));
+    const name = document.createElement('strong');
+    name.textContent = device.id;
+    const size = document.createElement('span');
+    size.className = 'directory-secondary';
+    size.textContent = displayBytes(device.size_bytes);
+    const identity = document.createElement('small');
+    identity.textContent = device.identity
+      ? `Live identity · ${device.identity}`
+      : 'No stable identity available';
+    const marker = document.createElement('span');
+    marker.className = 'raid-drive-marker';
+    marker.textContent = 'Select';
+    card.append(disk, name, size, identity, marker);
+    card.disabled = !device.identity;
+    card.onclick = () => {
+      if (selected.has(device.id)) selected.delete(device.id);
+      else if (selected.size >= 8) {
+        toast('An array can contain at most eight drives.');
+        return;
+      } else selected.add(device.id);
+      const active = selected.has(device.id);
+      card.classList.toggle('selected', active);
+      card.setAttribute('aria-pressed', String(active));
+      marker.textContent = active ? 'Selected' : 'Select';
+      updateSelected();
+    };
+    bays.append(card);
+  }
+  const warning = ui.alert(
+    'Creating an array changes metadata on the selected disks and can destroy existing data. The privileged helper rechecks disk identities and refuses busy or unsafe devices. Never select a system disk.',
+    { variant: 'warning', icon: 'warning' },
+  );
+  diskSection.append(diskHeading, bays, warning);
+
+  const createPanel = document.createElement('section');
+  createPanel.className = 'ui-card raid-create-panel';
+  const createHeading = document.createElement('h3');
+  createHeading.textContent = 'Create an array';
+  const form = document.createElement('form');
+  form.className = 'manager-form raid-create-form';
+  const levelLabel = document.createElement('label');
+  levelLabel.className = 'ui-field';
+  levelLabel.append(document.createTextNode('RAID level'));
+  const levelSelect = document.createElement('select');
+  levelSelect.className = 'ui-field-control';
+  for (const value of levels) levelSelect.add(new Option(value.toUpperCase(), value));
+  levelSelect.value = level;
+  levelLabel.append(levelSelect);
+  const targetField = managerTextField('Array device', 'array_device', targetPath, {
+    required: true,
+    pattern: '/dev/md[0-9]{1,3}',
+    maxLength: 12,
+  });
+  const confirmLabel = document.createElement('label');
+  confirmLabel.className = 'ui-field';
+  confirmLabel.append(document.createTextNode('Confirmation phrase'));
+  const confirmation = document.createElement('input');
+  confirmation.className = 'ui-field-control';
+  confirmation.autocomplete = 'off';
+  confirmLabel.append(confirmation);
+  const confirmHint = document.createElement('p');
+  confirmHint.className = 'hint raid-confirmation-hint';
+  const create = ui.button('Create RAID array', {
+    variant: 'primary',
+    type: 'submit',
+    icon: 'storage',
+  });
+  create.disabled = true;
+  levelSelect.onchange = () => {
+    level = levelSelect.value;
+    updateSelected();
+  };
+  targetField.querySelector('input').oninput = (event) => {
+    targetPath = event.currentTarget.value.trim();
+    updateSelected();
+  };
+  confirmation.oninput = () => {
+    create.disabled =
+      !canCreate || selected.size < minimum(level) || confirmation.value !== createPhrase();
+  };
+  const createError = document.createElement('p');
+  createError.className = 'login-error';
+  createError.setAttribute('role', 'alert');
+  createError.hidden = true;
+  form.append(levelLabel, targetField, confirmHint, confirmLabel, createError, create);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const members = [...selected].sort().map((id) => `/dev/${id}`);
+    const phrase = createPhrase();
+    if (confirmation.value !== phrase || members.length < minimum(level)) return;
+    if (
+      !window.confirm(
+        `This will initialize ${members.join(', ')} as ${level.toUpperCase()} at ${targetPath}. Existing data on those disks may be lost.`,
+      )
+    )
+      return;
+    create.disabled = true;
+    createError.hidden = true;
+    try {
+      await pluginOperation('storage.raid', 'create_array', {
+        array_device: targetPath,
+        level,
+        members,
+        confirmation: phrase,
+      });
+      toast('RAID array created');
+      await renderRaidWorkspace(root);
+    } catch (error) {
+      createError.textContent = errorMessage(
+        error,
+        'The privileged helper refused to create the array.',
+      );
+      createError.hidden = false;
+      create.disabled = false;
+    }
+  };
+  createPanel.append(createHeading, form);
+  const arraysSection = document.createElement('section');
+  arraysSection.className = 'plugin-inventory-section';
+  const arraysTitle = document.createElement('h3');
+  arraysTitle.textContent = 'Existing arrays';
+  const arraysWrap = document.createElement('div');
+  arraysWrap.className = 'admin-table-wrap';
+  const arraysTable = document.createElement('table');
+  arraysTable.className = 'admin-table';
+  arraysTable.innerHTML =
+    '<thead><tr><th scope="col">Array</th><th scope="col">State</th><th scope="col">Members</th><th scope="col">Health</th></tr></thead><tbody></tbody>';
+  for (const array of arrays) {
+    const row = arraysTable.tBodies[0].insertRow();
+    row.insertCell().textContent = array.id;
+    row.insertCell().textContent = array.state;
+    row.insertCell().textContent = (array.members || []).join(', ');
+    row.insertCell().textContent =
+      array.healthy_members == null || array.expected_members == null
+        ? 'Reported by system'
+        : `${array.healthy_members} / ${array.expected_members} healthy`;
+  }
+  arraysWrap.append(arraysTable);
+  arraysSection.append(arraysTitle, arraysWrap);
+  if (!canCreate) {
+    createPanel.append(
+      ui.alert(
+        'Array creation is unavailable on this platform or the privileged storage helper is not configured.',
+        {
+          variant: 'info',
+          icon: 'info',
+        },
+      ),
+    );
+  }
+  if (errors.length) {
+    feedback.append(
+      ui.alert(errorMessage(errors[0], 'Live disk or RAID inventory is unavailable.'), {
+        variant: 'warning',
+        icon: 'warning',
+      }),
+    );
+  }
+  shell.append(heading, intro, feedback, diskSection, createPanel, arraysSection);
+  root.append(shell);
+  updateSelected();
+}
+
+function openDnsRecordEditor(root, existing = null) {
+  root.querySelector('.dns-record-editor')?.remove();
+  const editor = document.createElement('section');
+  editor.className = 'ui-card dns-record-editor ui-animate-in';
+  const heading = document.createElement('h3');
+  heading.textContent = existing ? 'Edit DNS record' : 'New DNS record';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const nameField = managerTextField(
+    'Domain name',
+    'name',
+    existing?.name || existing?.domain || '',
+    {
+      required: true,
+      maxLength: 253,
+      placeholder: 'home.example.test',
+    },
+  );
+  const publicLabel = document.createElement('label');
+  publicLabel.className = 'checkbox-label dns-public-toggle';
+  const isPublic = document.createElement('input');
+  isPublic.type = 'checkbox';
+  isPublic.name = 'public';
+  isPublic.checked = (existing?.scope || 'Public') === 'Public';
+  publicLabel.append(isPublic, ' Publish publicly');
+  const publicFields = document.createElement('div');
+  publicFields.className = 'dns-record-public-fields';
+  const typeLabel = document.createElement('label');
+  typeLabel.className = 'ui-field';
+  typeLabel.append(document.createTextNode('Record type'));
+  const type = document.createElement('select');
+  type.className = 'ui-field-control';
+  for (const value of ['A', 'AAAA', 'CNAME', 'TXT']) type.add(new Option(value, value));
+  type.value = existing?.record_type || 'A';
+  typeLabel.append(type);
+  publicFields.append(
+    typeLabel,
+    managerTextField('Address or value', 'value', existing?.value || '', {
+      required: true,
+      maxLength: 2048,
+    }),
+    managerTextField('TTL in seconds', 'ttl_seconds', existing?.ttl_seconds ?? 300, {
+      required: true,
+      type: 'number',
+      min: '30',
+      max: '86400',
+    }),
+  );
+  const vpnFields = document.createElement('div');
+  vpnFields.className = 'dns-record-vpn-fields';
+  vpnFields.append(
+    managerTextField(
+      'VPN resolvers',
+      'resolvers',
+      Array.isArray(existing?.resolvers) ? existing.resolvers.join(', ') : '',
+      {
+        required: true,
+        placeholder: '100.64.0.53, 100.64.0.54',
+      },
+    ),
+  );
+  const transportLabel = document.createElement('label');
+  transportLabel.className = 'ui-field';
+  transportLabel.append(document.createTextNode('VPN connection'));
+  const transport = document.createElement('select');
+  transport.className = 'ui-field-control';
+  for (const value of ['tailnet', 'wireguard', 'openvpn']) transport.add(new Option(value, value));
+  transport.value = existing?.transport || 'tailnet';
+  transportLabel.append(transport);
+  vpnFields.append(transportLabel);
+  const toggleFields = () => {
+    publicFields.hidden = !isPublic.checked;
+    vpnFields.hidden = isPublic.checked;
+    for (const input of publicFields.querySelectorAll('input,select'))
+      input.required = isPublic.checked;
+    for (const input of vpnFields.querySelectorAll('input,select'))
+      input.required = !isPublic.checked;
+  };
+  isPublic.onchange = toggleFields;
+  toggleFields();
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = ui.button('Cancel', { variant: 'ghost', onClick: () => editor.remove() });
+  const save = ui.button(existing ? 'Save changes' : 'Create record', {
+    variant: 'primary',
+    type: 'submit',
+  });
+  actions.append(cancel, save);
+  form.append(nameField, publicLabel, publicFields, vpnFields, feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const fields = new FormData(form);
+    const name = String(fields.get('name') || '')
+      .trim()
+      .toLowerCase();
+    const id = existing?.id || name.replace(/[^a-z0-9._-]/g, '-').slice(0, 96);
+    save.disabled = true;
+    feedback.hidden = true;
+    try {
+      const nextPlugin = isPublic.checked ? 'dns.core' : 'vpn.dns';
+      if (isPublic.checked) {
+        await pluginOperation('dns.core', 'upsert', {
+          id,
+          name,
+          record_type: type.value,
+          value: String(fields.get('value') || '').trim(),
+          ttl_seconds: Number(fields.get('ttl_seconds')),
+        });
+      } else {
+        const resolvers = String(fields.get('resolvers') || '')
+          .split(/[\s,]+/)
+          .map((value) => value.trim())
+          .filter(Boolean);
+        await pluginOperation('vpn.dns', 'upsert', {
+          id,
+          domain: name,
+          resolvers,
+          transport: transport.value,
+        });
+      }
+      if (existing?.plugin && existing.plugin !== nextPlugin) {
+        try {
+          await pluginOperation(existing.plugin, 'remove', { id: existing.id });
+        } catch (error) {
+          toast(
+            `Record saved, but the previous ${existing.scope} record could not be removed: ${errorMessage(error, 'Access denied.')}`,
+          );
+        }
+      }
+      editor.remove();
+      await renderDnsWorkspace(root.parentElement, pluginPages());
+      toast(existing ? 'DNS record updated' : 'DNS record created');
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'DNS record could not be saved.');
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  editor.append(heading, form);
+  root.prepend(editor);
+  editor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function renderManagementWorkspace(root) {
+  root.replaceChildren();
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Server administration at a glance. Choose a section above to work with its settings here.';
+  if (currentSubject?.roles?.includes('administrator')) {
+    const setupButton = ui.button('Run setup assistant', {
+      variant: 'secondary',
+      icon: 'settings',
+      onClick: async () => {
+        document.querySelector('#setup-assistant-dialog').showModal();
+        await refreshSetupAssistantAvailability();
+      },
+    });
+    setupButton.classList.add('management-setup-launch');
+    root.append(intro, setupButton);
+  } else {
+    root.append(intro);
+  }
+  const grid = document.createElement('div');
+  grid.className = 'management-overview-grid';
+  const entries = [
+    ['Accounts', '/api/v1/users', 'user accounts'],
+    ['Groups', '/api/v1/groups', 'groups'],
+    ['Installed plugins', '/api/v1/plugins', 'plugins'],
+    ['Recent audit events', '/api/v1/audit', 'events'],
+  ];
+  for (const [title, endpoint, noun] of entries) {
+    const card = ui.card([], { className: 'management-overview-card' });
+    const label = document.createElement('span');
+    label.textContent = title;
+    const value = document.createElement('strong');
+    value.textContent = 'Loading';
+    const detail = document.createElement('small');
+    detail.textContent = noun;
+    card.append(label, value, detail);
+    grid.append(card);
+    json(endpoint)
+      .then((result) => {
+        value.textContent = Array.isArray(result) ? String(result.length) : 'Available';
+        detail.textContent = Array.isArray(result) ? noun : 'Status available';
+      })
+      .catch(() => {
+        value.textContent = 'Restricted';
+        detail.textContent = 'Your access policy does not expose this information.';
+      });
+  }
+  root.append(grid);
+}
+
+async function renderManagementSystem(root) {
+  const heading = document.createElement('h2');
+  heading.textContent = 'System status';
+  root.append(heading);
+  try {
+    const health = await json('/api/v1/health');
+    const status = document.createElement('section');
+    status.className = 'settings-list';
+    for (const [label, value] of [
+      ['Platform', `${health.platform.os} · ${health.platform.architecture}`],
+      ['Secret store', health.platform.secret_store],
+      ['Snapshot filesystem', health.platform.snapshot_fs],
+    ]) {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      row.append(document.createTextNode(label));
+      const content = document.createElement('strong');
+      content.textContent = value || 'Unavailable';
+      row.append(content);
+      status.append(row);
+    }
+    root.append(status);
+  } catch (error) {
+    root.append(
+      ui.alert(errorMessage(error, 'System information could not be loaded.'), {
+        variant: 'danger',
+        icon: 'warning',
+      }),
+    );
+  }
+
+  const power = document.createElement('section');
+  power.className = 'settings-list';
+  await renderServerPower(power);
+  if (power.childElementCount) root.append(power);
+
+}
+
+async function renderManagementSecurity(root) {
+  const description = document.createElement('p');
+  description.className = 'workspace-intro';
+  description.textContent = 'Manage temporary elevation for protected host files.';
+  root.append(description);
+
+  if (currentSubject?.roles?.includes('administrator')) {
+    const hostSecurity = document.createElement('section');
+    hostSecurity.className = 'settings-list';
+    await renderHostAccessPolicy(hostSecurity);
+    renderHostFilesystemElevation(hostSecurity);
+    root.append(hostSecurity);
+  }
+}
+
+async function renderGlobalThemeSettings(root) {
+  root.replaceChildren();
+  const heading = document.createElement('h2');
+  heading.textContent = 'Global theme packages';
+  const description = document.createElement('p');
+  description.className = 'workspace-intro';
+  description.textContent =
+    'Import data-only themes for the server. CSS, scripts and remote resources are rejected.';
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.className = 'ui-file-input';
+  input.accept = 'application/json,.json,.hktheme';
+  input.setAttribute('aria-label', 'Import global theme package');
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      toast('Theme package must be 1 MiB or smaller.');
+      input.value = '';
+      return;
+    }
+    try {
+      const packageData = JSON.parse(await file.text());
+      await json('/api/v1/themes/global', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(packageData),
+      });
+      toast('Global theme imported');
+      await renderGlobalThemeSettings(root);
+    } catch (error) {
+      toast(errorMessage(error, 'Theme package could not be imported.'));
+      input.value = '';
+    }
+  };
+  root.append(heading, description, input);
+  try {
+    const themes = await json('/api/v1/themes/global');
+    if (!themes.length) {
+      root.append(ui.emptyState('No global themes imported', 'Import a JSON theme package above.'));
+      return;
+    }
+    const list = document.createElement('section');
+    list.className = 'settings-list';
+    for (const theme of themes) {
+      const row = document.createElement('div');
+      row.className = 'setting-row';
+      const name = document.createElement('strong');
+      name.textContent = theme.name;
+      const id = document.createElement('span');
+      id.textContent = theme.id;
+      row.append(name, id);
+      list.append(row);
+    }
+    root.append(list);
+  } catch (error) {
+    root.append(
+      ui.alert(errorMessage(error, 'Global themes could not be loaded.'), {
+        variant: 'danger',
+        icon: 'warning',
+      }),
+    );
+  }
+}
+
+let sshTerminalAssetsPromise;
+
+function loadSshTerminalAssets() {
+  if (window.Terminal) return Promise.resolve();
+  if (sshTerminalAssetsPromise) return sshTerminalAssetsPromise;
+  sshTerminalAssetsPromise = new Promise((resolve, reject) => {
+    if (!document.querySelector('#ssh-xterm-styles')) {
+      const stylesheet = document.createElement('link');
+      stylesheet.id = 'ssh-xterm-styles';
+      stylesheet.rel = 'stylesheet';
+      stylesheet.href = '/assets/ssh/xterm.css';
+      document.head.append(stylesheet);
+    }
+    const script = document.createElement('script');
+    script.src = '/assets/ssh/xterm.js';
+    script.async = true;
+    script.onload = () =>
+      window.Terminal ? resolve() : reject(new Error('Terminal module did not load'));
+    script.onerror = () => reject(new Error('Terminal module could not be loaded'));
+    document.head.append(script);
+  }).catch((error) => {
+    sshTerminalAssetsPromise = null;
+    throw error;
+  });
+  return sshTerminalAssetsPromise;
+}
+
+function sshKeyTransportAllowed() {
+  return (
+    window.location.protocol === 'https:' ||
+    ['localhost', '127.0.0.1', '[::1]', '::1'].includes(window.location.hostname)
+  );
+}
+
+async function renderSshTerminalWorkspace(root) {
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'ssh-workspace-heading';
+  const intro = document.createElement('p');
+  intro.textContent = 'Connect to approved SSH hosts with a pinned host key.';
+  const addButton = ui.button('Add host', {
+    variant: 'primary',
+    icon: 'terminal',
+    onClick: () => showEditor(),
+  });
+  heading.append(intro, addButton);
+  const content = document.createElement('div');
+  content.className = 'ssh-workspace-content';
+  root.append(heading, content);
+
+  function showEditor() {
+    document.querySelector('.ssh-target-editor')?.remove();
+    const editor = document.createElement('section');
+    editor.className = 'ssh-target-editor';
+    const title = document.createElement('h2');
+    title.textContent = 'Add a trusted host';
+    const description = document.createElement('p');
+    description.textContent = 'Check the fingerprint with the server owner before saving it.';
+    const form = document.createElement('form');
+    form.className = 'ssh-target-form';
+    const fields = [
+      ['id', 'Internal name', 'home-server', 'text'],
+      ['name', 'Display name', 'Home server', 'text'],
+      ['host', 'Host name or IP', 'server.example.net', 'text'],
+      ['port', 'Port', '22', 'number'],
+      ['username', 'SSH user', 'admin', 'text'],
+      ['host_fingerprint', 'SSH host fingerprint (SHA256)', 'SHA256:…', 'text'],
+    ];
+    const controls = {};
+    for (const [key, labelText, placeholder, type] of fields) {
+      const label = document.createElement('label');
+      label.className = 'ssh-form-field';
+      label.append(document.createTextNode(labelText));
+      const input = document.createElement('input');
+      input.name = key;
+      input.type = type;
+      input.placeholder = placeholder;
+      input.required = true;
+      if (key === 'port') {
+        input.min = '1';
+        input.max = '65535';
+        input.value = '22';
+      }
+      if (key === 'id') input.pattern = '[A-Za-z0-9._-]{1,64}';
+      if (key === 'host_fingerprint') input.autocomplete = 'off';
+      label.append(input);
+      controls[key] = input;
+      form.append(label);
+    }
+    const keyLabel = document.createElement('label');
+    keyLabel.className = 'ssh-form-field ssh-key-field';
+    keyLabel.append(document.createTextNode('Private key (unencrypted OpenSSH key)'));
+    const privateKey = document.createElement('textarea');
+    privateKey.name = 'private_key';
+    privateKey.required = true;
+    privateKey.rows = 5;
+    privateKey.autocomplete = 'off';
+    privateKey.spellcheck = false;
+    privateKey.placeholder = 'Paste the private key only for this save';
+    privateKey.className = 'ssh-private-key-input';
+    keyLabel.append(privateKey);
+    form.append(keyLabel);
+    const transportNote = document.createElement('p');
+    transportNote.className = `ssh-transport-note${sshKeyTransportAllowed() ? '' : ' is-warning'}`;
+    transportNote.textContent = sshKeyTransportAllowed()
+      ? 'The key is sent once to this HomeKhelper server and stored in its SecretStore. It is not saved in this browser.'
+      : 'Private keys can only be saved over HTTPS or from this computer using localhost. Configure HTTPS to continue.';
+    const feedback = document.createElement('p');
+    feedback.className = 'ssh-form-feedback';
+    feedback.hidden = true;
+    const actions = document.createElement('div');
+    actions.className = 'ssh-form-actions';
+    const cancel = ui.button('Cancel', { variant: 'secondary' });
+    cancel.type = 'button';
+    cancel.onclick = () => editor.remove();
+    const save = ui.button('Save host', { variant: 'primary' });
+    save.type = 'submit';
+    save.disabled = !sshKeyTransportAllowed();
+    actions.append(cancel, save);
+    form.append(transportNote, feedback, actions);
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (!sshKeyTransportAllowed()) return;
+      let secret = privateKey.value;
+      const target = Object.fromEntries(
+        Object.entries(controls).map(([key, input]) => [
+          key,
+          key === 'port' ? Number(input.value) : input.value.trim(),
+        ]),
+      );
+      privateKey.value = '';
+      save.disabled = true;
+      feedback.hidden = true;
+      try {
+        await json('/api/v1/ssh/targets', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ target, private_key: secret }),
+        });
+        editor.remove();
+        toast('SSH host saved');
+        await refresh();
+      } catch (error) {
+        feedback.textContent = errorMessage(error, 'Host could not be saved.');
+        feedback.hidden = false;
+        save.disabled = false;
+      } finally {
+        secret = '';
+      }
+    };
+    editor.append(title, description, form);
+    root.prepend(editor);
+    editor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  async function showTerminal(target) {
+    document.querySelector('.ssh-terminal-window')?.remove();
+    const windowPanel = document.createElement('section');
+    windowPanel.className = 'ssh-terminal-window';
+    const toolbar = document.createElement('div');
+    toolbar.className = 'ssh-terminal-toolbar';
+    const title = document.createElement('strong');
+    title.textContent = `${target.username}@${target.host}:${target.port}`;
+    const status = document.createElement('span');
+    status.textContent = 'Connecting…';
+    const close = ui.button('Close', { variant: 'secondary' });
+    close.type = 'button';
+    toolbar.append(title, status, close);
+    const screen = document.createElement('div');
+    screen.className = 'ssh-terminal-screen';
+    const hint = document.createElement('p');
+    hint.className = 'ssh-terminal-hint';
+    hint.textContent =
+      'Click the terminal to type. Keyboard shortcuts, colors, and resizing are supported.';
+    windowPanel.append(toolbar, screen, hint);
+    root.prepend(windowPanel);
+    let socket;
+    let terminal;
+    let resizeObserver;
+    let panelObserver;
+    const closeSocket = () => {
+      if (socket && socket.readyState < WebSocket.CLOSING)
+        socket.close(1000, 'User closed terminal');
+      status.textContent = 'Disconnected';
+      terminal?.dispose();
+      terminal = null;
+      resizeObserver?.disconnect();
+      panelObserver?.disconnect();
+    };
+    close.onclick = closeSocket;
+    try {
+      await loadSshTerminalAssets();
+      if (!windowPanel.isConnected) return;
+      terminal = new window.Terminal({
+        cursorBlink: true,
+        convertEol: false,
+        scrollback: 5000,
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+        fontSize: 14,
+        theme: {
+          background: '#090a0d',
+          foreground: '#e6e5ed',
+          cursor: '#b4a8ff',
+          selectionBackground: '#534b74',
+        },
+      });
+      terminal.open(screen);
+      terminal.focus();
+      const wsUrl = new URL(
+        `/api/v1/ssh/targets/${encodeURIComponent(target.id)}/terminal`,
+        window.location.href,
+      );
+      wsUrl.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      socket = new WebSocket(wsUrl);
+      socket.binaryType = 'arraybuffer';
+      socket.onopen = () => {
+        status.textContent = 'Connected';
+        sendControl({ type: 'resize', columns: terminal.cols, rows: terminal.rows });
+      };
+      socket.onmessage = (event) => {
+        if (!terminal) return;
+        if (event.data instanceof ArrayBuffer) terminal.write(new Uint8Array(event.data));
+        else if (typeof event.data === 'string') terminal.write(event.data);
+      };
+      socket.onerror = () => {
+        status.textContent = 'Connection error';
+        terminal?.write(
+          '\r\n\x1b[31mConnection failed. Check access policy and host availability.\x1b[0m\r\n',
+        );
+      };
+      socket.onclose = () => {
+        status.textContent = 'Disconnected';
+        terminal?.write('\r\n\x1b[90mConnection closed.\x1b[0m\r\n');
+      };
+      terminal.onData(sendTerminalInput);
+      terminal.onResize(({ cols, rows }) => sendControl({ type: 'resize', columns: cols, rows }));
+      const measureAndResize = () => {
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('2d');
+        if (!context) return;
+        context.font = `${terminal.options.fontSize}px ${terminal.options.fontFamily}`;
+        const cellWidth = Math.max(1, context.measureText('W').width);
+        const cellHeight = Math.max(1, terminal.options.fontSize * 1.25);
+        terminal.resize(
+          Math.max(20, Math.min(240, Math.floor(screen.clientWidth / cellWidth))),
+          Math.max(5, Math.min(120, Math.floor(screen.clientHeight / cellHeight))),
+        );
+      };
+      resizeObserver = new ResizeObserver(measureAndResize);
+      resizeObserver.observe(screen);
+      measureAndResize();
+    } catch {
+      status.textContent = 'Connection failed';
+      if (terminal)
+        terminal.write(
+          '\r\n\x1b[31mThe terminal could not be started. Check browser support and try again.\x1b[0m\r\n',
+        );
+      else
+        screen.textContent =
+          'The terminal module could not be loaded. Refresh the page and try again.';
+    }
+    function sendControl(message) {
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    }
+    function sendTerminalInput(data) {
+      const encoder = new TextEncoder();
+      let chunk = '';
+      let chunkBytes = 0;
+      for (const character of data) {
+        const characterBytes = encoder.encode(character).length;
+        if (chunkBytes + characterBytes > 12_000) {
+          sendControl({ type: 'input', data: chunk });
+          chunk = '';
+          chunkBytes = 0;
+        }
+        chunk += character;
+        chunkBytes += characterBytes;
+      }
+      if (chunk) sendControl({ type: 'input', data: chunk });
+    }
+    panelObserver = new MutationObserver(() => {
+      if (!windowPanel.isConnected) {
+        closeSocket();
+        panelObserver?.disconnect();
+      }
+    });
+    panelObserver.observe(root, { childList: true });
+  }
+
+  async function refresh() {
+    content.replaceChildren();
+    try {
+      const targets = await json('/api/v1/ssh/targets');
+      if (!Array.isArray(targets) || !targets.length) {
+        content.append(
+          ui.emptyState(
+            'No SSH hosts yet',
+            'Add a host and pin its SSH fingerprint to open a terminal.',
+          ),
+        );
+        return;
+      }
+      const table = document.createElement('div');
+      table.className = 'ssh-target-list';
+      for (const target of targets) {
+        const row = document.createElement('article');
+        row.className = 'ssh-target-row';
+        const details = document.createElement('div');
+        details.className = 'ssh-target-details';
+        const name = document.createElement('strong');
+        name.textContent = target.name;
+        const address = document.createElement('span');
+        address.textContent = `${target.username}@${target.host}:${target.port}`;
+        const fingerprint = document.createElement('code');
+        fingerprint.textContent = target.host_fingerprint;
+        details.append(name, address, fingerprint);
+        const actions = document.createElement('div');
+        actions.className = 'ssh-target-actions';
+        const connect = ui.button('Connect', {
+          variant: 'primary',
+          icon: 'terminal',
+          onClick: () => showTerminal(target),
+        });
+        const remove = ui.button('Remove', {
+          variant: 'secondary',
+          onClick: async () => {
+            if (!window.confirm(`Remove SSH host “${target.name}”?`)) return;
+            try {
+              await json(`/api/v1/ssh/targets/${encodeURIComponent(target.id)}`, {
+                method: 'DELETE',
+              });
+              toast('SSH host removed');
+              await refresh();
+            } catch (error) {
+              toast(errorMessage(error, 'SSH host could not be removed.'));
+            }
+          },
+        });
+        actions.append(connect, remove);
+        row.append(details, actions);
+        table.append(row);
+      }
+      content.append(table);
+    } catch (error) {
+      renderPluginError(content, error);
+    }
+  }
+
+  await refresh();
+}
+
+async function renderManagementSection(section, root) {
+  root.replaceChildren();
+  root.classList.remove('file-workspace-page');
+  if (section === 'overview') return renderManagementWorkspace(root);
+  const panel = document.createElement('div');
+  panel.className = 'management-inline-panel';
+  root.append(panel);
+  try {
+    if (section === 'system') {
+      await renderManagementSystem(panel);
+    } else if (section === 'security') {
+      await renderManagementSecurity(panel);
+    } else if (section === 'appearance') {
+      await renderGlobalThemeSettings(panel);
+    } else if (section === 'users-groups') {
+      const directory = await refreshServerDirectory();
+      renderDirectoryWorkspace(panel, directory.users, directory.groups);
+      if (!directory.usersAccess || !directory.groupsAccess) {
+        const notice = ui.alert(
+          'Some directory details are hidden because your account does not have permission to view both users and groups.',
+          { variant: 'warning', icon: 'warning' },
+        );
+        panel.prepend(notice);
+      }
+    } else if (section === 'ssh-terminal') {
+      await renderSshTerminalWorkspace(panel);
+    } else if (section === 'oidc') {
+      await renderOidcProvider(panel);
+    } else if (section === 'logs') {
+      renderAuditLog(await json('/api/v1/audit'), panel);
+    } else if (section === 'plugins') {
+      const installed = document.createElement('section');
+      const builds = document.createElement('section');
+      panel.append(installed, builds);
+      renderExternalPlugins(installed, await json('/api/v1/plugins/external'));
+      renderGenerationJobs(builds, await json('/api/v1/generations/jobs'));
+    } else if (section === 'maintenance') {
+      const operations = await json('/api/v1/plugins/system.core/operations');
+      const packages = document.createElement('section');
+      panel.append(packages);
+      await renderSystemPackageManager(operations, packages);
+    }
+  } catch (error) {
+    renderPluginError(panel, error);
+  }
+}
+
+async function selectPluginPage(
+  pluginId,
+  title,
+  tabId = `plugin:${pluginId}`,
+  contribution = null,
+) {
   if (pluginId !== 'backup.removable') stopRemovableBackupEventStream();
   activeView = tabId;
   openWorkspaceTab(tabId, `plugin:${pluginId}`, title);
+  const workspace = workspaceGroupForPlugin(pluginId);
+  const selectedContribution =
+    contribution ||
+    pluginPages().find(([plugin, item]) => plugin === pluginId && item.title === title)?.[1];
+  const section = pluginSectionForEntry(pluginId, selectedContribution || { type: 'page' });
+  if (workspaceSectionsFor(workspace).some((item) => item.id === section)) {
+    activeWorkspaceSection[workspace] = section;
+    renderWorkspaceSections(workspace);
+  } else {
+    document.querySelector('#workspace-sections').hidden = true;
+  }
   document.querySelector('#page-title').textContent = title;
   document.querySelector('#page-kicker').textContent = 'Installed plugin';
   document.querySelector('#main-content').classList.remove('file-mode');
@@ -5591,8 +8354,8 @@ async function selectPluginPage(pluginId, title, tabId = `plugin:${pluginId}`) {
   renderNav();
   renderWorkspaceTabs();
   try {
-    if (pluginId === 'shares.core') {
-      await renderSharesManager(page);
+    if (pluginId === 'storage.raid') {
+      await renderRaidWorkspace(page);
       return;
     }
     if (pluginId === 'backup.core') {
@@ -6789,6 +9552,7 @@ function openFileContextMenu(event, root, entry, path, invoker = null) {
       }
     });
   }
+  action('Share…', () => openManagedFileShareDialog(path, entry));
   action('Properties & permissions', () => openFileProperties(path, entry));
   action(
     'Delete',
@@ -6822,6 +9586,154 @@ function openFileContextMenu(event, root, entry, path, invoker = null) {
     items[destination].focus();
   };
   menu.querySelector('button')?.focus();
+}
+
+function openManagedFileShareDialog(path, entry) {
+  document.querySelector('#managed-file-share-dialog')?.remove();
+  const dialog = document.createElement('dialog');
+  dialog.id = 'managed-file-share-dialog';
+  dialog.className = 'ui-dialog managed-file-share-dialog';
+  const form = document.createElement('form');
+  form.className = 'manager-form';
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = `Share ${entry.name}`;
+  const close = ui.button('Close', { variant: 'ghost', onClick: () => dialog.close() });
+  heading.append(title, close);
+  const help = document.createElement('p');
+  help.className = 'workspace-intro';
+  help.textContent =
+    'Choose who can access this managed item. Access is enforced by the server ACL; existing deny rules still take precedence.';
+  const name = managerTextField('Share name', 'share_name', entry.name, {
+    required: true,
+    maxLength: 64,
+    pattern: '[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}',
+  });
+  const accessLabel = document.createElement('label');
+  accessLabel.className = 'ui-field';
+  accessLabel.append(document.createTextNode('Access level'));
+  const access = document.createElement('select');
+  access.className = 'ui-field-control';
+  access.add(new Option('View and download', 'read'));
+  access.add(new Option('View, download and edit', 'write'));
+  accessLabel.append(access);
+  const people = document.createElement('fieldset');
+  people.className = 'manager-fieldset managed-share-recipients';
+  const legend = document.createElement('legend');
+  legend.textContent = 'People and groups';
+  people.append(legend);
+  if (!serverUsers.length && !serverGroups.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.textContent = 'No users or groups are available to share with.';
+    people.append(empty);
+  }
+  for (const subject of accessSubjects()) {
+    const label = document.createElement('label');
+    label.className = 'setting-row setting-row--control';
+    const text = document.createElement('span');
+    text.textContent = subject.label;
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.name = 'recipient';
+    checkbox.dataset.kind = subject.kind;
+    checkbox.dataset.subject = subject.value;
+    label.append(text, checkbox);
+    people.append(label);
+  }
+  const feedback = document.createElement('p');
+  feedback.className = 'login-error';
+  feedback.setAttribute('role', 'alert');
+  feedback.hidden = true;
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancel = ui.button('Cancel', { variant: 'ghost', onClick: () => dialog.close() });
+  const save = ui.button('Save access', { variant: 'primary', type: 'submit' });
+  actions.append(cancel, save);
+  form.append(heading, help, name, accessLabel, people, feedback, actions);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const selected = [...form.querySelectorAll('input[name="recipient"]:checked')];
+    if (!selected.length) {
+      feedback.textContent = 'Choose at least one person or group.';
+      feedback.hidden = false;
+      return;
+    }
+    const label = String(new FormData(form).get('share_name') || '').trim();
+    const resource = `file:/${path}${entry.directory ? '/*' : ''}`;
+    const actionsToGrant =
+      access.value === 'write' ? ['files.read', 'files.write'] : ['files.read'];
+    const slug = label
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40);
+    save.disabled = true;
+    feedback.hidden = true;
+    let created = [];
+    try {
+      const currentRules = await json('/api/v1/policy/rules');
+      const rules = [];
+      for (const checkbox of selected) {
+        const kind = checkbox.dataset.kind;
+        const value = checkbox.dataset.subject;
+        for (const actionName of actionsToGrant) {
+          const exists = currentRules.some((rule) => {
+            const subjectEntries = Object.entries(rule.subject || {});
+            return (
+              subjectEntries.length === 1 &&
+              subjectEntries[0][0] === kind &&
+              subjectEntries[0][1] === value &&
+              rule.resource === resource &&
+              rule.action === actionName &&
+              rule.effect === 'allow'
+            );
+          });
+          if (exists) continue;
+          rules.push({
+            id: `share-${slug}-${kind}-${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}-${actionName.replace('.', '-')}`.slice(
+              0,
+              128,
+            ),
+            priority: 100,
+            subject: { [kind]: value },
+            resource,
+            action: actionName,
+            effect: 'allow',
+          });
+        }
+      }
+      for (const rule of rules) {
+        await json('/api/v1/policy/rules', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(rule),
+        });
+        created.push(rule.id);
+      }
+      dialog.close();
+      toast(`Access for “${label}” saved`);
+    } catch (error) {
+      for (const id of created.reverse()) {
+        try {
+          await json(`/api/v1/policy/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        } catch {
+          // Keep the original error visible; a policy administrator can inspect partial ACLs.
+        }
+      }
+      feedback.textContent = errorMessage(
+        error,
+        'Access could not be saved. You may need permission to manage ACLs.',
+      );
+      feedback.hidden = false;
+      save.disabled = false;
+    }
+  };
+  dialog.append(form);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
 }
 
 function positionFileContextMenu(menu, clientX, clientY) {
@@ -7783,11 +10695,11 @@ function renderDockerHubDiscovery(root) {
   const section = document.createElement('section');
   section.className = 'ui-card ui-animate-in manager-editor docker-hub-discovery';
   const title = document.createElement('h2');
-  title.textContent = 'Discover Docker Hub images';
+  title.textContent = 'Docker Hub catalog';
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'Search public Docker Hub images by words such as media server or nginx, choose a repository and tag, then resolve it to an immutable digest. This adds a reviewed definition to your catalog; it does not install or run the image.';
+    'Browse public images from Docker Hub. Choose a repository and tag, then pin its immutable digest before deploying it. Selecting an image does not install or run it.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   const queryField = managerTextField('Search Docker Hub', 'query', '', {
@@ -8563,20 +11475,36 @@ async function renderAppsManager(root) {
       if (error.status !== 403) throw error;
     }
   }
-  const grid = document.createElement('section');
-  grid.className = 'apps-manager-grid';
+  const grid = document.createElement('div');
+  grid.className = 'admin-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'admin-table app-launcher-table';
+  table.dataset.hasSearch = 'true';
+  const thead = document.createElement('thead');
+  thead.innerHTML =
+    '<tr><th scope="col">Application</th><th scope="col">Address</th><th scope="col">Visibility</th><th scope="col">Actions</th></tr>';
+  table.append(thead, document.createElement('tbody'));
+  const body = table.tBodies[0];
+  const search = ui.textField('Search apps', 'app-launcher-search', {
+    type: 'search',
+    placeholder: 'Search applications…',
+  });
+  search.classList.add('admin-directory-search');
+  search.querySelector('input').oninput = (event) => {
+    const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+    for (const row of body.rows)
+      row.hidden = needle && !row.textContent.toLocaleLowerCase().includes(needle);
+  };
   if (!apps.length) {
     const empty = document.createElement('p');
     empty.className = 'empty-app';
     empty.textContent =
       'No application launchers yet. Add one when an authorized app is available.';
-    grid.append(empty);
+    shell.append(empty);
   }
   for (const app of apps.sort((left, right) => left.name.localeCompare(right.name))) {
-    const card = document.createElement('article');
-    card.className =
-      'ui-card ui-card--interactive ui-animate-in app-manager-card' +
-      (app.enabled ? '' : ' disabled');
+    const row = body.insertRow();
+    row.className = app.enabled ? '' : 'disabled';
     const top = document.createElement('div');
     top.className = 'app-manager-top';
     const icon = document.createElement('div');
@@ -8643,8 +11571,22 @@ async function renderAppsManager(root) {
       }
     };
     controls.append(open, edit, visibility, remove);
-    card.append(top, controls);
-    grid.append(card);
+    const appCell = row.insertCell();
+    appCell.append(top);
+    const address = row.insertCell();
+    address.textContent = app.url || app.embed_url || '—';
+    const visibilityCell = row.insertCell();
+    visibilityCell.textContent = app.enabled ? 'Visible' : 'Hidden';
+    const actionCell = row.insertCell();
+    actionCell.append(controls);
+    row.oncontextmenu = (event) =>
+      showDirectoryContextMenu(
+        event,
+        [open, edit, visibility, remove].map((button) => ({
+          label: button.textContent,
+          run: () => button.click(),
+        })),
+      );
   }
   addStack.disabled = !['docker', 'podman', 'apple_container'].some((runtime) =>
     runtimeSupportsStack(runtimeOperations, runtime),
@@ -8655,7 +11597,8 @@ async function renderAppsManager(root) {
   addStack.onclick = () => renderStackEditor(root, apps, catalog, runtimeOperations);
   importCompose.onclick = () => renderComposeImportEditor(root, runtimeOperations);
   importCatalog.onclick = () => renderCatalogImportEditor(root);
-  shell.append(grid);
+  shell.append(search, grid);
+  grid.append(table);
   if (catalog.length) {
     const catalogHeading = document.createElement('div');
     catalogHeading.className = 'section-title';
@@ -8710,7 +11653,14 @@ async function renderAppsManager(root) {
       deploy.title = deploy.disabled
         ? 'This catalog entry needs a runtime operation unsupported by the installed platform.'
         : 'Review and deploy this immutable workload.';
-      deploy.onclick = () => renderCatalogDeploymentEditor(root, entry, apps, catalog);
+      deploy.onclick = async () => {
+        try {
+          if (currentSubject?.roles?.includes('administrator')) await refreshServerDirectory();
+          renderCatalogDeploymentEditor(root, entry, apps, catalog);
+        } catch (error) {
+          toast(errorMessage(error, 'Could not load user and group choices.'));
+        }
+      };
       const installed = apps.some((app) => app.id === entry.id);
       const edit = document.createElement('button');
       edit.type = 'button';
@@ -9015,17 +11965,16 @@ async function renderAppsManager(root) {
       const manage = document.createElement('button');
       manage.type = 'button';
       manage.className = 'ui-button ui-button--ghost';
-      manage.textContent = 'Network tools';
+      manage.textContent = 'Manage runtime';
       manage.onclick = () =>
-        renderPluginTools(root, runtimePluginId(runtime)).catch((error) =>
-          renderPluginError(root, error),
-        );
+        selectPluginPage(runtimePluginId(runtime), `${name.textContent} runtime`);
       controls.append(manage);
       card.append(name, detail, controls);
       networksGrid.append(card);
     }
     shell.append(networksHeading, networksGrid);
   }
+  enhancePluginTables(shell);
   root.append(shell);
 }
 
@@ -10670,6 +13619,39 @@ async function preflightCatalogWorkload(entry, createInput, invoke = pluginOpera
   }
 }
 
+function createDeploymentAccessFieldset() {
+  const fieldset = document.createElement('fieldset');
+  fieldset.className = 'manager-fieldset';
+  const legend = document.createElement('legend');
+  legend.textContent = 'App access';
+  const hint = document.createElement('p');
+  hint.className = 'hint';
+  hint.textContent =
+    'Optionally assign access while deploying. HomeKhelper applies the app and workspace ACLs after the workload is ready.';
+  const subjectLabel = document.createElement('label');
+  subjectLabel.className = 'ui-field';
+  subjectLabel.append(document.createTextNode('Person or group'));
+  const subject = document.createElement('select');
+  subject.name = 'access_subject';
+  subject.className = 'ui-field-control';
+  subject.add(new Option('Set access later', ''));
+  for (const candidate of accessSubjects()) {
+    subject.add(new Option(candidate.label, `${candidate.kind}:${candidate.value}`));
+  }
+  subjectLabel.append(subject);
+  const levelLabel = document.createElement('label');
+  levelLabel.className = 'ui-field';
+  levelLabel.append(document.createTextNode('Permission'));
+  const level = document.createElement('select');
+  level.name = 'access_level';
+  level.className = 'ui-field-control';
+  level.add(new Option('Can see this app', 'view'));
+  level.add(new Option('Can see and open this app', 'open'));
+  levelLabel.append(level);
+  fieldset.append(legend, hint, subjectLabel, levelLabel);
+  return fieldset;
+}
+
 function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   const deployment = entry.package?.deployment || {};
   const networks = deployment.networks || [];
@@ -10739,6 +13721,9 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   }
   const form = document.createElement('form');
   form.className = 'manager-form';
+  const accessFieldset = currentSubject?.roles?.includes('administrator')
+    ? createDeploymentAccessFieldset()
+    : null;
   const image = document.createElement('p');
   image.className = 'hint';
   image.textContent = `Image: ${entry.package.image}`;
@@ -10883,6 +13868,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   }
   form.append(
     image,
+    ...(accessFieldset ? [accessFieldset] : []),
     managerTextField('Launcher URL', 'url', '', {
       required: true,
       type: 'url',
@@ -10926,6 +13912,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
     } else {
       createInput.network = primaryNetwork || undefined;
     }
+    let workloadDeployed = false;
     try {
       if (dependencies.length) {
         const dependencyInventory = await pluginOperation(runtimePlugin, 'list', {});
@@ -10971,7 +13958,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
         : '';
       if (
         !window.confirm(
-          `Deploy ${entry.name} from ${entry.package.image}? This will pull the immutable image, create the workload and start it.${secretNote}`,
+          `Deploy ${entry.name} from ${entry.package.image}? This will pull the immutable image, create the workload and start it.${accessFieldset?.querySelector('[name="access_subject"]').value ? ` The selected person or group will also receive ${accessFieldset.querySelector('[name="access_level"]').value === 'open' ? 'permission to see and open' : 'permission to see'} this app.` : ''}${secretNote}`,
         )
       ) {
         submit.disabled = false;
@@ -11021,13 +14008,36 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
         ).catch(() => {});
         throw error;
       }
+      workloadDeployed = true;
+      const selectedSubject = accessFieldset?.querySelector('[name="access_subject"]').value;
+      if (selectedSubject) {
+        const separator = selectedSubject.indexOf(':');
+        await saveAppAccessAssignment(
+          entry.id,
+          {
+            kind: selectedSubject.slice(0, separator),
+            value: selectedSubject.slice(separator + 1),
+          },
+          accessFieldset.querySelector('[name="access_level"]').value,
+        );
+      }
       toast('Workload deployed and started');
       await renderAppsManager(root);
       await refresh();
     } catch (error) {
-      feedback.textContent = errorMessage(error, 'Could not deploy this workload.');
+      feedback.textContent = workloadDeployed
+        ? `The workload is running, but app access could not be completed: ${errorMessage(error, 'the ACL update failed.')}`
+        : errorMessage(error, 'Could not deploy this workload.');
       feedback.hidden = false;
-      submit.disabled = false;
+      if (workloadDeployed) {
+        submit.textContent = 'Return to Apps';
+        submit.type = 'button';
+        submit.disabled = false;
+        submit.onclick = () =>
+          renderAppsManager(root).catch((reason) => renderPluginError(root, reason));
+      } else {
+        submit.disabled = false;
+      }
     }
   };
   editor.append(form);
@@ -17031,6 +20041,13 @@ async function pluginOperation(pluginId, operation, input, options = {}) {
     input.devices.length > 0;
   const requiresElevation =
     ['files.host', 'storage.format'].includes(pluginId) ||
+    (pluginId === 'system.core' &&
+      [
+        'packages.install',
+        'packages.remove',
+        'packages.install_names',
+        'packages.remove_names',
+      ].includes(operation)) ||
     (['containers.docker', 'containers.podman'].includes(pluginId) &&
       [
         'purge_managed_volumes',
@@ -18123,7 +21140,9 @@ function managerTextField(labelText, name, value = '', options = {}) {
   return label;
 }
 
-function shareEditor(root, existing = null) {
+async function shareEditor(root, existing = null) {
+  const canAssignAccess = currentSubject?.roles?.includes('administrator') === true;
+  if (canAssignAccess) await refreshServerDirectory();
   const editor = document.createElement('section');
   editor.className = 'ui-card ui-animate-in manager-editor';
   const heading = document.createElement('h2');
@@ -18174,8 +21193,165 @@ function shareEditor(root, existing = null) {
     { multiline: true, placeholder: 'family, media-admin' },
   );
   allowedUsers.hidden = protocol.value !== 'smb';
+  const providerSetup = document.createElement('div');
+  providerSetup.className = 'share-provider-setup';
+  providerSetup.setAttribute('role', 'status');
+  providerSetup.setAttribute('aria-live', 'polite');
+  let providerReady = protocol.value === 'webdav';
+  let providerCheckSequence = 0;
+  async function refreshProviderRequirement() {
+    const sequence = ++providerCheckSequence;
+    const provider = protocol.value;
+    allowedUsers.hidden = provider !== 'smb';
+    providerSetup.replaceChildren();
+    if (provider === 'webdav') {
+      providerReady = true;
+      return;
+    }
+    providerReady = false;
+    const requirement =
+      provider === 'smb'
+        ? { packageSet: 'samba', packageName: 'samba', title: 'Samba' }
+        : { packageSet: 'nfs_server', packageName: 'nfs-kernel-server', title: 'NFS server' };
+    const status = document.createElement('p');
+    status.className = 'hint';
+    status.textContent = `Checking whether ${requirement.title} is installed…`;
+    providerSetup.append(status);
+    try {
+      const results = await pluginOperation('system.core', 'packages.status', {
+        package_sets: [requirement.packageSet],
+      });
+      if (sequence !== providerCheckSequence) return;
+      const missing = Array.isArray(results?.[0]?.missing) ? results[0].missing : [];
+      if (missing.length === 0) {
+        providerReady = true;
+        status.textContent = `${requirement.title} is installed and ready.`;
+        return;
+      }
+      status.textContent = `${requirement.title} is required before this share can be applied.`;
+      const preview = document.createElement('div');
+      preview.className = 'share-provider-preview';
+      const packageLine = document.createElement('p');
+      packageLine.className = 'hint';
+      packageLine.textContent = `Package to install: ${requirement.packageName}`;
+      preview.append(packageLine);
+      const packageDetail = document.createElement('p');
+      packageDetail.className = 'hint';
+      try {
+        const candidates = await pluginOperation('system.core', 'packages.list', {
+          query: requirement.packageName,
+          offset: 0,
+          limit: 10,
+        });
+        if (sequence !== providerCheckSequence) return;
+        const candidate = Array.isArray(candidates)
+          ? candidates.find((item) => item?.name === requirement.packageName)
+          : null;
+        packageDetail.textContent = candidate
+          ? `${candidate.description || 'Available in the configured APT sources.'} APT will resolve required dependencies.`
+          : 'APT will verify package availability and resolve dependencies when you install it.';
+      } catch {
+        if (sequence !== providerCheckSequence) return;
+        packageDetail.textContent =
+          'APT will verify package availability and resolve dependencies when you install it.';
+      }
+      preview.append(packageDetail);
+      const packageWarning = document.createElement('p');
+      packageWarning.className = 'hint';
+      packageWarning.textContent =
+        'Installation requires administrator confirmation. Package scripts may start system services; live APT output will appear below.';
+      preview.append(packageWarning);
+      const install = ui.button(`Install ${requirement.title}`, { variant: 'secondary' });
+      const log = document.createElement('pre');
+      log.className = 'package-operation-log';
+      log.hidden = true;
+      const installFeedback = document.createElement('div');
+      installFeedback.setAttribute('role', 'status');
+      installFeedback.setAttribute('aria-live', 'polite');
+      install.onclick = async () => {
+        if (
+          !window.confirm(
+            `Install ${requirement.packageName} with APT? APT may install dependencies, and package scripts may start system services. Administrator confirmation is required.`,
+          )
+        )
+          return;
+        install.disabled = true;
+        log.hidden = false;
+        log.textContent = 'Starting APT…';
+        installFeedback.replaceChildren();
+        const operationId = crypto.randomUUID();
+        const operationPromise = pluginOperation('system.core', 'packages.install_names', {
+          operation_id: operationId,
+          packages: [requirement.packageName],
+          confirmation: `INSTALL HOMEKHELPER DEBIAN PACKAGES ${requirement.packageName}`,
+        });
+        let finished = false;
+        let operationError = null;
+        operationPromise.then(
+          () => {
+            finished = true;
+          },
+          (error) => {
+            operationError = error;
+            finished = true;
+          },
+        );
+        try {
+          while (!finished) {
+            try {
+              const result = await pluginOperation('system.core', 'packages.log', {
+                operation_id: operationId,
+              });
+              if (typeof result?.output === 'string') {
+                log.textContent = result.output || 'Waiting for APT output…';
+                log.scrollTop = log.scrollHeight;
+              }
+            } catch {
+              // The helper creates the log as the operation begins; brief misses are expected.
+            }
+            if (!finished) await new Promise((resolve) => window.setTimeout(resolve, 600));
+          }
+          await operationPromise;
+          if (operationError) throw operationError;
+          if (sequence !== providerCheckSequence) return;
+          const verification = await pluginOperation('system.core', 'packages.status', {
+            package_sets: [requirement.packageSet],
+          });
+          if (sequence !== providerCheckSequence) return;
+          if (Array.isArray(verification?.[0]?.missing) && verification[0].missing.length > 0) {
+            throw new Error(
+              `${requirement.title} installation finished, but the provider is still missing: ${verification[0].missing.join(', ')}`,
+            );
+          }
+          providerReady = true;
+          installFeedback.replaceChildren(
+            ui.alert(`${requirement.title} is installed. You can now save this share.`, {
+              variant: 'success',
+              icon: 'check',
+            }),
+          );
+          install.remove();
+          status.textContent = `${requirement.title} is installed and ready.`;
+        } catch (error) {
+          if (sequence !== providerCheckSequence) return;
+          installFeedback.replaceChildren(
+            ui.alert(errorMessage(error, `Could not install ${requirement.title}.`), {
+              variant: 'danger',
+              icon: 'warning',
+            }),
+          );
+          install.disabled = false;
+        }
+      };
+      providerSetup.append(preview, install, installFeedback, log);
+    } catch (error) {
+      if (sequence !== providerCheckSequence) return;
+      providerReady = false;
+      status.textContent = errorMessage(error, `Could not verify ${requirement.title}.`);
+    }
+  }
   protocol.addEventListener('change', () => {
-    allowedUsers.hidden = protocol.value !== 'smb';
+    refreshProviderRequirement();
   });
   form.append(
     protocolLabel,
@@ -18191,6 +21367,31 @@ function shareEditor(root, existing = null) {
     ),
     allowedUsers,
   );
+  form.append(providerSetup);
+  refreshProviderRequirement();
+  if (canAssignAccess) {
+    const access = document.createElement('fieldset');
+    access.className = 'manager-fieldset';
+    const legend = document.createElement('legend');
+    legend.textContent = 'HomeKhelper access';
+    const help = document.createElement('p');
+    help.className = 'hint';
+    help.textContent =
+      'Grant this person or group permission to see the share in HomeKhelper. SMB credentials remain a separate transport login.';
+    const subjectLabel = document.createElement('label');
+    subjectLabel.className = 'ui-field';
+    subjectLabel.append(document.createTextNode('Person or group'));
+    const subject = document.createElement('select');
+    subject.className = 'ui-field-control';
+    subject.name = 'access_subject';
+    subject.add(new Option('Set access later', ''));
+    for (const candidate of accessSubjects()) {
+      subject.add(new Option(candidate.label, `${candidate.kind}:${candidate.value}`));
+    }
+    subjectLabel.append(subject);
+    access.append(legend, help, subjectLabel);
+    form.append(access);
+  }
   const feedback = document.createElement('p');
   feedback.className = 'login-error';
   feedback.setAttribute('role', 'alert');
@@ -18217,9 +21418,18 @@ function shareEditor(root, existing = null) {
       .filter(Boolean);
     save.disabled = true;
     feedback.hidden = true;
+    let shareSaved = false;
     try {
+      if (!providerReady) {
+        feedback.textContent =
+          'Install the required share provider above, then save the share again.';
+        feedback.hidden = false;
+        save.disabled = false;
+        return;
+      }
+      const shareId = String(fields.get('id')).trim();
       await pluginOperation('shares.core', 'upsert', {
-        id: String(fields.get('id')).trim(),
+        id: shareId,
         name: String(fields.get('name')).trim(),
         path: String(fields.get('path')).trim(),
         protocol: fields.get('protocol'),
@@ -18227,10 +21437,25 @@ function shareEditor(root, existing = null) {
         allowed_clients: allowedClients,
         allowed_users: fields.get('protocol') === 'smb' ? allowedSambaUsers : [],
       });
+      shareSaved = true;
+      const accessSubject = fields.get('access_subject');
+      if (accessSubject) {
+        const separator = accessSubject.indexOf(':');
+        const selected = {
+          kind: accessSubject.slice(0, separator),
+          value: accessSubject.slice(separator + 1),
+        };
+        await saveAccessRulesForSubject(selected, [
+          { resource: 'plugin:shares.core', action: 'plugin.view' },
+          { resource: `share:${shareId}`, action: 'share.view' },
+        ]);
+      }
       toast('Share definition saved');
       await renderSharesManager(root);
     } catch (error) {
-      feedback.textContent = errorMessage(error, 'The share could not be saved.');
+      feedback.textContent = shareSaved
+        ? `The share was saved, but its access rule could not be completed: ${errorMessage(error, 'access assignment failed.')}`
+        : errorMessage(error, 'The share could not be saved.');
       feedback.hidden = false;
       save.disabled = false;
     }
@@ -18244,7 +21469,11 @@ async function renderSharesManager(root) {
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
   shell.append(
-    managerHeading('Network storage', 'Shares', '+ Create share', () => shareEditor(root)),
+    managerHeading('Network storage', 'Shares', '+ Create share', () =>
+      shareEditor(root).catch((error) =>
+        toast(errorMessage(error, 'Could not load share access options.')),
+      ),
+    ),
   );
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
@@ -18284,7 +21513,13 @@ async function renderSharesManager(root) {
       : 'No client restriction configured.';
     const controls = document.createElement('div');
     controls.className = 'app-manager-controls';
-    const edit = ui.button('Edit', { variant: 'ghost', onClick: () => shareEditor(root, share) });
+    const edit = ui.button('Edit', {
+      variant: 'ghost',
+      onClick: () =>
+        shareEditor(root, share).catch((error) =>
+          toast(errorMessage(error, 'Could not load share access options.')),
+        ),
+    });
     const remove = ui.button('Remove', { variant: 'danger' });
     remove.onclick = async () => {
       if (!window.confirm(`Remove the ${share.name} definition? Its files are kept.`)) return;
@@ -19215,7 +22450,7 @@ async function renderBackupsManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
-  const heading = managerHeading('Protected copies', 'Backups', '+ Create backup job', () =>
+  const heading = managerHeading('Protected copies', 'Backup jobs', '+ Create backup job', () =>
     backupEditor(root),
   );
   const createJob = heading.lastElementChild;
@@ -19308,9 +22543,6 @@ async function renderBackupsManager(root) {
     grid.append(card);
   }
   shell.append(grid);
-  if (visiblePluginIds?.has('backup.s3')) {
-    await renderS3BackupDestinations(shell, root);
-  }
   root.append(shell);
 }
 
@@ -20902,7 +24134,7 @@ function validS3RestoreDestination(value) {
   );
 }
 
-function s3DestinationEditor(root, existing = null) {
+function s3DestinationEditor(root, existing = null, refresh = () => renderBackupsManager(root)) {
   const editor = document.createElement('section');
   editor.className = 'ui-card ui-animate-in manager-editor';
   const heading = document.createElement('h2');
@@ -20977,7 +24209,7 @@ function s3DestinationEditor(root, existing = null) {
   actions.className = 'dialog-actions';
   const cancel = ui.button('Cancel', {
     variant: 'ghost',
-    onClick: () => renderBackupsManager(root).catch((error) => renderPluginError(root, error)),
+    onClick: () => Promise.resolve(refresh()).catch((error) => renderPluginError(root, error)),
   });
   const save = ui.button('Save destination', { variant: 'primary', type: 'submit' });
   actions.append(cancel, save);
@@ -21013,7 +24245,7 @@ function s3DestinationEditor(root, existing = null) {
         keep_versions: retention ? Number(retention) : null,
       });
       toast(existing ? 'S3 destination updated' : 'S3 destination added');
-      await renderBackupsManager(root);
+      await refresh();
     } catch (error) {
       feedback.textContent = errorMessage(error, 'The S3 destination could not be saved.');
       feedback.hidden = false;
@@ -21025,7 +24257,7 @@ function s3DestinationEditor(root, existing = null) {
   root.replaceChildren(editor);
 }
 
-async function renderS3BackupDestinations(shell, root) {
+async function renderS3BackupDestinations(shell, root, refresh = () => renderBackupsManager(root)) {
   const section = document.createElement('section');
   section.className = 'backup-s3-section ui-animate-in';
   const heading = document.createElement('div');
@@ -21035,7 +24267,7 @@ async function renderS3BackupDestinations(shell, root) {
   const add = ui.button('+ Destination', {
     variant: 'primary',
     icon: 'plus',
-    onClick: () => s3DestinationEditor(root),
+    onClick: () => s3DestinationEditor(root, null, refresh),
   });
   heading.append(title, add);
   const help = document.createElement('p');
@@ -21112,7 +24344,7 @@ async function renderS3BackupDestinations(shell, root) {
     const edit = ui.button('Edit', {
       variant: 'ghost',
       icon: 'settings',
-      onClick: () => s3DestinationEditor(root, destination),
+      onClick: () => s3DestinationEditor(root, destination, refresh),
     });
     const remove = ui.button('Remove destination', { variant: 'danger' });
     remove.onclick = async () => {
@@ -21127,7 +24359,7 @@ async function renderS3BackupDestinations(shell, root) {
       try {
         await pluginOperation('backup.s3', 'remove', { id: destination.id });
         toast('S3 destination removed; remote backups were kept');
-        await renderBackupsManager(root);
+        await refresh();
       } catch (error) {
         toast(errorMessage(error, 'The S3 destination could not be removed.'));
         remove.disabled = false;
@@ -23578,9 +26810,28 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
     };
     try {
       const input = collectFields(fields);
-      const result = await pluginOperation(pluginId, operation.id, input);
-      appendOperationResult(feedback, result, pluginId);
-      toast('Changes saved');
+      if (
+        !window.confirm(
+          `${operation.title}\n\nThis will send the requested action to ${pluginId}. Review the values before continuing.`,
+        )
+      ) {
+        return;
+      }
+      const sensitiveFields = fields.filter(({ name }) =>
+        /(password|secret|token|api_?key)$/i.test(name),
+      );
+      try {
+        const result = await pluginOperation(pluginId, operation.id, input);
+        appendOperationResult(feedback, result, pluginId);
+        toast('Changes saved');
+      } finally {
+        // A plugin operation may accept a one-time credential for SecretStore. Do not leave it
+        // visible or populated in the generated form after the value has been submitted.
+        for (const field of sensitiveFields) {
+          field.input.value = '';
+          if (typeof input[field.name] === 'string') input[field.name] = '';
+        }
+      }
     } catch (error) {
       feedback.replaceChildren(
         ui.alert(errorMessage(error, 'The action could not be completed.'), {
@@ -23594,13 +26845,28 @@ function renderSchemaOperationEditor(pluginId, operation, editor, feedback, form
   editor.append(form);
 }
 
-function renderCleanOperationEditor(pluginId, title, operation, target) {
-  target.replaceChildren();
-  const back = ui.button('Back', {
-    variant: 'ghost',
-    icon: 'arrowUp',
-    onClick: () => renderPluginWorkspace(pluginId, title, target),
-  });
+function renderCleanOperationEditor(
+  pluginId,
+  title,
+  operation,
+  target,
+  { inline = false, initialValues = {} } = {},
+) {
+  if (!inline) target.replaceChildren();
+  operation = {
+    ...operation,
+    input_example: {
+      ...(simpleOperationExample(operation.input_example ?? {}) ? operation.input_example : {}),
+      ...initialValues,
+    },
+  };
+  const back = inline
+    ? null
+    : ui.button('Back', {
+        variant: 'ghost',
+        icon: 'arrowUp',
+        onClick: () => renderPluginWorkspace(pluginId, title, target),
+      });
   const editor = ui.card([], { className: 'plugin-operation-editor ui-animate-in' });
   const heading = document.createElement('h2');
   heading.textContent = operation.title;
@@ -23618,7 +26884,7 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
     submit.type = 'submit';
     editor.append(heading, description);
     renderSchemaOperationEditor(pluginId, operation, editor, feedback, schemaForm, submit);
-    target.append(back, editor);
+    target.append(...(back ? [back] : []), editor);
     return;
   }
   const example = operation.input_example ?? {};
@@ -23628,7 +26894,7 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
       { variant: 'info' },
     );
     editor.append(heading, description, notice);
-    target.append(back, editor);
+    target.append(...(back ? [back] : []), editor);
     return;
   }
   const form = document.createElement('form');
@@ -23654,6 +26920,7 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
   feedback.setAttribute('aria-live', 'polite');
   feedback.setAttribute('aria-atomic', 'true');
   const submit = ui.button('Save changes', { variant: 'primary' });
+  submit.textContent = 'Run action';
   submit.type = 'submit';
   form.append(submit, feedback);
   form.onsubmit = async (event) => {
@@ -23670,6 +26937,13 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
               : field.value,
         ]),
       );
+      if (
+        !window.confirm(
+          `${operation.title}\n\nThis will send the requested action to ${pluginId}. Review the values before continuing.`,
+        )
+      ) {
+        return;
+      }
       const result = await pluginOperation(pluginId, operation.id, input);
       appendOperationResult(feedback, result, pluginId);
       toast('Changes saved');
@@ -23685,7 +26959,7 @@ function renderCleanOperationEditor(pluginId, title, operation, target) {
     }
   };
   editor.append(heading, description, form);
-  target.append(back, editor);
+  target.append(...(back ? [back] : []), editor);
 }
 
 const luksRecoveryFlows = [
@@ -24183,18 +27457,71 @@ async function renderLuksBootUnlockManager(operations, target) {
 async function renderVpnProviderSummary(target) {
   const providers = await pluginOperation('vpn.core', 'providers', {});
   const section = document.createElement('section');
-  section.className = 'provider-summary-grid';
-  for (const provider of providers) {
-    const card = ui.card([], { className: 'provider-summary-card' });
-    const heading = document.createElement('h3');
-    heading.textContent = provider.title;
-    const detail = document.createElement('p');
+  section.className = 'plugin-inventory-section';
+  const installed = providers.filter((provider) => {
+    if (visiblePluginIds?.has(provider.id)) return true;
+    if (provider.id === 'vpn.reverse-proxy') {
+      return [...(visiblePluginIds || [])].some((id) => id.startsWith('vpn.reverse-proxy.'));
+    }
+    return false;
+  });
+  const heading = document.createElement('h3');
+  heading.className = 'workspace-section-heading';
+  heading.textContent = 'Installed VPN providers';
+  const search = ui.textField('Search VPN providers', 'vpn-provider-search', {
+    type: 'search',
+    placeholder: 'Search providers…',
+  });
+  search.classList.add('admin-directory-search');
+  const wrap = document.createElement('div');
+  wrap.className = 'admin-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'admin-table';
+  table.dataset.hasSearch = 'true';
+  table.innerHTML =
+    '<thead><tr><th scope="col">Provider</th><th scope="col">Capabilities</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
+  const body = table.tBodies[0];
+  for (const provider of installed) {
+    const row = body.insertRow();
+    const providerCell = row.insertCell();
+    const providerName = document.createElement('strong');
+    providerName.textContent = provider.title;
+    providerCell.append(providerName);
+    const detail = document.createElement('span');
+    detail.className = 'directory-secondary';
     const capabilities = [];
     if (provider.supports_network_identity) capabilities.push('Identity-aware access');
     if (provider.supports_tunnel_configuration) capabilities.push('Tunnel configuration');
     detail.textContent = capabilities.length ? capabilities.join(' · ') : 'Policy integration';
-    card.append(icon('network'), heading, detail);
-    section.append(card);
+    const providerId =
+      provider.id === 'vpn.reverse-proxy'
+        ? [...visiblePluginIds].find((id) => id.startsWith('vpn.reverse-proxy.'))
+        : provider.id;
+    const configure = ui.button('Configure', {
+      variant: 'ghost',
+      icon: 'settings',
+      onClick: () => selectPluginPage(providerId, provider.title),
+    });
+    row.insertCell().append(detail);
+    row.insertCell().append(configure);
+    row.oncontextmenu = (event) =>
+      showDirectoryContextMenu(event, [{ label: 'Configure', run: () => configure.click() }]);
+  }
+  search.querySelector('input').oninput = (event) => {
+    const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+    for (const row of body.rows)
+      row.hidden = needle && !row.textContent.toLocaleLowerCase().includes(needle);
+  };
+  wrap.append(table);
+  section.append(heading, search, wrap);
+  if (!installed.length) {
+    section.append(
+      ui.emptyState(
+        'No VPN provider installed',
+        'Install a provider from Management → Plugins & updates to configure VPN access here.',
+        { icon: 'network' },
+      ),
+    );
   }
   target.append(section);
 }
@@ -24212,11 +27539,21 @@ function recordSummary(record) {
     record.title ||
     record.label ||
     record.device ||
+    record.mount_path ||
     record.mount_point ||
     record.path ||
     record.id ||
     'Configured item';
-  const ignored = new Set(['id', 'name', 'title', 'label', 'device', 'mount_point', 'path']);
+  const ignored = new Set([
+    'id',
+    'name',
+    'title',
+    'label',
+    'device',
+    'mount_path',
+    'mount_point',
+    'path',
+  ]);
   const details = Object.entries(record)
     .filter(
       ([key, value]) =>
@@ -24225,7 +27562,19 @@ function recordSummary(record) {
         (value == null || ['string', 'number', 'boolean'].includes(typeof value)),
     )
     .slice(0, 3)
-    .map(([key, value]) => `${humanizeField(key)}: ${value == null ? 'Not set' : value}`);
+    .map(([key, value]) => {
+      const formatted =
+        value == null
+          ? 'Not set'
+          : key === 'size_bytes' && typeof value === 'number'
+            ? displayBytes(value)
+            : typeof value === 'boolean'
+              ? value
+                ? 'Yes'
+                : 'No'
+              : value;
+      return `${humanizeField(key)}: ${formatted}`;
+    });
   return { title: String(title), details };
 }
 
@@ -24234,7 +27583,10 @@ async function renderPluginInventory(pluginId, operations, target) {
     (operation) =>
       String(operation.kind).toLowerCase() === 'query' &&
       simpleOperationExample(operation.input_example ?? {}) &&
-      Object.keys(operation.input_example ?? {}).length === 0,
+      Object.keys(operation.input_example ?? {}).length === 0 &&
+      // PCI topology belongs in diagnostics, not the storage overview. This
+      // inventory contains every bridge and controller and obscures actual disks.
+      !(pluginId === 'devices.core' && operation.id === 'list_pci'),
   );
   if (!queries.length || pluginId === 'vpn.core') return false;
   const results = await Promise.all(
@@ -24248,35 +27600,399 @@ async function renderPluginInventory(pluginId, operations, target) {
     }),
   );
   let rendered = false;
+  const commands = operations.filter(
+    (operation) => String(operation.kind).toLowerCase() === 'command',
+  );
+  const addCommands = commands.filter((operation) =>
+    /(^|\.|\s)(add|create|enroll|ensure|import|install|mount|register|upsert|publish|provision|save)(_|\.|\s|$)/i.test(
+      `${operation.id} ${operation.title}`,
+    ),
+  );
   for (const [operation, result] of results) {
-    const records = Array.isArray(result)
+    let records = Array.isArray(result)
       ? result
       : result && typeof result === 'object'
         ? [result]
         : [];
-    if (!records.length) continue;
-    const heading = document.createElement('h3');
-    heading.className = 'workspace-section-heading';
-    heading.textContent = queryHeading(operation.title);
-    const grid = document.createElement('section');
-    grid.className = 'provider-summary-grid';
-    for (const record of records.slice(0, 24)) {
-      const summary = recordSummary(record);
-      const card = ui.card([], { className: 'provider-summary-card' });
-      const title = document.createElement('h3');
-      title.textContent = summary.title;
-      card.append(icon('info'), title);
-      for (const detail of summary.details) {
-        const text = document.createElement('p');
-        text.textContent = detail;
-        card.append(text);
-      }
-      grid.append(card);
+    if (pluginId === 'storage.core' && operation.id === 'list_filesystems') {
+      records = records.filter((record) => record?.managed_workloads === true);
     }
-    target.append(heading, grid);
+    const section = document.createElement('section');
+    section.className = 'plugin-inventory-section';
+    const toolbar = document.createElement('div');
+    toolbar.className = 'section-title plugin-inventory-heading';
+    const heading = document.createElement('h3');
+    heading.textContent = queryHeading(operation.title);
+    toolbar.append(heading);
+    if (addCommands.length) {
+      const add = ui.button('Add item', {
+        variant: 'primary',
+        onClick: (event) => {
+          if (addCommands.length === 1) {
+            openPluginInventoryAction(pluginId, addCommands[0], section, {});
+            return;
+          }
+          showDirectoryContextMenu(
+            event,
+            addCommands.map((command) => ({
+              label: command.title,
+              run: () => openPluginInventoryAction(pluginId, command, section, {}),
+            })),
+          );
+        },
+      });
+      toolbar.append(add);
+    }
+    const search = ui.textField(
+      `Search ${queryHeading(operation.title).toLowerCase()}`,
+      'inventory-search',
+      {
+        type: 'search',
+        placeholder: `Search ${queryHeading(operation.title).toLowerCase()}…`,
+      },
+    );
+    search.classList.add('admin-directory-search');
+    toolbar.append(search);
+    const wrap = document.createElement('div');
+    wrap.className = 'admin-table-wrap';
+    const table = document.createElement('table');
+    table.className = 'admin-table plugin-inventory-table';
+    table.dataset.hasSearch = 'true';
+    const thead = document.createElement('thead');
+    const headerRow = document.createElement('tr');
+    const columns = inventoryColumns(records);
+    for (const column of columns) {
+      const cell = document.createElement('th');
+      cell.scope = 'col';
+      cell.textContent = column.label;
+      headerRow.append(cell);
+    }
+    if (commands.length) {
+      const cell = document.createElement('th');
+      cell.scope = 'col';
+      cell.textContent = 'Actions';
+      headerRow.append(cell);
+    }
+    thead.append(headerRow);
+    table.append(thead, document.createElement('tbody'));
+    const body = table.tBodies[0];
+    for (const record of records.slice(0, 250)) {
+      const row = body.insertRow();
+      row.dataset.inventorySearch = inventorySearchText(record);
+      for (const column of columns) {
+        const cell = row.insertCell();
+        const value = column.value(record);
+        if (column.primary) {
+          const summary = recordSummary(record);
+          const identity = document.createElement('div');
+          identity.className = 'directory-identity';
+          identity.append(icon('info'));
+          const text = document.createElement('span');
+          const title = document.createElement('strong');
+          title.textContent = summary.title;
+          text.append(title);
+          if (summary.details.length) {
+            const hint = document.createElement('small');
+            hint.textContent = summary.details.join(' · ');
+            text.append(hint);
+          }
+          identity.append(text);
+          cell.append(identity);
+        } else {
+          cell.textContent = value == null ? '—' : formatInventoryValue(column.key, value);
+        }
+      }
+      const rowActions = commands
+        .map((command) => inventoryRowAction(command, record))
+        .filter(Boolean);
+      if (commands.length) {
+        const cell = row.insertCell();
+        if (rowActions.length) {
+          const quick = rowActions.slice(0, 2);
+          for (const action of quick) {
+            const button = ui.button(action.label, {
+              variant: 'ghost',
+              onClick: () =>
+                openPluginInventoryAction(pluginId, action.operation, section, action.input),
+            });
+            cell.append(button);
+          }
+          if (rowActions.length > quick.length) {
+            cell.append(
+              ui.button('More', {
+                variant: 'ghost',
+                onClick: (event) =>
+                  showDirectoryContextMenu(
+                    event,
+                    rowActions.slice(quick.length).map((action) => ({
+                      label: action.label,
+                      run: () =>
+                        openPluginInventoryAction(
+                          pluginId,
+                          action.operation,
+                          section,
+                          action.input,
+                        ),
+                    })),
+                  ),
+              }),
+            );
+          }
+        } else {
+          cell.textContent = '—';
+        }
+      }
+      if (rowActions.length) {
+        row.oncontextmenu = (event) =>
+          showDirectoryContextMenu(
+            event,
+            rowActions.map((action) => ({
+              label: action.label,
+              run: () =>
+                openPluginInventoryAction(pluginId, action.operation, section, action.input),
+            })),
+          );
+      }
+    }
+    if (!records.length) {
+      const empty = body.insertRow();
+      const cell = empty.insertCell();
+      cell.colSpan = columns.length + (commands.length ? 1 : 0);
+      cell.className = 'table-empty-state';
+      cell.textContent = `No ${queryHeading(operation.title).toLowerCase()} yet.`;
+      empty.dataset.inventorySearch = cell.textContent.toLocaleLowerCase();
+    }
+    search.querySelector('input').oninput = (event) => {
+      const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+      for (const row of body.rows)
+        row.hidden = needle && !row.dataset.inventorySearch.includes(needle);
+    };
+    wrap.append(table);
+    const editorRoot = document.createElement('div');
+    editorRoot.className = 'plugin-inventory-action-editor';
+    section.append(toolbar, wrap, editorRoot);
+    target.append(section);
     rendered = true;
   }
   return rendered;
+}
+
+function inventoryColumns(records) {
+  const keys = [...new Set(records.flatMap((record) => Object.keys(record || {})))].filter(
+    (key) =>
+      !/(secret|password|token|credential|private.?key|confirmation)/i.test(key) &&
+      records.some(
+        (record) =>
+          record?.[key] != null && ['string', 'number', 'boolean'].includes(typeof record[key]),
+      ),
+  );
+  const primaryKey = [
+    'name',
+    'title',
+    'label',
+    'device',
+    'mount_path',
+    'mount_point',
+    'path',
+    'id',
+  ].find((candidate) => keys.some((key) => key.toLowerCase() === candidate));
+  const visible = keys.filter((key) => key !== primaryKey).slice(0, 3);
+  return [
+    {
+      key: primaryKey || 'item',
+      label: primaryKey ? humanizeField(primaryKey) : 'Item',
+      primary: true,
+      value: (record) => record[primaryKey],
+    },
+    ...visible.map((key) => ({ key, label: humanizeField(key), value: (record) => record[key] })),
+  ];
+}
+
+function formatInventoryValue(key, value) {
+  if (key === 'size_bytes' && typeof value === 'number') return displayBytes(value);
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  return String(value);
+}
+
+function inventorySearchText(record) {
+  return Object.entries(record || {})
+    .filter(
+      ([key, value]) =>
+        !/(secret|password|token|credential|private.?key)/i.test(key) && value != null,
+    )
+    .map(([key, value]) => `${key} ${typeof value === 'object' ? JSON.stringify(value) : value}`)
+    .join(' ')
+    .toLocaleLowerCase();
+}
+
+function inventoryRowAction(operation, record) {
+  const verb = `${operation.id} ${operation.title}`;
+  if (
+    !/(delete|remove|update|edit|disable|enable|restart|start|stop|attach|detach|forget|release|restore|revoke|uninstall|unmount|assemble|disconnect|rotate|sync|backup|publish)/i.test(
+      verb,
+    )
+  )
+    return null;
+  const example = simpleOperationExample(operation.input_example ?? {})
+    ? operation.input_example
+    : {};
+  const input = {};
+  let matched = false;
+  for (const [key, value] of Object.entries(example)) {
+    if (key === 'confirmation') {
+      input[key] = '';
+      continue;
+    }
+    if (
+      Object.hasOwn(record || {}, key) &&
+      record[key] != null &&
+      typeof record[key] !== 'object'
+    ) {
+      input[key] = record[key];
+      matched = true;
+      continue;
+    }
+    if (key === 'id' && record?.name) {
+      input[key] = record.name;
+      matched = true;
+      continue;
+    }
+    // Every other parameter must be represented by this exact row before an action is offered.
+    if (value !== undefined) return null;
+  }
+  return matched ? { operation, input, label: operation.title } : null;
+}
+
+function openPluginInventoryAction(pluginId, operation, workspace, initialValues) {
+  const editorRoot = workspace.querySelector('.plugin-inventory-action-editor');
+  if (!editorRoot) return;
+  editorRoot.replaceChildren();
+  renderCleanOperationEditor(pluginId, pluginId, operation, editorRoot, {
+    inline: true,
+    initialValues,
+  });
+  editorRoot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+function enhancePluginTables(root) {
+  for (const table of root.querySelectorAll('table:not([data-has-search="true"])')) {
+    const body = table.tBodies[0];
+    if (!body) continue;
+    const search = ui.textField('Search table', 'plugin-table-search', {
+      type: 'search',
+      placeholder: 'Search items…',
+    });
+    search.classList.add('admin-directory-search', 'plugin-table-search');
+    search.querySelector('input').oninput = (event) => {
+      const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+      for (const row of body.rows) {
+        row.hidden = needle && !row.textContent.toLocaleLowerCase().includes(needle);
+      }
+    };
+    table.before(search);
+    table.dataset.hasSearch = 'true';
+    for (const row of body.rows) {
+      const actions = [...row.querySelectorAll('button')]
+        .filter((button) => !button.disabled)
+        .map((button) => ({
+          label: button.getAttribute('aria-label') || button.textContent.trim(),
+          run: () => button.click(),
+        }))
+        .filter((action) => action.label);
+      if (actions.length) {
+        row.oncontextmenu = (event) => showDirectoryContextMenu(event, actions);
+      }
+    }
+  }
+  for (const grid of root.querySelectorAll('.provider-summary-grid, .apps-manager-grid')) {
+    if (grid.dataset.hasSearch === 'true') continue;
+    const records = [...grid.children].filter((item) =>
+      item.matches('.app-manager-card, article, .ui-card'),
+    );
+    if (records.length) {
+      const wrap = document.createElement('div');
+      wrap.className = 'admin-table-wrap plugin-record-wrap';
+      const table = document.createElement('table');
+      table.className = 'admin-table plugin-record-table';
+      table.dataset.hasSearch = 'true';
+      const head = document.createElement('thead');
+      const header = document.createElement('tr');
+      for (const label of ['Item', 'Details', 'Actions']) {
+        const cell = document.createElement('th');
+        cell.scope = 'col';
+        cell.textContent = label;
+        header.append(cell);
+      }
+      head.append(header);
+      const body = document.createElement('tbody');
+      for (const card of records) {
+        const row = body.insertRow();
+        const primary = document.createElement('td');
+        const details = document.createElement('td');
+        const actions = document.createElement('td');
+        const top = card.querySelector(':scope > .app-manager-top');
+        const controls = card.querySelector(':scope > .app-manager-controls');
+        const primaryNode = top || card.firstElementChild;
+        if (primaryNode) primary.append(primaryNode);
+        for (const child of [...card.children]) {
+          if (child === primaryNode || child === controls) continue;
+          details.append(child);
+        }
+        if (controls) actions.append(controls);
+        const looseButtons = [...card.querySelectorAll(':scope > button')];
+        for (const button of looseButtons) actions.append(button);
+        row.append(primary, details, actions);
+        row.dataset.inventorySearch = row.textContent.toLocaleLowerCase();
+        const rowActions = [...row.querySelectorAll('button')]
+          .filter((button) => !button.disabled && !button.hidden)
+          .map((button) => ({
+            label: button.getAttribute('aria-label') || button.textContent.trim(),
+            run: () => button.click(),
+          }))
+          .filter((action) => action.label);
+        if (rowActions.length) {
+          row.oncontextmenu = (event) => showDirectoryContextMenu(event, rowActions);
+        }
+      }
+      table.append(head, body);
+      wrap.append(table);
+      const search = ui.textField('Search items', 'plugin-items-search', {
+        type: 'search',
+        placeholder: 'Search items…',
+      });
+      search.classList.add('admin-directory-search', 'plugin-table-search');
+      search.querySelector('input').oninput = (event) => {
+        const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+        for (const row of body.rows)
+          row.hidden = needle && !row.dataset.inventorySearch.includes(needle);
+      };
+      grid.replaceWith(search, wrap);
+      continue;
+    }
+    grid.dataset.hasSearch = 'true';
+    const search = ui.textField('Search items', 'plugin-items-search', {
+      type: 'search',
+      placeholder: 'Search items…',
+    });
+    search.classList.add('admin-directory-search', 'plugin-table-search');
+    search.querySelector('input').oninput = (event) => {
+      const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+      for (const item of grid.children) {
+        item.hidden = needle && !item.textContent.toLocaleLowerCase().includes(needle);
+      }
+    };
+    grid.before(search);
+    for (const item of grid.children) {
+      const actions = [...item.querySelectorAll('button')]
+        .filter((button) => !button.disabled && !button.hidden)
+        .map((button) => ({
+          label: button.getAttribute('aria-label') || button.textContent.trim(),
+          run: () => button.click(),
+        }))
+        .filter((action) => action.label);
+      if (actions.length) item.oncontextmenu = (event) => showDirectoryContextMenu(event, actions);
+    }
+  }
 }
 
 async function renderNodeIdentityMappings(target, status = null) {
@@ -24666,17 +28382,516 @@ async function renderPodmanRuntimeManager(operations, target) {
   }
 }
 
-async function renderPluginWorkspace(pluginId, pageTitle, target) {
+async function renderSystemPackageManager(operations, target) {
+  const operationIds = new Set(operations.map((operation) => operation.id));
+  if (!operationIds.has('packages.list')) {
+    const section = ui.card([], { className: 'system-package-manager ui-animate-in' });
+    const title = document.createElement('h3');
+    title.textContent = 'System packages';
+    const message = ui.alert(
+      'Live package inventory is unavailable because the system package provider is not connected. Install or restart the Debian system helper, then refresh this page.',
+      { variant: 'warning', icon: 'warning' },
+    );
+    section.append(title, message);
+    target.append(section);
+    return;
+  }
+  await renderDynamicAptPackageManager(operationIds, target);
+  return;
+
+  // Kept temporarily for compatibility with the earlier fixed package-set interface.
+  const bundles = [
+    {
+      id: 'docker',
+      title: 'Docker',
+      packages: 'Docker Engine and Compose',
+      detail: 'Runs application containers as a system service.',
+    },
+    {
+      id: 'podman',
+      title: 'Podman',
+      packages: 'Podman and rootless networking tools',
+      detail: 'Rootless-capable application container runtime.',
+    },
+    {
+      id: 'wireguard',
+      title: 'WireGuard',
+      packages: 'WireGuard tools',
+      detail: 'Tools for configuring WireGuard interfaces.',
+    },
+    {
+      id: 'openvpn',
+      title: 'OpenVPN',
+      packages: 'OpenVPN',
+      detail: 'OpenVPN client and server package.',
+    },
+    {
+      id: 'dnsmasq',
+      title: 'dnsmasq',
+      packages: 'dnsmasq',
+      detail: 'Lightweight DNS and DHCP service.',
+    },
+    {
+      id: 'unbound',
+      title: 'Unbound',
+      packages: 'Unbound resolver',
+      detail: 'Validating recursive DNS resolver.',
+    },
+    {
+      id: 'samba',
+      title: 'Samba',
+      packages: 'Samba file sharing',
+      detail: 'SMB file sharing service.',
+    },
+    {
+      id: 'nfs_server',
+      title: 'NFS server',
+      packages: 'NFS kernel server',
+      detail: 'Network File System service.',
+    },
+    {
+      id: 'btrfs',
+      title: 'Btrfs tools',
+      packages: 'btrfs-progs',
+      detail: 'Administration tools for Btrfs filesystems.',
+    },
+    {
+      id: 'luks',
+      title: 'Disk encryption tools',
+      packages: 'cryptsetup',
+      detail: 'Utilities for managing LUKS encrypted devices.',
+    },
+  ];
+  const section = ui.card([], { className: 'system-package-manager ui-animate-in' });
+  const title = document.createElement('h3');
+  title.textContent = 'System packages';
+  const description = document.createElement('p');
+  description.className = 'workspace-intro';
+  description.textContent =
+    'Browse the installed Debian package inventory or search packages available from your configured APT sources. Tailscale and Headscale are managed as container applications.';
+  const warning = ui.alert(
+    'Installing a package may start its system service. Tailscale and Headscale are container applications and cannot be installed on the host from this page. Removing a package may stop related services.',
+    { variant: 'warning', icon: 'warning' },
+  );
+  const feedback = document.createElement('div');
+  feedback.setAttribute('role', 'status');
+  feedback.setAttribute('aria-live', 'polite');
+  const table = document.createElement('div');
+  table.className = 'settings-list system-package-list';
+  const rows = new Map();
+  for (const bundle of bundles) {
+    const row = document.createElement('label');
+    row.className = 'setting-row system-package-row';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = bundle.id;
+    checkbox.setAttribute('aria-label', `Select ${bundle.title}`);
+    const copy = document.createElement('span');
+    copy.className = 'system-package-copy';
+    const name = document.createElement('strong');
+    name.textContent = bundle.title;
+    const detail = document.createElement('span');
+    detail.textContent = `${bundle.packages} · ${bundle.detail}`;
+    copy.append(name, detail);
+    const status = document.createElement('span');
+    status.className = 'system-package-status hint';
+    status.textContent = 'Checking…';
+    row.append(checkbox, copy, status);
+    table.append(row);
+    rows.set(bundle.id, { checkbox, status, bundle });
+  }
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions system-package-actions';
+  const refresh = ui.button('Refresh status', {
+    variant: 'secondary',
+    onClick: () => loadStatus(),
+  });
+  const remove = ui.button('Remove selected', {
+    variant: 'ghost',
+    onClick: () => applySelection('remove'),
+  });
+  const install = ui.button('Install selected', {
+    variant: 'primary',
+    onClick: () => applySelection('install'),
+  });
+  actions.append(refresh, remove, install);
+  section.append(title, description, warning, table, actions, feedback);
+  target.append(section);
+
+  function selectedBundles() {
+    return [...rows.values()].filter(({ checkbox }) => checkbox.checked);
+  }
+  function setBusy(busy) {
+    refresh.disabled = busy;
+    for (const { checkbox } of rows.values()) checkbox.disabled = busy;
+    install.disabled = busy || selectedBundles().length === 0;
+    remove.disabled = busy || selectedBundles().length === 0;
+  }
+  for (const { checkbox } of rows.values())
+    checkbox.addEventListener('change', () => setBusy(false));
+
+  async function loadStatus() {
+    setBusy(true);
+    feedback.replaceChildren();
+    for (const { status } of rows.values()) status.textContent = 'Checking…';
+    try {
+      const result = await pluginOperation('system.core', 'packages.status', {
+        package_sets: bundles.map(({ id }) => id),
+      });
+      if (!Array.isArray(result)) throw new Error('The server returned an invalid package status.');
+      for (const item of result) {
+        const row = rows.get(item?.id);
+        if (!row || !Array.isArray(item.installed) || !Array.isArray(item.missing)) continue;
+        const installed = item.installed.length;
+        const missing = item.missing.length;
+        row.status.textContent =
+          missing === 0
+            ? `Installed · ${installed} package${installed === 1 ? '' : 's'}`
+            : installed === 0
+              ? `Not installed · ${missing} package${missing === 1 ? '' : 's'}`
+              : `Partially installed · ${installed} present, ${missing} missing`;
+        row.status.dataset.state =
+          missing === 0 ? 'ready' : installed === 0 ? 'missing' : 'partial';
+      }
+    } catch (error) {
+      feedback.replaceChildren(
+        ui.alert(errorMessage(error, 'Could not read Debian package status.'), {
+          variant: 'danger',
+          icon: 'warning',
+        }),
+      );
+      for (const { status } of rows.values()) status.textContent = 'Status unavailable';
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function applySelection(action) {
+    const selected = selectedBundles();
+    if (!selected.length) return;
+    if (!operationIds.has(`packages.${action}`)) {
+      feedback.replaceChildren(
+        ui.alert('This account does not have access to manage system packages.', {
+          variant: 'danger',
+          icon: 'lock',
+        }),
+      );
+      return;
+    }
+    const names = selected.map(({ bundle }) => bundle.title);
+    const verb = action === 'install' ? 'Install' : 'Remove';
+    const notice =
+      action === 'install'
+        ? 'Package setup can start system services. Tailscale and Headscale are managed as containers.'
+        : 'Removing packages can stop related system services.';
+    if (!window.confirm(`${verb} ${names.join(', ')} on this Debian server?\n\n${notice}`)) return;
+    const packageSets = selected.map(({ bundle }) => bundle.id);
+    const confirmation = `${action.toUpperCase()} HOMEKHELPER DEBIAN PACKAGES ${[...packageSets].sort().join(',')}`;
+    setBusy(true);
+    feedback.replaceChildren();
+    try {
+      await pluginOperation(`system.core`, `packages.${action}`, {
+        package_sets: packageSets,
+        confirmation,
+      });
+      toast(`System package ${action} completed.`);
+      for (const { checkbox } of rows.values()) checkbox.checked = false;
+      await loadStatus();
+    } catch (error) {
+      feedback.replaceChildren(
+        ui.alert(errorMessage(error, `Could not ${action} the selected system packages.`), {
+          variant: 'danger',
+          icon: 'warning',
+        }),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  await loadStatus();
+}
+
+async function renderDynamicAptPackageManager(operationIds, target) {
+  const section = ui.card([], { className: 'system-package-manager ui-animate-in' });
+  const title = document.createElement('h3');
+  title.textContent = 'APT packages';
+  const description = document.createElement('p');
+  description.className = 'workspace-intro';
+  description.textContent =
+    'Installed packages come from this server. Search the configured Debian sources to add packages as a plugin needs them.';
+  const warning = ui.alert(
+    'Package scripts may start system services. Removing a package may stop a service or disable a plugin. Each change requires administrator confirmation.',
+    { variant: 'warning', icon: 'warning' },
+  );
+  const form = document.createElement('form');
+  form.className = 'system-package-search';
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.className = 'ui-field-control';
+  search.placeholder = 'Search APT packages';
+  search.setAttribute('aria-label', 'Search APT packages');
+  const searchButton = ui.button('Search', { type: 'submit', variant: 'secondary' });
+  form.append(search, searchButton);
+  const resultsLabel = document.createElement('p');
+  resultsLabel.className = 'hint';
+  const table = document.createElement('div');
+  table.className = 'settings-list system-package-list';
+  const loadMore = ui.button('Load more', { variant: 'secondary' });
+  loadMore.hidden = true;
+  const feedback = document.createElement('div');
+  feedback.setAttribute('role', 'status');
+  feedback.setAttribute('aria-live', 'polite');
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions system-package-actions';
+  const refresh = ui.button('Refresh', { variant: 'secondary', onClick: () => load(search.value) });
+  const remove = ui.button('Remove selected', { variant: 'ghost', onClick: () => apply('remove') });
+  const install = ui.button('Install selected', {
+    variant: 'primary',
+    onClick: () => apply('install'),
+  });
+  actions.append(refresh, remove, install);
+  section.append(
+    title,
+    description,
+    warning,
+    form,
+    resultsLabel,
+    table,
+    loadMore,
+    actions,
+    feedback,
+  );
+  target.append(section);
+
+  let busy = false;
+  let offset = 0;
+  const pageSize = 25;
+  const rows = new Map();
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    load(search.value);
+  });
+  table.addEventListener('change', updateActions);
+  loadMore.addEventListener('click', () => load(search.value, true));
+
+  function selectedNames() {
+    return [...rows.values()].filter((row) => row.checkbox.checked).map((row) => row.package.name);
+  }
+
+  function updateActions() {
+    const selected = selectedNames();
+    refresh.disabled = busy;
+    searchButton.disabled = busy;
+    search.disabled = busy;
+    loadMore.disabled = busy;
+    install.disabled = busy || selected.length === 0 || !operationIds.has('packages.install_names');
+    remove.disabled = busy || selected.length === 0 || !operationIds.has('packages.remove_names');
+    for (const { checkbox, package: packageInfo } of rows.values()) {
+      checkbox.disabled = busy || ['headscale', 'tailscale'].includes(packageInfo.name);
+    }
+  }
+
+  async function load(query = '', append = false) {
+    busy = true;
+    updateActions();
+    feedback.replaceChildren();
+    resultsLabel.textContent = append ? 'Loading more packages…' : 'Loading packages…';
+    if (!append) {
+      offset = 0;
+      rows.clear();
+      table.replaceChildren();
+      loadMore.hidden = true;
+    }
+    try {
+      const packages = await pluginOperation('system.core', 'packages.list', {
+        query: String(query).trim(),
+        offset,
+        limit: pageSize,
+      });
+      if (!Array.isArray(packages)) throw new Error('The server returned an invalid package list.');
+      const fragment = document.createDocumentFragment();
+      for (const packageInfo of packages) {
+        if (typeof packageInfo?.name !== 'string' || typeof packageInfo?.installed !== 'boolean')
+          continue;
+        const row = document.createElement('label');
+        row.className = 'setting-row system-package-row';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = packageInfo.name;
+        checkbox.setAttribute('aria-label', `Select ${packageInfo.name}`);
+        // These two integrations are provisioned as container apps, not host APT packages.
+        const containerManaged = ['headscale', 'tailscale'].includes(packageInfo.name);
+        checkbox.disabled = containerManaged;
+        const copy = document.createElement('span');
+        copy.className = 'system-package-copy';
+        const name = document.createElement('strong');
+        name.textContent = packageInfo.name;
+        const detail = document.createElement('span');
+        detail.textContent = [packageInfo.version || 'Available', packageInfo.description || '']
+          .filter(Boolean)
+          .join(' · ');
+        copy.append(name, detail);
+        const status = document.createElement('span');
+        status.className = 'system-package-status hint';
+        status.textContent = containerManaged
+          ? packageInfo.installed
+            ? 'Installed on host · move to a container before managing here'
+            : 'Container-managed · do not install with APT'
+          : packageInfo.installed
+            ? 'Installed'
+            : 'Available';
+        row.append(checkbox, copy, status);
+        fragment.append(row);
+        rows.set(packageInfo.name, { checkbox, package: packageInfo });
+      }
+      table.append(fragment);
+      offset += packages.length;
+      loadMore.hidden = packages.length < pageSize;
+      resultsLabel.textContent = query.trim()
+        ? `Search results · ${rows.size}`
+        : `Installed packages · ${rows.size}`;
+      if (rows.size === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'empty-state';
+        empty.textContent = query.trim()
+          ? 'No matching packages.'
+          : 'No installed packages were returned.';
+        table.append(empty);
+      }
+      if (rows.size > 0) table.querySelector('.empty-state')?.remove();
+    } catch (error) {
+      resultsLabel.textContent = 'Package list unavailable';
+      feedback.replaceChildren(
+        ui.alert(errorMessage(error, 'Could not load the APT package list.'), {
+          variant: 'danger',
+          icon: 'warning',
+        }),
+      );
+    } finally {
+      busy = false;
+      updateActions();
+    }
+  }
+
+  async function apply(action) {
+    const packages = selectedNames();
+    if (!packages.length) return;
+    const operation = action === 'install' ? 'packages.install_names' : 'packages.remove_names';
+    if (!operationIds.has(operation)) {
+      feedback.replaceChildren(
+        ui.alert('This account cannot manage system packages.', {
+          variant: 'danger',
+          icon: 'lock',
+        }),
+      );
+      return;
+    }
+    const verb = action === 'install' ? 'Install' : 'Remove';
+    const detail =
+      action === 'install'
+        ? 'APT will resolve dependencies. Package scripts may start services.'
+        : 'Removing these packages may stop services or make plugins unavailable.';
+    if (!window.confirm(`${verb} ${packages.join(', ')}?\n\n${detail}`)) return;
+    const operationId = crypto.randomUUID();
+    const logPanel = document.createElement('pre');
+    logPanel.className = 'package-operation-log';
+    logPanel.setAttribute('aria-live', 'polite');
+    logPanel.textContent = 'Starting APT…';
+    busy = true;
+    updateActions();
+    feedback.replaceChildren(
+      ui.alert('APT is working. Output refreshes here while the package operation runs.', {
+        variant: 'info',
+        icon: 'info',
+      }),
+      logPanel,
+    );
+    let finished = false;
+    let operationError = null;
+    const operationPromise = pluginOperation('system.core', operation, {
+      operation_id: operationId,
+      packages,
+      confirmation: `${action.toUpperCase()} HOMEKHELPER DEBIAN PACKAGES ${[...packages].sort().join(',')}`,
+    }).then(
+      () => {
+        finished = true;
+      },
+      (error) => {
+        operationError = error;
+        finished = true;
+      },
+    );
+    try {
+      while (!finished) {
+        try {
+          const log = await pluginOperation('system.core', 'packages.log', {
+            operation_id: operationId,
+          });
+          if (typeof log?.output === 'string' && log.output) {
+            logPanel.textContent = log.output;
+            logPanel.scrollTop = logPanel.scrollHeight;
+          }
+        } catch {
+          // The log file is created by the helper as the operation starts; transient misses are normal.
+        }
+        if (!finished) await new Promise((resolve) => window.setTimeout(resolve, 600));
+      }
+      await operationPromise;
+      if (operationError) throw operationError;
+      try {
+        const log = await pluginOperation('system.core', 'packages.log', {
+          operation_id: operationId,
+        });
+        if (typeof log?.output === 'string' && log.output) logPanel.textContent = log.output;
+      } catch {
+        // A successful installation remains successful if the final read-only log refresh fails.
+      }
+      toast(`APT package ${action} completed.`);
+      await load(search.value);
+    } catch (error) {
+      const failure = ui.alert(
+        errorMessage(error, `Could not ${action} the selected APT packages.`),
+        {
+          variant: 'danger',
+          icon: 'warning',
+        },
+      );
+      feedback.replaceChildren(failure, logPanel);
+    } finally {
+      busy = false;
+      updateActions();
+    }
+  }
+
+  updateActions();
+  await load('');
+}
+
+async function renderPluginWorkspace(pluginId, pageTitle, target, options = {}) {
   const operations = await json(`/api/v1/plugins/${encodeURIComponent(pluginId)}/operations`);
   target.replaceChildren();
   const host = document.createElement('div');
   host.className = 'plugin-workspace';
-  const heading = document.createElement('h2');
+  const heading = document.createElement(options.embedded ? 'h3' : 'h2');
   heading.textContent = pageTitle;
-  const description = document.createElement('p');
-  description.className = 'workspace-intro';
-  description.textContent = pluginToolDescription(pluginId, pageTitle);
-  host.append(heading, description);
+  const owningSection = workspaceSectionsFor(workspaceGroupForPlugin(pluginId)).find(
+    (section) => section.id === pluginSectionForPlugin(pluginId),
+  );
+  const headingIsRepeated =
+    options.embedded &&
+    (pluginId === 'vpn.core' ||
+      pageTitle.toLocaleLowerCase() === owningSection?.title.toLocaleLowerCase());
+  if (headingIsRepeated) {
+    // The provider inventory supplies its own visible heading.
+  } else if (options.embedded) {
+    host.append(heading);
+  } else {
+    const description = document.createElement('p');
+    description.className = 'workspace-intro';
+    description.textContent = pluginToolDescription(pluginId, pageTitle);
+    host.append(heading, description);
+  }
   if (pluginId.startsWith('backup.') && pluginId !== 'backup.core') {
     host.append(
       ui.button('Open restore center', {
@@ -24689,15 +28904,17 @@ async function renderPluginWorkspace(pluginId, pageTitle, target) {
       }),
     );
   }
+  let renderedInventory = false;
   if (pluginId === 'nodes.core') {
     await renderNodeIdentityMappings(host);
   } else if (pluginId === 'vpn.core') {
     await renderVpnProviderSummary(host);
   } else {
-    await renderPluginInventory(pluginId, operations, host);
+    renderedInventory = await renderPluginInventory(pluginId, operations, host);
   }
   if (pluginId === 'system.core') {
     await renderPodmanRuntimeManager(operations, host);
+    await renderSystemPackageManager(operations, host);
   }
   if (pluginId === 'storage.luks') {
     await renderLuksRecoveryManager(operations, host);
@@ -24718,36 +28935,44 @@ async function renderPluginWorkspace(pluginId, pageTitle, target) {
           (operation) => !['map_remote_user', 'unmap_remote_user'].includes(operation.id),
         )
       : pluginId === 'system.core'
-        ? commands.filter((operation) => operation.id !== 'podman.configure')
+        ? commands.filter(
+            (operation) =>
+              !['podman.configure', 'packages.install', 'packages.remove'].includes(operation.id),
+          )
         : commands;
   if (visibleCommands.length) {
     const heading = document.createElement('h3');
     heading.className = 'workspace-section-heading';
-    heading.textContent = 'Management';
+    heading.textContent = 'Available actions';
     const actions = document.createElement('div');
-    actions.className = 'plugin-action-grid';
+    actions.className = 'plugin-inline-actions';
     for (const operation of visibleCommands) {
-      const card = ui.card([], { interactive: true, className: 'plugin-action-card' });
-      const operationTitle = document.createElement('h3');
-      operationTitle.textContent = operation.title;
-      const operationDescription = document.createElement('p');
-      operationDescription.textContent = operation.description;
-      const manage = ui.button('Manage', {
-        variant: 'ghost',
-        onClick: () => renderCleanOperationEditor(pluginId, pageTitle, operation, target),
-      });
-      card.append(operationTitle, operationDescription, manage);
-      actions.append(card);
+      const editor = document.createElement('details');
+      editor.className = 'plugin-inline-action';
+      const summary = document.createElement('summary');
+      const summaryTitle = document.createElement('strong');
+      summaryTitle.textContent = operation.title;
+      const summaryDescription = document.createElement('span');
+      summaryDescription.textContent = operation.description;
+      summary.append(summaryTitle, summaryDescription);
+      editor.append(summary);
+      const actionForm = document.createElement('div');
+      renderCleanOperationEditor(pluginId, pageTitle, operation, actionForm, { inline: true });
+      editor.append(actionForm);
+      actions.append(editor);
     }
     host.append(heading, actions);
-  } else if (pluginId !== 'vpn.core' && pluginId !== 'system.core') {
+  } else if (!renderedInventory && pluginId !== 'vpn.core' && pluginId !== 'system.core') {
     host.append(
       ui.emptyState(
-        'No actions available',
-        'This integration is installed and ready. Its available controls appear here when a provider exposes a guided workflow.',
-        { icon: 'check' },
+        pluginId === 'storage.raid' ? 'No RAID arrays detected' : 'No controls available',
+        pluginId === 'storage.raid'
+          ? 'Create or assemble an array when the required disks and privileged storage helper are available.'
+          : 'This provider has no guided controls available for the current account.',
+        { icon: pluginId === 'storage.raid' ? 'storage' : 'info' },
       ),
     );
   }
+  enhancePluginTables(host);
   target.append(host);
 }

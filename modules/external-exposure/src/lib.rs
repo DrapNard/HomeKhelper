@@ -2868,8 +2868,8 @@ impl Plugin for ExternalExposurePlugin {
     }
     fn ui(&self) -> Vec<UiContribution> {
         vec![UiContribution::WorkspacePage {
-            workspace_id: "network-access".into(),
-            workspace_title: "Network & access".into(),
+            workspace_id: "external".into(),
+            workspace_title: "External access plan".into(),
             workspace_icon: "network".into(),
             route: "/network/external-exposure".into(),
             title: "External access plan".into(),

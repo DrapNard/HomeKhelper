@@ -53,10 +53,12 @@ assert.ok(app.includes("tabButtons.setAttribute('aria-label', 'Plugin sections')
 assert.ok(app.includes("button.setAttribute('aria-controls', panel.id);"));
 assert.ok(app.includes("panel.setAttribute('aria-labelledby', `plugin-tab-${groupId}-${index}`);"));
 assert.ok(app.includes("tabs.setAttribute('role', 'tablist');"));
-assert.ok(app.includes("tabs.setAttribute('aria-label', 'Application categories');"));
-assert.ok(app.includes("tab.setAttribute('role', 'tab');"));
-assert.ok(app.includes("pane.setAttribute('role', 'tabpanel');"));
-assert.ok(app.includes('nextTab.focus();') && app.includes('nextTab.click();'));
+assert.ok(app.includes("tabs.setAttribute('aria-label', 'User and group views');"));
+assert.ok(app.includes("button.setAttribute('role', 'tab');"));
+assert.ok(app.includes("panel.setAttribute('role', 'tabpanel');"));
+assert.ok(
+  app.includes('buttons[destination].focus();') && app.includes('selectPluginTab(destination);'),
+);
 assert.ok(app.includes("editor.setAttribute('aria-labelledby', title.id);"));
 assert.ok(app.includes("status.setAttribute('aria-live', 'polite');"));
 assert.ok(app.includes("row.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');"));
@@ -287,7 +289,10 @@ assert.ok(externalExposureUi.includes('manual forwarding'));
 assert.ok(externalExposureUi.includes('window.confirm('));
 assert.ok(externalExposureUi.includes("firewallStatus.setAttribute('aria-live', 'polite');"));
 assert.ok(!externalExposureUi.includes('textarea'));
-const genericOperationEditor = namedFunctionSource('renderCleanOperationEditor');
+const genericOperationEditor = functionSource(
+  'function renderCleanOperationEditor(',
+  '\nconst luksRecoveryFlows =',
+);
 assert.equal(
   (genericOperationEditor.match(/feedback\.setAttribute\('aria-live', 'polite'\)/g) || []).length,
   2,

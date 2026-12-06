@@ -200,6 +200,10 @@ fn validate_share_apply_response(response: PrivilegedResponse) -> Result<()> {
         PrivilegedResponse::TpmCredential { .. } => {
             bail!("privileged share helper returned an unexpected TPM response")
         }
+        PrivilegedResponse::SystemPackages { .. }
+        | PrivilegedResponse::SystemPackageInventory { .. } => {
+            bail!("privileged share helper returned an unexpected package response")
+        }
         PrivilegedResponse::GenerationJobStarted { .. } => {
             bail!("privileged share helper returned an unexpected generation response")
         }

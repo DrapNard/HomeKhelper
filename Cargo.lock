@@ -1225,6 +1225,7 @@ dependencies = [
  "url",
  "uuid",
  "webauthn-rs",
+ "zeroize",
 ]
 
 [[package]]
@@ -2040,6 +2041,7 @@ dependencies = [
  "homekhelper-privileged",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2050,11 +2052,16 @@ dependencies = [
  "async-trait",
  "homekhelper-auth",
  "homekhelper-core",
+ "homekhelper-module-docker-hub",
  "homekhelper-plugin-api",
+ "homekhelper-privileged",
+ "homekhelper-secrets",
  "serde",
  "serde_json",
  "tokio",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2446,6 +2453,7 @@ dependencies = [
  "url",
  "uuid",
  "wat",
+ "zeroize",
 ]
 
 [[package]]

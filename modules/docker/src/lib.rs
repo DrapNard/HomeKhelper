@@ -251,6 +251,8 @@ impl DockerPlugin {
             ports,
             volumes,
             environment,
+            seed_files: Vec::new(),
+            tmpfs_mounts: Vec::new(),
             command,
             network,
             confirmation,

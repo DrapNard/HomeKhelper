@@ -549,6 +549,41 @@ pub struct ContainerEnvironment {
     pub value: String,
 }
 
+/// One bounded text file created inside a HomeKhelper-managed volume while its container is
+/// provisioned. This exists for services such as Headscale whose documented startup contract
+/// requires a configuration file. Callers cannot choose a host path or directory traversal.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerSeedFile {
+    pub volume_name: String,
+    pub filename: String,
+    pub contents: String,
+}
+
+/// A bounded in-container scratch mount. Only a tiny fixed allowlist is accepted and the helper
+/// always supplies `rw,noexec,nosuid,nodev` plus the size/mode itself.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerTmpfs {
+    pub mount_path: String,
+    pub size_mib: u8,
+}
+
+impl fmt::Debug for ContainerSeedFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContainerSeedFile")
+            .field("volume_name", &self.volume_name)
+            .field("filename", &self.filename)
+            .field("contents", &"[REDACTED]")
+            .finish()
+    }
+}
+
+pub const MAX_CONTAINER_SEED_FILES: usize = 8;
+pub const MAX_CONTAINER_SEED_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_CONTAINER_SEED_BYTES: usize = 128 * 1024;
+
 impl fmt::Debug for ContainerEnvironment {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -559,6 +594,12 @@ impl fmt::Debug for ContainerEnvironment {
     }
 }
 
+impl Drop for ContainerEnvironment {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.value);
+    }
+}
+
 /// The helper recognizes only these two host-power transitions. It intentionally has no generic
 /// systemctl, command, sleep, or suspend escape hatch.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -566,6 +607,95 @@ impl fmt::Debug for ContainerEnvironment {
 pub enum PowerAction {
     Poweroff,
     Reboot,
+}
+
+/// A reviewed capability-oriented package bundle. Callers cannot pass arbitrary package names
+/// or command-line arguments across the privileged boundary.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemPackageSet {
+    Docker,
+    Podman,
+    Wireguard,
+    Openvpn,
+    Tailscale,
+    Headscale,
+    Dnsmasq,
+    Unbound,
+    Samba,
+    NfsServer,
+    Btrfs,
+    Luks,
+}
+
+impl SystemPackageSet {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+            Self::Wireguard => "wireguard",
+            Self::Openvpn => "openvpn",
+            Self::Tailscale => "tailscale",
+            Self::Headscale => "headscale",
+            Self::Dnsmasq => "dnsmasq",
+            Self::Unbound => "unbound",
+            Self::Samba => "samba",
+            Self::NfsServer => "nfs_server",
+            Self::Btrfs => "btrfs",
+            Self::Luks => "luks",
+        }
+    }
+
+    /// Debian archive package names. This mapping is compiled into the helper and is never
+    /// supplied by the unprivileged daemon or a browser.
+    pub fn debian_packages(self) -> &'static [&'static str] {
+        match self {
+            Self::Docker => &["docker.io", "docker-compose"],
+            Self::Podman => &["podman", "uidmap", "slirp4netns", "fuse-overlayfs"],
+            Self::Wireguard => &["wireguard-tools"],
+            Self::Openvpn => &["openvpn"],
+            Self::Tailscale => &["tailscale"],
+            Self::Headscale => &["headscale"],
+            Self::Dnsmasq => &["dnsmasq"],
+            Self::Unbound => &["unbound"],
+            Self::Samba => &["samba"],
+            Self::NfsServer => &["nfs-kernel-server"],
+            Self::Btrfs => &["btrfs-progs"],
+            Self::Luks => &["cryptsetup"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemPackageAction {
+    Install,
+    Remove,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SystemPackageSetStatus {
+    pub id: SystemPackageSet,
+    pub installed: Vec<String>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SystemPackageInfo {
+    pub name: String,
+    pub version: Option<String>,
+    pub description: String,
+    pub installed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SystemPackageLog {
+    pub output: String,
+    pub finished: bool,
+    pub succeeded: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1843,6 +1973,30 @@ pub enum PrivilegedRequest {
     SetPodmanRuntimeEnabled {
         enabled: bool,
     },
+    /// Query only HomeKhelper's reviewed Debian package bundles.
+    InspectSystemPackages {
+        package_sets: Vec<SystemPackageSet>,
+    },
+    /// Return a bounded, live view of installed or searchable Debian packages.
+    ListSystemPackages {
+        query: String,
+        offset: u32,
+        limit: u16,
+    },
+    /// Install or remove reviewed Debian package bundles after exact plan confirmation.
+    ApplySystemPackages {
+        action: SystemPackageAction,
+        package_sets: Vec<SystemPackageSet>,
+        confirmation: String,
+    },
+    /// Install or remove individually reviewed Debian package names. Names are validated before
+    /// they are passed as argv values; this is never a shell or command execution interface.
+    ApplySystemPackageNames {
+        action: SystemPackageAction,
+        operation_id: uuid::Uuid,
+        packages: Vec<String>,
+        confirmation: String,
+    },
     /// Encrypt transient secret bytes with the machine TPM using a fixed systemd-creds profile.
     EncryptTpmCredential {
         plaintext: TpmCredentialPayload,
@@ -1990,6 +2144,13 @@ pub enum PrivilegedRequest {
         /// through runtime command-line arguments or persistent configuration.
         #[serde(default)]
         environment: Vec<ContainerEnvironment>,
+        /// Files initialized only inside the named managed volumes during create. The helper
+        /// rejects traversal, symlinks, oversized content, and replacement of different data.
+        #[serde(default)]
+        seed_files: Vec<ContainerSeedFile>,
+        /// Explicit bounded scratch mounts for fixed runtime paths; never host bind paths.
+        #[serde(default)]
+        tmpfs_mounts: Vec<ContainerTmpfs>,
         /// Optional typed argv passed to the image entrypoint after the immutable image name.
         /// It is never interpreted by a shell and is accepted only for `create`.
         #[serde(default)]
@@ -2265,6 +2426,12 @@ pub enum PrivilegedRequest {
 #[serde(rename_all = "snake_case")]
 pub enum PrivilegedResponse {
     Applied,
+    SystemPackages {
+        package_sets: Vec<SystemPackageSetStatus>,
+    },
+    SystemPackageInventory {
+        packages: Vec<SystemPackageInfo>,
+    },
     TpmCredential {
         payload: TpmCredentialPayload,
     },
@@ -2669,6 +2836,8 @@ pub struct ContainerCommand<'a> {
     pub ports: &'a [ContainerPort],
     pub volumes: &'a [ContainerVolume],
     pub environment: &'a [ContainerEnvironment],
+    pub seed_files: &'a [ContainerSeedFile],
+    pub tmpfs_mounts: &'a [ContainerTmpfs],
     pub command: &'a [String],
     pub network: Option<&'a str>,
     pub confirmation: Option<&'a str>,
@@ -2712,6 +2881,26 @@ pub trait SystemActions {
     /// Complete a prepared Podman runtime change after the helper has sent its IPC reply.
     fn restart_homekhelper_after_podman_runtime_change(&self) -> Result<()> {
         bail!("Podman runtime restart is unavailable")
+    }
+    fn inspect_system_packages(
+        &self,
+        _: &[SystemPackageSet],
+    ) -> Result<Vec<SystemPackageSetStatus>> {
+        bail!("system package inspection is unavailable")
+    }
+    fn list_system_packages(&self, _: &str, _: u32, _: u16) -> Result<Vec<SystemPackageInfo>> {
+        bail!("system package inventory is unavailable")
+    }
+    fn apply_system_packages(&self, _: SystemPackageAction, _: &[SystemPackageSet]) -> Result<()> {
+        bail!("system package management is unavailable")
+    }
+    fn apply_system_package_names(
+        &self,
+        _: SystemPackageAction,
+        _: uuid::Uuid,
+        _: &[String],
+    ) -> Result<()> {
+        bail!("system package installation by package name is unavailable")
     }
     fn encrypt_tpm_credential(&self, _: &[u8]) -> Result<Vec<u8>> {
         bail!("TPM credential encryption is unavailable")
@@ -3012,6 +3201,89 @@ pub fn validate_core_release_tag(tag: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn system_package_confirmation(
+    action: SystemPackageAction,
+    package_sets: &[SystemPackageSet],
+) -> String {
+    let mut ids = package_sets.iter().map(|set| set.id()).collect::<Vec<_>>();
+    ids.sort_unstable();
+    let verb = match action {
+        SystemPackageAction::Install => "INSTALL",
+        SystemPackageAction::Remove => "REMOVE",
+    };
+    format!("{verb} HOMEKHELPER DEBIAN PACKAGES {}", ids.join(","))
+}
+
+pub fn system_package_names_confirmation(
+    action: SystemPackageAction,
+    packages: &[String],
+) -> String {
+    let mut names = packages.iter().map(String::as_str).collect::<Vec<_>>();
+    names.sort_unstable();
+    let verb = match action {
+        SystemPackageAction::Install => "INSTALL",
+        SystemPackageAction::Remove => "REMOVE",
+    };
+    format!("{verb} HOMEKHELPER DEBIAN PACKAGES {}", names.join(","))
+}
+
+pub fn validate_system_package_names(packages: &[String]) -> Result<()> {
+    if packages.is_empty() || packages.len() > 25 {
+        bail!("select between one and twenty-five Debian packages")
+    }
+    let mut unique = BTreeSet::new();
+    for package in packages {
+        let (name, architecture) = package
+            .split_once(':')
+            .map_or((package.as_str(), None), |(name, architecture)| {
+                (name, Some(architecture))
+            });
+        if name.is_empty()
+            || name.len() > 128
+            || !name.as_bytes()[0].is_ascii_lowercase() && !name.as_bytes()[0].is_ascii_digit()
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"+.-".contains(&byte)
+            })
+            || architecture.is_some_and(|architecture| {
+                architecture.is_empty()
+                    || architecture.len() > 32
+                    || !architecture.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
+            })
+            || !unique.insert(package)
+        {
+            bail!("package names must be unique valid Debian package identifiers")
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_system_package_query(query: &str, offset: u32, limit: u16) -> Result<()> {
+    if query.len() > 96
+        || query.starts_with('-')
+        || query
+            .bytes()
+            .any(|byte| !(byte.is_ascii_alphanumeric() || b" +._-".contains(&byte)))
+        || offset > 100_000
+        || !(1..=100).contains(&limit)
+    {
+        bail!("package search query or result limit is invalid")
+    }
+    Ok(())
+}
+
+fn validate_system_package_sets(package_sets: &[SystemPackageSet]) -> Result<()> {
+    if package_sets.is_empty() || package_sets.len() > 12 {
+        bail!("select between one and twelve reviewed package sets")
+    }
+    let unique = package_sets.iter().copied().collect::<BTreeSet<_>>();
+    if unique.len() != package_sets.len() {
+        bail!("system package sets must be unique")
+    }
+    Ok(())
+}
+
 /// Decode exactly one bounded JSON request. Both stdin mode and the Unix-socket service use this
 /// function so their input limits cannot drift apart.
 pub fn request_from_reader(reader: &mut impl Read) -> Result<PrivilegedRequest> {
@@ -3037,6 +3309,72 @@ pub fn handle_request(
     match request {
         PrivilegedRequest::SetPodmanRuntimeEnabled { enabled } => {
             match actions.set_podman_runtime_enabled(*enabled) {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::InspectSystemPackages { package_sets } => {
+            match validate_system_package_sets(package_sets)
+                .and_then(|()| actions.inspect_system_packages(package_sets))
+            {
+                Ok(package_sets) => PrivilegedResponse::SystemPackages { package_sets },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ListSystemPackages {
+            query,
+            offset,
+            limit,
+        } => {
+            match validate_system_package_query(query, *offset, *limit)
+                .and_then(|()| actions.list_system_packages(query, *offset, *limit))
+            {
+                Ok(packages) => PrivilegedResponse::SystemPackageInventory { packages },
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ApplySystemPackages {
+            action,
+            package_sets,
+            confirmation,
+        } => {
+            let result = validate_system_package_sets(package_sets).and_then(|()| {
+                let expected = system_package_confirmation(*action, package_sets);
+                if confirmation != &expected {
+                    bail!("system package plan confirmation does not match the selected packages")
+                }
+                actions.apply_system_packages(*action, package_sets)
+            });
+            match result {
+                Ok(()) => PrivilegedResponse::Applied,
+                Err(error) => PrivilegedResponse::Rejected {
+                    message: bounded_response_message(error.to_string()),
+                },
+            }
+        }
+        PrivilegedRequest::ApplySystemPackageNames {
+            action,
+            operation_id,
+            packages,
+            confirmation,
+        } => {
+            let result = validate_system_package_names(packages).and_then(|()| {
+                if operation_id.is_nil() {
+                    bail!("system package operation id is invalid")
+                }
+                let expected = system_package_names_confirmation(*action, packages);
+                if confirmation != &expected {
+                    bail!("system package plan confirmation does not match the selected packages")
+                }
+                actions.apply_system_package_names(*action, *operation_id, packages)
+            });
+            match result {
                 Ok(()) => PrivilegedResponse::Applied,
                 Err(error) => PrivilegedResponse::Rejected {
                     message: bounded_response_message(error.to_string()),
@@ -3361,6 +3699,8 @@ pub fn handle_request(
             ports,
             volumes,
             environment,
+            seed_files,
+            tmpfs_mounts,
             command,
             network,
             confirmation,
@@ -3377,10 +3717,14 @@ pub fn handle_request(
                 {
                     bail!("runtime container name is invalid for network operations")
                 }
-                if !matches!(action, ContainerAction::Create) && !environment.is_empty() {
-                    bail!("container environment is only valid during create")
+                if !matches!(action, ContainerAction::Create)
+                    && (!environment.is_empty() || !seed_files.is_empty() || !tmpfs_mounts.is_empty())
+                {
+                    bail!("container environment, seed files, and tmpfs mounts are only valid during create")
                 }
                 validate_container_command(command, matches!(action, ContainerAction::Create))?;
+                validate_container_seed_files(seed_files, volumes, matches!(action, ContainerAction::Create))?;
+                validate_container_tmpfs_mounts(tmpfs_mounts, matches!(action, ContainerAction::Create))?;
                 if let Some(expected_runtime_id) = expected_runtime_id.as_deref() {
                     if !matches!(
                         action,
@@ -3430,6 +3774,8 @@ pub fn handle_request(
                         ports,
                         volumes,
                         environment,
+                        seed_files,
+                        tmpfs_mounts,
                         command,
                         network: network.as_deref(),
                         confirmation: confirmation.as_deref(),
@@ -5150,6 +5496,73 @@ pub fn validate_container_command(command: &[String], allowed: bool) -> Result<(
             .context("container command size overflows")?;
         if total_bytes > MAX_CONTAINER_COMMAND_BYTES {
             bail!("container command exceeds its size limit")
+        }
+    }
+    Ok(())
+}
+
+/// Validate files that may be initialized in freshly prepared managed volumes. Only one
+/// filename component is accepted; no path, device, host mount, or overwrite interface crosses
+/// the privileged boundary.
+pub fn validate_container_seed_files(
+    seed_files: &[ContainerSeedFile],
+    volumes: &[ContainerVolume],
+    allowed: bool,
+) -> Result<()> {
+    if !allowed && !seed_files.is_empty() {
+        bail!("container seed files are only valid during create")
+    }
+    if seed_files.len() > MAX_CONTAINER_SEED_FILES {
+        bail!("too many container seed files")
+    }
+    let mut total = 0usize;
+    let mut destinations = BTreeSet::new();
+    for seed in seed_files {
+        if !volumes.iter().any(|volume| volume.name == seed.volume_name)
+            || seed.volume_name.is_empty()
+            || seed.volume_name.len() > 64
+            || !seed
+                .volume_name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            || seed.filename.is_empty()
+            || seed.filename.len() > 128
+            || seed.filename == "."
+            || seed.filename == ".."
+            || !seed
+                .filename
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            || seed.contents.contains('\0')
+            || seed.contents.len() > MAX_CONTAINER_SEED_FILE_BYTES
+            || !destinations.insert((seed.volume_name.as_str(), seed.filename.as_str()))
+        {
+            bail!("container seed file is invalid")
+        }
+        total = total
+            .checked_add(seed.contents.len())
+            .context("container seed file size overflows")?;
+        if total > MAX_CONTAINER_SEED_BYTES {
+            bail!("container seed files exceed their size limit")
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_container_tmpfs_mounts(mounts: &[ContainerTmpfs], allowed: bool) -> Result<()> {
+    if !allowed && !mounts.is_empty() {
+        bail!("container tmpfs mounts are only valid during create")
+    }
+    if mounts.len() > 2 {
+        bail!("too many container tmpfs mounts")
+    }
+    let mut paths = BTreeSet::new();
+    for mount in mounts {
+        if !matches!(mount.mount_path.as_str(), "/tmp" | "/var/run/headscale")
+            || !(1..=64).contains(&mount.size_mib)
+            || !paths.insert(mount.mount_path.as_str())
+        {
+            bail!("container tmpfs mount is invalid")
         }
     }
     Ok(())
@@ -7169,6 +7582,16 @@ mod tests {
     };
 
     #[test]
+    fn system_package_inventory_pagination_is_bounded() {
+        assert!(validate_system_package_query("samba", 0, 25).is_ok());
+        assert!(validate_system_package_query("", 100_000, 100).is_ok());
+        assert!(validate_system_package_query("samba", 100_001, 25).is_err());
+        assert!(validate_system_package_query("samba", 0, 0).is_err());
+        assert!(validate_system_package_query("samba", 0, 101).is_err());
+        assert!(validate_system_package_query("--force", 0, 25).is_err());
+    }
+
+    #[test]
     fn container_client_deadline_covers_helper_pull_and_create_budgets() {
         let legacy_timeout = Duration::from_secs(20);
         for action in [ContainerAction::PullImage, ContainerAction::Create] {
@@ -9067,6 +9490,8 @@ mod tests {
                 ports: _,
                 volumes: _,
                 environment: _,
+                seed_files: _,
+                tmpfs_mounts: _,
                 command: _,
                 network: _,
                 confirmation: _,
@@ -9085,6 +9510,8 @@ mod tests {
             ports: Vec::new(),
             volumes: Vec::new(),
             environment: Vec::new(),
+            seed_files: Vec::new(),
+            tmpfs_mounts: Vec::new(),
             command: Vec::new(),
             network: None,
             confirmation: None,
@@ -10109,6 +10536,52 @@ mod tests {
                 name: "LARGE".into(),
                 value: "x".repeat(MAX_CONTAINER_ENVIRONMENT_BYTES),
             }])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn container_seed_file_debug_redacts_config_and_tmpfs_is_narrow() {
+        let seed = ContainerSeedFile {
+            volume_name: "config".into(),
+            filename: "config.yaml".into(),
+            contents: "sensitive-config-value".into(),
+        };
+        assert!(!format!("{seed:?}").contains("sensitive-config-value"));
+        assert!(
+            validate_container_tmpfs_mounts(
+                &[ContainerTmpfs {
+                    mount_path: "/var/run/headscale".into(),
+                    size_mib: 16,
+                }],
+                true,
+            )
+            .is_ok()
+        );
+        for invalid in [
+            ContainerTmpfs {
+                mount_path: "/etc".into(),
+                size_mib: 16,
+            },
+            ContainerTmpfs {
+                mount_path: "/tmp".into(),
+                size_mib: 0,
+            },
+            ContainerTmpfs {
+                mount_path: "/tmp".into(),
+                size_mib: 65,
+            },
+        ] {
+            assert!(validate_container_tmpfs_mounts(&[invalid], true).is_err());
+        }
+        assert!(
+            validate_container_tmpfs_mounts(
+                &[ContainerTmpfs {
+                    mount_path: "/tmp".into(),
+                    size_mib: 16,
+                }],
+                false,
+            )
             .is_err()
         );
     }

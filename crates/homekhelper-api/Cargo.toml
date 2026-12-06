@@ -19,6 +19,7 @@ semver.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 url.workspace = true
 webauthn-rs.workspace = true
 homekhelper-auth = { path = "../homekhelper-auth" }
@@ -29,12 +30,12 @@ homekhelper-oidc-provider = { path = "../homekhelper-oidc-provider" }
 homekhelper-plugin-api = { path = "../homekhelper-plugin-api" }
 homekhelper-webauthn = { path = "../homekhelper-webauthn" }
 http-body-util = "0.1"
+reqwest.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
-reqwest.workspace = true
 homekhelper-secrets = { path = "../homekhelper-secrets" }
 homekhelper-plugin-runtime = { path = "../homekhelper-plugin-runtime" }
 homekhelper-module-nodes = { path = "../../modules/nodes" }

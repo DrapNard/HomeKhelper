@@ -285,10 +285,7 @@ fn compatibility_report() -> CompatibilityReport {
         "hardware",
         "Physical memory",
         "info",
-        memory.map_or_else(
-            || "could not determine memory".into(),
-            format_bytes,
-        ),
+        memory.map_or_else(|| "could not determine memory".into(), format_bytes),
         false,
     );
     let free_bytes = command_output("df", &["-Pk", "/var/lib"])

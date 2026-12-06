@@ -696,9 +696,6 @@ fn validate_security(config: &Config) -> Result<()> {
             "HOMEKHELPER_DEV_BOOTSTRAP_AUTH may only be enabled while listening on a loopback address"
         )
     }
-    if config.tailnet_policy && config.tailnet_status_command.is_none() {
-        bail!("HOMEKHELPER_TAILNET_POLICY requires HOMEKHELPER_TAILNET_STATUS_COMMAND")
-    }
     if !config.listen.ip().is_loopback() && !config.external_tls {
         bail!(
             "a non-loopback listener requires HOMEKHELPER_EXTERNAL_TLS=true behind an HTTPS reverse proxy"
@@ -1091,12 +1088,10 @@ mod tests {
     fn optional_tailnet_policy_defaults_to_off() {
         assert!(!Config::default().tailnet_policy);
         assert!(parse_bool("HOMEKHELPER_TAILNET_POLICY", "true").unwrap());
-        let mut configured = Config {
+        let configured = Config {
             tailnet_policy: true,
             ..Config::default()
         };
-        assert!(validate_security(&configured).is_err());
-        configured.tailnet_status_command = Some(PathBuf::from("/usr/bin/tailscale"));
         assert!(validate_security(&configured).is_ok());
     }
 

@@ -74,6 +74,7 @@ const context = vm.createContext({
       children: [],
     }),
   },
+  window: { confirm: () => true },
   humanizeField: (value) => value.replaceAll('_', ' '),
   errorMessage: (error, fallback) => error?.message || fallback,
   ui: {

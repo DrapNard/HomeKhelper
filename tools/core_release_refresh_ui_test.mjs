@@ -24,6 +24,7 @@ class TestElement {
     this.hidden = false;
   }
   append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this.attributes.set(name, value); }
   removeAttribute(name) { this.attributes.delete(name); }
   focus() { this.focused = true; }
@@ -36,6 +37,15 @@ function makeContext({ administrator, json }) {
       createElement: (tagName) => new TestElement(tagName),
       createTextNode: (text) => ({ textContent: text }),
     },
+    ui: {
+      button: (label, options = {}) => {
+        const button = new TestElement('button');
+        button.textContent = label;
+        button.onclick = options.onClick;
+        return button;
+      },
+    },
+    window: { confirm: () => true },
     json,
     errorMessage: (error, fallback) => error?.message || fallback,
   });
@@ -47,6 +57,9 @@ const calls = [];
 const context = makeContext({
   administrator: true,
   json: async (path, options = {}) => {
+    if (path === '/api/v1/generations/core-release/available') {
+      return { releases: [], current_version: 'v1.0.0', target: 'linux-x86_64', checked_at_unix: 0 };
+    }
     calls.push({ path, options });
     if (path === '/api/v1/generations/core-release/refresh') return { tag: 'v1.2.3', target: 'linux-x86_64' };
     if (path === '/api/v1/generations/jobs') return { id: 'job-123' };
@@ -65,8 +78,8 @@ assert.match(section.children[1].textContent, /root-pinned SHA-256 snapshot/);
 assert.match(section.children[1].textContent, /separate action/);
 const form = section.children[2];
 const input = form.children[0].children[0];
-const activate = form.children[1].children[0];
-const button = form.children[2];
+const activate = form.children[3].children[0];
+const button = form.children[4];
 const status = section.children[3];
 input.value = 'v1.2.3';
 activate.checked = false;
@@ -102,6 +115,9 @@ const errorRoot = new TestElement('root');
 makeContext({
   administrator: true,
   json: async (path) => {
+    if (path === '/api/v1/generations/core-release/available') {
+      return { releases: [], current_version: 'v1.0.0', target: 'linux-x86_64', checked_at_unix: 0 };
+    }
     if (path === '/api/v1/generations/jobs') return { id: 'job-failed' };
     throw new Error('pinned GitHub release unavailable.');
   },

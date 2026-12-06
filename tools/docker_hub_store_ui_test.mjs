@@ -226,6 +226,7 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
   };
   const context = vm.createContext({
     document: { createElement: (tagName) => new ElementStub(tagName) },
+    currentSubject: null,
     visiblePluginIds: new Set(),
     runtimePluginId: (runtime) => `containers.${runtime}`,
     runtimeNameForDeployment: (deployment) =>
@@ -484,6 +485,7 @@ const kicker = {};
 const main = { classList: { toggle() {} } };
 const context = vm.createContext({
   activeView: 'home',
+  activeWorkspaceSection: { files: 'file', apps: 'apps', management: 'overview' },
   fileTabStates: new Map(),
   visiblePluginIds: null,
   pluginVisibilityReady: readiness,
@@ -501,6 +503,7 @@ const context = vm.createContext({
   },
   stopRemovableBackupEventStream() {},
   openWorkspaceTab() {},
+  renderWorkspaceSections() {},
   renderNav() {},
   renderAppsManager: async (root) => appsRenderCalls.push(root),
   renderPluginError() {

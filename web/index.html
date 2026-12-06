@@ -48,9 +48,6 @@
           <button class="nav-item" data-action="customize">
             <span data-icon="sliders"></span><span>Customize</span>
           </button>
-          <button class="nav-item" data-action="settings">
-            <span data-icon="settings"></span><span>Server settings</span>
-          </button>
         </div>
       </aside>
       <main id="main-content" tabindex="-1">
@@ -61,6 +58,12 @@
           </div>
         </header>
         <nav id="workspace-tabs" class="workspace-tabs" aria-label="Open workspaces"></nav>
+        <nav
+          id="workspace-sections"
+          class="workspace-sections"
+          aria-label="Workspace sections"
+          hidden
+        ></nav>
         <div id="dashboard-content">
           <section class="hero">
             <div>
@@ -79,20 +82,13 @@
             <div class="loading-card"><span></span><span></span><span></span></div>
           </section>
           <div class="section-title">
-            <h2>At a glance</h2>
-            <span class="hint">Drag cards to reorder</span>
+            <h2>Server health</h2>
+            <span class="hint">A fresh snapshot is collected when you refresh Home</span>
           </div>
           <section id="widgets" class="widget-grid" aria-live="polite">
             <div class="loading-card widget-loading"><span></span><span></span></div>
             <div class="loading-card widget-loading"><span></span><span></span></div>
             <div class="loading-card widget-loading"><span></span><span></span></div>
-          </section>
-          <section id="plugin-tools-section" class="plugin-tools-section" hidden>
-            <div class="section-title">
-              <h2>Tools & integrations</h2>
-              <span class="hint">Available through your access policy</span>
-            </div>
-            <div id="plugin-tools" class="plugin-tools-grid"></div>
           </section>
         </div>
         <section id="plugin-page" hidden></section>
@@ -291,6 +287,62 @@
         </div>
       </form>
     </dialog>
+    <dialog id="setup-assistant-dialog">
+      <form id="setup-assistant-form" class="setup-assistant-form">
+        <div class="dialog-head">
+          <div>
+            <div class="eyebrow">HomeKhelper setup</div>
+            <h2>Choose your server foundations</h2>
+          </div>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close setup assistant"
+            data-action="close-setup-assistant"
+          >
+            ×
+          </button>
+        </div>
+        <p>
+          Choose the system components you want HomeKhelper to prepare. Nothing is installed until
+          you review and confirm the final step.
+        </p>
+        <label class="field-label"
+          >Container runtime
+          <select name="runtime">
+            <option value="">Set this up later</option>
+            <option value="podman">Podman</option>
+            <option value="docker">Docker</option>
+          </select>
+        </label>
+        <label class="field-label"
+          >VPN tools
+          <select name="vpn">
+            <option value="">Set this up later</option>
+            <option value="wireguard">WireGuard</option>
+            <option value="openvpn">OpenVPN</option>
+            <option value="tailscale-client">Tailscale client only</option>
+            <option value="headscale-tailscale">Headscale control server + Tailscale client</option>
+          </select>
+        </label>
+        <p class="hint">
+          Tailscale and Headscale run as container applications and require Docker or Podman. This
+          setup does not create public routes, VPN peers, or firewall rules; those remain separate
+          guided choices.
+        </p>
+        <p id="setup-assistant-feedback" class="login-error" role="status" hidden></p>
+        <div class="dialog-actions">
+          <button
+            class="ui-button ui-button--ghost"
+            type="button"
+            data-action="skip-setup-assistant"
+          >
+            Set up later
+          </button>
+          <button class="ui-button ui-button--primary" type="submit">Review and prepare</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="add-app-dialog">
       <form id="add-app-form">
         <div class="dialog-head">
@@ -344,6 +396,24 @@
         <label class="checkbox-label"
           ><input name="enabled" type="checkbox" checked /> Show on dashboard</label
         >
+        <fieldset id="app-access-assignment" class="manager-fieldset app-access-assignment" hidden>
+          <legend>Access</legend>
+          <p class="hint">
+            Choose who can open this launcher. HomeKhelper enforces this rule on the server.
+          </p>
+          <label class="ui-field"
+            >User or group<select name="access_subject" class="ui-field-control">
+              <option value="">Set access later</option>
+            </select>
+          </label>
+          <label class="ui-field"
+            >Permission<select name="access_level" class="ui-field-control">
+              <option value="view">Can see the launcher</option>
+              <option value="open">Can see and open the app</option>
+            </select>
+          </label>
+          <p id="app-access-help" class="hint" role="status"></p>
+        </fieldset>
         <div class="dialog-actions">
           <button class="link-button" type="button" data-action="close-add-app">Cancel</button>
           <button class="soft-button" type="submit">Save application</button>
@@ -392,6 +462,20 @@
         <div>
           <strong id="account-name">Signed-in user</strong>
           <span id="account-detail"></span>
+          <div class="account-photo-actions">
+            <button id="profile-photo-change" class="link-button" type="button">
+              Change photo
+            </button>
+            <button id="profile-photo-remove" class="link-button" type="button" hidden>
+              Remove photo
+            </button>
+            <input
+              id="profile-photo-input"
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              hidden
+            />
+          </div>
         </div>
       </div>
       <section id="account-oidc-consents" class="account-consents" hidden>
@@ -400,6 +484,20 @@
           <p>Services using your HomeKhelper account and the profile details you approved.</p>
         </div>
         <div id="account-oidc-consent-list" class="account-consent-list" aria-live="polite"></div>
+      </section>
+      <section class="account-consents">
+        <div>
+          <h3>Passkeys</h3>
+          <p>Register a passkey for this account when passkeys are enabled.</p>
+        </div>
+        <div id="account-passkeys" class="account-consent-list"></div>
+      </section>
+      <section class="account-consents">
+        <div>
+          <h3>API access</h3>
+          <p>Create a token for homectl or automation. The token is shown once.</p>
+        </div>
+        <div id="account-api-token" class="account-consent-list"></div>
       </section>
       <div class="dialog-actions">
         <button id="account-close" class="link-button" type="button">Close</button>
@@ -977,7 +1075,7 @@
             tabindex="-1"
             data-settings-tab="extensions"
           >
-            Extensions
+            Plugins & updates
           </button>
           <button
             type="button"
@@ -988,7 +1086,7 @@
             tabindex="-1"
             data-settings-tab="deployments"
           >
-            Updates
+            Server releases
           </button>
           <button
             type="button"
@@ -1089,6 +1187,7 @@
           data-settings-section="apps"
           hidden
         >
+          <div id="server-app-runtime" class="settings-list"></div>
           <div id="server-apps" class="settings-list"></div>
         </section>
         <section
@@ -1111,6 +1210,7 @@
           data-settings-section="extensions"
           hidden
         >
+          <div id="server-system-packages" class="settings-list"></div>
           <div id="server-plugins" class="settings-list"></div>
         </section>
         <section

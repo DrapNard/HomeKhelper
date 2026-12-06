@@ -38,9 +38,10 @@ use sha2::Digest as _;
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 /// Controls the lifecycle of externally packaged plugins. The API owns authorization while the
 /// daemon supplies the generation-aware implementation, so no unsigned package path or loader
@@ -282,6 +283,47 @@ pub trait PreparedApplicationWebSocket: Send {
     async fn bridge(self: Box<Self>, browser: WebSocket);
 }
 
+/// A configured SSH destination. Its credential is deliberately never part of this public shape;
+/// the daemon owns credentials in SecretStore and only returns connection metadata to the browser.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshTerminalTarget {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub host_fingerprint: String,
+}
+
+#[async_trait]
+pub trait SshTerminalConnection: Send {
+    async fn read(&self, buffer: &mut [u8]) -> anyhow::Result<usize>;
+    async fn write(&self, bytes: &[u8]) -> anyhow::Result<()>;
+    async fn resize(&self, columns: u16, rows: u16) -> anyhow::Result<()>;
+    async fn close(&self);
+}
+
+/// SSH provider boundary. Host-key pinning, credential storage, and the SSH client stay in the
+/// daemon; API handlers enforce HomeKhelper identity and resource policy before calling it.
+#[async_trait]
+pub trait SshTerminalController: Send + Sync {
+    fn list_targets(&self) -> anyhow::Result<Vec<SshTerminalTarget>>;
+    async fn save_target(
+        &self,
+        target: SshTerminalTarget,
+        private_key: Zeroizing<Vec<u8>>,
+    ) -> anyhow::Result<()>;
+    async fn remove_target(&self, target_id: &str) -> anyhow::Result<()>;
+    async fn connect(
+        &self,
+        target_id: &str,
+        subject: Subject,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+        context: TrustedPolicyContext,
+    ) -> anyhow::Result<Box<dyn SshTerminalConnection>>;
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub core: Arc<Core>,
@@ -299,6 +341,7 @@ pub struct ApiState {
     generation_jobs: Option<Arc<dyn GenerationJobController>>,
     application_proxy: Option<Arc<dyn ApplicationProxyService>>,
     openvscode: Option<Arc<dyn OpenVsCodeApiController>>,
+    ssh_terminal: Option<Arc<dyn SshTerminalController>>,
 }
 
 #[derive(Clone)]
@@ -339,6 +382,7 @@ impl ApiState {
             generation_jobs: None,
             application_proxy: None,
             openvscode: None,
+            ssh_terminal: None,
         }
     }
 
@@ -449,6 +493,11 @@ impl ApiState {
         self.openvscode = Some(controller);
         self
     }
+
+    pub fn with_ssh_terminal(mut self, controller: Arc<dyn SshTerminalController>) -> Self {
+        self.ssh_terminal = Some(controller);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -468,6 +517,7 @@ const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
 const HOST_ACCESS_POLICY_VERSION: u8 = 1;
 const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
+const MAX_GROUP_PHOTO_BYTES: usize = 180 * 1024;
 const MAX_GENERATION_ARTIFACT_FILES: usize = 4096;
 const MAX_GENERATION_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -488,6 +538,9 @@ const MAX_SCHEDULED_OPERATION_INPUT_BYTES: usize = 8 * 1024;
 // This header is stripped and rebuilt by `trusted_request_context` for every routed request. It
 // is never accepted from the network as evidence of client identity.
 const TRUSTED_SOURCE_IP_HEADER: &str = "x-homekhelper-trusted-source-ip";
+// Request middleware rebuilds this from the transport socket for transport-only decisions. It is
+// not forwarded into policy context and is never accepted from a client-supplied header.
+const VERIFIED_PEER_IP_HEADER: &str = "x-homekhelper-verified-peer-ip";
 
 #[derive(Default)]
 struct LoginThrottle {
@@ -1081,6 +1134,9 @@ struct CreateGroupRequest {
 #[serde(deny_unknown_fields)]
 struct UpdateGroupRequest {
     display_name: String,
+    icon: Option<String>,
+    color: Option<String>,
+    photo_data_url: Option<String>,
 }
 #[derive(Deserialize)]
 struct MembershipRequest {
@@ -1144,6 +1200,8 @@ struct UiPreferences {
     /// remains the stronger restriction.
     #[serde(default = "default_motion")]
     motion: String,
+    #[serde(default)]
+    profile_photo: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1220,23 +1278,17 @@ fn default_motion() -> String {
 }
 
 fn default_nav_order() -> Vec<String> {
-    ["home", "files", "apps"]
+    ["home", "network", "files", "apps", "management"]
         .into_iter()
         .map(str::to_owned)
         .collect()
 }
 
 fn default_widget_visibility() -> BTreeMap<String, bool> {
-    [
-        "platform",
-        "plugins",
-        "performance",
-        "security",
-        "filesystem",
-    ]
-    .into_iter()
-    .map(|widget| (widget.into(), true))
-    .collect()
+    ["load", "memory", "uptime", "platform"]
+        .into_iter()
+        .map(|widget| (widget.into(), true))
+        .collect()
 }
 
 impl Default for UiPreferences {
@@ -1244,21 +1296,23 @@ impl Default for UiPreferences {
         Self {
             nav: BTreeMap::from([
                 ("home".into(), true),
+                ("network".into(), true),
                 ("files".into(), true),
                 ("apps".into(), true),
+                ("management".into(), true),
             ]),
             nav_order: default_nav_order(),
             widget_order: vec![
+                "load".into(),
+                "memory".into(),
+                "uptime".into(),
                 "platform".into(),
-                "plugins".into(),
-                "performance".into(),
-                "security".into(),
-                "filesystem".into(),
             ],
             widget_visibility: default_widget_visibility(),
             theme: "light".into(),
             accent: default_accent(),
             motion: default_motion(),
+            profile_photo: None,
         }
     }
 }
@@ -1352,20 +1406,27 @@ async fn trusted_request_context(
     next: Next,
 ) -> Response {
     request.headers_mut().remove(TRUSTED_SOURCE_IP_HEADER);
-    let source = request
+    request.headers_mut().remove(VERIFIED_PEER_IP_HEADER);
+    let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .and_then(|ConnectInfo(peer)| {
-            trusted_source_from_peer(
-                state.secure_cookies,
-                &state.trusted_proxy_ips,
-                peer.ip(),
-                request
-                    .headers()
-                    .get("x-forwarded-for")
-                    .and_then(|value| value.to_str().ok()),
-            )
-        });
+        .map(|ConnectInfo(peer)| peer.ip());
+    let source = peer.and_then(|peer| {
+        trusted_source_from_peer(
+            state.secure_cookies,
+            &state.trusted_proxy_ips,
+            peer,
+            request
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok()),
+        )
+    });
+    if let Some(peer) = peer
+        && let Ok(value) = HeaderValue::from_str(&peer.to_string())
+    {
+        request.headers_mut().insert(VERIFIED_PEER_IP_HEADER, value);
+    }
     if let Some(source) = source
         && let Ok(value) = HeaderValue::from_str(&source.to_string())
     {
@@ -1882,7 +1943,7 @@ async fn commit_openvscode(
 }
 
 fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static str> {
-    let expected_nav = ["home", "files", "apps"];
+    let expected_nav = ["home", "network", "files", "apps", "management"];
     if preferences.nav.len() != expected_nav.len()
         || expected_nav
             .iter()
@@ -1904,13 +1965,7 @@ fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static s
     {
         return Err("navigation order preferences are invalid");
     }
-    let expected_widgets = [
-        "platform",
-        "plugins",
-        "performance",
-        "security",
-        "filesystem",
-    ];
+    let expected_widgets = ["load", "memory", "uptime", "platform"];
     if preferences.widget_order.len() != expected_widgets.len()
         || preferences
             .widget_order
@@ -1944,7 +1999,74 @@ fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(), &'static s
     if !matches!(preferences.motion.as_str(), "full" | "reduced" | "off") {
         return Err("motion preference is invalid");
     }
+    if let Some(photo) = &preferences.profile_photo {
+        let encoded = photo
+            .strip_prefix("data:image/jpeg;base64,")
+            .ok_or("profile photo format is invalid")?;
+        let decoded = BASE64
+            .decode(encoded)
+            .map_err(|_| "profile photo encoding is invalid")?;
+        if decoded.is_empty() || decoded.len() > 128 * 1024 {
+            return Err("profile photo exceeds the size limit");
+        }
+    }
     Ok(())
+}
+
+fn migrate_ui_preferences(previous: UiPreferences) -> UiPreferences {
+    let mut current = UiPreferences::default();
+    for (name, value) in previous.nav {
+        if current.nav.contains_key(&name) {
+            current.nav.insert(name, value);
+        }
+    }
+    let allowed_nav = current.nav_order.clone();
+    let mut nav_order = previous
+        .nav_order
+        .into_iter()
+        .filter(|item| allowed_nav.contains(item));
+    current.nav_order = Vec::new();
+    for item in nav_order.by_ref() {
+        if !current.nav_order.contains(&item) {
+            current.nav_order.push(item);
+        }
+    }
+    for item in allowed_nav {
+        if !current.nav_order.contains(&item) {
+            current.nav_order.push(item);
+        }
+    }
+
+    let allowed_widgets = current.widget_order.clone();
+    current.widget_order = previous
+        .widget_order
+        .into_iter()
+        .filter(|item| allowed_widgets.contains(item))
+        .collect();
+    for item in allowed_widgets {
+        if !current.widget_order.contains(&item) {
+            current.widget_order.push(item);
+        }
+    }
+    for (name, value) in previous.widget_visibility {
+        if current.widget_visibility.contains_key(&name) {
+            current.widget_visibility.insert(name, value);
+        }
+    }
+    if matches!(previous.theme.as_str(), "light" | "dark") {
+        current.theme = previous.theme;
+    }
+    if matches!(
+        previous.accent.as_str(),
+        "violet" | "blue" | "emerald" | "rose" | "amber"
+    ) {
+        current.accent = previous.accent;
+    }
+    if matches!(previous.motion.as_str(), "full" | "reduced" | "off") {
+        current.motion = previous.motion;
+    }
+    current.profile_photo = previous.profile_photo;
+    current
 }
 
 fn host_access_policy_response(
@@ -2132,12 +2254,27 @@ async fn get_ui_preferences(State(state): State<ApiState>, headers: HeaderMap) -
             Ok(preferences) if validate_ui_preferences(&preferences).is_ok() => {
                 Json(preferences).into_response()
             }
+            Ok(preferences) => {
+                let migrated = migrate_ui_preferences(preferences);
+                if state
+                    .core
+                    .state
+                    .put(
+                        UI_PREFERENCES_NAMESPACE,
+                        &subject.id.to_string(),
+                        &serde_json::to_string(&migrated).expect("UI preferences serialize"),
+                    )
+                    .is_err()
+                {
+                    return ApiErrorResponse::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "could not migrate UI preferences",
+                    )
+                    .into_response();
+                }
+                Json(migrated).into_response()
+            }
             Err(_) => ApiErrorResponse::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "stored UI preferences are invalid",
-            )
-            .into_response(),
-            Ok(_) => ApiErrorResponse::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "stored UI preferences are invalid",
             )
@@ -4433,7 +4570,43 @@ async fn users(State(state): State<ApiState>, headers: HeaderMap) -> Response {
         return error.into_response();
     }
     match state.core.auth.list_users() {
-        Ok(users) => Json(users).into_response(),
+        Ok(users) => {
+            let mut directory = Vec::with_capacity(users.len());
+            for user in users {
+                let profile_photo = match state
+                    .core
+                    .state
+                    .get(UI_PREFERENCES_NAMESPACE, &user.id.to_string())
+                {
+                    Ok(Some(value)) => serde_json::from_str::<UiPreferences>(&value)
+                        .ok()
+                        .and_then(|preferences| preferences.profile_photo),
+                    Ok(None) => None,
+                    Err(_) => {
+                        return ApiErrorResponse::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "could not load user profile photos",
+                        )
+                        .into_response();
+                    }
+                };
+                let mut record = match serde_json::to_value(user) {
+                    Ok(record) => record,
+                    Err(_) => {
+                        return ApiErrorResponse::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "could not serialize user directory",
+                        )
+                        .into_response();
+                    }
+                };
+                if let Some(fields) = record.as_object_mut() {
+                    fields.insert("profile_photo".into(), serde_json::json!(profile_photo));
+                }
+                directory.push(record);
+            }
+            Json(directory).into_response()
+        }
         Err(_) => ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "could not load users")
             .into_response(),
     }
@@ -4855,17 +5028,37 @@ async fn update_group(
         Ok(subject) => subject,
         Err(error) => return error.into_response(),
     };
-    match state.core.auth.update_group(&group, &request.display_name) {
-        Ok(updated) => match record_operation_outcome(
-            &state,
-            &subject,
-            &format!("group:{}", updated.name),
-            "groups.update",
-            true,
-        ) {
-            Ok(()) => Json(updated).into_response(),
-            Err(error) => error.into_response(),
-        },
+    if request.icon.as_ref().is_some_and(|icon| {
+        icon.len() > 32
+            || !icon
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "group icon is invalid")
+            .into_response();
+    }
+    if request.color.as_ref().is_some_and(|color| {
+        !color.is_empty()
+            && (color.len() != 7
+                || !color.starts_with('#')
+                || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "group color is invalid")
+            .into_response();
+    }
+    if request.photo_data_url.as_ref().is_some_and(|photo| {
+        photo.len() > MAX_GROUP_PHOTO_BYTES
+            || !(photo.starts_with("data:image/jpeg;base64,")
+                || photo.starts_with("data:image/png;base64,"))
+    }) {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "group photo is invalid or too large",
+        )
+        .into_response();
+    }
+    let updated = match state.core.auth.update_group(&group, &request.display_name) {
+        Ok(updated) => updated,
         Err(_) => {
             let _ = record_operation_outcome(
                 &state,
@@ -4874,8 +5067,39 @@ async fn update_group(
                 "groups.update",
                 false,
             );
-            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update group").into_response()
+            return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "could not update group")
+                .into_response();
         }
+    };
+    let updated =
+        if request.icon.is_some() || request.color.is_some() || request.photo_data_url.is_some() {
+            match state.core.auth.update_group_appearance(
+                &group,
+                request.icon,
+                request.color,
+                request.photo_data_url,
+            ) {
+                Ok(updated) => updated,
+                Err(_) => {
+                    return ApiErrorResponse::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "could not save group appearance",
+                    )
+                    .into_response();
+                }
+            }
+        } else {
+            updated
+        };
+    match record_operation_outcome(
+        &state,
+        &subject,
+        &format!("group:{}", updated.name),
+        "groups.update",
+        true,
+    ) {
+        Ok(()) => Json(updated).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -5446,6 +5670,105 @@ async fn generation_jobs(State(state): State<ApiState>, headers: HeaderMap) -> R
             ApiErrorResponse::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "generation job status unavailable",
+            )
+            .into_response()
+        }
+    }
+}
+
+async fn available_core_releases(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize(&state, &headers, "generations", "generation.manage").await {
+        return error.into_response();
+    }
+    if !cfg!(target_os = "linux") {
+        return ApiErrorResponse::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "Linux HomeKhelper releases are not applicable to this server",
+        )
+        .into_response();
+    }
+    let target_arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => {
+            return ApiErrorResponse::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "HomeKhelper releases are not published for this architecture",
+            )
+            .into_response();
+        }
+    };
+    let target = format!("linux-{target_arch}");
+    static RELEASE_CACHE: OnceLock<Mutex<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
+    let cache = RELEASE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(cache) = cache.lock()
+        && let Some((created, snapshot)) = cache.as_ref()
+        && created.elapsed() < Duration::from_secs(900)
+    {
+        return Json(snapshot.clone()).into_response();
+    }
+    let result = async {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8))
+            .user_agent(concat!("HomeKhelper/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let response = client
+            .get("https://api.github.com/repos/DrapNard/HomeKhelper/releases?per_page=30")
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await?
+            .error_for_status()?;
+        let bytes = response.bytes().await?;
+        if bytes.len() > 2 * 1024 * 1024 {
+            anyhow::bail!("GitHub release metadata exceeded its size limit")
+        }
+        let releases: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let rows = releases.as_array().ok_or_else(|| anyhow::anyhow!("invalid GitHub releases response"))?;
+        let mut available = Vec::new();
+        for release in rows {
+            let Some(tag) = release.get("tag_name").and_then(serde_json::Value::as_str) else { continue };
+            let Some(version) = tag.strip_prefix('v').and_then(|tag| semver::Version::parse(tag).ok()) else { continue };
+            let expected_asset = format!("homekhelper-{tag}-{target}.tar");
+            let Some(asset) = release
+                .get("assets")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|assets| assets.iter().find(|asset| asset.get("name").and_then(serde_json::Value::as_str) == Some(expected_asset.as_str())))
+            else { continue };
+            let digest = asset.get("digest").and_then(serde_json::Value::as_str).unwrap_or_default();
+            if !digest.starts_with("sha256:") || digest.len() != 71 { continue; }
+            available.push(serde_json::json!({
+                "tag": tag,
+                "version": version.to_string(),
+                "published_at": release.get("published_at").and_then(serde_json::Value::as_str),
+                "prerelease": release.get("prerelease").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                "asset": expected_asset,
+                "digest": digest,
+            }));
+        }
+        available.sort_by(|left, right| {
+            let left_version = left.get("version").and_then(serde_json::Value::as_str).and_then(|value| semver::Version::parse(value).ok());
+            let right_version = right.get("version").and_then(serde_json::Value::as_str).and_then(|value| semver::Version::parse(value).ok());
+            right_version.cmp(&left_version)
+        });
+        Ok::<_, anyhow::Error>(serde_json::json!({
+            "current_version": env!("CARGO_PKG_VERSION"),
+            "target": target,
+            "checked_at_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "releases": available,
+        }))
+    }.await;
+    match result {
+        Ok(releases) => {
+            if let Ok(mut cache) = cache.lock() {
+                *cache = Some((Instant::now(), releases.clone()));
+            }
+            Json(releases).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "could not refresh HomeKhelper GitHub release information");
+            ApiErrorResponse::new(
+                StatusCode::BAD_GATEWAY,
+                "HomeKhelper release information is unavailable",
             )
             .into_response()
         }
@@ -8321,6 +8644,14 @@ pub fn operation_requires_administrator_elevation(
     input: &serde_json::Value,
 ) -> bool {
     matches!(plugin_id, "files.host" | "storage.format")
+        || (plugin_id == "system.core"
+            && matches!(
+                operation_id,
+                "packages.install"
+                    | "packages.remove"
+                    | "packages.install_names"
+                    | "packages.remove_names"
+            ))
         || (plugin_id == "apps.core" && operation_id == "resolve_compose_migration_review")
         || (plugin_id == "storage.mount" && operation_id != "list")
         || (plugin_id == "storage.raid"
@@ -8442,6 +8773,277 @@ async fn stream_events(mut socket: WebSocket, state: ApiState) {
             break;
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshTerminalTargetRequest {
+    target: SshTerminalTarget,
+    private_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum SshTerminalControl {
+    Input { data: String },
+    Resize { columns: u16, rows: u16 },
+}
+
+async fn ssh_terminal_targets(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let Some(controller) = state.ssh_terminal.clone() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "SSH terminal is not configured")
+            .into_response();
+    };
+    if let Err(error) = authorize(&state, &headers, "ssh-targets", "ssh.target.view").await {
+        return error.into_response();
+    }
+    match controller.list_targets() {
+        Ok(targets) => Json(targets).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SSH target inventory is unavailable",
+        )
+        .into_response(),
+    }
+}
+
+async fn ssh_terminal_xterm_js() -> Response {
+    (
+        [
+            ("content-type", "text/javascript; charset=utf-8"),
+            ("cache-control", "public, max-age=31536000, immutable"),
+        ],
+        include_str!("../../../web/vendor/xterm/xterm.js"),
+    )
+        .into_response()
+}
+
+async fn ssh_terminal_xterm_css() -> Response {
+    (
+        [
+            ("content-type", "text/css; charset=utf-8"),
+            ("cache-control", "public, max-age=31536000, immutable"),
+        ],
+        include_str!("../../../web/vendor/xterm/xterm.css"),
+    )
+        .into_response()
+}
+
+async fn save_ssh_terminal_target(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(mut request): Json<SshTerminalTargetRequest>,
+) -> Response {
+    let Some(controller) = state.ssh_terminal.clone() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "SSH terminal is not configured")
+            .into_response();
+    };
+    let subject =
+        match authorize_mutating(&state, &headers, "ssh-targets", "ssh.target.manage").await {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    if !ssh_key_transport_allowed(state.secure_cookies, &state.trusted_proxy_ips, &headers) {
+        return ApiErrorResponse::new(
+            StatusCode::FORBIDDEN,
+            "Private keys can only be saved over HTTPS or from a loopback connection. Configure HTTPS first.",
+        )
+        .into_response();
+    }
+    let private_key = Zeroizing::new(std::mem::take(&mut request.private_key).into_bytes());
+    let target_id = request.target.id.clone();
+    if !valid_ssh_target_id(&request.target.id)
+        || private_key.is_empty()
+        || private_key.len() > 64 * 1024
+        || private_key.contains(&0)
+    {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "SSH target or key is invalid")
+            .into_response();
+    }
+    match controller.save_target(request.target, private_key).await {
+        Ok(()) => {
+            if let Err(error) =
+                record_operation_outcome(&state, &subject, "ssh-targets", "ssh.target.manage", true)
+            {
+                return error.into_response();
+            }
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(
+                target_id = %target_id,
+                error = %error,
+                "SSH terminal target registration failed"
+            );
+            let _ = record_operation_outcome(
+                &state,
+                &subject,
+                "ssh-targets",
+                "ssh.target.manage",
+                false,
+            );
+            ApiErrorResponse::new(StatusCode::BAD_REQUEST, "SSH target could not be saved")
+                .into_response()
+        }
+    }
+}
+
+fn ssh_key_transport_allowed(
+    external_tls: bool,
+    trusted_proxies: &[IpAddr],
+    headers: &HeaderMap,
+) -> bool {
+    let trusted_source_ip = headers
+        .get(TRUSTED_SOURCE_IP_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<IpAddr>().ok());
+    let verified_peer_ip = headers
+        .get(VERIFIED_PEER_IP_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<IpAddr>().ok());
+    let trusted_tls_proxy = external_tls
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+        && verified_peer_ip.is_some_and(|address| trusted_proxies.contains(&address))
+        && trusted_source_ip.is_some();
+    trusted_tls_proxy || verified_peer_ip.is_some_and(|address| address.is_loopback())
+}
+
+async fn remove_ssh_terminal_target(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(target_id): Path<String>,
+) -> Response {
+    let Some(controller) = state.ssh_terminal.clone() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "SSH terminal is not configured")
+            .into_response();
+    };
+    let subject =
+        match authorize_mutating(&state, &headers, "ssh-targets", "ssh.target.manage").await {
+            Ok(subject) => subject,
+            Err(error) => return error.into_response(),
+        };
+    if !valid_ssh_target_id(&target_id) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "SSH target identifier is invalid")
+            .into_response();
+    }
+    match controller.remove_target(&target_id).await {
+        Ok(()) => {
+            if let Err(error) =
+                record_operation_outcome(&state, &subject, "ssh-targets", "ssh.target.manage", true)
+            {
+                return error.into_response();
+            }
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(_) => ApiErrorResponse::new(StatusCode::BAD_REQUEST, "SSH target could not be removed")
+            .into_response(),
+    }
+}
+
+fn valid_ssh_target_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+async fn ssh_terminal_websocket(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(target_id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(controller) = state.ssh_terminal.clone() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "SSH terminal is not configured")
+            .into_response();
+    };
+    if !valid_same_origin(&state, &headers) {
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "same-origin WebSocket required")
+            .into_response();
+    }
+    if !valid_ssh_target_id(&target_id) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "SSH target identifier is invalid")
+            .into_response();
+    }
+    let resource = format!("ssh-target:{target_id}");
+    let subject = match authorize(&state, &headers, &resource, "ssh.connect").await {
+        Ok(subject) => subject,
+        Err(error) => return error.into_response(),
+    };
+    let authorizer = core_invocation_authorizer(Arc::clone(&state.core), subject.clone());
+    let context = TrustedPolicyContext::from_verified(trusted_policy_context(&headers));
+    let connection = match controller
+        .connect(&target_id, subject.clone(), authorizer, context)
+        .await
+    {
+        Ok(connection) => connection,
+        Err(_) => {
+            let _ = record_operation_outcome(&state, &subject, &resource, "ssh.connect", false);
+            return ApiErrorResponse::new(StatusCode::BAD_GATEWAY, "SSH connection failed")
+                .into_response();
+        }
+    };
+    if let Err(error) = record_operation_outcome(&state, &subject, &resource, "ssh.connect", true) {
+        let connection = connection;
+        connection.close().await;
+        return error.into_response();
+    }
+    ws.max_message_size(32 * 1024)
+        .max_frame_size(32 * 1024)
+        .on_upgrade(move |socket| bridge_ssh_terminal(socket, connection))
+        .into_response()
+}
+
+async fn bridge_ssh_terminal(mut socket: WebSocket, connection: Box<dyn SshTerminalConnection>) {
+    let mut buffer = [0_u8; 8192];
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Binary(bytes))) if bytes.len() <= 16 * 1024 => {
+                        if connection.write(&bytes).await.is_err() { break; }
+                    }
+                    Some(Ok(Message::Text(text))) if text.len() <= 16 * 1024 => {
+                        match serde_json::from_str::<SshTerminalControl>(&text) {
+                            Ok(SshTerminalControl::Input { data }) if data.len() <= 16 * 1024 => {
+                                if connection.write(data.as_bytes()).await.is_err() { break; }
+                            }
+                            Ok(SshTerminalControl::Resize { columns, rows })
+                                if (1..=240).contains(&columns) && (1..=120).contains(&rows) =>
+                            {
+                                if connection.resize(columns, rows).await.is_err() { break; }
+                            }
+                            _ => {
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() { break; }
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            read = connection.read(&mut buffer) => {
+                match read {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if socket.send(Message::Binary(buffer[..count].to_vec().into())).await.is_err() { break; }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    connection.close().await;
 }
 
 async fn web_index() -> Html<&'static str> {
@@ -9201,6 +9803,10 @@ pub fn router(state: ApiState) -> Router {
             get(generation_jobs).post(create_generation_job),
         )
         .route(
+            "/api/v1/generations/core-release/available",
+            get(available_core_releases),
+        )
+        .route(
             "/api/v1/generations/core-release/refresh",
             post(refresh_core_release),
         )
@@ -9296,6 +9902,20 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/policy/check", post(policy_check))
         .route("/api/v1/audit", get(audit_records))
         .route("/api/v1/events", get(events_ws))
+        .route("/assets/ssh/xterm.js", get(ssh_terminal_xterm_js))
+        .route("/assets/ssh/xterm.css", get(ssh_terminal_xterm_css))
+        .route(
+            "/api/v1/ssh/targets",
+            get(ssh_terminal_targets).post(save_ssh_terminal_target),
+        )
+        .route(
+            "/api/v1/ssh/targets/{target_id}",
+            delete(remove_ssh_terminal_target),
+        )
+        .route(
+            "/api/v1/ssh/targets/{target_id}/terminal",
+            get(ssh_terminal_websocket),
+        )
         .layer(axum::middleware::map_response(move |response| {
             security_headers(response, external_tls)
         }))
@@ -10284,6 +10904,9 @@ mod tests {
             Path("family".into()),
             Json(UpdateGroupRequest {
                 display_name: "Household".into(),
+                icon: None,
+                color: None,
+                photo_data_url: None,
             }),
         )
         .await;
@@ -10309,6 +10932,9 @@ mod tests {
             Path("family".into()),
             Json(UpdateGroupRequest {
                 display_name: "Household".into(),
+                icon: None,
+                color: None,
+                photo_data_url: None,
             }),
         )
         .await;
@@ -12776,8 +13402,8 @@ mod tests {
     #[test]
     fn legacy_ui_preferences_default_all_widget_visibility_to_visible() {
         let preferences: UiPreferences = serde_json::from_value(serde_json::json!({
-            "nav": {"home": true, "files": true, "apps": true},
-            "widget_order": ["platform", "plugins", "performance", "security", "filesystem"],
+            "nav": {"home": true, "network": true, "files": true, "apps": true, "management": true},
+            "widget_order": ["load", "memory", "uptime", "platform"],
             "theme": "light"
         }))
         .unwrap();
@@ -17211,5 +17837,50 @@ mod tests {
         );
         core.plugins.shutdown().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ssh_private_key_transport_requires_https_or_verified_loopback() {
+        let mut headers = HeaderMap::new();
+        assert!(!ssh_key_transport_allowed(false, &[], &headers));
+
+        // The helper only accepts loopback when it receives the peer address rebuilt by server
+        // middleware, not a client-supplied forwarding header.
+        headers.insert(VERIFIED_PEER_IP_HEADER, "127.0.0.1".parse().unwrap());
+        assert!(ssh_key_transport_allowed(false, &[], &headers));
+        headers.insert(VERIFIED_PEER_IP_HEADER, "192.0.2.8".parse().unwrap());
+        assert!(!ssh_key_transport_allowed(false, &[], &headers));
+
+        let proxy_ip = "192.0.2.10".parse::<IpAddr>().unwrap();
+        headers.insert(
+            VERIFIED_PEER_IP_HEADER,
+            proxy_ip.to_string().parse().unwrap(),
+        );
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(!ssh_key_transport_allowed(true, &[proxy_ip], &headers));
+        headers.insert(TRUSTED_SOURCE_IP_HEADER, "192.0.2.8".parse().unwrap());
+        assert!(ssh_key_transport_allowed(true, &[proxy_ip], &headers));
+        assert!(!ssh_key_transport_allowed(true, &[], &headers));
+        headers.insert("x-forwarded-proto", "http".parse().unwrap());
+        assert!(!ssh_key_transport_allowed(true, &[proxy_ip], &headers));
+    }
+
+    #[tokio::test]
+    async fn ssh_terminal_assets_serve_the_pinned_terminal_bundle() {
+        let response = ssh_terminal_xterm_js().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "text/javascript; charset=utf-8"
+        );
+        let body = to_bytes(response.into_body(), 700_000).await.unwrap();
+        let source = std::str::from_utf8(&body).unwrap();
+        assert!(source.contains("Terminal"));
+        assert!(body.len() > 400_000);
+
+        let response = ssh_terminal_xterm_css().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 20_000).await.unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(".xterm"));
     }
 }

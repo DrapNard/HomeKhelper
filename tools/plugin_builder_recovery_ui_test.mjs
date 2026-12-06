@@ -129,7 +129,7 @@ serverOnlyContext.renderJobs(serverOnlyRoot, [
     state: 'building',
     activate: true,
   },
-]);
+], { includeCoreRelease: false });
 assert.equal(
   serverOnlyRecovery.length,
   1,

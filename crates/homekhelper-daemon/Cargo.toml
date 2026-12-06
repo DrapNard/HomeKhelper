@@ -91,6 +91,7 @@ homekhelper-privileged = { path = "../homekhelper-privileged" }
 homekhelper-backup-source = { path = "../homekhelper-backup-source" }
 homekhelper-wasm-runtime = { path = "../homekhelper-wasm-runtime" }
 libc.workspace = true
+zeroize.workspace = true
 
 homekhelper-module-files = { path = "../../modules/files" }
 homekhelper-module-files-host = { path = "../../modules/files-host" }

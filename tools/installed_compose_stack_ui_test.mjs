@@ -2302,6 +2302,7 @@ const managedMigrationsEnd = source.indexOf(
 let activeCompression = 'zstd';
 let injectedCompressionError = false;
 const compressionEvents = [];
+let compressionElevationCount = 0;
 const managedVolumeData = new Map([['media-web/web-data', 'unchanged-data-sentinel']]);
 const updateWorkloadContext = vm.createContext({
   crypto: { randomUUID: () => '00000000-0000-4000-8000-000000000001' },
@@ -2322,6 +2323,9 @@ const updateWorkloadContext = vm.createContext({
     throw new Error('No replacement workload should be created in this recovery test.');
   },
   applyCatalogProxyRoutePlan: async () => {},
+  confirmAdministratorElevation: async () => {
+    compressionElevationCount += 1;
+  },
   errorMessage: (error, fallback) => error?.message || fallback,
   pluginOperation: async (plugin, operation, input) => {
     compressionEvents.push(`${plugin}/${operation}`);
@@ -2375,6 +2379,7 @@ await assert.rejects(
   'a lost compression response triggers rollback even if the runtime workload is missing',
 );
 assert.equal(activeCompression, 'zstd', 'the previous compression policy is restored');
+assert.equal(compressionElevationCount, 1, 'compression changes require administrator elevation');
 assert.equal(
   managedVolumeData.get('media-web/web-data'),
   'unchanged-data-sentinel',
