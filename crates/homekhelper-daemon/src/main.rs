@@ -2602,13 +2602,6 @@ fn external_public_dns_provider_from_environment() -> Result<Option<String>> {
     }
 }
 
-fn docker_hub_store_should_register(
-    docker_runtime_available: bool,
-    podman_runtime_available: bool,
-) -> bool {
-    docker_runtime_available || podman_runtime_available
-}
-
 fn docker_hub_store_from_environment() -> Result<DockerHubStorePlugin> {
     #[cfg(feature = "docker-hub-test-endpoints")]
     if let Some(base) = std::env::var_os("HOMEKHELPER_DOCKER_HUB_TEST_BASE_URL") {
@@ -3264,11 +3257,11 @@ async fn main() -> Result<()> {
             );
         }
     }
-    if docker_hub_store_should_register(docker_runtime_available, podman_runtime_available) {
-        core.plugins
-            .register(Arc::new(docker_hub_store_from_environment()?))
-            .await?;
-    }
+    // Catalog discovery is useful before a runtime is installed; only deploying an entry
+    // requires Docker, Podman, or another supported runtime.
+    core.plugins
+        .register(Arc::new(docker_hub_store_from_environment()?))
+        .await?;
     #[cfg(target_os = "macos")]
     if config.apple_container_runtime {
         if AppleContainerPlugin::is_available() {
@@ -3589,14 +3582,6 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
-    #[test]
-    fn docker_hub_store_is_available_for_either_supported_container_runtime() {
-        assert!(docker_hub_store_should_register(true, false));
-        assert!(docker_hub_store_should_register(false, true));
-        assert!(docker_hub_store_should_register(true, true));
-        assert!(!docker_hub_store_should_register(false, false));
     }
 
     fn temporary_root() -> PathBuf {

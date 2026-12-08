@@ -135,7 +135,7 @@ def run() -> None:
         wait_for_text(
             driver,
             "#plugin-page .docker-hub-discovery h2",
-            "Discover Docker Hub images",
+            "Discover apps",
             timeout=12,
         )
 

@@ -390,8 +390,12 @@
           ><input name="embed_url" type="url" inputmode="url" placeholder="https://media.example" />
         </label>
         <label class="field-label"
-          >Icon letter <span class="hint">optional</span
-          ><input name="icon" maxlength="8" placeholder="J" />
+          >Favicon URL or icon letter <span class="hint">optional</span
+          ><input
+            name="icon"
+            maxlength="2048"
+            placeholder="https://media.example/favicon.ico or J"
+          />
         </label>
         <label class="checkbox-label"
           ><input name="enabled" type="checkbox" checked /> Show on dashboard</label

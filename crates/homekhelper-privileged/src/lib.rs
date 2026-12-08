@@ -202,6 +202,10 @@ pub enum ShareProvider {
 #[serde(rename_all = "snake_case")]
 pub enum ContainerAction {
     List,
+    /// List local OCI images without inspecting unrelated runtime metadata.
+    ImageList,
+    /// Remove one unused image by full immutable runtime ID after exact confirmation.
+    ImageRemove,
     /// List runtime networks without returning their potentially large inspection metadata.
     NetworkList,
     /// Pull one immutable OCI image reference. Tags and arbitrary runtime arguments are refused.
@@ -212,6 +216,8 @@ pub enum ContainerAction {
     Logs,
     /// Return only the bounded lifecycle, health, and exit fields used by Compose conditions.
     Inspect,
+    /// Read one bounded, one-shot CPU and memory sample for a container.
+    Stats,
     /// Create one isolated, named container network.
     NetworkCreate,
     /// Remove one isolated, named container network.
@@ -253,15 +259,18 @@ pub fn container_action_timeout(action: &ContainerAction) -> Duration {
             Duration::from_secs(150)
         }
         ContainerAction::Inspect => Duration::from_secs(30),
+        ContainerAction::Stats => Duration::from_secs(30),
         ContainerAction::Remove
         | ContainerAction::Rename
         | ContainerAction::NetworkCreate
         | ContainerAction::NetworkRemove
         | ContainerAction::NetworkConnect
         | ContainerAction::NetworkDisconnect => Duration::from_secs(120),
-        ContainerAction::List | ContainerAction::NetworkList | ContainerAction::Logs => {
-            Duration::from_secs(30)
-        }
+        ContainerAction::ImageRemove => Duration::from_secs(120),
+        ContainerAction::List
+        | ContainerAction::ImageList
+        | ContainerAction::NetworkList
+        | ContainerAction::Logs => Duration::from_secs(30),
         ContainerAction::PurgeManagedVolumes | ContainerAction::SetManagedVolumeCompression => {
             Duration::from_secs(120)
         }
@@ -5607,8 +5616,10 @@ fn validate_container_request_with_new_id_and_confirmation(
     network: Option<&str>,
     confirmation: Option<&str>,
 ) -> Result<()> {
-    if matches!(action, ContainerAction::List | ContainerAction::NetworkList)
-        && id.is_none()
+    if matches!(
+        action,
+        ContainerAction::List | ContainerAction::ImageList | ContainerAction::NetworkList
+    ) && id.is_none()
         && new_id.is_none()
         && image.is_none()
         && devices.is_empty()
@@ -5636,8 +5647,10 @@ fn validate_container_request_with_new_id_and_confirmation(
     let Some(id) = id else {
         bail!("container id is required")
     };
-    if matches!(action, ContainerAction::List | ContainerAction::NetworkList)
-        || !valid_container_identifier(id)
+    if matches!(
+        action,
+        ContainerAction::List | ContainerAction::ImageList | ContainerAction::NetworkList
+    ) || !valid_container_identifier(id)
     {
         bail!("invalid typed container request")
     }
@@ -5698,6 +5711,7 @@ fn validate_container_request_with_new_id_and_confirmation(
         | ContainerAction::Remove
         | ContainerAction::Logs
         | ContainerAction::Inspect
+        | ContainerAction::Stats
             if image.is_none()
                 && devices.is_empty()
                 && ports.is_empty()
@@ -5705,6 +5719,21 @@ fn validate_container_request_with_new_id_and_confirmation(
                 && network.is_none()
                 && new_id.is_none()
                 && confirmation.is_none() =>
+        {
+            Ok(())
+        }
+        ContainerAction::ImageRemove
+            if image.is_none()
+                && id.len() == 64
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && devices.is_empty()
+                && ports.is_empty()
+                && volumes.is_empty()
+                && command.is_empty()
+                && network.is_none()
+                && new_id.is_none()
+                && confirmation
+                    .is_some_and(|value| value == format!("REMOVE IMAGE sha256:{id}")) =>
         {
             Ok(())
         }

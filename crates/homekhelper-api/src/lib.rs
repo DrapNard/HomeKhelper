@@ -1344,7 +1344,7 @@ async fn security_headers(mut response: Response, external_tls: bool) -> Respons
         // App embeds are created only from administrator-managed, HTTP(S)-validated launcher
         // records. The shell cannot execute their content because the iframe stays
         // cross-origin; plugin UIs still cannot inject arbitrary browser JavaScript.
-        ("default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; form-action 'self' https:; frame-ancestors 'self'; frame-src http: https:; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'")
+        ("default-src 'self'; base-uri 'self'; connect-src 'self'; font-src 'self'; form-action 'self' https:; frame-ancestors 'self'; frame-src http: https:; img-src 'self' data: http: https:; object-src 'none'; script-src 'self'; style-src 'self'")
             .parse()
             .expect("static CSP header is valid"),
     );
@@ -9046,23 +9046,32 @@ async fn bridge_ssh_terminal(mut socket: WebSocket, connection: Box<dyn SshTermi
     connection.close().await;
 }
 
-async fn web_index() -> Html<&'static str> {
-    Html(include_str!("../../../web/index.html"))
+async fn web_index() -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Html(include_str!("../../../web/index.html")),
+    )
 }
 
 async fn web_js() -> impl IntoResponse {
     (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/javascript; charset=utf-8",
-        )],
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/javascript; charset=utf-8",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
         include_str!("../../../web/app.js"),
     )
 }
 
 async fn web_css() -> impl IntoResponse {
     (
-        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
         include_str!("../../../web/style.css"),
     )
 }

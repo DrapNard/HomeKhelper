@@ -349,7 +349,8 @@ assert.ok(
 assert.ok(
   generationJobUi.includes("json('/api/v1/generations/jobs')") &&
     generationJobUi.includes('window.setTimeout(poll, delayMs)') &&
-    generationJobUi.includes('!notice.isConnected || !dialog?.open'),
+    generationJobUi.includes('if (!notice.isConnected) return;') &&
+    generationJobUi.includes('if (notice.isConnected) window.setTimeout(poll, delayMs);'),
   'plugin installation status must poll only while its settings view remains open',
 );
 assert.ok(
@@ -727,9 +728,10 @@ assert.deepEqual(
 );
 generationPollEffects.requests = 0;
 generationPollDialog.open = false;
+generationPollNotice.isConnected = false;
 generationPollContext.watchPluginInstallStatus({}, generationPollNotice, 'job-1');
 await generationPollTimers.shift()();
-assert.equal(generationPollEffects.requests, 0, 'closed settings dialog does not poll');
+assert.equal(generationPollEffects.requests, 0, 'closed management view does not poll');
 
 const blockedGenerationStorageContext = vm.createContext({
   sessionStorage: {
@@ -1929,6 +1931,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(appleInput)), {
   volumes: imageSuccess.entry.package.deployment.volumes,
   devices: [],
   secret_environment: [{ environment: 'API_TOKEN', secret_ref: 'editor-token' }],
+  command: [],
   networks: ['frontend-private', 'backend-private'],
 });
 const successCatalogWrite = imageSuccess.events.findIndex(

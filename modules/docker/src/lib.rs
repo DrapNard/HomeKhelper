@@ -604,6 +604,30 @@ impl Plugin for DockerPlugin {
                 input_example: serde_json::json!({}),
             },
             PluginOperation {
+                id: "list_images".into(),
+                title: "List local images".into(),
+                description: "Show locally available Docker images and their digests.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.images.view".into(),
+                input_example: serde_json::json!({}),
+            },
+            PluginOperation {
+                id: "remove_image".into(),
+                title: "Remove unused image".into(),
+                description: "Remove one local image by full ID. Docker refuses removal while a container references it; managed volumes are unaffected.".into(),
+                kind: OperationKind::Command,
+                capability: "containers.images.manage".into(),
+                input_example: serde_json::json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","confirmation":"REMOVE IMAGE sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            },
+            PluginOperation {
+                id: "stats".into(),
+                title: "Read container resource usage".into(),
+                description: "Return one on-demand CPU and memory sample without background polling.".into(),
+                kind: OperationKind::Query,
+                capability: "containers.stats.view".into(),
+                input_example: serde_json::json!({"id":"jellyfin"}),
+            },
+            PluginOperation {
                 id: "logs".into(),
                 title: "Read container logs".into(),
                 description: "Read the latest bounded Docker logs for one container.".into(),
@@ -763,11 +787,12 @@ impl Plugin for DockerPlugin {
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "list_networks" | "preflight_list" | "pull_image" | "preflight_pull" => {
-                Ok("plugin:containers.docker".into())
-            }
+            "list" | "list_networks" | "list_images" | "preflight_list" | "pull_image"
+            | "preflight_pull" => Ok("plugin:containers.docker".into()),
+            "remove_image" => Ok(format!("container-image:sha256:{}", container_id(input)?)),
             "logs"
             | "inspect"
+            | "stats"
             | "preflight_create"
             | "create"
             | "start"
@@ -1054,6 +1079,40 @@ impl DockerPlugin {
                     None,
                 )
                 .await
+            }
+            "list_images" => {
+                self.call(
+                    ContainerAction::ImageList,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "remove_image" => {
+                let id = container_id(&input)?.to_owned();
+                let expected = format!("REMOVE IMAGE sha256:{id}");
+                if confirmation.as_deref() != Some(expected.as_str()) {
+                    bail!("image removal confirmation does not match the requested image")
+                }
+                self.call_with_confirmation(
+                    ContainerAction::ImageRemove,
+                    Some(id),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    confirmation,
+                )
+                .await
+            }
+            "stats" => {
+                self.call_runtime(ContainerAction::Stats, id, runtime_name.clone())
+                    .await
             }
             "pull_image" => {
                 self.call(

@@ -30,6 +30,8 @@ const MAX_DEPLOYMENT_NETWORKS: usize = 16;
 const MAX_STACK_NETWORKS: usize = 32;
 const MAX_DEPLOYMENT_SECRETS: usize = 32;
 const MAX_DEPLOYMENT_DEPENDENCIES: usize = 64;
+const MAX_DEPLOYMENT_COMMAND_ARGS: usize = 128;
+const MAX_DEPLOYMENT_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_REQUESTED_CAPABILITIES: usize = 32;
 const MAX_PRIVILEGED_ACCESS_REQUESTS: usize = 8;
 
@@ -648,6 +650,9 @@ pub struct ContainerDeployment {
     /// HomeKhelper identity used for storage and authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_name: Option<String>,
+    /// Optional argv override passed directly to the container runtime, never through a shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
     #[serde(default)]
     pub ports: Vec<PublishedPort>,
     #[serde(default)]
@@ -1474,6 +1479,7 @@ fn compose_catalog_entries(
                     image: service.image,
                     deployment: Some(ContainerDeployment {
                         runtime_name,
+                        command: Vec::new(),
                         ports: service.ports,
                         volumes: service.volumes,
                         networks: networks
@@ -1980,6 +1986,13 @@ impl AppsPlugin {
         validate_url(&app.url)?;
         if let Some(embed_url) = &app.embed_url {
             validate_url(embed_url)?;
+        }
+        if let Some(icon) = &app.icon {
+            if icon.contains("://") {
+                validate_url(icon)?;
+            } else if icon.is_empty() || icon.len() > 8 || icon.chars().any(char::is_control) {
+                bail!("app icon must be a short label or an HTTP(S) favicon URL")
+            }
         }
         Ok(())
     }
@@ -2888,8 +2901,21 @@ fn validate_container_deployment(deployment: &ContainerDeployment) -> Result<()>
         || deployment.requested_capabilities.len() > MAX_REQUESTED_CAPABILITIES
         || deployment.privileged_access.len() > MAX_PRIVILEGED_ACCESS_REQUESTS
         || deployment.devices.len() > 16
+        || deployment.command.len() > MAX_DEPLOYMENT_COMMAND_ARGS
     {
         return Err(anyhow!("container deployment exceeds a manifest limit"));
+    }
+    let mut command_bytes = 0usize;
+    for argument in &deployment.command {
+        if argument.is_empty() || argument.contains('\0') || argument.len() > 4096 {
+            bail!("container command argument is invalid");
+        }
+        command_bytes = command_bytes
+            .checked_add(argument.len())
+            .context("container command size overflows")?;
+        if command_bytes > MAX_DEPLOYMENT_COMMAND_BYTES {
+            bail!("container command exceeds its manifest limit");
+        }
     }
     if deployment
         .runtime_name
@@ -4884,6 +4910,7 @@ mod tests {
                 image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
                 deployment: Some(ContainerDeployment {
                     runtime_name: None,
+                    command: Vec::new(),
                     ports: Vec::new(),
                     volumes,
                     networks: Vec::new(),
@@ -4989,6 +5016,7 @@ mod tests {
             image: format!("registry.example/web@sha256:{}", "d".repeat(64)),
             deployment: Some(ContainerDeployment {
                 runtime_name: Some("public-web".into()),
+                command: Vec::new(),
                 ports: Vec::new(),
                 volumes: Vec::new(),
                 networks: Vec::new(),
@@ -5031,6 +5059,7 @@ mod tests {
             image: format!("registry.example/app@sha256:{}", "b".repeat(64)),
             deployment: Some(ContainerDeployment {
                 runtime_name: None,
+                command: Vec::new(),
                 ports: vec![PublishedPort {
                     host_port: Some(8080),
                     container_port: 8080,
@@ -5120,6 +5149,7 @@ mod tests {
             image: format!("registry.example/app@sha256:{}", "c".repeat(64)),
             deployment: Some(ContainerDeployment {
                 runtime_name: None,
+                command: Vec::new(),
                 ports: Vec::new(),
                 volumes: Vec::new(),
                 networks: Vec::new(),
@@ -5143,6 +5173,7 @@ mod tests {
         assert!(device.read_only);
         let mut deployment = ContainerDeployment {
             runtime_name: None,
+            command: Vec::new(),
             ports: Vec::new(),
             volumes: Vec::new(),
             networks: Vec::new(),
@@ -5167,6 +5198,7 @@ mod tests {
     fn dependency_conditions_must_match_declared_dependencies() {
         let mut deployment = ContainerDeployment {
             runtime_name: None,
+            command: Vec::new(),
             ports: Vec::new(),
             volumes: Vec::new(),
             networks: Vec::new(),
@@ -5238,6 +5270,7 @@ mod tests {
                 image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
                 deployment: Some(ContainerDeployment {
                     runtime_name: None,
+                    command: Vec::new(),
                     ports: Vec::new(),
                     volumes,
                     networks: Vec::new(),
@@ -6305,6 +6338,7 @@ mod tests {
                 image: format!("registry.example/jellyfin@sha256:{}", "a".repeat(64)),
                 deployment: Some(ContainerDeployment {
                     runtime_name: None,
+                    command: Vec::new(),
                     ports: Vec::new(),
                     volumes: Vec::new(),
                     networks: Vec::new(),

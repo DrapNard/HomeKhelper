@@ -348,6 +348,10 @@ vertical path is absent; **Planned** = agreed direction, not implemented.
 
 ### Remaining
 
+- **Deferred to the multinode roadmap:** Kubernetes integration and fleet-wide control belong
+  after the node membership, trust, and authorization foundations are production-ready. They are
+  not part of the Debian single-node Apps milestone.
+
 - **Done:** WireGuard helper-owned update/rollback and isolated two-VM tunnel coverage.
 - **Done:** OpenVPN typed server/client provisioning, SecretStore injection and rollback are
   exercised on a fresh isolated Debian VM.

@@ -793,7 +793,8 @@ function renderNav() {
   const root = document.querySelector('#nav');
   root.innerHTML = '';
   for (const [id, iconName, label] of orderedNavDefaults()) {
-    const requiredAdminEntry = id === 'management' && currentSubject?.roles?.includes('administrator');
+    const requiredAdminEntry =
+      id === 'management' && currentSubject?.roles?.includes('administrator');
     if ((!prefs.nav[id] && !requiredAdminEntry) || !defaultNavIsAvailable(id)) continue;
     const b = document.createElement('button');
     b.type = 'button';
@@ -846,7 +847,8 @@ function renderSettings(
   root.innerHTML = '';
   for (const [id, , label] of orderedNavDefaults()) {
     if (!defaultNavIsAvailable(id)) continue;
-    const requiredAdminEntry = id === 'management' && currentSubject?.roles?.includes('administrator');
+    const requiredAdminEntry =
+      id === 'management' && currentSubject?.roles?.includes('administrator');
     const row = document.createElement('label');
     row.className = 'setting-row setting-row--control';
     row.innerHTML = `<span>${label}${requiredAdminEntry ? ' · required for server administration' : ''}</span><input type="checkbox" ${prefs.nav[id] || requiredAdminEntry ? 'checked' : ''} ${requiredAdminEntry ? 'disabled' : ''}>`;
@@ -1202,9 +1204,7 @@ function renderApps(apps) {
   for (const app of enabled) {
     const card = document.createElement('article');
     card.className = 'app-card';
-    const icon = document.createElement('div');
-    icon.className = 'app-icon';
-    icon.textContent = (app.icon || app.name).slice(0, 1).toUpperCase();
+    const icon = createApplicationIcon(app);
     const details = document.createElement('div');
     const name = document.createElement('div');
     name.className = 'app-name';
@@ -1232,6 +1232,51 @@ function renderApps(apps) {
     card.append(icon, details, actions);
     root.append(card);
   }
+}
+
+function createApplicationIcon(app, className = 'app-icon') {
+  const container = document.createElement('div');
+  container.className = className;
+  const fallback = () => {
+    container.replaceChildren();
+    container.textContent =
+      String(app?.name || 'A')
+        .trim()
+        .slice(0, 1)
+        .toUpperCase() || 'A';
+  };
+  let source = null;
+  if (typeof app?.icon === 'string' && app.icon.includes('://')) {
+    try {
+      const url = new URL(app.icon);
+      if (['http:', 'https:'].includes(url.protocol)) source = url.href;
+    } catch {
+      // Fall back to the app's own conventional favicon path below.
+    }
+  }
+  if (!source && typeof app?.url === 'string') {
+    try {
+      const url = new URL(app.url);
+      if (['http:', 'https:'].includes(url.protocol)) {
+        source = new URL('/favicon.ico', url.origin).href;
+      }
+    } catch {
+      // A malformed launcher is rejected by apps.core; keep a safe letter fallback here.
+    }
+  }
+  if (!source) {
+    fallback();
+    return container;
+  }
+  const image = document.createElement('img');
+  image.src = source;
+  image.alt = '';
+  image.loading = 'lazy';
+  image.decoding = 'async';
+  image.referrerPolicy = 'no-referrer';
+  image.onerror = fallback;
+  container.append(image);
+  return container;
 }
 
 async function requestAppOpen(app) {
@@ -2004,140 +2049,143 @@ async function loadSettingsSection(root, label, load, render) {
 }
 
 const legacyServerSettingsButton = document.querySelector('[data-action="settings"]');
-if (legacyServerSettingsButton) legacyServerSettingsButton.onclick = async () => {
-  const root = document.querySelector('#server-settings');
-  const powerRoot = document.querySelector('#server-power');
-  const usersRoot = document.querySelector('#server-users');
-  const groupsRoot = document.querySelector('#server-groups');
-  const aclRoot = document.querySelector('#server-acl');
-  const auditRoot = document.querySelector('#server-audit');
-  const tokenRoot = document.querySelector('#server-api-token');
-  const pluginsRoot = document.querySelector('#server-plugins');
-  const generationsRoot = document.querySelector('#server-generations');
-  const themeRoot = document.querySelector('#server-theme');
-  const appsRoot = document.querySelector('#server-apps');
-  const networkRoot = document.querySelector('#server-network');
-  const oidcProviderRoot = document.querySelector('#server-oidc-provider');
-  const securityRoot = document.querySelector('#server-security');
-  const deploymentsTab = document.querySelector('[data-settings-tab="deployments"]');
-  powerRoot.replaceChildren();
-  const isAdministrator = currentSubject?.roles?.includes('administrator') === true;
-  document.querySelector('[data-settings-tab="security"]').hidden = !isAdministrator;
-  deploymentsTab.hidden = !isAdministrator;
-  root.textContent = 'Loading server information…';
-  usersRoot.replaceChildren();
-  groupsRoot.replaceChildren();
-  aclRoot.replaceChildren();
-  auditRoot.replaceChildren();
-  pluginsRoot.replaceChildren();
-  generationsRoot.replaceChildren();
-  themeRoot.replaceChildren();
-  appsRoot.replaceChildren();
-  networkRoot.replaceChildren();
-  oidcProviderRoot.replaceChildren();
-  securityRoot.replaceChildren();
-  const globalThemeNotice = document.createElement('p');
-  globalThemeNotice.className = 'ui-alert';
-  globalThemeNotice.textContent =
-    'Import a data-only JSON theme package. CSS, scripts and remote resources are intentionally rejected.';
-  const importInput = document.createElement('input');
-  importInput.type = 'file';
-  importInput.className = 'ui-file-input';
-  importInput.accept = 'application/json,.json,.hktheme';
-  importInput.onchange = async () => {
-    const file = importInput.files?.[0];
-    if (!file) return;
-    if (file.size > 1024 * 1024) {
-      toast('Theme package must be 1 MiB or smaller.');
-      return;
-    }
+if (legacyServerSettingsButton)
+  legacyServerSettingsButton.onclick = async () => {
+    const root = document.querySelector('#server-settings');
+    const powerRoot = document.querySelector('#server-power');
+    const usersRoot = document.querySelector('#server-users');
+    const groupsRoot = document.querySelector('#server-groups');
+    const aclRoot = document.querySelector('#server-acl');
+    const auditRoot = document.querySelector('#server-audit');
+    const tokenRoot = document.querySelector('#server-api-token');
+    const pluginsRoot = document.querySelector('#server-plugins');
+    const generationsRoot = document.querySelector('#server-generations');
+    const themeRoot = document.querySelector('#server-theme');
+    const appsRoot = document.querySelector('#server-apps');
+    const networkRoot = document.querySelector('#server-network');
+    const oidcProviderRoot = document.querySelector('#server-oidc-provider');
+    const securityRoot = document.querySelector('#server-security');
+    const deploymentsTab = document.querySelector('[data-settings-tab="deployments"]');
+    powerRoot.replaceChildren();
+    const isAdministrator = currentSubject?.roles?.includes('administrator') === true;
+    document.querySelector('[data-settings-tab="security"]').hidden = !isAdministrator;
+    deploymentsTab.hidden = !isAdministrator;
+    root.textContent = 'Loading server information…';
+    usersRoot.replaceChildren();
+    groupsRoot.replaceChildren();
+    aclRoot.replaceChildren();
+    auditRoot.replaceChildren();
+    pluginsRoot.replaceChildren();
+    generationsRoot.replaceChildren();
+    themeRoot.replaceChildren();
+    appsRoot.replaceChildren();
+    networkRoot.replaceChildren();
+    oidcProviderRoot.replaceChildren();
+    securityRoot.replaceChildren();
+    const globalThemeNotice = document.createElement('p');
+    globalThemeNotice.className = 'ui-alert';
+    globalThemeNotice.textContent =
+      'Import a data-only JSON theme package. CSS, scripts and remote resources are intentionally rejected.';
+    const importInput = document.createElement('input');
+    importInput.type = 'file';
+    importInput.className = 'ui-file-input';
+    importInput.accept = 'application/json,.json,.hktheme';
+    importInput.onchange = async () => {
+      const file = importInput.files?.[0];
+      if (!file) return;
+      if (file.size > 1024 * 1024) {
+        toast('Theme package must be 1 MiB or smaller.');
+        return;
+      }
+      try {
+        const packageData = JSON.parse(await file.text());
+        await json('/api/v1/themes/global', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(packageData),
+        });
+        toast('Global theme imported');
+        selectWorkspaceSection('management', 'appearance', 'Global appearance');
+      } catch (error) {
+        toast(errorMessage(error, 'Theme package could not be imported.'));
+      }
+    };
+    themeRoot.append(globalThemeNotice, importInput);
     try {
-      const packageData = JSON.parse(await file.text());
-      await json('/api/v1/themes/global', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(packageData),
-      });
-      toast('Global theme imported');
-      selectWorkspaceSection('management', 'appearance', 'Global appearance');
+      const packages = await json('/api/v1/themes/global');
+      for (const packageData of packages) {
+        const row = document.createElement('div');
+        row.className = 'setting-row';
+        const details = document.createElement('div');
+        const name = document.createElement('strong');
+        name.textContent = packageData.name;
+        const identifier = document.createElement('span');
+        identifier.textContent = packageData.id;
+        details.append(name, identifier);
+        row.append(details, document.createTextNode('Available'));
+        themeRoot.append(row);
+      }
     } catch (error) {
-      toast(errorMessage(error, 'Theme package could not be imported.'));
+      themeRoot.append(
+        document.createTextNode(errorMessage(error, 'Could not load global themes.')),
+      );
     }
+    renderApiToken(tokenRoot);
+    selectSettingsTab('overview');
+    document.querySelector('#server-settings-dialog').showModal();
+    await renderServerPower(powerRoot);
+    try {
+      const health = await json('/api/v1/health');
+      root.innerHTML = `<div class="setting-row"><span>Platform</span><strong>${health.platform.os} · ${health.platform.architecture}</strong></div><div class="setting-row"><span>Secret store</span><strong>${health.platform.secret_store}</strong></div><div class="setting-row"><span>Snapshot filesystem</span><strong>${health.platform.snapshot_fs}</strong></div>`;
+      await renderPasskeyRegistration(root);
+      renderHostFilesystemElevation(root);
+    } catch (error) {
+      root.textContent = error.message;
+    }
+    await refreshServerDirectory();
+    await Promise.all([
+      loadSettingsSection(
+        aclRoot,
+        'access rules',
+        () => json('/api/v1/policy/rules'),
+        renderAclRules,
+      ),
+      loadSettingsSection(auditRoot, 'audit log', () => json('/api/v1/audit'), renderAuditLog),
+      loadSettingsSection(
+        pluginsRoot,
+        'plugin management',
+        () => json('/api/v1/plugins/external'),
+        (plugins) => renderExternalPlugins(pluginsRoot, plugins),
+      ),
+      loadSettingsSection(
+        appsRoot,
+        'application management',
+        () => renderServerApps(appsRoot),
+        () => {},
+      ),
+      loadSettingsSection(
+        networkRoot,
+        'network provider settings',
+        () => renderServerNetwork(networkRoot),
+        () => {},
+      ),
+      loadSettingsSection(
+        oidcProviderRoot,
+        'OIDC provider settings',
+        () => renderOidcProvider(oidcProviderRoot),
+        () => {},
+      ),
+    ]);
+    if (isAdministrator) {
+      await loadSettingsSection(
+        generationsRoot,
+        'generation management',
+        () => json('/api/v1/generations/jobs'),
+        (jobs) => renderGenerationJobs(generationsRoot, jobs),
+      );
+    }
+    if (isAdministrator) await renderHostAccessPolicy(securityRoot);
   };
-  themeRoot.append(globalThemeNotice, importInput);
-  try {
-    const packages = await json('/api/v1/themes/global');
-    for (const packageData of packages) {
-      const row = document.createElement('div');
-      row.className = 'setting-row';
-      const details = document.createElement('div');
-      const name = document.createElement('strong');
-      name.textContent = packageData.name;
-      const identifier = document.createElement('span');
-      identifier.textContent = packageData.id;
-      details.append(name, identifier);
-      row.append(details, document.createTextNode('Available'));
-      themeRoot.append(row);
-    }
-  } catch (error) {
-    themeRoot.append(document.createTextNode(errorMessage(error, 'Could not load global themes.')));
-  }
-  renderApiToken(tokenRoot);
-  selectSettingsTab('overview');
-  document.querySelector('#server-settings-dialog').showModal();
-  await renderServerPower(powerRoot);
-  try {
-    const health = await json('/api/v1/health');
-    root.innerHTML = `<div class="setting-row"><span>Platform</span><strong>${health.platform.os} · ${health.platform.architecture}</strong></div><div class="setting-row"><span>Secret store</span><strong>${health.platform.secret_store}</strong></div><div class="setting-row"><span>Snapshot filesystem</span><strong>${health.platform.snapshot_fs}</strong></div>`;
-    await renderPasskeyRegistration(root);
-    renderHostFilesystemElevation(root);
-  } catch (error) {
-    root.textContent = error.message;
-  }
-  await refreshServerDirectory();
-  await Promise.all([
-    loadSettingsSection(
-      aclRoot,
-      'access rules',
-      () => json('/api/v1/policy/rules'),
-      renderAclRules,
-    ),
-    loadSettingsSection(auditRoot, 'audit log', () => json('/api/v1/audit'), renderAuditLog),
-    loadSettingsSection(
-      pluginsRoot,
-      'plugin management',
-      () => json('/api/v1/plugins/external'),
-      (plugins) => renderExternalPlugins(pluginsRoot, plugins),
-    ),
-    loadSettingsSection(
-      appsRoot,
-      'application management',
-      () => renderServerApps(appsRoot),
-      () => {},
-    ),
-    loadSettingsSection(
-      networkRoot,
-      'network provider settings',
-      () => renderServerNetwork(networkRoot),
-      () => {},
-    ),
-    loadSettingsSection(
-      oidcProviderRoot,
-      'OIDC provider settings',
-      () => renderOidcProvider(oidcProviderRoot),
-      () => {},
-    ),
-  ]);
-  if (isAdministrator) {
-    await loadSettingsSection(
-      generationsRoot,
-      'generation management',
-      () => json('/api/v1/generations/jobs'),
-      (jobs) => renderGenerationJobs(generationsRoot, jobs),
-    );
-  }
-  if (isAdministrator) await renderHostAccessPolicy(securityRoot);
-};
 
 async function renderHostAccessPolicy(root) {
   root.replaceChildren();
@@ -6909,10 +6957,7 @@ const workspaceSectionDefinitions = {
     { id: 'backup', title: 'Backup', icon: 'archive' },
     { id: 'sync', title: 'Synchronization', icon: 'sync' },
   ],
-  apps: [
-    { id: 'apps', title: 'Apps', icon: 'grid', always: true },
-    { id: 'published', title: 'Published services', icon: 'globe' },
-  ],
+  apps: [{ id: 'apps', title: 'Apps', icon: 'grid', always: true }],
   network: [
     { id: 'overview', title: 'Overview', icon: 'network', always: true },
     { id: 'dns', title: 'DNS', icon: 'globe' },
@@ -7032,6 +7077,9 @@ function pluginSectionForEntry(plugin, item) {
     ) {
       return 'storage';
     }
+    if (workspaceGroupForPlugin(plugin) === 'apps' && declaredId === 'published') {
+      return 'published';
+    }
     if (
       workspaceSectionDefinitions[workspaceGroupForPlugin(plugin)]?.some(
         (section) => section.id === declaredId,
@@ -7057,6 +7105,7 @@ function workspaceSectionsFor(workspace) {
     const declaredId = item.workspace_id.toLowerCase().replaceAll('_', '-');
     if (workspace === 'files' && ['raid', 'volumes', 'storage-volumes'].includes(declaredId))
       continue;
+    if (workspace === 'apps' && declaredId === 'published') continue;
     if (sections.some((section) => section.id === declaredId)) continue;
     const id = `plugin:${item.workspace_id}`;
     if (!custom.has(id)) {
@@ -7363,6 +7412,12 @@ async function renderDnsWorkspace(root, pages) {
       action.className = 'plugin-inline-action';
       const actionTitle = document.createElement('summary');
       actionTitle.textContent = operation.title;
+      if (operation.description) {
+        const actionDescription = document.createElement('span');
+        actionDescription.className = 'directory-secondary';
+        actionDescription.textContent = operation.description;
+        actionTitle.append(actionDescription);
+      }
       action.append(actionTitle);
       const editor = document.createElement('div');
       renderCleanOperationEditor('vpn.dns', 'VPN DNS', operation, editor, { inline: true });
@@ -7843,7 +7898,6 @@ async function renderManagementSystem(root) {
   power.className = 'settings-list';
   await renderServerPower(power);
   if (power.childElementCount) root.append(power);
-
 }
 
 async function renderManagementSecurity(root) {
@@ -10693,19 +10747,19 @@ async function renderFileBrowser(root) {
 
 function renderDockerHubDiscovery(root) {
   const section = document.createElement('section');
-  section.className = 'ui-card ui-animate-in manager-editor docker-hub-discovery';
+  section.className = 'docker-hub-discovery ui-animate-in';
   const title = document.createElement('h2');
-  title.textContent = 'Docker Hub catalog';
+  title.textContent = 'Discover apps';
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
-    'Browse public images from Docker Hub. Choose a repository and tag, then pin its immutable digest before deploying it. Selecting an image does not install or run it.';
+    'Docker Hub is the default source. Choose an image, pin its digest, then review its deployment before installing.';
   const form = document.createElement('form');
   form.className = 'manager-form';
   const queryField = managerTextField('Search Docker Hub', 'query', '', {
-    required: true,
+    required: false,
     type: 'search',
-    placeholder: 'media server, postgres, nginx…',
+    placeholder: 'Search apps, images, or publishers…',
   });
   const query = queryField.querySelector('input');
   query.maxLength = 100;
@@ -10713,21 +10767,38 @@ function renderDockerHubDiscovery(root) {
   search.type = 'submit';
   search.className = 'ui-button ui-button--primary';
   search.textContent = 'Search';
+  const categories = document.createElement('nav');
+  categories.className = 'docker-hub-categories';
+  categories.setAttribute('aria-label', 'Browse app categories');
   const results = document.createElement('div');
   results.className = 'docker-hub-results';
-  results.setAttribute('aria-label', 'Docker Hub search results');
+  results.setAttribute('aria-label', 'Available applications');
   const feedback = document.createElement('p');
   feedback.className = 'ui-alert ui-alert--danger';
   feedback.setAttribute('role', 'status');
   feedback.hidden = true;
-  form.append(queryField, search, feedback, results);
+  const resultHeading = document.createElement('h3');
+  resultHeading.className = 'docker-hub-results-heading';
+  resultHeading.textContent = 'Recommended apps';
+  form.append(queryField, search, categories, feedback, resultHeading, results);
   const selected = document.createElement('form');
-  selected.className = 'manager-form';
+  selected.className = 'manager-form docker-hub-selection';
   selected.hidden = true;
+  const backToResults = document.createElement('button');
+  backToResults.type = 'button';
+  backToResults.className = 'ui-button ui-button--ghost';
+  backToResults.classList.add('docker-hub-selection-back');
+  backToResults.textContent = 'Back to catalog';
+  backToResults.onclick = () => {
+    selected.hidden = true;
+    form.hidden = false;
+  };
   const selectedHeading = document.createElement('h3');
+  selectedHeading.className = 'docker-hub-selection-title';
   const selectedDetails = document.createElement('p');
-  selectedDetails.className = 'hint';
+  selectedDetails.className = 'hint docker-hub-selection-details';
   const tagField = managerTextField('Image tag', 'tag', 'latest', { required: true, type: 'text' });
+  tagField.classList.add('docker-hub-tag-field');
   const tagInput = tagField.querySelector('input');
   tagInput.maxLength = 128;
   tagInput.pattern = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}';
@@ -10740,15 +10811,18 @@ function renderDockerHubDiscovery(root) {
   loadTags.textContent = 'Load available tags';
   const tagStatus = document.createElement('p');
   tagStatus.className = 'hint';
+  tagStatus.hidden = true;
   tagStatus.setAttribute('role', 'status');
   tagStatus.setAttribute('aria-live', 'polite');
   const tagTools = document.createElement('div');
   tagTools.className = 'docker-hub-tag-tools';
   tagTools.append(loadTags, tagStatus, tagList);
   const nameField = managerTextField('Catalog name', 'name', '', { required: true, type: 'text' });
+  nameField.classList.add('docker-hub-name-field');
   const nameInput = nameField.querySelector('input');
   nameInput.maxLength = 128;
   const descriptionField = managerTextField('Description', 'description', '', { type: 'text' });
+  descriptionField.classList.add('docker-hub-description-field');
   const descriptionInput = descriptionField.querySelector('input');
   descriptionInput.maxLength = 2048;
   const runtimeOptions = dockerHubRuntimeOptions(visiblePluginIds);
@@ -10756,6 +10830,7 @@ function renderDockerHubDiscovery(root) {
   const runtimeField = ui.selectField('Container runtime', 'runtime', runtimeOptions, {
     value: runtimeOptions[0]?.[0] || '',
   });
+  runtimeField.classList.add('docker-hub-runtime-field');
   const runtimeSelect = runtimeField.querySelector('select');
   runtimeSelect.required = true;
   if (!runtimeAvailable) {
@@ -10768,6 +10843,7 @@ function renderDockerHubDiscovery(root) {
   }
   const runtimeNotice = document.createElement('p');
   runtimeNotice.className = 'hint';
+  runtimeNotice.classList.add('docker-hub-runtime-notice');
   runtimeNotice.textContent = runtimeAvailable
     ? ''
     : 'Install and enable Docker or Podman before adding this image to the Applications catalog.';
@@ -10777,7 +10853,8 @@ function renderDockerHubDiscovery(root) {
   resolve.className = 'ui-button ui-button--ghost';
   resolve.textContent = 'Resolve immutable digest';
   const pinResult = document.createElement('p');
-  pinResult.className = 'hint';
+  pinResult.className = 'hint docker-hub-pin-result';
+  pinResult.hidden = true;
   pinResult.setAttribute('aria-live', 'polite');
   const save = document.createElement('button');
   save.type = 'submit';
@@ -10786,17 +10863,19 @@ function renderDockerHubDiscovery(root) {
   save.disabled = true;
   const selectedFeedback = document.createElement('p');
   selectedFeedback.className = 'ui-alert ui-alert--danger';
+  selectedFeedback.classList.add('docker-hub-selection-feedback');
   selectedFeedback.setAttribute('role', 'status');
   selectedFeedback.hidden = true;
   const actions = document.createElement('div');
-  actions.className = 'dialog-actions';
+  actions.className = 'dialog-actions docker-hub-selection-actions';
   actions.append(resolve, save);
   selected.append(
+    backToResults,
     selectedHeading,
     selectedDetails,
     tagField,
-    tagTools,
     nameField,
+    tagTools,
     descriptionField,
     runtimeField,
     runtimeNotice,
@@ -10807,6 +10886,7 @@ function renderDockerHubDiscovery(root) {
 
   let selectedRepository = '';
   let resolvedImage = '';
+  let activeCategory = 'Featured';
   let searchRequestId = 0;
   let tagsRequestId = 0;
   let resolveRequestId = 0;
@@ -10816,6 +10896,37 @@ function renderDockerHubDiscovery(root) {
     target.classList.toggle('ui-alert--danger', isError);
     target.classList.toggle('ui-alert--success', !isError);
   };
+  const categoryQueries = [
+    ['Featured', ''],
+    ['Media', 'media server'],
+    ['Home automation', 'homeassistant'],
+    ['Photos', 'immich'],
+    ['Cloud', 'nextcloud'],
+    ['Productivity', 'paperless-ngx'],
+    ['Databases', 'postgres'],
+    ['Monitoring', 'prometheus'],
+  ];
+  for (const [label, categoryQuery] of categoryQueries) {
+    const category = ui.button(label, { variant: 'ghost' });
+    category.type = 'button';
+    category.setAttribute('aria-pressed', String(label === 'Featured'));
+    category.onclick = () => {
+      activeCategory = label;
+      query.value = categoryQuery;
+      for (const button of categories.querySelectorAll('button')) {
+        button.setAttribute('aria-pressed', String(button === category));
+      }
+      resultHeading.textContent = label === 'Featured' ? 'Recommended apps' : `${label} apps`;
+      form.requestSubmit();
+    };
+    categories.append(category);
+  }
+  query.addEventListener('input', () => {
+    activeCategory = null;
+    for (const button of categories.querySelectorAll('button')) {
+      button.setAttribute('aria-pressed', 'false');
+    }
+  });
   const selectRepository = (item) => {
     tagsRequestId += 1;
     resolveRequestId += 1;
@@ -10823,8 +10934,10 @@ function renderDockerHubDiscovery(root) {
     loadTags.disabled = false;
     tagList.replaceChildren();
     tagStatus.textContent = '';
+    tagStatus.hidden = true;
     selectedRepository = item.repository;
     resolvedImage = '';
+    form.hidden = true;
     selected.hidden = false;
     selectedHeading.textContent = item.repository;
     selectedDetails.textContent = `${item.official ? 'Official image' : 'Community image'} · ${item.stars} stars${item.description ? ` · ${item.description}` : ''}`;
@@ -10835,6 +10948,7 @@ function renderDockerHubDiscovery(root) {
       .slice(0, 128);
     descriptionInput.value = item.description || '';
     pinResult.textContent = '';
+    pinResult.hidden = true;
     save.disabled = true;
     status(selectedFeedback, '');
     tagInput.focus();
@@ -10842,20 +10956,46 @@ function renderDockerHubDiscovery(root) {
   form.onsubmit = async (event) => {
     event.preventDefault();
     const searchText = query.value.trim();
-    if (search.disabled || !searchText || searchText.length > 100) return;
+    if (
+      search.disabled ||
+      (!searchText && activeCategory !== 'Featured') ||
+      searchText.length > 100
+    )
+      return;
     const requestId = ++searchRequestId;
     tagsRequestId += 1;
     resolveRequestId += 1;
     selectedRepository = '';
     resolvedImage = '';
     selected.hidden = true;
+    form.hidden = false;
     resolve.disabled = false;
     search.disabled = true;
     query.disabled = true;
     results.replaceChildren();
     status(feedback, 'Searching Docker Hub…', false);
     try {
-      const matches = await pluginOperation('docker-hub.store', 'search', { query: searchText });
+      const queries =
+        activeCategory === 'Featured'
+          ? [
+              'jellyfin',
+              'immich',
+              'nextcloud',
+              'homeassistant',
+              'vaultwarden',
+              'paperless-ngx',
+              'actualbudget',
+              'adguardhome',
+            ]
+          : [searchText];
+      const pages = await Promise.all(
+        queries.map((searchQuery) =>
+          pluginOperation('docker-hub.store', 'search', { query: searchQuery }),
+        ),
+      );
+      const matches = [...new Map(pages.flat().map((item) => [item.repository, item])).values()]
+        .sort((left, right) => right.stars - left.stars)
+        .slice(0, 25);
       if (requestId !== searchRequestId) return;
       status(
         feedback,
@@ -10868,20 +11008,36 @@ function renderDockerHubDiscovery(root) {
         const row = document.createElement('article');
         row.className = 'docker-hub-result';
         const details = document.createElement('div');
+        const appIcon = document.createElement('div');
+        appIcon.className = 'docker-hub-app-icon';
+        appIcon.setAttribute('aria-hidden', 'true');
+        appIcon.textContent = (item.repository.split('/').at(-1)?.[0] || 'A').toUpperCase();
         const repository = document.createElement('strong');
         repository.textContent = item.repository;
+        const identity = document.createElement('div');
+        identity.className = 'docker-hub-identity';
+        identity.append(appIcon, repository);
+        const publisher = document.createElement('span');
+        publisher.className = 'docker-hub-publisher';
+        publisher.textContent = item.official ? 'Official image' : 'Community image';
         const summary = document.createElement('span');
-        summary.textContent = `${item.official ? 'Official' : 'Community'} · ${item.stars} stars${item.description ? ` · ${item.description}` : ''}`;
-        details.append(repository, summary);
+        summary.className = 'docker-hub-description';
+        summary.textContent = item.description || 'No description provided by the publisher.';
+        const popularity = document.createElement('span');
+        popularity.className = 'docker-hub-popularity';
+        popularity.textContent = `★ ${item.stars.toLocaleString()} stars`;
+        details.append(identity, publisher, summary, popularity);
         const choose = document.createElement('button');
         choose.type = 'button';
         choose.className = 'ui-button ui-button--ghost';
-        choose.textContent = 'Choose';
+        choose.textContent = 'View app';
         choose.setAttribute('aria-label', `Choose ${item.repository}`);
         choose.onclick = () => selectRepository(item);
         row.append(details, choose);
         results.append(row);
       }
+      resultHeading.textContent =
+        activeCategory === 'Featured' ? 'Recommended apps' : searchTextLabel(query.value);
     } catch (error) {
       if (requestId === searchRequestId) {
         status(feedback, errorMessage(error, 'Docker Hub search failed.'));
@@ -10921,9 +11077,11 @@ function renderDockerHubDiscovery(root) {
       tagStatus.textContent = options.length
         ? `${options.length} recent tag${options.length === 1 ? '' : 's'} loaded. Choose one or enter a tag manually.`
         : 'No tags were returned. You can enter a tag manually.';
+      tagStatus.hidden = false;
     } catch (error) {
       if (requestId === tagsRequestId) {
         tagStatus.textContent = errorMessage(error, 'Could not load Docker Hub tags.');
+        tagStatus.hidden = false;
       }
     } finally {
       if (requestId === tagsRequestId) loadTags.disabled = false;
@@ -10933,6 +11091,7 @@ function renderDockerHubDiscovery(root) {
     resolveRequestId += 1;
     resolvedImage = '';
     pinResult.textContent = '';
+    pinResult.hidden = true;
     save.disabled = true;
     resolve.disabled = false;
     status(selectedFeedback, '');
@@ -10949,6 +11108,7 @@ function renderDockerHubDiscovery(root) {
     save.disabled = true;
     status(selectedFeedback, 'Resolving the selected tag to its image digest…', false);
     pinResult.textContent = '';
+    pinResult.hidden = true;
     try {
       const result = await pluginOperation('docker-hub.store', 'resolve', {
         repository,
@@ -10966,6 +11126,7 @@ function renderDockerHubDiscovery(root) {
       }
       resolvedImage = result.image;
       pinResult.textContent = `Pinned image: ${resolvedImage}`;
+      pinResult.hidden = false;
       status(
         selectedFeedback,
         'Tag resolved. Review the name and description, then add the pinned definition to the catalog.',
@@ -11002,7 +11163,7 @@ function renderDockerHubDiscovery(root) {
     if (
       !id ||
       !window.confirm(
-        `Add ${name} to the Applications catalog pinned to ${resolvedImage}? This saves a definition only; you can review its deployment settings before installing it.`,
+        `Add ${name} to My apps pinned to ${resolvedImage}? You can review its deployment settings before installing it.`,
       )
     )
       return;
@@ -11025,7 +11186,8 @@ function renderDockerHubDiscovery(root) {
       }
       await pluginOperation('apps.core', 'preflight_catalog', { id });
       await pluginOperation('apps.core', 'upsert_catalog', candidate);
-      toast('Pinned image definition added to the catalog.');
+      root.dataset.appsView = 'applications';
+      toast('Added to My apps. Review its settings, then choose Install.');
       await renderAppsManager(root);
       await refresh();
     } catch (error) {
@@ -11037,7 +11199,13 @@ function renderDockerHubDiscovery(root) {
     }
   };
   section.append(title, help, form, selected);
+  queueMicrotask(() => form.requestSubmit());
   return section;
+}
+
+function searchTextLabel(value) {
+  const query = String(value || '').trim();
+  return query ? `Results for “${query}”` : 'Catalog results';
 }
 
 function dockerHubRuntimeOptions(installedPluginIds) {
@@ -11398,6 +11566,7 @@ async function renderComposeMigrationRecovery(shell) {
 }
 
 async function renderAppsManager(root) {
+  const initialAppsView = root.dataset.appsView || 'applications';
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
@@ -11406,14 +11575,14 @@ async function renderAppsManager(root) {
   const title = document.createElement('div');
   const eyebrow = document.createElement('div');
   eyebrow.className = 'eyebrow';
-  eyebrow.textContent = 'Launchers';
+  eyebrow.textContent = 'WORKLOADS';
   const h2 = document.createElement('h2');
-  h2.textContent = 'Applications';
+  h2.textContent = 'Your apps';
   title.append(eyebrow, h2);
   const add = document.createElement('button');
   add.type = 'button';
-  add.className = 'ui-button ui-button--primary';
-  add.textContent = '+ Add application';
+  add.className = 'ui-button ui-button--ghost';
+  add.textContent = 'Add launcher';
   add.onclick = () => openAppDialog();
   const headingActions = document.createElement('div');
   headingActions.className = 'header-actions';
@@ -11429,17 +11598,108 @@ async function renderAppsManager(root) {
   importCatalog.type = 'button';
   importCatalog.className = 'ui-button ui-button--ghost';
   importCatalog.textContent = 'Import catalog';
-  headingActions.append(importCatalog, importCompose, addStack, add);
+  const discoverApps = document.createElement('button');
+  discoverApps.type = 'button';
+  discoverApps.className = 'ui-button ui-button--primary';
+  discoverApps.textContent = 'Browse catalogue';
+  discoverApps.onclick = () => selectAppsView('catalog');
+  const moreActions = document.createElement('details');
+  moreActions.className = 'apps-more-actions';
+  const moreSummary = document.createElement('summary');
+  moreSummary.className = 'ui-button ui-button--ghost';
+  moreSummary.textContent = 'More actions';
+  const moreMenu = document.createElement('div');
+  moreMenu.className = 'apps-more-actions-menu';
+  moreMenu.append(add, addStack, importCompose, importCatalog);
+  moreActions.append(moreSummary, moreMenu);
+  moreActions.addEventListener('click', (event) => {
+    if (event.target.closest('button')) moreActions.open = false;
+  });
+  headingActions.append(discoverApps, moreActions);
   heading.append(title, headingActions);
+  const runtimeOperations = await loadRuntimeOperationSets();
+  const views = document.createElement('div');
+  views.className = 'admin-directory-switch apps-workspace-switch';
+  views.setAttribute('role', 'tablist');
+  views.setAttribute('aria-label', 'Apps sections');
+  const applicationsView = document.createElement('section');
+  applicationsView.className = 'apps-workspace-view';
+  applicationsView.setAttribute('role', 'tabpanel');
+  applicationsView.setAttribute('aria-label', 'My apps');
+  const catalogView = document.createElement('section');
+  catalogView.className = 'apps-workspace-view';
+  catalogView.setAttribute('role', 'tabpanel');
+  catalogView.setAttribute('aria-label', 'Application catalog');
+  catalogView.hidden = true;
+  const containersView = document.createElement('section');
+  containersView.className = 'apps-workspace-view';
+  containersView.setAttribute('role', 'tabpanel');
+  containersView.setAttribute('aria-label', 'Container management');
+  containersView.hidden = true;
+  const publishedView = document.createElement('section');
+  publishedView.className = 'apps-workspace-view';
+  publishedView.setAttribute('role', 'tabpanel');
+  publishedView.setAttribute('aria-label', 'Published services');
+  publishedView.hidden = true;
+  let publishedLoaded = false;
+  const publishedPages = pluginPages().filter(
+    ([plugin, item]) =>
+      workspaceGroupForPlugin(plugin) === 'apps' &&
+      pluginSectionForEntry(plugin, item) === 'published',
+  );
+  let containersLoaded = false;
+  const viewButtons = [];
+  const selectAppsView = (selectedView) => {
+    root.dataset.appsView = selectedView;
+    const showCatalog = selectedView === 'catalog';
+    const showContainers = selectedView === 'containers';
+    const showPublished = selectedView === 'published';
+    applicationsView.hidden = showCatalog || showContainers || showPublished;
+    catalogView.hidden = !showCatalog;
+    containersView.hidden = !showContainers;
+    publishedView.hidden = !showPublished;
+    discoverApps.hidden = showCatalog || (apps.length === 0 && catalog.length === 0);
+    moreActions.open = false;
+    for (const [view, button] of viewButtons) {
+      button.setAttribute('aria-pressed', String(view === selectedView));
+    }
+    if (showContainers && !containersLoaded) {
+      containersLoaded = true;
+      renderContainerManagement(containersView, runtimeOperations, runtimeNetworks).catch(
+        (error) => {
+          containersLoaded = false;
+          renderPluginError(containersView, error);
+        },
+      );
+    }
+    if (showPublished && !publishedLoaded) {
+      publishedLoaded = true;
+      renderPluginCategoryWorkspace('apps', 'published', publishedView);
+    }
+  };
+  for (const [view, label] of [
+    ['applications', 'My apps'],
+    ['catalog', 'Discover & install'],
+    ...(runtimeSupports(runtimeOperations, 'docker', 'list') ||
+    runtimeSupports(runtimeOperations, 'podman', 'list')
+      ? [['containers', 'Containers']]
+      : []),
+    ...(publishedPages.length ? [['published', 'Published services']] : []),
+  ]) {
+    const button = ui.button(label, { variant: 'ghost' });
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-pressed', String(view === 'applications'));
+    button.onclick = () => selectAppsView(view);
+    viewButtons.push([view, button]);
+    views.append(button);
+  }
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
-    'Application launchers are personal entry points to services you are allowed to use. Removing a launcher does not delete an app workload.';
-  shell.append(heading, intro);
-  await renderComposeMigrationRecovery(shell);
-  if (visiblePluginIds?.has('docker-hub.store')) {
-    shell.append(renderDockerHubDiscovery(root));
-  }
+    'Install and manage workloads here. Dashboard shortcuts remain separate, so removing one never removes its running app.';
+  applicationsView.append(intro);
+  shell.append(heading, views, applicationsView, catalogView, containersView, publishedView);
+  await renderComposeMigrationRecovery(applicationsView);
   const apps = await json('/api/v1/plugins/apps.core/operations/list', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -11448,7 +11708,6 @@ async function renderAppsManager(root) {
   let stacks = [];
   let catalog = [];
   const runtimeNetworks = [];
-  const runtimeOperations = await loadRuntimeOperationSets();
   try {
     stacks = await pluginOperation('apps.core', 'list_stacks', {});
   } catch (error) {
@@ -11475,6 +11734,8 @@ async function renderAppsManager(root) {
       if (error.status !== 403) throw error;
     }
   }
+  const catalogIds = new Set(catalog.map((entry) => entry.id));
+  const launcherApps = apps.filter((app) => !catalogIds.has(app.id));
   const grid = document.createElement('div');
   grid.className = 'admin-table-wrap';
   const table = document.createElement('table');
@@ -11485,9 +11746,9 @@ async function renderAppsManager(root) {
     '<tr><th scope="col">Application</th><th scope="col">Address</th><th scope="col">Visibility</th><th scope="col">Actions</th></tr>';
   table.append(thead, document.createElement('tbody'));
   const body = table.tBodies[0];
-  const search = ui.textField('Search apps', 'app-launcher-search', {
+  const search = ui.textField('Search shortcuts', 'app-launcher-search', {
     type: 'search',
-    placeholder: 'Search applications…',
+    placeholder: 'Name or address…',
   });
   search.classList.add('admin-directory-search');
   search.querySelector('input').oninput = (event) => {
@@ -11495,21 +11756,40 @@ async function renderAppsManager(root) {
     for (const row of body.rows)
       row.hidden = needle && !row.textContent.toLocaleLowerCase().includes(needle);
   };
-  if (!apps.length) {
-    const empty = document.createElement('p');
-    empty.className = 'empty-app';
-    empty.textContent =
-      'No application launchers yet. Add one when an authorized app is available.';
-    shell.append(empty);
+  if (!apps.length && !catalog.length) {
+    const empty = ui.emptyState(
+      'Nothing here yet',
+      'Install an app from the catalogue or add a shortcut to a service you already run.',
+      { icon: 'apps' },
+    );
+    const emptyActions = document.createElement('div');
+    emptyActions.className = 'app-manager-controls';
+    const emptyDiscover = ui.button('Browse catalogue', { variant: 'primary' });
+    emptyDiscover.type = 'button';
+    emptyDiscover.onclick = () => selectAppsView('catalog');
+    const emptyLauncher = ui.button('Add launcher', { variant: 'ghost' });
+    emptyLauncher.type = 'button';
+    emptyLauncher.onclick = () => openAppDialog();
+    emptyActions.append(emptyDiscover, emptyLauncher);
+    empty.append(emptyActions);
+    applicationsView.append(empty);
+  } else if (launcherApps.length) {
+    const shortcutsHeading = document.createElement('div');
+    shortcutsHeading.className = 'section-title';
+    const shortcutsTitle = document.createElement('h2');
+    shortcutsTitle.textContent = 'Shortcuts';
+    const shortcutsHint = document.createElement('span');
+    shortcutsHint.className = 'hint';
+    shortcutsHint.textContent = 'Links to services on your Home dashboard';
+    shortcutsHeading.append(shortcutsTitle, shortcutsHint);
+    applicationsView.append(shortcutsHeading, search, grid);
   }
-  for (const app of apps.sort((left, right) => left.name.localeCompare(right.name))) {
+  for (const app of launcherApps.sort((left, right) => left.name.localeCompare(right.name))) {
     const row = body.insertRow();
     row.className = app.enabled ? '' : 'disabled';
     const top = document.createElement('div');
     top.className = 'app-manager-top';
-    const icon = document.createElement('div');
-    icon.className = 'app-icon';
-    icon.textContent = (app.icon || app.name).slice(0, 1).toUpperCase();
+    const icon = createApplicationIcon(app);
     const details = document.createElement('div');
     const name = document.createElement('strong');
     name.textContent = app.name;
@@ -11596,29 +11876,57 @@ async function renderAppsManager(root) {
     : 'Create an isolated application stack.';
   addStack.onclick = () => renderStackEditor(root, apps, catalog, runtimeOperations);
   importCompose.onclick = () => renderComposeImportEditor(root, runtimeOperations);
-  importCatalog.onclick = () => renderCatalogImportEditor(root);
-  shell.append(search, grid);
+  importCatalog.onclick = () => {
+    root.dataset.appsView = 'applications';
+    renderCatalogImportEditor(root);
+  };
   grid.append(table);
+  if (visiblePluginIds?.has('docker-hub.store')) {
+    catalogView.append(renderDockerHubDiscovery(root));
+  } else {
+    catalogView.append(
+      ui.emptyState(
+        'Docker Hub source unavailable',
+        'The Docker Hub catalog provider is not installed or is not available to this account.',
+        { icon: 'apps' },
+      ),
+    );
+  }
   if (catalog.length) {
-    const catalogHeading = document.createElement('div');
-    catalogHeading.className = 'section-title';
-    const catalogTitle = document.createElement('h2');
-    catalogTitle.textContent = 'Catalog';
-    const catalogHint = document.createElement('span');
-    catalogHint.className = 'hint';
-    catalogHint.textContent = 'Declarative workload definitions';
-    catalogHeading.append(catalogTitle, catalogHint);
+    const savedHeading = document.createElement('div');
+    savedHeading.className = 'section-title';
+    const savedTitle = document.createElement('h2');
+    savedTitle.textContent = 'Workloads';
+    const savedHint = document.createElement('span');
+    savedHint.className = 'hint';
+    savedHint.textContent = 'Installed apps and definitions ready to install';
+    savedHeading.append(savedTitle, savedHint);
     const catalogGrid = document.createElement('section');
     catalogGrid.className = 'apps-manager-grid';
     for (const entry of catalog.sort((left, right) => left.name.localeCompare(right.name))) {
       const card = document.createElement('article');
-      card.className = 'ui-card ui-card--interactive ui-animate-in app-manager-card';
+      card.className = 'ui-card ui-animate-in app-manager-card app-manager-definition';
+      const installedApp = apps.find((app) => app.id === entry.id);
+      const installed = Boolean(installedApp);
+      const identity = document.createElement('div');
+      identity.className = 'app-manager-top';
+      const icon = createApplicationIcon(
+        { ...entry, url: installedApp?.url || installedApp?.embed_url },
+        'app-icon app-manager-icon',
+      );
+      const identityText = document.createElement('div');
       const name = document.createElement('strong');
       name.textContent = entry.name;
+      const state = document.createElement('span');
+      state.className = installed ? 'app-manager-state is-installed' : 'app-manager-state';
+      state.textContent = installed ? 'Installed' : 'Ready to install';
+      identityText.append(name, state);
+      identity.append(icon, identityText);
       const metadata = document.createElement('span');
       metadata.textContent = entry.package
         ? `${entry.runtime} · ${entry.package.image}`
         : `${entry.runtime} · metadata only`;
+      metadata.className = 'app-manager-definition-image';
       const description = document.createElement('span');
       description.textContent = entry.description;
       const controls = document.createElement('div');
@@ -11626,7 +11934,7 @@ async function renderAppsManager(root) {
       const deploy = document.createElement('button');
       deploy.type = 'button';
       deploy.className = 'ui-button ui-button--primary';
-      deploy.textContent = 'Deploy';
+      deploy.textContent = 'Install';
       const deploymentOperations = [
         'pull_image',
         'create',
@@ -11661,11 +11969,10 @@ async function renderAppsManager(root) {
           toast(errorMessage(error, 'Could not load user and group choices.'));
         }
       };
-      const installed = apps.some((app) => app.id === entry.id);
       const edit = document.createElement('button');
       edit.type = 'button';
       edit.className = 'ui-button ui-button--ghost';
-      edit.textContent = 'Edit definition';
+      edit.textContent = 'Configure';
       edit.title = installed
         ? 'Edit the definition and safely replace the installed workload.'
         : 'Edit this catalog definition.';
@@ -11798,7 +12105,7 @@ async function renderAppsManager(root) {
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'ui-button ui-button--danger';
-      remove.textContent = 'Remove';
+      remove.textContent = 'Remove definition';
       remove.onclick = async () => {
         if (!window.confirm(`Remove catalog entry ${entry.name}? No workload will be deleted.`))
           return;
@@ -11812,11 +12119,20 @@ async function renderAppsManager(root) {
           remove.disabled = false;
         }
       };
-      controls.append(deploy, edit, update, retireData, retireSources, remove);
-      card.append(name, metadata, description, controls);
+      if (installedApp) {
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'ui-button ui-button--ghost';
+        open.textContent = 'Open';
+        open.onclick = () => openApplication(installedApp);
+        controls.append(open);
+      }
+      if (!installed) controls.append(deploy);
+      controls.append(edit, update, retireData, retireSources, remove);
+      card.append(identity, metadata, description, controls);
       catalogGrid.append(card);
     }
-    shell.append(catalogHeading, catalogGrid);
+    applicationsView.append(savedHeading, catalogGrid);
   }
   if (stacks.length) {
     const stackHeading = document.createElement('div');
@@ -11934,48 +12250,371 @@ async function renderAppsManager(root) {
       card.append(name, metadata, controls);
       stackGrid.append(card);
     }
-    shell.append(stackHeading, stackGrid);
-  }
-  if (runtimeNetworks.length) {
-    const networksHeading = document.createElement('div');
-    networksHeading.className = 'section-title';
-    const networksTitle = document.createElement('h2');
-    networksTitle.textContent = 'Runtime networks';
-    const networksHint = document.createElement('span');
-    networksHint.className = 'hint';
-    networksHint.textContent =
-      'On-demand inventory; network details stay with the runtime provider';
-    networksHeading.append(networksTitle, networksHint);
-    const networksGrid = document.createElement('section');
-    networksGrid.className = 'apps-manager-grid';
-    for (const { runtime, networks } of runtimeNetworks) {
-      const card = document.createElement('article');
-      card.className = 'ui-card ui-card--interactive ui-animate-in app-manager-card';
-      const name = document.createElement('strong');
-      name.textContent =
-        runtime === 'apple_container'
-          ? 'Apple Container'
-          : runtime[0].toUpperCase() + runtime.slice(1);
-      const detail = document.createElement('span');
-      detail.textContent = networks.length
-        ? `${networks.length} network${networks.length === 1 ? '' : 's'} · ${networks.join(', ')}`
-        : 'No user-defined networks';
-      const controls = document.createElement('div');
-      controls.className = 'app-manager-controls';
-      const manage = document.createElement('button');
-      manage.type = 'button';
-      manage.className = 'ui-button ui-button--ghost';
-      manage.textContent = 'Manage runtime';
-      manage.onclick = () =>
-        selectPluginPage(runtimePluginId(runtime), `${name.textContent} runtime`);
-      controls.append(manage);
-      card.append(name, detail, controls);
-      networksGrid.append(card);
-    }
-    shell.append(networksHeading, networksGrid);
+    applicationsView.append(stackHeading, stackGrid);
   }
   enhancePluginTables(shell);
   root.append(shell);
+  selectAppsView(
+    viewButtons.some(([view]) => view === initialAppsView) ? initialAppsView : 'applications',
+  );
+}
+
+async function renderContainerManagement(root, runtimeOperations, runtimeNetworks = []) {
+  root.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Runtime resources';
+  const viewSwitch = document.createElement('div');
+  viewSwitch.className = 'admin-directory-switch';
+  const containerTab = ui.button('Containers', { variant: 'ghost' });
+  containerTab.type = 'button';
+  containerTab.setAttribute('aria-pressed', 'true');
+  const imageTab = ui.button('Images', { variant: 'ghost' });
+  imageTab.type = 'button';
+  imageTab.hidden = !['docker', 'podman'].some((runtime) =>
+    runtimeSupports(runtimeOperations, runtime, 'list_images'),
+  );
+  imageTab.setAttribute('aria-pressed', 'false');
+  const networksTab = ui.button('Networks', { variant: 'ghost' });
+  networksTab.type = 'button';
+  networksTab.hidden = !runtimeNetworks.length;
+  networksTab.setAttribute('aria-pressed', 'false');
+  viewSwitch.append(containerTab, imageTab, networksTab);
+  const refreshButton = ui.button('Refresh', { variant: 'ghost', icon: 'refresh' });
+  refreshButton.type = 'button';
+  heading.append(title, refreshButton);
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  intro.textContent =
+    'Inspect workloads and runtime resources. HomeKhelper checks your access before each action.';
+  const search = ui.textField('Search containers', 'container-inventory-search', {
+    type: 'search',
+    placeholder: 'Name, image, state…',
+  });
+  search.classList.add('admin-directory-search');
+  const searchInput = search.querySelector('input');
+  const tableWrap = document.createElement('div');
+  tableWrap.className = 'admin-table-wrap';
+  const table = document.createElement('table');
+  table.className = 'admin-table';
+  table.innerHTML =
+    '<thead><tr><th scope="col">Runtime</th><th scope="col">Container</th><th scope="col">Image</th><th scope="col">State</th><th scope="col">Ports</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
+  tableWrap.append(table);
+  const body = table.tBodies[0];
+  let activeInventory = 'containers';
+  const status = document.createElement('p');
+  status.className = 'hint';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  root.append(heading, viewSwitch, intro, search, status, tableWrap);
+
+  const showRuntimeResult = (titleText, result) => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'ui-dialog container-result-dialog';
+    const card = document.createElement('section');
+    card.className = 'ui-card';
+    const dialogTitle = document.createElement('h2');
+    dialogTitle.textContent = titleText;
+    const output = document.createElement('pre');
+    output.className = 'code-preview';
+    output.textContent =
+      typeof result?.output === 'string'
+        ? result.output.slice(0, 128 * 1024)
+        : JSON.stringify(result, null, 2).slice(0, 128 * 1024);
+    const close = ui.button('Close', { variant: 'ghost' });
+    close.type = 'button';
+    close.onclick = () => dialog.close();
+    card.append(dialogTitle, output, close);
+    dialog.append(card);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
+  };
+
+  const load = async () => {
+    activeInventory = 'containers';
+    title.textContent = 'Containers';
+    searchInput.placeholder = 'Name, image, state…';
+    search.firstChild.textContent = 'Search containers';
+    containerTab.setAttribute('aria-pressed', 'true');
+    imageTab.setAttribute('aria-pressed', 'false');
+    networksTab.setAttribute('aria-pressed', 'false');
+    table.tHead.rows[0].innerHTML =
+      '<th scope="col">Runtime</th><th scope="col">Container</th><th scope="col">Image</th><th scope="col">State</th><th scope="col">Ports</th><th scope="col">Actions</th>';
+    refreshButton.disabled = true;
+    body.replaceChildren();
+    status.textContent = 'Loading container inventory…';
+    let visible = 0;
+    try {
+      for (const runtime of ['docker', 'podman']) {
+        if (!runtimeSupports(runtimeOperations, runtime, 'list')) continue;
+        const pluginId = runtimePluginId(runtime);
+        let records;
+        try {
+          records = parseRuntimeJsonRecords(
+            await pluginOperation(pluginId, 'list', {}),
+            'container',
+          );
+        } catch (error) {
+          if (error.status === 403) continue;
+          throw error;
+        }
+        for (const record of records) {
+          const namesValue = record.Names ?? record.Name ?? record.name ?? record.names;
+          const name =
+            (Array.isArray(namesValue) ? namesValue : [namesValue])
+              .filter((value) => typeof value === 'string')
+              .map((value) => value.trim().replace(/^\/+/, ''))
+              .filter(Boolean)[0] || 'Unnamed container';
+          const containerId = String(record.ID ?? record.Id ?? record.id ?? '');
+          if (!/^[a-f\d]{12,64}$/i.test(containerId)) continue;
+          const image = String(record.Image ?? record.image ?? 'Unknown image');
+          const state = String(
+            record.State ?? record.state ?? record.Status ?? record.status ?? 'Unknown',
+          );
+          const portsValue = record.Ports ?? record.ports ?? '';
+          const ports = Array.isArray(portsValue)
+            ? portsValue
+                .map((port) => (typeof port === 'string' ? port : JSON.stringify(port)))
+                .join(', ')
+            : String(portsValue);
+          const row = body.insertRow();
+          row.dataset.search = `${runtime} ${name} ${image} ${state} ${ports}`.toLocaleLowerCase();
+          const runtimeCell = row.insertCell();
+          runtimeCell.textContent = runtime === 'docker' ? 'Docker' : 'Podman';
+          const nameCell = row.insertCell();
+          const nameText = document.createElement('strong');
+          nameText.textContent = name;
+          const idText = document.createElement('small');
+          idText.textContent = containerId.slice(0, 12);
+          nameCell.append(nameText, document.createElement('br'), idText);
+          row.insertCell().textContent = image;
+          row.insertCell().textContent = state;
+          row.insertCell().textContent = ports || 'Private';
+          const actions = document.createElement('div');
+          actions.className = 'app-manager-controls';
+          const target = { id: containerId };
+          const runAction = async (operation, label, destructive = false) => {
+            if (
+              destructive &&
+              !window.confirm(`Remove container ${name}? Its managed data is retained.`)
+            )
+              return;
+            const button = actions.querySelector(`[data-container-action="${operation}"]`);
+            if (button) button.disabled = true;
+            try {
+              if (['logs', 'inspect', 'stats'].includes(operation)) {
+                const result = await pluginOperation(pluginId, operation, target);
+                showRuntimeResult(`${label} · ${name}`, result);
+              } else {
+                await pluginOperation(pluginId, operation, target);
+                toast(`${label} completed for ${name}.`);
+                await load();
+              }
+            } catch (error) {
+              toast(errorMessage(error, `Could not ${label.toLocaleLowerCase()} ${name}.`));
+              if (button) button.disabled = false;
+            }
+          };
+          const addAction = (operation, label, requiredCapability, destructive = false) => {
+            if (!runtimeSupports(runtimeOperations, runtime, operation)) return;
+            const button = ui.button(label, { variant: destructive ? 'danger' : 'ghost' });
+            button.type = 'button';
+            button.dataset.containerAction = operation;
+            button.title = `HomeKhelper will check ${requiredCapability} before this operation.`;
+            button.onclick = () => runAction(operation, label, destructive);
+            actions.append(button);
+          };
+          const stateLower = state.toLocaleLowerCase();
+          addAction(
+            stateLower.includes('up') || stateLower.includes('running') ? 'stop' : 'start',
+            stateLower.includes('up') || stateLower.includes('running') ? 'Stop' : 'Start',
+            'containers.manage',
+          );
+          addAction('restart', 'Restart', 'containers.manage');
+          addAction('logs', 'Logs', 'containers.logs.view');
+          addAction('inspect', 'Details', 'containers.view');
+          addAction('stats', 'Resources', 'containers.stats.view');
+          addAction('remove', 'Remove', 'containers.manage', true);
+          row.insertCell().append(actions);
+          visible += 1;
+        }
+      }
+      status.textContent = visible
+        ? `${visible} container${visible === 1 ? '' : 's'} available from your authorized runtimes.`
+        : 'No containers are visible, or Docker/Podman inventory access is not available for this account.';
+    } finally {
+      refreshButton.disabled = false;
+    }
+  };
+  const loadImages = async () => {
+    activeInventory = 'images';
+    title.textContent = 'Images';
+    searchInput.placeholder = 'Repository, tag, digest…';
+    search.firstChild.textContent = 'Search images';
+    containerTab.setAttribute('aria-pressed', 'false');
+    imageTab.setAttribute('aria-pressed', 'true');
+    networksTab.setAttribute('aria-pressed', 'false');
+    table.tHead.rows[0].innerHTML =
+      '<th scope="col">Runtime</th><th scope="col">Repository</th><th scope="col">Digest</th><th scope="col">Image ID</th><th scope="col">Size</th><th scope="col">Created</th><th scope="col">Actions</th>';
+    refreshButton.disabled = true;
+    body.replaceChildren();
+    status.textContent = 'Loading local images…';
+    let visible = 0;
+    try {
+      for (const runtime of ['docker', 'podman']) {
+        if (!runtimeSupports(runtimeOperations, runtime, 'list_images')) continue;
+        let records;
+        try {
+          records = parseRuntimeJsonRecords(
+            await pluginOperation(runtimePluginId(runtime), 'list_images', {}),
+            'image',
+          );
+        } catch (error) {
+          if (error.status === 403) continue;
+          throw error;
+        }
+        for (const record of records) {
+          const namesValue =
+            record.Repository ?? record.repository ?? record.Names ?? record.Name ?? record.name;
+          const repository =
+            (Array.isArray(namesValue) ? namesValue : [namesValue])
+              .filter((value) => typeof value === 'string')
+              .map((value) => value.trim())
+              .filter(Boolean)[0] || 'Unknown image';
+          const tag = String(record.Tag ?? record.tag ?? '');
+          const digest = String(record.Digest ?? record.digest ?? '');
+          const imageId = String(record.ID ?? record.Id ?? record.id ?? '');
+          const size = String(record.Size ?? record.size ?? '');
+          const created = String(record.CreatedAt ?? record.Created ?? record.created ?? '');
+          const row = body.insertRow();
+          row.dataset.search =
+            `${runtime} ${repository} ${tag} ${digest} ${imageId} ${size} ${created}`.toLocaleLowerCase();
+          row.insertCell().textContent = runtime === 'docker' ? 'Docker' : 'Podman';
+          row.insertCell().textContent =
+            tag && tag !== '<none>' ? `${repository}:${tag}` : repository;
+          row.insertCell().textContent = digest || 'Digest unavailable';
+          row.insertCell().textContent = imageId;
+          row.insertCell().textContent = size;
+          row.insertCell().textContent = created;
+          const actions = document.createElement('div');
+          actions.className = 'app-manager-controls';
+          const normalizedImageId = imageId.replace(/^sha256:/, '');
+          if (
+            runtimeSupports(runtimeOperations, runtime, 'remove_image') &&
+            /^[a-f\d]{64}$/i.test(normalizedImageId)
+          ) {
+            const remove = ui.button('Remove image', { variant: 'danger' });
+            remove.type = 'button';
+            remove.title =
+              'Remove this unused image. Runtime refuses if a container still uses it.';
+            remove.onclick = async () => {
+              const phrase = `REMOVE IMAGE sha256:${normalizedImageId}`;
+              if (
+                window.prompt(
+                  `This removes ${repository}${tag ? `:${tag}` : ''} from the local runtime. It does not remove containers or managed volumes. Type exactly:\n\n${phrase}`,
+                ) !== phrase
+              ) {
+                return;
+              }
+              remove.disabled = true;
+              try {
+                await pluginOperation(runtimePluginId(runtime), 'remove_image', {
+                  id: normalizedImageId,
+                  confirmation: phrase,
+                });
+                toast(`Removed image ${repository}${tag ? `:${tag}` : ''}.`);
+                await loadImages();
+              } catch (error) {
+                toast(errorMessage(error, 'Could not remove this image.'));
+                remove.disabled = false;
+              }
+            };
+            actions.append(remove);
+          }
+          row.insertCell().append(actions);
+          visible += 1;
+        }
+      }
+      status.textContent = visible
+        ? `${visible} local image${visible === 1 ? '' : 's'} available from your authorized runtimes.`
+        : 'No local images are visible, or image inventory access is not available for this account.';
+    } finally {
+      refreshButton.disabled = false;
+    }
+  };
+  const loadNetworks = async () => {
+    activeInventory = 'networks';
+    title.textContent = 'Networks';
+    searchInput.placeholder = 'Runtime or network name…';
+    search.firstChild.textContent = 'Search networks';
+    containerTab.setAttribute('aria-pressed', 'false');
+    imageTab.setAttribute('aria-pressed', 'false');
+    networksTab.setAttribute('aria-pressed', 'true');
+    table.tHead.rows[0].innerHTML =
+      '<th scope="col">Runtime</th><th scope="col">Network</th><th scope="col">Details</th>';
+    refreshButton.disabled = true;
+    body.replaceChildren();
+    status.textContent = 'Loading runtime networks…';
+    let visible = 0;
+    try {
+      for (const runtime of ['docker', 'podman', 'apple_container']) {
+        if (!runtimeSupports(runtimeOperations, runtime, 'list_networks')) continue;
+        let networks;
+        try {
+          networks = parseRuntimeNetworkNames(
+            await pluginOperation(runtimePluginId(runtime), 'list_networks', {}),
+          );
+        } catch (error) {
+          if (error.status === 403) continue;
+          throw error;
+        }
+        for (const network of networks) {
+          const row = body.insertRow();
+          row.dataset.search = `${runtime} ${network}`.toLocaleLowerCase();
+          row.insertCell().textContent =
+            runtime === 'apple_container'
+              ? 'Apple Container'
+              : runtime[0].toUpperCase() + runtime.slice(1);
+          row.insertCell().textContent = network;
+          row.insertCell().textContent = 'Managed by the container runtime';
+          visible += 1;
+        }
+      }
+      status.textContent = visible
+        ? `${visible} network${visible === 1 ? '' : 's'} from authorized runtimes.`
+        : 'No runtime networks are visible for this account.';
+    } finally {
+      refreshButton.disabled = false;
+    }
+  };
+  search.querySelector('input').oninput = (event) => {
+    const needle = event.currentTarget.value.trim().toLocaleLowerCase();
+    for (const row of body.rows) row.hidden = needle && !row.dataset.search.includes(needle);
+  };
+  refreshButton.onclick = () =>
+    (activeInventory === 'images'
+      ? loadImages()
+      : activeInventory === 'networks'
+        ? loadNetworks()
+        : load()
+    ).catch((error) => {
+      status.textContent = errorMessage(error, `Could not load ${activeInventory} inventory.`);
+    });
+  containerTab.onclick = () =>
+    load().catch((error) => {
+      status.textContent = errorMessage(error, 'Could not load container inventory.');
+    });
+  imageTab.onclick = () =>
+    loadImages().catch((error) => {
+      status.textContent = errorMessage(error, 'Could not load local images.');
+    });
+  networksTab.onclick = () =>
+    loadNetworks().catch((error) => {
+      status.textContent = errorMessage(error, 'Could not load runtime networks.');
+    });
+  await load();
 }
 
 function managedVolumeRetirementReceiptMatches(copy, entryId, volume) {
@@ -12288,6 +12927,9 @@ function buildInstalledStackComposeDocument(stack, catalog) {
     }
     const deployment = entry.package.deployment || {};
     const service = { image };
+    if (Array.isArray(deployment.command) && deployment.command.length) {
+      service.command = deployment.command;
+    }
     const serviceNetworks = new Set(
       (deployment.networks || []).map((network) => network?.name).filter(Boolean),
     );
@@ -13652,10 +14294,368 @@ function createDeploymentAccessFieldset() {
   return fieldset;
 }
 
+function renderCatalogComposeControls(deployment, runtime) {
+  const root = document.createElement('section');
+  root.className = 'catalog-compose-controls';
+  const heading = document.createElement('h3');
+  heading.textContent = 'Compose configuration';
+  const help = document.createElement('p');
+  help.className = 'hint';
+  help.textContent =
+    'Adjust supported Compose service settings before deployment. Secrets stay in SecretStore and storage uses HomeKhelper-managed roots. Host device access requires a separate elevated confirmation.';
+  root.append(heading, help);
+  const runtimeName = managerTextField(
+    'Container name (optional)',
+    'runtime_name',
+    deployment.runtime_name || '',
+    { pattern: '[A-Za-z0-9][A-Za-z0-9_.-]{0,127}' },
+  );
+  const command = managerTextField(
+    'Command arguments (one per line)',
+    'command',
+    Array.isArray(deployment.command) ? deployment.command.join('\n') : '',
+    { multiline: true, placeholder: 'Leave empty to use the image defaults.' },
+  );
+  command.querySelector('textarea').rows = 3;
+  root.append(runtimeName, command);
+
+  const addList = (title, addLabel, initialRows, renderRow) => {
+    const fieldset = document.createElement('fieldset');
+    fieldset.className = 'manager-fieldset compose-option-list';
+    const legend = document.createElement('legend');
+    legend.textContent = title;
+    const rows = document.createElement('div');
+    rows.className = 'compose-option-rows';
+    const add = ui.button(addLabel, { variant: 'ghost', icon: 'plus' });
+    add.type = 'button';
+    const appendRow = (value = {}) => {
+      const row = renderRow(value, () => row.remove());
+      row.classList.add('compose-option-row');
+      rows.append(row);
+    };
+    for (const value of initialRows || []) appendRow(value);
+    add.onclick = () => appendRow({});
+    fieldset.append(legend, rows, add);
+    root.append(fieldset);
+    return () => [...rows.children].map((row) => row.readValue());
+  };
+  const field = (row, label, name, value, options = {}) => {
+    const control = options.choices
+      ? document.createElement('select')
+      : document.createElement('input');
+    control.className = 'ui-field-control';
+    control.name = name;
+    if (options.choices) {
+      for (const [choice, text] of options.choices) control.add(new Option(text, choice));
+    } else {
+      control.type = options.checkbox ? 'checkbox' : options.type || 'text';
+      if (options.min != null) control.min = String(options.min);
+      if (options.max != null) control.max = String(options.max);
+      if (options.placeholder) control.placeholder = options.placeholder;
+    }
+    if (options.checkbox) control.checked = Boolean(value);
+    else if (value != null && !options.choices) control.value = String(value);
+    else if (options.choices && value != null) control.value = String(value);
+    const labelNode = document.createElement('label');
+    labelNode.className = options.checkbox ? 'check-label' : 'ui-field';
+    if (options.checkbox) {
+      labelNode.append(control, document.createTextNode(` ${label}`));
+    } else {
+      labelNode.append(document.createTextNode(label), control);
+    }
+    row.append(labelNode);
+    return control;
+  };
+  const makeRow = (fields) => (value, remove) => {
+    const row = document.createElement('div');
+    for (const definition of fields) {
+      const control = field(row, ...definition(value));
+      if (definition.key) control.dataset.composeField = definition.key;
+    }
+    const removeButton = ui.button('Remove', { variant: 'ghost', icon: 'close' });
+    removeButton.type = 'button';
+    removeButton.onclick = remove;
+    row.append(removeButton);
+    row.readValue = () =>
+      Object.fromEntries(
+        [...row.querySelectorAll('[data-compose-field]')].map((control) => [
+          control.dataset.composeField,
+          control.type === 'checkbox' ? control.checked : control.value.trim(),
+        ]),
+      );
+    return row;
+  };
+  const ports = addList(
+    'Ports',
+    'Add port',
+    deployment.ports,
+    makeRow([
+      Object.assign(
+        (value) => [
+          'Container port',
+          'container_port',
+          value.container_port,
+          { type: 'number', min: 1, max: 65535 },
+        ],
+        { key: 'container_port' },
+      ),
+      Object.assign(
+        (value) => [
+          'Host port (optional)',
+          'host_port',
+          value.host_port ?? '',
+          { type: 'number', min: 1, max: 65535 },
+        ],
+        { key: 'host_port' },
+      ),
+      Object.assign(
+        (value) => [
+          'Protocol',
+          'protocol',
+          value.protocol || 'tcp',
+          {
+            choices: [
+              ['tcp', 'TCP'],
+              ['udp', 'UDP'],
+            ],
+          },
+        ],
+        { key: 'protocol' },
+      ),
+    ]),
+  );
+  const volumes = addList(
+    'Managed volumes',
+    'Add volume',
+    deployment.volumes,
+    makeRow([
+      Object.assign(
+        (value) => ['Volume name', 'name', value.name || '', { placeholder: 'config' }],
+        { key: 'name' },
+      ),
+      Object.assign(
+        (value) => [
+          'Container mount path',
+          'mount_path',
+          value.mount_path || '',
+          { placeholder: '/config' },
+        ],
+        { key: 'mount_path' },
+      ),
+      Object.assign(
+        (value) => [
+          'Storage root ID',
+          'storage_root',
+          value.storage_root || 'default',
+          { placeholder: 'default' },
+        ],
+        { key: 'storage_root' },
+      ),
+      Object.assign(
+        (value) => [
+          'Btrfs compression',
+          'btrfs_compression',
+          value.btrfs_compression || '',
+          {
+            choices: [
+              ['', 'Default'],
+              ['zstd', 'Zstandard'],
+              ['lzo', 'LZO'],
+              ['zlib', 'zlib'],
+            ],
+          },
+        ],
+        { key: 'btrfs_compression' },
+      ),
+      Object.assign((value) => ['Read only', 'read_only', value.read_only, { checkbox: true }], {
+        key: 'read_only',
+      }),
+    ]),
+  );
+  const networks = addList(
+    'Networks',
+    'Add network',
+    deployment.networks,
+    makeRow([
+      Object.assign(
+        (value) => ['Network name', 'name', value.name || '', { placeholder: 'app-private' }],
+        { key: 'name' },
+      ),
+      Object.assign(
+        (value) => [
+          'Exposure',
+          'exposure',
+          value.exposure || 'internal',
+          { choices: [['internal', 'Internal']] },
+        ],
+        { key: 'exposure' },
+      ),
+    ]),
+  );
+  const secrets = addList(
+    'Secret environment',
+    'Add secret reference',
+    deployment.secret_environment,
+    makeRow([
+      Object.assign(
+        (value) => [
+          'Environment variable',
+          'environment',
+          value.environment || '',
+          { placeholder: 'DATABASE_PASSWORD' },
+        ],
+        { key: 'environment' },
+      ),
+      Object.assign(
+        (value) => [
+          'SecretStore key',
+          'secret_ref',
+          value.secret_ref || '',
+          { placeholder: 'database-password' },
+        ],
+        { key: 'secret_ref' },
+      ),
+    ]),
+  );
+  const dependencies = addList(
+    'Dependencies',
+    'Add dependency',
+    composeDependencyDefinitions(deployment),
+    makeRow([
+      Object.assign(
+        (value) => ['Application ID', 'service', value.service || '', { placeholder: 'database' }],
+        { key: 'service' },
+      ),
+      Object.assign(
+        (value) => [
+          'Ready when',
+          'condition',
+          value.condition || 'service_started',
+          {
+            choices: [
+              ['service_started', 'Started'],
+              ['service_healthy', 'Healthy'],
+              ['service_completed_successfully', 'Completed successfully'],
+            ],
+          },
+        ],
+        { key: 'condition' },
+      ),
+    ]),
+  );
+  const devices = addList(
+    'Host device access',
+    'Add device',
+    deployment.devices,
+    makeRow([
+      Object.assign(
+        (value) => [
+          'Exact device path',
+          'host_path',
+          value.host_path || '',
+          { placeholder: '/dev/dri/renderD128' },
+        ],
+        { key: 'host_path' },
+      ),
+      Object.assign(
+        (value) => ['Read only', 'read_only', value.read_only !== false, { checkbox: true }],
+        { key: 'read_only' },
+      ),
+    ]),
+  );
+  return {
+    root,
+    read() {
+      const containerPorts = ports().map((port) => {
+        const containerPort = Number(port.container_port);
+        const hostPort = port.host_port === '' ? null : Number(port.host_port);
+        if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) {
+          throw new Error('Each published container port must be between 1 and 65535.');
+        }
+        if (hostPort != null && (!Number.isInteger(hostPort) || hostPort < 1 || hostPort > 65535)) {
+          throw new Error('Each host port must be between 1 and 65535.');
+        }
+        return { container_port: containerPort, host_port: hostPort, protocol: port.protocol };
+      });
+      const commandArgs = command
+        .querySelector('textarea')
+        .value.split('\n')
+        .map((argument) => argument.trim())
+        .filter(Boolean);
+      if (commandArgs.some((argument) => argument.includes('\0') || argument.length > 4096)) {
+        throw new Error('Command arguments contain invalid or oversized values.');
+      }
+      const dependencyRows = dependencies().map(({ service, condition }) => ({
+        service,
+        condition,
+      }));
+      for (const volume of volumes()) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(volume.name || '')) {
+          throw new Error('Volume names must use letters, numbers, dots, underscores or hyphens.');
+        }
+        if (!volume.mount_path?.startsWith('/') || volume.mount_path.includes('..')) {
+          throw new Error('Container mount paths must be absolute and cannot contain traversal.');
+        }
+      }
+      for (const network of networks()) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(network.name || '')) {
+          throw new Error('Network names must use letters, numbers, dots, underscores or hyphens.');
+        }
+      }
+      for (const secret of secrets()) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(secret.environment || '') || !secret.secret_ref) {
+          throw new Error('Each secret needs a valid environment name and SecretStore reference.');
+        }
+      }
+      for (const dependency of dependencyRows) {
+        if (!/^[a-z0-9][a-z0-9._-]{0,127}$/.test(dependency.service || '')) {
+          throw new Error('Dependency names must be valid HomeKhelper application IDs.');
+        }
+      }
+      for (const device of devices()) {
+        if (
+          !/^\/dev\/[A-Za-z0-9._/-]+$/.test(device.host_path || '') ||
+          device.host_path.includes('..')
+        ) {
+          throw new Error('Device access must use one exact path under /dev.');
+        }
+      }
+      const values = {
+        runtime_name: runtimeName.querySelector('input').value.trim() || null,
+        command: commandArgs,
+        ports: containerPorts,
+        volumes: volumes().map((volume) => ({
+          name: volume.name,
+          mount_path: volume.mount_path,
+          storage_root: volume.storage_root || 'default',
+          btrfs_compression: volume.btrfs_compression || null,
+          read_only: volume.read_only,
+        })),
+        networks: networks().map(({ name, exposure }) => ({ name, exposure })),
+        secret_environment: secrets().map(({ environment, secret_ref }) => ({
+          environment,
+          secret_ref,
+        })),
+        depends_on: dependencyRows.map((dependency) => dependency.service),
+        dependency_conditions: dependencyRows,
+        devices: devices().map(({ host_path, read_only }) => ({ host_path, read_only })),
+      };
+      if (runtime === 'apple_container' && values.devices.length) {
+        throw new Error('Apple Container does not support host device pass-through.');
+      }
+      if (runtime === 'docker' || runtime === 'podman') {
+        values.depends_on = dependencyRows.map((dependency) => dependency.service);
+        values.dependency_conditions = dependencyRows;
+      }
+      return values;
+    },
+  };
+}
+
 function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
-  const deployment = entry.package?.deployment || {};
-  const networks = deployment.networks || [];
-  const dependencies = composeDependencyDefinitions(deployment);
+  let deployment = structuredClone(entry.package?.deployment || {});
+  let networks = deployment.networks || [];
+  let dependencies = composeDependencyDefinitions(deployment);
   const dependencyEntries = dependencies.map(({ service }) =>
     catalog.find((candidate) => candidate.id === service),
   );
@@ -13677,7 +14677,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   const deviceAccessOnly = (deployment.privileged_access || []).every(
     (access) => access === 'managed_device_access',
   );
-  const devices = deployment.devices || [];
+  let devices = deployment.devices || [];
   const unsupported = [
     ...(deployment.privileged_access?.length &&
     (!deviceAccessOnly || !devices.length || !['docker', 'podman'].includes(runtime))
@@ -13721,21 +14721,79 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   }
   const form = document.createElement('form');
   form.className = 'manager-form';
+  const composeEditor = ['docker', 'podman'].includes(runtime)
+    ? renderCatalogComposeControls(deployment, runtime)
+    : null;
   const accessFieldset = currentSubject?.roles?.includes('administrator')
     ? createDeploymentAccessFieldset()
     : null;
   const image = document.createElement('p');
   image.className = 'hint';
   image.textContent = `Image: ${entry.package.image}`;
+  if (composeEditor) {
+    const composeTabs = document.createElement('div');
+    composeTabs.className = 'admin-directory-switch compose-editor-tabs';
+    composeTabs.setAttribute('role', 'tablist');
+    composeTabs.setAttribute('aria-label', 'Container deployment editor');
+    const visualTab = ui.button('Visual configuration', { variant: 'ghost' });
+    visualTab.type = 'button';
+    visualTab.setAttribute('role', 'tab');
+    visualTab.setAttribute('aria-selected', 'true');
+    const textTab = ui.button('Text editor', { variant: 'ghost' });
+    textTab.type = 'button';
+    textTab.setAttribute('role', 'tab');
+    textTab.setAttribute('aria-selected', 'false');
+    const visualPanel = document.createElement('section');
+    visualPanel.className = 'compose-editor-panel';
+    visualPanel.setAttribute('role', 'tabpanel');
+    visualPanel.append(composeEditor.root);
+    const textPanel = document.createElement('section');
+    textPanel.className = 'compose-editor-panel';
+    textPanel.setAttribute('role', 'tabpanel');
+    textPanel.hidden = true;
+    const editorHint = document.createElement('p');
+    editorHint.className = 'hint';
+    editorHint.textContent = openVsCodeReadiness?.ready
+      ? 'OpenVSCode is available for managed files. A temporary Compose document workspace is not available yet; use the visual editor for this deployment.'
+      : 'This tab is reserved for the OpenVSCode integration. Use the visual editor for this deployment until the editor is installed.';
+    const composePreview = document.createElement('pre');
+    composePreview.className = 'code-preview compose-preview';
+    composePreview.setAttribute('aria-label', 'Compose deployment preview');
+    composePreview.textContent = JSON.stringify(deployment, null, 2);
+    textPanel.append(editorHint, composePreview);
+    const selectEditorTab = (selected) => {
+      const isVisual = selected === 'visual';
+      visualPanel.hidden = !isVisual;
+      textPanel.hidden = isVisual;
+      visualTab.setAttribute('aria-selected', String(isVisual));
+      textTab.setAttribute('aria-selected', String(!isVisual));
+    };
+    visualTab.onclick = () => selectEditorTab('visual');
+    textTab.onclick = () => {
+      try {
+        composePreview.textContent = JSON.stringify(composeEditor.read(), null, 2);
+        selectEditorTab('text');
+      } catch (error) {
+        toast(errorMessage(error, 'Review the deployment fields first.'));
+      }
+    };
+    composeTabs.append(visualTab, textTab);
+    form.append(composeTabs, visualPanel, textPanel);
+  }
+  if (composeEditor) {
+    const devicePolicyHint = document.createElement('p');
+    devicePolicyHint.className = 'hint';
+    devicePolicyHint.textContent =
+      'Adding a host device is an elevated operation. HomeKhelper will show a separate review and require fresh confirmation before granting it.';
+    form.append(devicePolicyHint);
+  }
   if (devices.length) {
     const deviceWarning = document.createElement('p');
     deviceWarning.className = 'ui-alert ui-alert--warning';
     deviceWarning.textContent = `Elevated hardware access: this app requests ${devices.length} host device node(s): ${devices.map((device) => `${device.host_path} (${device.read_only === false ? 'read/write' : 'read-only'})`).join(', ')}. Device access can bypass file ACLs; writable block devices can modify or erase host data. Grant access only to an image you trust. A fresh password and, when configured, passkey confirmation are required. The grant is bound to this app and exact device list, lasts 60 seconds, and can be used once.`;
     form.append(deviceWarning);
   }
-  const primaryNetwork = networks[0]?.name || '';
-  const publishedPorts = (deployment.ports || []).filter((port) => port.host_port);
-  const publishedTcpPorts = publishedPorts.filter((port) => port.protocol === 'tcp');
+  let primaryNetwork = networks[0]?.name || '';
   if (networks.length) {
     const networkHint = document.createElement('p');
     networkHint.className = 'hint';
@@ -13781,7 +14839,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
     editor.append(dependencySection);
   }
   actions.append(cancel, submit);
-  if (proxyAvailable && publishedTcpPorts.length) {
+  if (proxyAvailable) {
     const proxy = document.createElement('fieldset');
     proxy.className = 'manager-fieldset';
     const legend = document.createElement('legend');
@@ -13878,6 +14936,10 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
       type: 'url',
       placeholder: 'https://service.example',
     }),
+    managerTextField('Favicon URL (optional)', 'icon', '', {
+      type: 'url',
+      placeholder: 'https://service.example/favicon.ico',
+    }),
     feedback,
     actions,
   );
@@ -13885,6 +14947,24 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
   form.onsubmit = async (event) => {
     event.preventDefault();
     const fields = new FormData(form);
+    try {
+      if (composeEditor) {
+        deployment = { ...deployment, ...composeEditor.read() };
+        networks = deployment.networks || [];
+        primaryNetwork = networks[0]?.name || '';
+        dependencies = composeDependencyDefinitions(deployment);
+        devices = deployment.devices || [];
+      }
+    } catch (error) {
+      feedback.textContent = errorMessage(error, 'Review the container configuration.');
+      feedback.hidden = false;
+      submit.disabled = false;
+      return;
+    }
+    const configuredEntry = {
+      ...entry,
+      package: { ...entry.package, deployment },
+    };
     const ports = (deployment.ports || [])
       .filter((port) => port.host_port)
       .map((port) => ({
@@ -13906,6 +14986,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
       volumes: deployment.volumes || [],
       secret_environment: deployment.secret_environment || [],
       devices,
+      command: deployment.command || [],
     };
     if (runtime === 'apple_container') {
       createInput.networks = networks.map((network) => network.name);
@@ -13939,9 +15020,9 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
           );
         }
       }
-      await preflightCatalogWorkload(entry, createInput);
+      await preflightCatalogWorkload(configuredEntry, createInput);
       if (fields.get('proxy_enabled') === 'on') {
-        proxyPlan = catalogDeploymentProxyPlan(entry, {
+        proxyPlan = catalogDeploymentProxyPlan(configuredEntry, {
           enabled: true,
           providerId: String(fields.get('proxy_provider')),
           exposure: String(fields.get('proxy_mode')),
@@ -13986,7 +15067,7 @@ function renderCatalogDeploymentEditor(root, entry, apps = [], catalog = []) {
           name: entry.name,
           url: String(fields.get('url')).trim(),
           embed_url: String(fields.get('embed_url')).trim() || null,
-          icon: null,
+          icon: String(fields.get('icon') || '').trim() || null,
           enabled: true,
         });
         await pluginOperation(
@@ -14074,7 +15155,7 @@ function deploymentEditorControl(labelText, value, options = {}) {
   return label;
 }
 
-function deploymentEditor(rootDeploymentInput) {
+function deploymentEditor(rootDeploymentInput, runtime) {
   const fieldset = document.createElement('fieldset');
   fieldset.className = 'manager-fieldset deployment-fieldset';
   const legend = document.createElement('legend');
@@ -14082,8 +15163,24 @@ function deploymentEditor(rootDeploymentInput) {
   const intro = document.createElement('p');
   intro.className = 'hint';
   intro.textContent =
-    'Edit ports, HomeKhelper-managed storage, and app networks. Host paths and arbitrary runtime commands are not accepted.';
+    'Edit ports, HomeKhelper-managed storage, app networks, and supported runtime options. Host paths are never accepted as storage sources.';
   fieldset.append(legend, intro);
+  const commandGroup = document.createElement('section');
+  commandGroup.className = 'deployment-collection';
+  commandGroup.hidden = !['docker', 'podman'].includes(runtime);
+  const commandHeading = document.createElement('h3');
+  commandHeading.textContent = 'Command override';
+  const commandHint = document.createElement('p');
+  commandHint.className = 'hint';
+  commandHint.textContent =
+    'Optional argv list, one argument per line. HomeKhelper passes arguments directly without a shell.';
+  const commandInput = document.createElement('textarea');
+  commandInput.className = 'ui-field-control';
+  commandInput.rows = 3;
+  commandInput.spellcheck = false;
+  commandInput.setAttribute('aria-label', 'Container command arguments');
+  commandGroup.append(commandHeading, commandHint, commandInput);
+  fieldset.append(commandGroup);
 
   const collections = [
     {
@@ -14330,17 +15427,33 @@ function deploymentEditor(rootDeploymentInput) {
           collection.read(row, JSON.parse(row.dataset.original || '{}')),
         );
       }
+      if (!commandGroup.hidden) {
+        const command = commandInput.value
+          .split('\n')
+          .map((argument) => argument.trim())
+          .filter(Boolean);
+        if (
+          command.length > 128 ||
+          command.some((argument) => argument.includes('\0') || argument.length > 4096)
+        ) {
+          throw new Error('Use up to 128 command arguments, each no longer than 4096 characters.');
+        }
+        if (command.length) source.command = command;
+        else delete source.command;
+      }
       const devices = Array.isArray(source.devices) ? source.devices : [];
       const access = Array.isArray(source.privileged_access) ? source.privileged_access : [];
       source.privileged_access = devices.length
         ? [...new Set([...access, 'managed_device_access'])]
         : access.filter((item) => item !== 'managed_device_access');
       rootDeploymentInput.value = JSON.stringify(source, null, 2);
+      rootDeploymentInput.setCustomValidity('');
     } catch (error) {
       rootDeploymentInput.setCustomValidity(error.message);
     }
   };
   const renderControls = (source) => {
+    commandInput.value = Array.isArray(source.command) ? source.command.join('\n') : '';
     for (const { collection, list, add } of listByKey.values()) {
       list.replaceChildren();
       const entries = Array.isArray(source[collection.key]) ? source[collection.key] : [];
@@ -14400,6 +15513,7 @@ function deploymentEditor(rootDeploymentInput) {
       renderControls(source);
     });
   }
+  commandInput.addEventListener('input', writeControls);
   rootDeploymentInput.addEventListener('input', () => {
     const source = readSource();
     if (source) {
@@ -14464,7 +15578,7 @@ function renderCatalogPackageEditor(root, entry, installed) {
     deploymentInput.rows = 12;
     deploymentInput.spellcheck = false;
     deploymentInput.value = JSON.stringify(entry.package.deployment || {}, null, 2);
-    const deploymentControls = deploymentEditor(deploymentInput);
+    const deploymentControls = deploymentEditor(deploymentInput, entry.runtime);
     deploymentLabel.append(deploymentInput);
     advancedDeployment.append(advancedSummary, deploymentLabel);
     fields.push(imageField, deploymentControls, advancedDeployment);
@@ -16114,6 +17228,7 @@ function catalogWorkloadCreateInput(entry, image) {
     })),
   };
   createInput.secret_environment = deployment.secret_environment || [];
+  createInput.command = deployment.command || [];
   if (entry.runtime === 'apple_container') {
     createInput.networks = networks.map((network) => network.name);
   } else {
@@ -27603,11 +28718,15 @@ async function renderPluginInventory(pluginId, operations, target) {
   const commands = operations.filter(
     (operation) => String(operation.kind).toLowerCase() === 'command',
   );
+  const handledCommandIds = new Set();
   const addCommands = commands.filter((operation) =>
     /(^|\.|\s)(add|create|enroll|ensure|import|install|mount|register|upsert|publish|provision|save)(_|\.|\s|$)/i.test(
       `${operation.id} ${operation.title}`,
     ),
   );
+  // The inventory's Add item control is the canonical entry point for create
+  // operations. Do not repeat the same form again below as an action card.
+  for (const command of addCommands) handledCommandIds.add(command.id);
   for (const [operation, result] of results) {
     let records = Array.isArray(result)
       ? result
@@ -27705,6 +28824,7 @@ async function renderPluginInventory(pluginId, operations, target) {
       const rowActions = commands
         .map((command) => inventoryRowAction(command, record))
         .filter(Boolean);
+      for (const action of rowActions) handledCommandIds.add(action.operation.id);
       if (commands.length) {
         const cell = row.insertCell();
         if (rowActions.length) {
@@ -27774,6 +28894,7 @@ async function renderPluginInventory(pluginId, operations, target) {
     target.append(section);
     rendered = true;
   }
+  target.dataset.inventoryHandledCommands = JSON.stringify([...handledCommandIds]);
   return rendered;
 }
 
@@ -28940,13 +30061,19 @@ async function renderPluginWorkspace(pluginId, pageTitle, target, options = {}) 
               !['podman.configure', 'packages.install', 'packages.remove'].includes(operation.id),
           )
         : commands;
-  if (visibleCommands.length) {
+  const inventoryHandledCommands = new Set(
+    JSON.parse(host.dataset.inventoryHandledCommands || '[]'),
+  );
+  const remainingCommands = visibleCommands.filter(
+    (operation) => !inventoryHandledCommands.has(operation.id),
+  );
+  if (remainingCommands.length) {
     const heading = document.createElement('h3');
     heading.className = 'workspace-section-heading';
-    heading.textContent = 'Available actions';
+    heading.textContent = renderedInventory ? 'Other actions' : 'Available actions';
     const actions = document.createElement('div');
     actions.className = 'plugin-inline-actions';
-    for (const operation of visibleCommands) {
+    for (const operation of remainingCommands) {
       const editor = document.createElement('details');
       editor.className = 'plugin-inline-action';
       const summary = document.createElement('summary');

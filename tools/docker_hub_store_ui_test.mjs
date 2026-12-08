@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const style = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
 const provider = readFileSync(new URL('../modules/docker-hub/src/lib.rs', import.meta.url), 'utf8');
 const body = (name) => {
   const start = app.indexOf(`function ${name}(`);
@@ -24,6 +25,7 @@ class ElementStub {
     this.tagName = tagName;
     this.children = [];
     this.attributes = {};
+    this.dataset = {};
     this.classList = { add() {}, remove() {}, toggle() {} };
     this.hidden = false;
     this.value = '';
@@ -80,7 +82,9 @@ function createDiscoveryHarness({ installedPluginIds, denyPreflight = false }) {
   const root = new ElementStub('main');
   const context = vm.createContext({
     document: { createElement: (tagName) => new ElementStub(tagName) },
+    structuredClone,
     crypto: { randomUUID: () => 'docker-hub-test-id' },
+    queueMicrotask: () => {},
     visiblePluginIds: installedPluginIds,
     runtimePluginId: (runtime) => `containers.${runtime}`,
     managerTextField: (_label, name, value) => {
@@ -92,6 +96,11 @@ function createDiscoveryHarness({ installedPluginIds, denyPreflight = false }) {
       return wrapper;
     },
     ui: {
+      button: (label) => {
+        const button = new ElementStub('button');
+        button.textContent = label;
+        return button;
+      },
       selectField: (_label, name, options, config) => {
         const wrapper = new ElementStub('label');
         const select = new ElementStub('select');
@@ -166,6 +175,7 @@ async function exerciseCatalogFlow({
   denyPreflight = false,
   runtimeInstalled = true,
   requestedRuntime = 'podman',
+  searchFeatured = false,
 } = {}) {
   const ids = new Set(['docker-hub.store', 'apps.core']);
   if (runtimeInstalled) {
@@ -176,10 +186,21 @@ async function exerciseCatalogFlow({
   const { requests, toasts, section, searchForm, selectedForm, input, button } = harness;
   const query = input(searchForm, 'query');
   query.value = 'nginx';
+  if (!searchFeatured) query.listeners.input();
   await searchForm.onsubmit({ preventDefault() {} });
-  const choose = section.querySelectorAll('button').find((item) => item.textContent === 'Choose');
+  const choose = section.querySelectorAll('button').find((item) => item.textContent === 'View app');
   assert.ok(choose, 'search results provide a repository choice');
   choose.onclick();
+  assert.equal(
+    searchForm.hidden,
+    true,
+    'image configuration replaces the catalog results in place',
+  );
+  assert.equal(
+    selectedForm.hidden,
+    false,
+    'the selected image editor stays in the catalog surface',
+  );
 
   await button(selectedForm, 'Load available tags').onclick();
   const tagList = selectedForm.querySelectorAll('datalist')[0];
@@ -190,6 +211,13 @@ async function exerciseCatalogFlow({
   );
   const tagInput = input(selectedForm, 'tag');
   assert.equal(tagInput.attributes.list, tagList.id);
+  assert.equal(
+    selectedForm
+      .querySelectorAll('p')
+      .find((item) => item.className?.includes('docker-hub-pin-result'))?.hidden,
+    true,
+    'empty digest feedback stays hidden before resolving a tag',
+  );
   tagInput.value = 'stable';
   tagInput.listeners.input();
   selectedForm.querySelectorAll('select')[0].value = requestedRuntime;
@@ -226,6 +254,7 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
   };
   const context = vm.createContext({
     document: { createElement: (tagName) => new ElementStub(tagName) },
+    structuredClone,
     currentSubject: null,
     visiblePluginIds: new Set(),
     runtimePluginId: (runtime) => `containers.${runtime}`,
@@ -236,6 +265,7 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
       ...(runtimeName ? { runtime_name: runtimeName } : {}),
     }),
     composeDependencyDefinitions: () => [],
+    renderCatalogComposeControls: () => null,
     applyCatalogDeploymentProxy: async () => {},
     managerTextField: (_label, name, value) => {
       const wrapper = new ElementStub('label');
@@ -316,7 +346,24 @@ assert.ok(
   'opening Apps waits for the installed-plugin inventory before rendering conditional tools',
 );
 assert.ok(discovery.includes("pluginOperation('docker-hub.store', 'search'"));
-assert.ok(discovery.includes('media server, postgres, nginx…'));
+assert.ok(discovery.includes('apps, images, or publishers…'));
+assert.ok(discovery.includes("['Home automation', 'homeassistant']"));
+assert.ok(discovery.includes("['Photos', 'immich']"));
+assert.ok(discovery.includes('selected.hidden = false;'));
+assert.ok(discovery.includes('form.hidden = true;'));
+assert.ok(discovery.includes("backToResults.textContent = 'Back to catalog';"));
+assert.ok(
+  style.includes('.docker-hub-discovery .manager-form.docker-hub-selection {'),
+  'the image editor has a specific responsive layout instead of inheriting the search form grid',
+);
+assert.ok(
+  style.includes('.docker-hub-selection [hidden] {\n  display: none !important;'),
+  'empty status messages stay hidden inside the image editor',
+);
+assert.ok(apps.includes("['published', 'Published services']"));
+assert.ok(apps.includes("renderPluginCategoryWorkspace('apps', 'published', publishedView)"));
+assert.ok(app.includes("if (workspace === 'apps' && declaredId === 'published') continue;"));
+assert.ok(style.includes('.workspace-sections[hidden] {\n  display: none;\n}'));
 assert.ok(discovery.includes('query.maxLength = 100'));
 assert.ok(discovery.includes("pluginOperation('docker-hub.store', 'resolve'"));
 assert.ok(discovery.includes("pluginOperation('docker-hub.store', 'tags'"));
@@ -356,18 +403,23 @@ assert.ok(
   workloadPreflight.indexOf("'preflight_create'") <
     workloadPreflight.indexOf("'preflight_network'"),
 );
-assert.ok(deployment.includes('await preflightCatalogWorkload(entry, createInput);'));
 assert.ok(
-  deployment.indexOf('await preflightCatalogWorkload(entry, createInput);') <
+  deployment.includes('await preflightCatalogWorkload(configuredEntry, createInput);'),
+  'deployment preflight runs against the locally configured image definition',
+);
+assert.ok(
+  deployment.indexOf('await preflightCatalogWorkload(configuredEntry, createInput);') <
     deployment.indexOf('window.confirm('),
 );
-assert.ok(deployment.includes('const devices = deployment.devices || [];'));
-assert.match(deployment, /const createInput = \{[\s\S]*?\n\s+devices,\n\s+\};/);
+assert.ok(deployment.includes('let devices = deployment.devices || [];'));
+assert.match(deployment, /const createInput = \{[\s\S]*?\n\s+devices,\n\s+command:/);
 assert.ok(provider.includes('https://hub.docker.com/v2/search/repositories/'));
 assert.ok(provider.includes('https://registry-1.docker.io'));
 assert.ok(provider.includes('redirect(reqwest::redirect::Policy::none())'));
 assert.ok(provider.includes('MAX_RESPONSE'));
-assert.ok(provider.includes('SEARCH_PAGE_SIZE: usize = 25'));
+assert.ok(provider.includes('SEARCH_PAGE_SIZE: usize = 100'));
+assert.ok(provider.includes('SEARCH_RESULT_LIMIT: usize = 25'));
+assert.ok(provider.includes('fn search_relevance('));
 assert.ok(provider.includes('.append_pair("page_size"'));
 assert.ok(provider.includes('fn search_url(mut url: Url, query: &str)'));
 assert.ok(provider.includes('fn search_url_is_fixed_and_limits_pagination'));
@@ -399,7 +451,21 @@ assert.equal(
   `library/nginx@sha256:${'a'.repeat(64)}`,
 );
 assert.equal(successfulFlow.requests.at(-1)[2].id, 'library-nginx');
-assert.deepEqual(successfulFlow.toasts, ['Pinned image definition added to the catalog.']);
+assert.deepEqual(successfulFlow.toasts, [
+  'Added to My apps. Review its settings, then choose Install.',
+]);
+
+const featuredFlow = await exerciseCatalogFlow({ searchFeatured: true });
+assert.deepEqual(
+  featuredFlow.requests.slice(0, 8).map(([plugin, operation]) => `${plugin}.${operation}`),
+  Array(8).fill('docker-hub.store.search'),
+  'featured recommendations are assembled from fresh Docker Hub searches for known home-server apps',
+);
+assert.equal(
+  featuredFlow.requests.filter(([, operation]) => operation === 'search').length,
+  8,
+  'featured recommendations refresh their metadata from Docker Hub on demand',
+);
 
 const deniedFlow = await exerciseCatalogFlow({ denyPreflight: true });
 assert.deepEqual(

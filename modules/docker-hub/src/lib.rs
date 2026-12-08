@@ -21,7 +21,10 @@ const REGISTRY: &str = "https://registry-1.docker.io";
 const AUTH: &str = "https://auth.docker.io/token";
 const MAX_RESPONSE: usize = 512 * 1024;
 const SEARCH_PAGE: u32 = 1;
-const SEARCH_PAGE_SIZE: usize = 25;
+// Fetch enough candidates that local relevance ranking can discard Docker Hub's noisy matches
+// while still filling a useful page. The response remains bounded by MAX_RESPONSE.
+const SEARCH_PAGE_SIZE: usize = 100;
+const SEARCH_RESULT_LIMIT: usize = 25;
 const TAGS_PAGE_SIZE: usize = 25;
 const CACHE_TTL: Duration = Duration::from_secs(30);
 const CACHE_CAPACITY: usize = 64;
@@ -214,24 +217,42 @@ impl DockerHubApi for HttpDockerHubApi {
         if page.results.len() > SEARCH_PAGE_SIZE {
             bail!("Docker Hub returned more search results than the configured page limit")
         }
-        page.results
+        let mut results = page
+            .results
             .into_iter()
-            .map(|result| {
-                let repository = canonical_repository(&result.repo_name)?;
+            .filter_map(|result| {
+                let repository = match canonical_repository(&result.repo_name) {
+                    Ok(repository) => repository,
+                    Err(error) => return Some(Err(error)),
+                };
                 let description = result
                     .short_description
                     .unwrap_or_default()
                     .chars()
                     .take(240)
                     .collect();
-                Ok(HubResult {
+                let result = HubResult {
                     official: result.is_official,
                     repository,
                     description,
                     stars: result.star_count,
-                })
+                };
+                search_relevance(query, &result.repository, &result.description)
+                    .map(|score| Ok((score, result)))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        results.sort_by(|(left_score, left), (right_score, right)| {
+            right_score
+                .cmp(left_score)
+                .then_with(|| right.official.cmp(&left.official))
+                .then_with(|| right.stars.cmp(&left.stars))
+                .then_with(|| left.repository.cmp(&right.repository))
+        });
+        Ok(results
+            .into_iter()
+            .take(SEARCH_RESULT_LIMIT)
+            .map(|(_, result)| result)
+            .collect())
     }
 
     async fn resolve(&self, repository: &str, tag: &str) -> Result<String> {
@@ -325,6 +346,44 @@ impl DockerHubApi for HttpDockerHubApi {
             })
             .collect()
     }
+}
+
+fn search_relevance(query: &str, repository: &str, description: &str) -> Option<usize> {
+    let query_tokens = normalized_search_tokens(query);
+    if query_tokens.is_empty() {
+        return None;
+    }
+    let haystack = normalized_search_tokens(&format!("{repository} {description}"));
+    let matched = query_tokens
+        .iter()
+        .filter(|token| haystack.iter().any(|candidate| candidate == *token))
+        .count();
+    if matched == 0 {
+        return None;
+    }
+
+    let phrase = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let text = format!("{repository} {description}").to_lowercase();
+    Some(matched * 100 + usize::from(text.contains(&phrase)) * 50)
+}
+
+fn normalized_search_tokens(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            let token = token.to_lowercase();
+            if token.len() > 4 {
+                token.strip_suffix('s').unwrap_or(&token).to_owned()
+            } else {
+                token
+            }
+        })
+        .collect()
 }
 
 pub struct DockerHubStorePlugin {
@@ -990,7 +1049,7 @@ mod tests {
         let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(query.get("query").map(String::as_str), Some("media server"));
         assert_eq!(query.get("page").map(String::as_str), Some("1"));
-        assert_eq!(query.get("page_size").map(String::as_str), Some("25"));
+        assert_eq!(query.get("page_size").map(String::as_str), Some("100"));
         assert!(
             search_url(
                 Url::parse(HUB_SEARCH_API).unwrap(),
@@ -1043,12 +1102,50 @@ mod tests {
             SEARCH_PAGE, 1,
             "the provider does not follow Docker Hub's next URL"
         );
-        assert_eq!(SEARCH_PAGE_SIZE, 25);
+        assert_eq!(SEARCH_PAGE_SIZE, 100);
+        assert_eq!(SEARCH_RESULT_LIMIT, 25);
     }
 
     #[test]
     fn malformed_repository_names_from_search_results_are_rejected() {
         assert!(canonical_repository("attacker.example/images").is_err());
         assert!(canonical_repository("library/../../etc").is_err());
+    }
+
+    #[test]
+    fn search_relevance_removes_substring_noise_and_ranks_topic_matches() {
+        assert_eq!(
+            search_relevance(
+                "home automation",
+                "homeassistant/home-assistant",
+                "Open source home automation platform"
+            ),
+            Some(250)
+        );
+        assert_eq!(
+            search_relevance("home automation", "homebrew/ubuntu22.04", "Ubuntu image"),
+            None,
+            "substring-only matches such as 'homebrew' must not leak into results"
+        );
+        assert!(
+            search_relevance(
+                "media server",
+                "linuxserver/plex",
+                "A Plex Media Server container"
+            ) > search_relevance(
+                "media server",
+                "mediawiki",
+                "A collaborative documentation platform"
+            )
+        );
+        assert_eq!(
+            search_relevance(
+                "photo management",
+                "photoprism/photoprism",
+                "AI powered photos app"
+            ),
+            Some(100),
+            "singular/plural matching should retain relevant photo applications"
+        );
     }
 }

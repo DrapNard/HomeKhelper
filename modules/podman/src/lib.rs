@@ -537,6 +537,21 @@ async fn call_macos_podman(
             "--format".into(),
             "json".into(),
         ],
+        ContainerAction::ImageList => vec![
+            "images".into(),
+            "--digests".into(),
+            "--no-trunc".into(),
+            "--format".into(),
+            "json".into(),
+        ],
+        ContainerAction::ImageRemove => {
+            let id = validated_id(id)?;
+            let expected = format!("REMOVE IMAGE sha256:{id}");
+            if confirmation.as_deref() != Some(expected.as_str()) || id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                bail!("image removal requires the full image ID and exact confirmation")
+            }
+            vec!["image".into(), "rm".into(), format!("sha256:{id}")]
+        }
         ContainerAction::PullImage => {
             let image = image
                 .filter(|value| valid_image(value))
@@ -603,6 +618,13 @@ async fn call_macos_podman(
             "inspect".into(),
             "--format".into(),
             r#"{"state":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"has_healthcheck":{{if .Config.Healthcheck}}{{if .Config.Healthcheck.Test}}{{if eq (index .Config.Healthcheck.Test 0) "NONE"}}false{{else}}true{{end}}{{else}}false{{end}}{{else}}false{{end}},"health_status":{{if .State.Healthcheck}}{{json .State.Healthcheck.Status}}{{else}}null{{end}}}"#.into(),
+            validated_id(id)?,
+        ],
+        ContainerAction::Stats => vec![
+            "stats".into(),
+            "--no-stream".into(),
+            "--format".into(),
+            "json".into(),
             validated_id(id)?,
         ],
         ContainerAction::NetworkCreate => {
@@ -970,6 +992,27 @@ impl Plugin for PodmanPlugin {
                 "containers.network.view",
             ),
             (
+                "list_images",
+                "List local images",
+                "Show locally available Podman images and their digests.",
+                OperationKind::Query,
+                "containers.images.view",
+            ),
+            (
+                "remove_image",
+                "Remove unused image",
+                "Remove one local image by full ID. Podman refuses removal while a container references it; managed volumes are unaffected.",
+                OperationKind::Command,
+                "containers.images.manage",
+            ),
+            (
+                "stats",
+                "Read container resource usage",
+                "Return one on-demand CPU and memory sample without background polling.",
+                OperationKind::Query,
+                "containers.stats.view",
+            ),
+            (
                 "logs",
                 "Read container logs",
                 "Read the latest bounded Podman logs for one container.",
@@ -1076,7 +1119,7 @@ impl Plugin for PodmanPlugin {
                 description: description.into(),
                 kind,
                 capability: capability.into(),
-                input_example: if matches!(id, "list" | "list_networks") {
+                input_example: if matches!(id, "list" | "list_networks" | "list_images") {
                     serde_json::json!({})
                 } else if id == "pull_image" {
                     serde_json::json!({"image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
@@ -1090,7 +1133,9 @@ impl Plugin for PodmanPlugin {
                     serde_json::json!({"id":"media-private"})
                 } else if id == "create" {
                     serde_json::json!({"id":"jellyfin","image":"registry.example/jellyfin@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","command":["/usr/bin/jellyfin"],"ports":[{"host_port":8096,"container_port":8096,"protocol":"tcp"}]})
-                } else if matches!(id, "ensure_network" | "remove_network" | "logs" | "inspect") {
+                } else if id == "remove_image" {
+                    serde_json::json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","confirmation":"REMOVE IMAGE sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+                } else if matches!(id, "ensure_network" | "remove_network" | "logs" | "inspect" | "stats") {
                     serde_json::json!({"id": "media-private"})
                 } else if id == "purge_managed_volumes" {
                     serde_json::json!({"id":"jellyfin","request_id":"00000000-0000-4000-8000-000000000001","volumes":[{"name":"config","mount_path":"/config","storage_root":"default"}],"confirmation":"PURGE MANAGED VOLUMES jellyfin"})
@@ -1112,11 +1157,12 @@ impl Plugin for PodmanPlugin {
 
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
         match operation {
-            "list" | "list_networks" | "pull_image" | "preflight_list" | "preflight_pull" => {
-                Ok("plugin:containers.podman".into())
-            }
+            "list" | "list_networks" | "list_images" | "pull_image" | "preflight_list"
+            | "preflight_pull" => Ok("plugin:containers.podman".into()),
+            "remove_image" => Ok(format!("container-image:sha256:{}", container_id(input)?)),
             "logs"
             | "inspect"
+            | "stats"
             | "preflight_create"
             | "create"
             | "start"
@@ -1396,6 +1442,40 @@ impl PodmanPlugin {
                     None,
                 )
                 .await
+            }
+            "list_images" => {
+                self.call(
+                    ContainerAction::ImageList,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .await
+            }
+            "remove_image" => {
+                let id = container_id(&input)?.to_owned();
+                let expected = format!("REMOVE IMAGE sha256:{id}");
+                if confirmation.as_deref() != Some(expected.as_str()) {
+                    bail!("image removal confirmation does not match the requested image")
+                }
+                self.call_with_confirmation(
+                    ContainerAction::ImageRemove,
+                    Some(id),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    confirmation,
+                )
+                .await
+            }
+            "stats" => {
+                self.call_runtime(ContainerAction::Stats, id, runtime_name)
+                    .await
             }
             "pull_image" => {
                 self.call(

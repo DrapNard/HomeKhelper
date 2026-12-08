@@ -341,7 +341,7 @@ assert.ok(
   'applying state remains review-only',
 );
 assert.ok(
-  source.includes('await renderComposeMigrationRecovery(shell);'),
+  source.includes('await renderComposeMigrationRecovery(applicationsView);'),
   'Apps manager displays interrupted migrations',
 );
 const context = vm.createContext({});

@@ -4645,6 +4645,7 @@ impl SystemActions for LinuxActions {
                 | ContainerAction::Stop
                 | ContainerAction::Restart
                 | ContainerAction::Remove
+                | ContainerAction::ImageRemove
                 | ContainerAction::Rename
                 | ContainerAction::NetworkCreate
                 | ContainerAction::NetworkRemove
@@ -4718,7 +4719,7 @@ impl SystemActions for LinuxActions {
             tmpfs_mounts,
             command: container_command,
             network,
-            confirmation: _,
+            confirmation,
             expected_runtime_id,
             expected_runtime_state,
         } = request;
@@ -4802,6 +4803,25 @@ impl SystemActions for LinuxActions {
                 ContainerAction::NetworkList => {
                     command.args(["network", "ls", "--format", "{{json .}}"]);
                 }
+                ContainerAction::ImageList => {
+                    command.args([
+                        "image",
+                        "ls",
+                        "--digests",
+                        "--no-trunc",
+                        "--format",
+                        "{{json .}}",
+                    ]);
+                }
+                ContainerAction::ImageRemove => {
+                    let id = id.expect("validated image id");
+                    let image_id = format!("sha256:{id}");
+                    if confirmation.as_deref() != Some(format!("REMOVE IMAGE {image_id}").as_str())
+                    {
+                        bail!("image removal confirmation does not match the requested image")
+                    }
+                    command.args(["image", "rm"]).arg(image_id);
+                }
                 ContainerAction::Inspect => {
                     let runtime_name = runtime_name.expect("validated runtime name");
                     let template = match runtime {
@@ -4813,6 +4833,15 @@ impl SystemActions for LinuxActions {
                         }
                     };
                     command.args(["inspect", "--format", template, runtime_name]);
+                }
+                ContainerAction::Stats => {
+                    command.args([
+                        "stats",
+                        "--no-stream",
+                        "--format",
+                        "{{json .}}",
+                        runtime_name.expect("validated runtime name"),
+                    ]);
                 }
                 ContainerAction::PullImage => {
                     return pull_container_image_if_missing(
