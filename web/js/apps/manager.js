@@ -48,6 +48,23 @@ import {
 } from '../plugins/nav.js';
 import { errorMessage, toast } from '../shell/router.js';
 
+function runtimeDisplayName(runtime) {
+  if (runtime === 'docker') return 'Docker';
+  if (runtime === 'podman') return 'Podman';
+  if (runtime === 'apple_container') return 'Apple Container';
+  return String(runtime || 'unknown').replaceAll('_', ' ');
+}
+
+function missingRuntimeOperationsMessage(runtimeOperations, runtime, operations, contextLabel) {
+  const available = runtimeOperations.get(runtime);
+  const label = runtimeDisplayName(runtime);
+  if (!available) {
+    return `${contextLabel} requires the ${label} runtime provider, which is not installed or unavailable on this host.`;
+  }
+  const missing = operations.filter((operation) => !available.has(operation));
+  return `${contextLabel} requires ${label} runtime support for: ${missing.join(', ')}.`;
+}
+
 export async function renderAppsManager(root) {
   const initialAppsView = root.dataset.appsView || 'applications';
   root.replaceChildren();
@@ -441,9 +458,17 @@ export async function renderAppsManager(root) {
         !['docker', 'podman', 'apple_container'].includes(entry.runtime) ||
         !entry.package ||
         !runtimeSupports(runtimeOperations, entry.runtime, ...deploymentOperations);
-      // TODO(apps): surface clearer platform/runtime prerequisites when catalog deployment is unsupported.
       deploy.title = deploy.disabled
-        ? 'This catalog entry needs a runtime operation unsupported by the installed platform.'
+        ? !['docker', 'podman', 'apple_container'].includes(entry.runtime)
+          ? `Catalog deployment does not support the ${runtimeDisplayName(entry.runtime)} runtime.`
+          : !entry.package
+            ? 'This catalog entry is missing an immutable package definition.'
+            : missingRuntimeOperationsMessage(
+                runtimeOperations,
+                entry.runtime,
+                deploymentOperations,
+                'Installing this catalog entry',
+              )
         : 'Review and deploy this immutable workload.';
       deploy.onclick = async () => {
         try {
@@ -673,18 +698,23 @@ export async function renderAppsManager(root) {
           const entry = catalog.find((candidate) => candidate.id === id);
           return composeDependencyDefinitions(entry?.package?.deployment).length > 0;
         });
+        const requiredOperations = [action, 'list', ...(stackHasDependencies ? ['inspect'] : [])];
         lifecycle.disabled = !runtimeSupports(
           runtimeOperations,
           stack.runtime,
-          action,
-          'list',
-          ...(stackHasDependencies ? ['inspect'] : []),
+          ...requiredOperations,
         );
-        // TODO(apps): support stack lifecycle operations when runtime inventory inspection is unavailable.
         lifecycle.title = lifecycle.disabled
-          ? stackHasDependencies
-            ? 'This runtime cannot inspect dependency readiness for the stack lifecycle operation.'
-            : 'This lifecycle operation requires runtime inventory and is unsupported by the installed provider.'
+          ? stackHasDependencies &&
+            runtimeOperations.get(stack.runtime) &&
+            !runtimeSupports(runtimeOperations, stack.runtime, 'list', 'inspect')
+            ? `Stack ${label.toLowerCase()} requires ${runtimeDisplayName(stack.runtime)} runtime inventory and inspection support (list, inspect) to verify dependency readiness.`
+            : missingRuntimeOperationsMessage(
+                runtimeOperations,
+                stack.runtime,
+                requiredOperations,
+                `Stack ${label.toLowerCase()}`,
+              )
           : '';
         lifecycle.onclick = () => runStackLifecycle(root, stack, action, lifecycle);
         controls.append(lifecycle);

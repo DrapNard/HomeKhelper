@@ -58,24 +58,32 @@ export function renderCatalogDeploymentEditor(
   ].filter(([id]) => state.visiblePluginIds?.has(id));
   const proxyAvailable =
     state.visiblePluginIds?.has('vpn.reverse-proxy') && proxyProviders.length > 0;
-  // TODO(apps): support privileged container access beyond managed_device_access and materialize non-internal network exposures.
   const unsupportedExposures = networks
     .filter((network) => network.exposure && network.exposure !== 'internal')
     .map((network) => `${network.name} (${network.exposure})`);
-  const deviceAccessOnly = (deployment.privileged_access || []).every(
-    (access) => access === 'managed_device_access',
+  const unsupportedPrivilegedAccess = (deployment.privileged_access || []).filter(
+    (access) => access !== 'managed_device_access',
   );
   let devices = deployment.devices || [];
   const unsupported = [
-    ...(deployment.privileged_access?.length &&
-    (!deviceAccessOnly || !devices.length || !['docker', 'podman'].includes(runtime))
-      ? ['unsupported privileged access']
-      : []),
+    ...(unsupportedPrivilegedAccess.length
+      ? [
+          `privileged access (${unsupportedPrivilegedAccess.join(', ')}; only managed_device_access is supported)`,
+        ]
+      : deployment.privileged_access?.length && !['docker', 'podman'].includes(runtime)
+        ? [
+            `managed_device_access (requires Docker or Podman runtime; ${runtime.replaceAll('_', ' ')} is unsupported)`,
+          ]
+        : deployment.privileged_access?.length && !devices.length
+          ? ['managed_device_access (requires at least one declared device path)']
+          : []),
     ...(unsupportedExposures.length
-      ? [`network exposure not yet materialized: ${unsupportedExposures.join(', ')}`]
+      ? [
+          `non-internal network exposure (${unsupportedExposures.join(', ')}; requires a network exposure provider for non-internal networks)`,
+        ]
       : []),
     ...(missingDependencyDefinitions.length
-      ? [`missing dependency definitions: ${missingDependencyDefinitions.join(', ')}`]
+      ? [`missing catalog dependency definitions (${missingDependencyDefinitions.join(', ')})`]
       : []),
   ];
   root.replaceChildren();
@@ -97,7 +105,7 @@ export function renderCatalogDeploymentEditor(
   if (unsupported.length) {
     const warning = document.createElement('p');
     warning.className = 'ui-alert ui-alert--danger';
-    warning.textContent = `This definition requests ${unsupported.join(', ')}. Deployment is blocked until the corresponding typed, scoped runtime support is available; no fields will be ignored.`;
+    warning.textContent = `Deployment is blocked because this definition requires missing platform or runtime prerequisites: ${unsupported.join('; ')}. No fields will be ignored.`;
     const back = document.createElement('button');
     back.type = 'button';
     back.className = 'ui-button ui-button--ghost';
