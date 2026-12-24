@@ -1579,4 +1579,22 @@ mod tests {
             &payload,
         ));
     }
+
+    #[test]
+    fn example_plugin_catalog_fixture_validates() {
+        let mut catalog: PluginCatalog = serde_json::from_str(include_str!(
+            "../../../examples/plugin-catalog.example.json"
+        ))
+        .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        catalog.generated_at_unix = now;
+        catalog.expires_at_unix = now + 3600;
+        validate_plugin_catalog(&catalog).unwrap();
+        assert_eq!(catalog.packages.len(), 2);
+        assert_eq!(catalog.packages[0].id, "example.native-rust-v4-echo");
+        assert_eq!(catalog.packages[1].id, "example.wasm-rust-v2-notes");
+    }
 }
