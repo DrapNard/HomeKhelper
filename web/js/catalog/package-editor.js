@@ -21,6 +21,21 @@ import { state } from '../core/state.js';
 import { refresh } from '../home/dashboard.js';
 import { errorMessage, toast } from '../shell/router.js';
 
+function unsupportedDeploymentPrerequisites(deployment, runtime) {
+  return [
+    ...unsupportedContainerDeviceRequest(deployment, runtime),
+    ...(deployment?.requested_capabilities?.length
+      ? [`extra runtime capabilities (${deployment.requested_capabilities.join(', ')})`]
+      : []),
+    ...(deployment?.networks || [])
+      .filter((network) => network.exposure && network.exposure !== 'internal')
+      .map(
+        (network) =>
+          `non-internal network exposure (${network.name}: ${network.exposure}; requires a network exposure provider)`,
+      ),
+  ];
+}
+
 export function renderCatalogPackageEditor(root, entry, installed) {
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -162,16 +177,10 @@ export function renderCatalogPackageEditor(root, entry, installed) {
         JSON.stringify(entry.package) !== JSON.stringify(nextEntry.package)
       ) {
         const nextDeployment = nextEntry.package.deployment || {};
-        const unsupported = [
-          ...unsupportedContainerDeviceRequest(nextDeployment, entry.runtime),
-          ...(nextDeployment.requested_capabilities?.length ? ['extra runtime capabilities'] : []),
-          ...(nextDeployment.networks || [])
-            .filter((network) => network.exposure && network.exposure !== 'internal')
-            .map((network) => `network exposure (${network.name})`),
-        ];
+        const unsupported = unsupportedDeploymentPrerequisites(nextDeployment, entry.runtime);
         if (unsupported.length) {
           throw new Error(
-            `Applying this definition is blocked until these settings are supported by the runtime: ${unsupported.join(', ')}.`,
+            `Applying this definition is blocked because it requires missing runtime or platform prerequisites: ${unsupported.join('; ')}.`,
           );
         }
         const runtimePlugin = runtimePluginId(entry.runtime);
@@ -385,16 +394,9 @@ export function catalogImageUpdateSnapshotMatches(before, after) {
 
 export function renderCatalogImageUpdateEditor(root, entry) {
   const deployment = entry.package?.deployment || {};
-  const networks = deployment.networks || [];
   const runtime = entry.runtime;
   const runtimePlugin = runtimePluginId(runtime);
-  const unsupported = [
-    ...unsupportedContainerDeviceRequest(deployment, runtime),
-    ...(deployment.requested_capabilities?.length ? ['extra runtime capabilities'] : []),
-    ...networks
-      .filter((network) => network.exposure && network.exposure !== 'internal')
-      .map((network) => [`network exposure (${network.name})`]),
-  ].flat();
+  const unsupported = unsupportedDeploymentPrerequisites(deployment, runtime);
 
   root.replaceChildren();
   const editor = document.createElement('section');
@@ -410,7 +412,7 @@ export function renderCatalogImageUpdateEditor(root, entry) {
   if (unsupported.length) {
     const warning = document.createElement('p');
     warning.className = 'ui-alert ui-alert--danger';
-    warning.textContent = `Update is blocked because this workload requests unsupported settings: ${unsupported.join(', ')}. No runtime changes were made.`;
+    warning.textContent = `Update is blocked because this workload requires missing runtime or platform prerequisites: ${unsupported.join('; ')}. No runtime changes were made.`;
     const back = document.createElement('button');
     back.type = 'button';
     back.className = 'ui-button ui-button--ghost';

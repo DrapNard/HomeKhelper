@@ -222,6 +222,9 @@ export function wireCommandPalette() {
     } else if (event.key === 'Enter' && entries[state.commandSelection]) {
       event.preventDefault();
       openCommandEntry(entries[state.commandSelection]);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      document.querySelector('#command-dialog').close();
     }
   };
 
@@ -229,6 +232,9 @@ export function wireCommandPalette() {
     if ((event.metaKey || event.ctrlKey) && event.key.toLocaleLowerCase() === 'k') {
       event.preventDefault();
       openCommandPalette();
+    } else if (event.key === 'Escape' && document.querySelector('#command-dialog')?.open) {
+      event.preventDefault();
+      document.querySelector('#command-dialog').close();
     }
   });
 }
