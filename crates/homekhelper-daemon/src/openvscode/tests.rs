@@ -652,7 +652,11 @@ async fn authenticated_api_to_https_editor_ticket_publish_vertical_uses_local_fi
     );
     for (args, input, output) in [
         (vec!["x509", "-in"], &certificate_pem, &certificate_der),
-        (vec!["pkey", "-in"], &key_pem, &key_der),
+        (
+            vec!["pkcs8", "-topk8", "-nocrypt", "-in"],
+            &key_pem,
+            &key_der,
+        ),
     ] {
         let result = Command::new("openssl")
             .args(args)

@@ -369,7 +369,11 @@ async fn browser_ticket_session_loads_protected_assets_through_local_https_proxy
     );
     for (args, input, output) in [
         (vec!["x509", "-in"], &certificate_pem, &certificate_der),
-        (vec!["pkey", "-in"], &key_pem, &key_der),
+        (
+            vec!["pkcs8", "-topk8", "-nocrypt", "-in"],
+            &key_pem,
+            &key_der,
+        ),
     ] {
         let converted = tokio::process::Command::new(&openssl)
             .args(args)
