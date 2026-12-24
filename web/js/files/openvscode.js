@@ -16,7 +16,6 @@ export function saveOpenVsCodeSessionState() {
   }
 }
 
-// TODO(files): qualify OpenVSCode end-to-end edit/save and conflict preservation in a live Debian VM gate.
 export function renderOpenVsCodeSession(root, path, launchUrl = null) {
   const editor = root.querySelector('#file-editor');
   editor.replaceChildren();

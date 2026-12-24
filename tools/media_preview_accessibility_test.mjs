@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// Exercise accessible media controls, playback failure fallback, and preview URL cleanup.
+// Exercise media descriptor detection, chunked blob/CSV reads, accessible media/PDF/CSV previews,
+// playback failure fallback, and preview URL cleanup.
 import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readWebSource();
-const start = source.indexOf('async function renderManagedMediaPreview(');
-const end = source.indexOf('\nasync function renderFileBrowser(', start);
-assert.ok(start >= 0 && end > start, 'managed media preview renderer exists');
+const previewStart = source.indexOf('function parseCsvPreview(');
+const previewEnd = source.indexOf('\nasync function renderFileBrowser(', previewStart);
+assert.ok(previewStart >= 0 && previewEnd > previewStart, 'managed preview helpers exist');
 
 class ElementFixture {
   constructor(tagName) {
@@ -56,49 +56,137 @@ class ElementFixture {
   }
 }
 
+const fixtures = {
+  'media/photo.png': Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  'media/song.mp3': Buffer.from('ID3-audio-fixture'),
+  'media/clip.mp4': Buffer.from('ftyp-video-fixture'),
+  'media/doc.pdf': Buffer.from('%PDF-1.7\nfixture-document'),
+  'media/bad.pdf': Buffer.from('NOTPDF-fixture'),
+  'sheets/budget.csv': Buffer.from('Category,Amount\nGroceries,42.50\nRent,1200.00\n'),
+};
+
+const chunkLog = [];
 const revoked = [];
 const context = vm.createContext({
+  atob,
+  Uint8Array,
+  Blob,
+  TextDecoder,
   document: { createElement: (tagName) => new ElementFixture(tagName) },
+  ui: {
+    button(label, options = {}) {
+      const button = new ElementFixture('button');
+      button.textContent = label;
+      button.onclick = options.onClick;
+      return button;
+    },
+  },
   URL: {
     createObjectURL: () => 'blob:preview-fixture',
     revokeObjectURL: (url) => revoked.push(url),
   },
-  readManagedMediaBlob: async () => ({ size: 12 }),
+  fileOperation: async (operation, input) => {
+    assert.equal(operation, 'read_chunk');
+    chunkLog.push({ path: input.path, offset: input.offset, limit: input.limit });
+    const bytes = fixtures[input.path];
+    assert.ok(bytes, `unexpected fixture path: ${input.path}`);
+    const slice = bytes.subarray(input.offset, input.offset + Math.min(input.limit, 8));
+    return {
+      base64: Buffer.from(slice).toString('base64'),
+      size: bytes.length,
+      next_offset: input.offset + slice.length,
+    };
+  },
   displayBytes: (size) => `${size} B`,
   errorMessage: (error, fallback) => error?.message || fallback,
 });
 vm.runInContext(
-  `${source.slice(start, end)}\nthis.renderPreview = renderManagedMediaPreview`,
+  `${source.slice(previewStart, previewEnd)}
+this.managedMediaDescriptor = managedMediaDescriptor;
+this.readManagedMediaBlob = readManagedMediaBlob;
+this.renderPreview = renderManagedMediaPreview;
+this.renderCsvPreview = renderManagedCsvPreview;`,
   context,
 );
 
-for (const kind of ['audio', 'video', 'image']) {
+assert.deepEqual(
+  JSON.parse(JSON.stringify(context.managedMediaDescriptor('photo.PNG'))),
+  { kind: 'image', mime: 'image/png' },
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(context.managedMediaDescriptor('song.mp3'))),
+  { kind: 'audio', mime: 'audio/mpeg' },
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(context.managedMediaDescriptor('clip.webm'))),
+  { kind: 'video', mime: 'video/webm' },
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(context.managedMediaDescriptor('doc.pdf'))),
+  { kind: 'pdf', mime: 'application/pdf' },
+);
+assert.equal(context.managedMediaDescriptor('notes.txt'), null);
+
+for (const [path, name, expectedTag] of [
+  ['media/photo.png', 'photo.png', 'img'],
+  ['media/song.mp3', 'song.mp3', 'audio'],
+  ['media/clip.mp4', 'clip.mp4', 'video'],
+  ['media/doc.pdf', 'doc.pdf', 'object'],
+]) {
+  const descriptor = context.managedMediaDescriptor(name);
   const editor = new ElementFixture('dialog');
-  await context.renderPreview(editor, 'family/clip', 'family clip.mp4', {
-    kind,
-    mime: `${kind}/fixture`,
-  });
+  await context.renderPreview(editor, path, name, descriptor);
 
   const status = editor.children[1];
   const surface = editor.children[2];
   const media = surface.children[0];
+  assert.equal(media.tagName, expectedTag);
   assert.equal(status.attributes.role, 'status');
   assert.equal(status.attributes['aria-live'], 'polite');
   assert.equal(
     media.attributes['aria-label'],
-    `${kind[0].toUpperCase()}${kind.slice(1)} preview for family clip.mp4`,
+    `${descriptor.kind[0].toUpperCase()}${descriptor.kind.slice(1)} preview for ${name}`,
   );
   assert.equal(media.attributes['aria-describedby'], status.id);
-  if (kind === 'image') assert.equal(media.alt, 'family clip.mp4');
+  if (descriptor.kind === 'image') assert.equal(media.alt, name);
+  if (descriptor.kind === 'pdf') {
+    assert.equal(media.type, 'application/pdf');
+    assert.equal(media.data, 'blob:preview-fixture');
+    assert.equal(media.children[0].textContent, 'Download PDF');
+    assert.equal(media.children[0].download, name);
+  }
 
   media.dispatch('error');
   assert.match(status.textContent, /Download the original file/);
   assert.equal(surface.children.length, 2);
   assert.equal(surface.children[1].textContent, 'Download original file');
-  assert.equal(surface.children[1].download, 'family clip.mp4');
+  assert.equal(surface.children[1].download, name);
 
   editor.close();
   assert.equal(revoked.at(-1), 'blob:preview-fixture');
 }
 
-console.log('Accessible media playback, failure fallback, and cleanup passed');
+const badPdfEditor = new ElementFixture('dialog');
+await context.renderPreview(badPdfEditor, 'media/bad.pdf', 'bad.pdf', {
+  kind: 'pdf',
+  mime: 'application/pdf',
+});
+assert.match(badPdfEditor.children[1].textContent, /valid PDF header/);
+
+const csvEditor = new ElementFixture('dialog');
+await context.renderCsvPreview(csvEditor, 'sheets/budget.csv', 'budget.csv');
+const csvStatus = csvEditor.children[1];
+const csvSurface = csvEditor.children[2];
+const table = csvSurface.children[0];
+assert.equal(csvStatus.attributes.role, 'status');
+assert.equal(csvStatus.attributes['aria-live'], 'polite');
+assert.match(csvStatus.textContent, /3 row\(s\) shown/);
+assert.equal(table.tagName, 'table');
+assert.equal(table.children[0].tagName, 'caption');
+assert.equal(table.children[1].tagName, 'thead');
+assert.equal(table.children[1].children[0].children[0].scope, 'col');
+assert.equal(table.children[2].tagName, 'tbody');
+assert.equal(table.children[2].children.length, 2);
+assert.ok(chunkLog.filter((entry) => entry.path === 'sheets/budget.csv').length > 1);
+
+console.log('Accessible media, PDF, and CSV preview, chunked reads, fallback, and cleanup passed');

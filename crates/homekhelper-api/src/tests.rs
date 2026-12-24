@@ -3312,6 +3312,107 @@ async fn openvscode_commit_requires_csrf_and_reports_conflicts() {
 }
 
 #[tokio::test]
+async fn files_core_read_chunk_enforces_acl_and_streams_media_chunks() {
+    let root = std::env::temp_dir().join(format!(
+        "homekhelper-api-files-read-chunk-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(root.join("media")).unwrap();
+    let payload = b"%PDF-1.7\nchunked-media-preview-payload";
+    std::fs::write(root.join("media/sample.pdf"), payload).unwrap();
+
+    let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+    core.plugins
+        .register(Arc::new(FilesPlugin::new(&root)))
+        .await
+        .unwrap();
+    core.auth
+        .create_user(
+            "media-reader",
+            "Media Reader",
+            "media-reader-password-long-enough",
+            false,
+        )
+        .unwrap();
+    let session = core
+        .auth
+        .authenticate_password("media-reader", "media-reader-password-long-enough")
+        .unwrap();
+
+    let app = router(ApiState::new(core.clone(), false, false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let cookie = format!("homekhelper_session={}", session.token);
+
+    let denied = client
+        .post(format!(
+            "http://{address}/api/v1/plugins/files.core/operations/read_chunk"
+        ))
+        .header(axum::http::header::COOKIE, &cookie)
+        .header("x-csrf-token", &session.csrf_token)
+        .json(&serde_json::json!({
+            "path": "media/sample.pdf",
+            "offset": 0,
+            "limit": 16
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    core.policy
+        .upsert_rule(&AclRule {
+            id: "allow-media-read".into(),
+            priority: 100,
+            subject: homekhelper_core::AclSubject::User("media-reader".into()),
+            resource: "file:/media/sample.pdf".into(),
+            action: "files.read".into(),
+            effect: homekhelper_core::AclEffect::Allow,
+        })
+        .unwrap();
+
+    let mut reassembled = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let response = client
+            .post(format!(
+                "http://{address}/api/v1/plugins/files.core/operations/read_chunk"
+            ))
+            .header(axum::http::header::COOKIE, &cookie)
+            .header("x-csrf-token", &session.csrf_token)
+            .json(&serde_json::json!({
+                "path": "media/sample.pdf",
+                "offset": offset,
+                "limit": 12
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = response.json().await.unwrap();
+        let chunk_b64 = body["base64"].as_str().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(chunk_b64)
+            .unwrap();
+        reassembled.extend_from_slice(&bytes);
+        offset = body["next_offset"].as_u64().unwrap();
+        let size = body["size"].as_u64().unwrap();
+        assert_eq!(size, payload.len() as u64);
+        if offset >= size {
+            break;
+        }
+    }
+    assert_eq!(reassembled, payload);
+
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn openvscode_start_stops_session_when_outcome_audit_fails() {
     let store = StateStore::open(":memory:").unwrap();
     let core = Arc::new(Core::new(store.clone()));
