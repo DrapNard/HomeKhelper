@@ -962,6 +962,186 @@ async fn authenticated_api_to_https_editor_ticket_publish_vertical_uses_local_fi
 }
 
 #[tokio::test]
+async fn authenticated_api_commit_preserves_editor_copy_after_concurrent_files_core_write() {
+    use homekhelper_core::{AclEffect, AclRule, AclSubject, Core};
+    use homekhelper_module_files::FilesPlugin;
+    use homekhelper_state::StateStore;
+
+    let root = std::env::temp_dir().join(format!("homekhelper-editor-conflict-{}", Uuid::new_v4()));
+    let files_root = root.join("files");
+    std::fs::create_dir_all(files_root.join("notes")).unwrap();
+    let source_file = files_root.join("notes/conflict.txt");
+    std::fs::write(&source_file, "initial managed content").unwrap();
+
+    let workspace_store = Arc::new(ManagedOpenVsCodeWorkspaceStore::new(&files_root));
+    let provider = Arc::new(Provider {
+        starts: AtomicUsize::new(0),
+        stops: AtomicUsize::new(0),
+    });
+    let sessions = Arc::new(
+        OpenVsCodeSessions::new(
+            provider.clone(),
+            workspace_store.clone(),
+            "ghcr.io/linuxserver/openvscode-server@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "editor.example.test",
+            8443,
+        )
+        .unwrap(),
+    );
+
+    let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+    core.plugins
+        .register(Arc::new(FilesPlugin::new(&files_root)))
+        .await
+        .unwrap();
+    let user = core
+        .auth
+        .create_user(
+            "editor-conflict-user",
+            "Editor Conflict User",
+            "editor-conflict-password-long-enough",
+            false,
+        )
+        .unwrap();
+    for (id, resource, action) in [
+        ("editor-start", "openvscode", "openvscode.start"),
+        ("editor-stop", "openvscode", "openvscode.stop"),
+        ("editor-commit", "openvscode", "openvscode.commit"),
+        ("editor-file-read", "file:/notes/conflict.txt", "file.read"),
+        (
+            "editor-file-write",
+            "file:/notes/conflict.txt",
+            "file.write",
+        ),
+        (
+            "files-core-write",
+            "file:/notes/conflict.txt",
+            "files.write",
+        ),
+    ] {
+        core.policy
+            .upsert_rule(&AclRule {
+                id: id.into(),
+                priority: 100,
+                subject: AclSubject::User(user.username.clone()),
+                resource: resource.into(),
+                action: action.into(),
+                effect: AclEffect::Allow,
+            })
+            .unwrap();
+    }
+
+    let api_state =
+        homekhelper_api::ApiState::new(core, false, false).with_openvscode(sessions.clone());
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_address = api_listener.local_addr().unwrap();
+    let api_task = tokio::spawn(async move {
+        axum::serve(api_listener, homekhelper_api::router(api_state))
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let login = client
+        .post(format!("http://{api_address}/api/v1/auth/login"))
+        .json(&serde_json::json!({
+            "username": "editor-conflict-user",
+            "password": "editor-conflict-password-long-enough"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), axum::http::StatusCode::OK);
+    let cookie = login.headers()[axum::http::header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let login_body: serde_json::Value = login.json().await.unwrap();
+    let csrf = login_body["csrf_token"].as_str().unwrap();
+
+    let start = client
+        .post(format!("http://{api_address}/api/v1/openvscode/sessions"))
+        .header(axum::http::header::COOKIE, &cookie)
+        .header("x-csrf-token", csrf)
+        .json(&serde_json::json!({ "selected_file": "notes/conflict.txt" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start.status(), axum::http::StatusCode::OK);
+    let session: serde_json::Value = start.json().await.unwrap();
+    let session_id = Uuid::parse_str(session["id"].as_str().unwrap()).unwrap();
+
+    let staged_file = workspace_store
+        .workspace_root()
+        .join(session_id.to_string())
+        .join("workspace/conflict.txt");
+    tokio::fs::write(&staged_file, "unsaved editor changes")
+        .await
+        .unwrap();
+
+    let concurrent_write = client
+        .post(format!(
+            "http://{api_address}/api/v1/plugins/files.core/operations/write_text"
+        ))
+        .header(axum::http::header::COOKIE, &cookie)
+        .header("x-csrf-token", csrf)
+        .json(&serde_json::json!({
+            "path": "notes/conflict.txt",
+            "content": "concurrent files.core write"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(concurrent_write.status(), axum::http::StatusCode::OK);
+
+    let commit = client
+        .post(format!(
+            "http://{api_address}/api/v1/openvscode/sessions/{session_id}/commit"
+        ))
+        .header(axum::http::header::COOKIE, &cookie)
+        .header("x-csrf-token", csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit.status(), axum::http::StatusCode::OK);
+    let commit_body: serde_json::Value = commit.json().await.unwrap();
+    assert_eq!(commit_body["saved"], false);
+    assert_eq!(commit_body["conflict"], true);
+
+    assert_eq!(
+        tokio::fs::read_to_string(&source_file).await.unwrap(),
+        "concurrent files.core write"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(&staged_file).await.unwrap(),
+        "unsaved editor changes",
+        "editor workspace copy must be preserved for manual recovery on conflict"
+    );
+
+    let stop = client
+        .delete(format!(
+            "http://{api_address}/api/v1/openvscode/sessions/{session_id}"
+        ))
+        .header(axum::http::header::COOKIE, &cookie)
+        .header("x-csrf-token", csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop.status(), axum::http::StatusCode::OK);
+    assert!(!staged_file.parent().unwrap().parent().unwrap().exists());
+
+    api_task.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn graceful_shutdown_removes_every_live_editor_runtime() {
     let workspace_root =
         std::env::temp_dir().join(format!("homekhelper-editor-shutdown-{}", Uuid::new_v4()));
