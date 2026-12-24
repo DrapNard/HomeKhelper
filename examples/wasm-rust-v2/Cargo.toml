@@ -1,0 +1,15 @@
+[package]
+name = "homekhelper-wasm-rust-v2-example"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "homekhelper_wasm_rust_v2_example"
+crate-type = ["cdylib"]
+
+[dependencies]
+homekhelper-wasm-sdk = { path = "../../crates/homekhelper-wasm-sdk" }
+serde = { version = "1", default-features = false, features = ["derive"] }
+
+[workspace]
