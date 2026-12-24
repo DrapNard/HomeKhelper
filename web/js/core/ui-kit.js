@@ -1,5 +1,5 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
-import { state } from './state.js';
+import { state as appState } from './state.js';
 
 export const navDefaults = [
   ['home', 'home', 'Home'],
@@ -63,7 +63,7 @@ export function icon(name, label = '') {
 
 export function createBloom({ state = 'idle', label = '', progress } = {}) {
   const namespace = 'http://www.w3.org/2000/svg';
-  const instanceId = `homekhelper-bloom-${++state.bloomInstance}`;
+  const instanceId = `homekhelper-bloom-${++appState.bloomInstance}`;
   const progressValue = Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : null;
   const svg = document.createElementNS(namespace, 'svg');
   svg.classList.add('bloom-symbol', `bloom--${state}`);

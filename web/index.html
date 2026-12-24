@@ -25,7 +25,12 @@
           <span data-icon="panel"></span><span class="sr-only">Collapse navigation</span>
         </button>
         <nav id="nav"></nav>
-        <button id="mobile-more" class="nav-item mobile-more" type="button">
+        <button
+          id="mobile-more"
+          class="nav-item mobile-more"
+          type="button"
+          aria-label="More pages and search"
+        >
           <span data-icon="more"></span><span>More</span>
         </button>
         <div class="sidebar-global-controls">
@@ -255,7 +260,7 @@
           >Username<input
             name="username"
             autocomplete="username"
-            pattern="[a-zA-Z0-9._-]{3,64}"
+            pattern="[a-zA-Z0-9._\-]{3,64}"
             required
           />
         </label>
@@ -367,7 +372,7 @@
         <label class="field-label"
           >Identifier<input
             name="id"
-            pattern="[A-Za-z0-9._-]+"
+            pattern="[A-Za-z0-9._\-]+"
             maxlength="96"
             placeholder="jellyfin"
             required
@@ -699,7 +704,7 @@
         </div>
         <p id="create-user-error" class="login-error" hidden></p>
         <label class="field-label"
-          >Username<input name="username" pattern="[a-zA-Z0-9._-]{3,64}" required
+          >Username<input name="username" pattern="[a-zA-Z0-9._\-]{3,64}" required
         /></label>
         <label class="field-label"
           >Display name<input name="display_name" maxlength="128" required
@@ -749,7 +754,7 @@
         </div>
         <p id="create-group-error" class="login-error" hidden></p>
         <label class="field-label"
-          >Group name<input name="name" pattern="[a-zA-Z0-9._:-]{3,96}" required
+          >Group name<input name="name" pattern="[a-zA-Z0-9._:\-]{3,96}" required
         /></label>
         <label class="field-label"
           >Display name<input name="display_name" maxlength="128" required
@@ -913,7 +918,7 @@
         <p>Explicit deny wins over an allow at the same priority. Rules are enforced by the API.</p>
         <p id="create-acl-rule-error" class="login-error" hidden></p>
         <label class="field-label"
-          >Rule ID<input name="id" pattern="[A-Za-z0-9._-]+" maxlength="128" required
+          >Rule ID<input name="id" pattern="[A-Za-z0-9._\-]+" maxlength="128" required
         /></label>
         <label class="field-label"
           >Priority<input

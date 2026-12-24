@@ -111,14 +111,14 @@ pub(crate) async fn sync_unix_user(
             .await
             .is_ok();
     }
-    cfg!(test)
+    cfg!(test) || state.dev_bootstrap_auth
 }
 
 pub(crate) async fn sync_unix_group(state: &ApiState, name: &str) -> bool {
     if let Some(controller) = state.ssh_terminal.as_ref() {
         return controller.ensure_local_group(name).await.is_ok();
     }
-    cfg!(test)
+    cfg!(test) || state.dev_bootstrap_auth
 }
 
 pub(crate) async fn ensure_unix_user_identity(
@@ -132,7 +132,7 @@ pub(crate) async fn ensure_unix_user_identity(
             .await
             .is_ok();
     }
-    cfg!(test)
+    cfg!(test) || state.dev_bootstrap_auth
 }
 
 pub(crate) async fn remove_unix_group(state: &ApiState, name: &str) -> bool {
