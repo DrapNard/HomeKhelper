@@ -1,0 +1,90 @@
+//! Constants.
+
+use super::*;
+
+pub const CONFIG_NAMESPACE: &str = "nodes.config";
+pub(crate) const PEERS_NAMESPACE: &str = "nodes.peers";
+pub(crate) const ENDPOINTS_NAMESPACE: &str = "nodes.endpoints";
+pub(crate) const ENDPOINT_SEQUENCE_NAMESPACE: &str = "nodes.endpoint-sequences";
+pub(crate) const ENDPOINT_OBSERVATIONS_NAMESPACE: &str = "nodes.endpoint-observations";
+pub(crate) const ENDPOINT_PROBE_SEQUENCE_NAMESPACE: &str = "nodes.endpoint-probe-sequences";
+pub(crate) const ENDPOINT_PROBE_SEQUENCE_KEY: &str = "global";
+pub(crate) const ENDPOINT_AFFINITY_NAMESPACE: &str = "nodes.endpoint-affinity";
+pub(crate) const ENDPOINT_DISCOVERY_CURSOR_NAMESPACE: &str = "nodes.endpoint-discovery";
+pub(crate) const ENDPOINT_DISCOVERY_CURSOR_KEY: &str = "resource-cursor";
+pub(crate) const ENDPOINT_CONFLICTS_NAMESPACE: &str = "nodes.endpoint-conflicts";
+pub(crate) const ENDPOINT_QUARANTINE_CONTROL_NAMESPACE: &str = "nodes.endpoint-quarantine-control";
+pub(crate) const POLICY_SYNC_NAMESPACE: &str = "nodes.policy-sync";
+pub(crate) const POLICY_SNAPSHOT_STATE_NAMESPACE: &str = "nodes.policy-snapshot-state";
+pub(crate) const POLICY_EXPORT_SEQUENCE_NAMESPACE: &str = "nodes.policy-export-sequences";
+pub(crate) const POLICY_REPLICATION_ACK_NAMESPACE: &str = "nodes.policy-replication-ack";
+pub(crate) const POLICY_REPLICATION_ACK_KEY: &str = "last-acked-revision";
+pub(crate) const POLICY_REPLICATION_TOPOLOGY_KEY: &str = "last-acked-topology-sha256";
+pub(crate) const POLICY_CHANGED_TOPIC: &str = "policy.changed";
+pub(crate) const NODES_CHANGED_TOPIC: &str = "nodes.changed";
+pub(crate) const APP_OPEN_HANDOFF_NONCES_NAMESPACE: &str = "nodes.app-open-handoff-nonces";
+pub(crate) const APP_PROXY_TICKET_NONCES_NAMESPACE: &str = "nodes.app-proxy-ticket-nonces";
+pub(crate) const REMOTE_POWER_HANDOFF_NONCES_NAMESPACE: &str = "nodes.remote-power-handoff-nonces";
+pub(crate) const ENROLLMENT_REQUEST_NONCES_NAMESPACE: &str = "nodes.enrollment-request-nonces";
+pub(crate) const IDENTITY_SECRET_NAMESPACE: &str = "nodes.core";
+pub(crate) const IDENTITY_SECRET_KEY: &str = "identity-ed25519";
+pub(crate) const PENDING_IDENTITY_SECRET_KEY: &str = "identity-ed25519-pending";
+pub(crate) const CLUSTER_ANCHOR_NAMESPACE: &str = "nodes.cluster-anchor";
+pub(crate) const CLUSTER_ANCHOR_KEY: &str = "current";
+pub(crate) const PRIMARY_MEMBERSHIP_TRUST_NAMESPACE: &str = "nodes.primary-membership-trust";
+pub(crate) const PRIMARY_MEMBERSHIP_TRUST_KEY: &str = "current";
+pub(crate) const ACTIVATION_HIGH_WATER_NAMESPACE: &str = "nodes.activation-high-water";
+pub(crate) const ACTIVATION_HIGH_WATER_KEY: &str = "current";
+pub(crate) const MEMBERSHIP_REVISION_NAMESPACE: &str = "nodes.membership-revisions";
+pub(crate) const MEMBERSHIP_REVISION_KEY: &str = "current";
+pub(crate) const TRANSPORT_SECRET_NAMESPACE: &str = "nodes.transport";
+pub(crate) const TRANSPORT_CONFIG_NAMESPACE: &str = "nodes.transport.config";
+pub(crate) const REMOTE_USER_MAPPING_NAMESPACE: &str = "nodes.remote-user-mappings";
+pub const CONFIG_KEY: &str = "current";
+pub const ENDPOINT_ADVERTISEMENT_VERSION: u32 = 3;
+pub const ENROLLMENT_REQUEST_VERSION: u32 = 1;
+pub const POLICY_SNAPSHOT_VERSION: u32 = 2;
+pub const APP_OPEN_HANDOFF_VERSION: u32 = 1;
+pub const APP_PROXY_TICKET_VERSION: u32 = 2;
+pub const REMOTE_POWER_HANDOFF_VERSION: u32 = 1;
+pub const EMPTY_APP_PROXY_BODY_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+pub(crate) const MAX_ENDPOINT_LIFETIME_SECONDS: u64 = 300;
+pub(crate) const ENDPOINT_DISCOVERY_REFRESH_MARGIN_SECONDS: u64 = 30;
+pub(crate) const MAX_ENDPOINT_DISCOVERY_RETRY_SECONDS: u64 = 300;
+pub(crate) const MAX_ENDPOINT_OBSERVATION_AGE_SECONDS: u64 = 30;
+pub(crate) const MAX_FAILED_ENDPOINT_RETRY_SECONDS: u64 = 10;
+pub(crate) const MAX_ENDPOINT_OBSERVATIONS: usize = 4_096;
+pub(crate) const MAX_ENDPOINT_AFFINITIES: i64 = 4_096;
+pub(crate) const MAX_ENDPOINT_CONFLICTS: i64 = 4_096;
+pub(crate) const ENDPOINT_AFFINITY_LIFETIME_SECONDS: u64 = 900;
+pub(crate) const DEFAULT_ENDPOINT_CAPACITY_WEIGHT: u16 = 1;
+pub(crate) const MAX_ENDPOINT_CAPACITY_WEIGHT: u16 = 100;
+pub(crate) const MAX_ENDPOINT_LATENCY_RATIO: u32 = 2;
+pub(crate) const MAX_ENDPOINT_LATENCY_SKEW_MILLIS: u32 = 25;
+pub(crate) const MAX_ENDPOINT_PROBES: usize = 64;
+pub(crate) const MAX_ENDPOINT_SELECTION_EXCLUSIONS: usize = 16;
+pub(crate) const MAX_CONCURRENT_ENDPOINT_PROBES: usize = 8;
+pub(crate) const MAX_ENDPOINT_ADVERTISEMENTS_PER_RESPONSE: usize = 256;
+pub(crate) const MAX_ENDPOINT_ADVERTISEMENTS_PER_DISCOVERY: usize = 4_096;
+pub(crate) const MAX_AUTOMATIC_ENDPOINT_DISCOVERY_RESOURCES: usize = 8;
+pub(crate) const MAX_PRIMARY_ACTIVATION_MEMBERS: usize = 1_024;
+pub(crate) const ENDPOINT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 600;
+pub(crate) const MAX_ACTIVE_ENROLLMENT_REQUESTS: i64 = 4_096;
+pub(crate) const MAX_POLICY_SNAPSHOT_LIFETIME_SECONDS: u64 = 300;
+pub(crate) const MAX_APP_OPEN_HANDOFF_LIFETIME_SECONDS: u64 = 30;
+pub(crate) const MAX_ACTIVE_APP_OPEN_HANDOFFS: i64 = 4_096;
+pub(crate) const MAX_APP_PROXY_TICKET_LIFETIME_SECONDS: u64 = 30;
+pub(crate) const MAX_ACTIVE_APP_PROXY_TICKETS: i64 = 4_096;
+pub(crate) const MAX_REMOTE_POWER_HANDOFF_LIFETIME_SECONDS: u64 = 30;
+pub(crate) const MAX_ACTIVE_REMOTE_POWER_HANDOFFS: i64 = 4_096;
+pub(crate) const MAX_APP_PROXY_TARGET_BYTES: usize = 4_096;
+pub(crate) const MAX_POLICY_SNAPSHOT_RULES: usize = 4_096;
+/// A node message is a short signed control-plane document, never a bulk-transfer channel.
+/// Bound replies even when a peer sends a chunked response without a Content-Length header.
+pub(crate) const MAX_TRANSPORT_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Error responses are diagnostics only. Read at most this amount and expose only a short JSON
+/// `error` string, never arbitrary peer response bodies or headers.
+pub(crate) const MAX_TRANSPORT_ERROR_RESPONSE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_TRANSPORT_ERROR_DETAIL_CHARS: usize = 256;

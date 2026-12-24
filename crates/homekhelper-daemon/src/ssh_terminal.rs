@@ -5,16 +5,20 @@ use async_trait::async_trait;
 use homekhelper_api::{SshTerminalConnection, SshTerminalController, SshTerminalTarget};
 use homekhelper_auth::Subject;
 use homekhelper_plugin_api::{InvocationAuthorizer, TrustedPolicyContext};
+use homekhelper_privileged::{
+    MAX_REQUEST_BYTES, PrivilegedRequest, PrivilegedResponse, UnixUserApply,
+};
 use homekhelper_secrets::SecretStore;
 use homekhelper_state::StateStore;
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write as _,
-    net::IpAddr,
+    io::{Read, Write as _},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             fs::{DirBuilderExt, OpenOptionsExt},
+            net::UnixStream,
             process::CommandExt,
         },
     },
@@ -45,6 +49,7 @@ const MAX_ACTIVE_TERMINALS: usize = 4;
 pub struct SshTerminalService {
     state: StateStore,
     secrets: Arc<dyn SecretStore>,
+    helper_socket: PathBuf,
     ssh: PathBuf,
     keyscan: PathBuf,
     keygen: PathBuf,
@@ -53,22 +58,20 @@ pub struct SshTerminalService {
 }
 
 impl SshTerminalService {
-    pub fn new(state: StateStore, secrets: Arc<dyn SecretStore>) -> Option<Self> {
+    pub fn new(state: StateStore, secrets: Arc<dyn SecretStore>, helper_socket: PathBuf) -> Self {
         let ssh = PathBuf::from("/usr/bin/ssh");
         let keyscan = PathBuf::from("/usr/bin/ssh-keyscan");
         let keygen = PathBuf::from("/usr/bin/ssh-keygen");
-        [ssh.as_path(), keyscan.as_path(), keygen.as_path()]
-            .iter()
-            .all(|path| path.is_file())
-            .then_some(Self {
-                state,
-                secrets,
-                ssh,
-                keyscan,
-                keygen,
-                mutation: Arc::new(Mutex::new(())),
-                sessions: Arc::new(Semaphore::new(MAX_ACTIVE_TERMINALS)),
-            })
+        Self {
+            state,
+            secrets,
+            helper_socket,
+            ssh,
+            keyscan,
+            keygen,
+            mutation: Arc::new(Mutex::new(())),
+            sessions: Arc::new(Semaphore::new(MAX_ACTIVE_TERMINALS)),
+        }
     }
 
     fn targets(&self) -> Result<Vec<SshTerminalTarget>> {
@@ -170,10 +173,241 @@ impl SshTerminalService {
             .map(str::to_owned)
             .ok_or_else(|| anyhow!("SSH fingerprint verifier returned no SHA-256 fingerprint"))
     }
+
+    async fn local_host_key(&self) -> Result<(String, String)> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(12),
+            Command::new(&self.keyscan)
+                .args(["-T", "8", "-p", "22", "-t", "ed25519", "127.0.0.1"])
+                .output(),
+        )
+        .await
+        .context("local SSH host-key scan timed out")??;
+        if output.stdout.len() > MAX_SSH_SCAN_BYTES {
+            bail!("local SSH host-key scan exceeded its size limit")
+        }
+        let text =
+            std::str::from_utf8(&output.stdout).context("local SSH host key is not UTF-8")?;
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(_), Some("ssh-ed25519"), Some(encoded), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let fingerprint = self.fingerprint("ssh-ed25519", encoded).await?;
+            let pinned = self.state.get(TARGET_NAMESPACE, "local-host-key.v1")?;
+            if pinned.as_deref().is_some_and(|saved| saved != fingerprint) {
+                bail!(
+                    "the local SSH host key changed; an administrator must review and reset the pin"
+                )
+            }
+            if pinned.is_none() {
+                self.state
+                    .put(TARGET_NAMESPACE, "local-host-key.v1", &fingerprint)?;
+            }
+            return Ok((fingerprint, format!("127.0.0.1 ssh-ed25519 {encoded}\n")));
+        }
+        bail!("no local SSH server with an Ed25519 host key is available on port 22")
+    }
+
+    async fn local_ssh_identity(&self, username: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let secret_name = format!("local:{username}");
+        if let Some(private_key) = self
+            .secrets
+            .get(SECRET_NAMESPACE, &secret_name)
+            .await?
+            .map(Zeroizing::new)
+        {
+            let public_key = derive_public_key(&self.keygen, &private_key).await?;
+            self.install_local_public_key(username, public_key).await?;
+            return Ok(private_key);
+        }
+
+        let directory = create_private_temp_dir()?;
+        let key_path = directory.join("identity");
+        let result = async {
+            let output = tokio::time::timeout(
+                Duration::from_secs(12),
+                Command::new(&self.keygen)
+                    .args(["-q", "-t", "ed25519", "-N", "", "-C"])
+                    .arg(format!("homekhelper:{username}"))
+                    .arg("-f")
+                    .arg(&key_path)
+                    .output(),
+            )
+            .await
+            .context("SSH key generation timed out")??;
+            if !output.status.success() {
+                bail!("could not create the HomeKhelper SSH key")
+            }
+            let private_key = Zeroizing::new(fs::read(&key_path)?);
+            let public_key = fs::read_to_string(key_path.with_extension("pub"))?;
+            let public_key = validate_local_generated_public_key(&public_key, username)?;
+            self.secrets
+                .put(SECRET_NAMESPACE, &secret_name, &private_key)
+                .await
+                .context("store HomeKhelper SSH private key in SecretStore")?;
+            self.install_local_public_key(username, public_key).await?;
+            Ok(private_key)
+        }
+        .await;
+        let _ = fs::remove_dir_all(directory);
+        result
+    }
+
+    async fn install_local_public_key(&self, username: &str, public_key: String) -> Result<()> {
+        let socket = self.helper_socket.clone();
+        let username = username.to_owned();
+        tokio::task::spawn_blocking(move || {
+            helper_apply(
+                &socket,
+                PrivilegedRequest::SetUnixSshPublicKey {
+                    username,
+                    public_key,
+                },
+            )
+        })
+        .await
+        .context("SSH public-key helper task stopped")??;
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl SshTerminalController for SshTerminalService {
+    async fn sync_local_user(
+        &self,
+        username: &str,
+        display_name: &str,
+        password: Zeroizing<String>,
+    ) -> Result<()> {
+        let socket = self.helper_socket.clone();
+        let account = UnixUserApply {
+            username: username.to_owned(),
+            display_name: display_name.to_owned(),
+            password: password.to_string(),
+        };
+        tokio::task::spawn_blocking(move || {
+            helper_apply(&socket, PrivilegedRequest::SyncUnixUser { account })
+        })
+        .await
+        .context("Unix account helper task stopped")??;
+        Ok(())
+    }
+
+    async fn ensure_local_user_identity(&self, username: &str, display_name: &str) -> Result<()> {
+        let socket = self.helper_socket.clone();
+        let username = username.to_owned();
+        let display_name = display_name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            helper_apply(
+                &socket,
+                PrivilegedRequest::EnsureUnixUserIdentity {
+                    username,
+                    display_name,
+                },
+            )
+        })
+        .await
+        .context("Unix account helper task stopped")??;
+        Ok(())
+    }
+
+    async fn ensure_local_group(&self, name: &str) -> Result<()> {
+        let socket = self.helper_socket.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            helper_apply(&socket, PrivilegedRequest::EnsureUnixGroup { name })
+        })
+        .await
+        .context("Unix group helper task stopped")??;
+        Ok(())
+    }
+
+    async fn remove_local_group(&self, name: &str) -> Result<()> {
+        let socket = self.helper_socket.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            helper_apply(&socket, PrivilegedRequest::RemoveUnixGroup { name })
+        })
+        .await
+        .context("Unix group helper task stopped")??;
+        Ok(())
+    }
+
+    async fn set_local_group_membership(
+        &self,
+        username: &str,
+        group: &str,
+        member: bool,
+    ) -> Result<()> {
+        let socket = self.helper_socket.clone();
+        let username = username.to_owned();
+        let group = group.to_owned();
+        tokio::task::spawn_blocking(move || {
+            helper_apply(
+                &socket,
+                PrivilegedRequest::SetUnixGroupMembership {
+                    username,
+                    group,
+                    member,
+                },
+            )
+        })
+        .await
+        .context("Unix group membership helper task stopped")??;
+        Ok(())
+    }
+
+    fn validate_local_account(&self, username: &str) -> Result<()> {
+        if !self.ssh.is_file() || !self.keyscan.is_file() || !self.keygen.is_file() {
+            bail!("OpenSSH client tools are unavailable")
+        }
+        lookup_interactive_unix_account(username)?;
+        TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], 22)),
+            Duration::from_secs(2),
+        )
+        .context("local SSH server is not listening on port 22")?;
+        Ok(())
+    }
+
+    async fn connect_local(
+        &self,
+        username: &str,
+        subject: Subject,
+        authorizer: Arc<dyn InvocationAuthorizer>,
+    ) -> Result<Box<dyn SshTerminalConnection>> {
+        if username != subject.username || !authorizer.can("ssh.local", "ssh.connect").await? {
+            bail!("not authorized to connect to the matching local Unix account")
+        }
+        let account = lookup_interactive_unix_account(username)?;
+        let session_permit = Arc::clone(&self.sessions)
+            .try_acquire_owned()
+            .context("all terminal sessions are currently in use")?;
+        let private_key = self.local_ssh_identity(&account.username).await?;
+        let (host_fingerprint, known_hosts_line) = self.local_host_key().await?;
+        let target = SshTerminalTarget {
+            id: format!("local-{}", account.username),
+            name: format!("Local account {}", account.username),
+            host: "127.0.0.1".into(),
+            port: 22,
+            username: account.username.clone(),
+            host_fingerprint,
+        };
+        let session = create_ssh_session(
+            &self.ssh,
+            &target,
+            &known_hosts_line,
+            &private_key,
+            session_permit,
+        )
+        .await?;
+        tracing::info!(username = %account.username, "local Unix shell session started");
+        Ok(Box::new(session))
+    }
+
     fn list_targets(&self) -> Result<Vec<SshTerminalTarget>> {
         self.targets()
     }
@@ -318,7 +552,7 @@ struct OpenSshTerminalConnection {
     input: Mutex<TokioFile>,
     output: Mutex<TokioFile>,
     master_control: File,
-    temp_dir: PathBuf,
+    temp_dir: Option<PathBuf>,
     _session_permit: OwnedSemaphorePermit,
 }
 
@@ -372,7 +606,9 @@ impl SshTerminalConnection for OpenSshTerminalConnection {
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        if let Some(temp_dir) = &self.temp_dir {
+            let _ = fs::remove_dir_all(temp_dir);
+        }
     }
 }
 
@@ -459,6 +695,12 @@ async fn create_ssh_session(
         .arg("-o")
         .arg("GlobalKnownHostsFile=/dev/null")
         .arg("-o")
+        .arg("ConnectTimeout=8")
+        .arg("-o")
+        .arg("ServerAliveInterval=30")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3")
+        .arg("-o")
         .arg("RequestTTY=force")
         .arg("--")
         .arg(remote_host)
@@ -504,7 +746,7 @@ async fn create_ssh_session(
         input: Mutex::new(input),
         output: Mutex::new(output),
         master_control: master,
-        temp_dir,
+        temp_dir: Some(temp_dir),
         _session_permit: session_permit,
     })
 }
@@ -513,8 +755,148 @@ impl Drop for OpenSshTerminalConnection {
     fn drop(&mut self) {
         // The child is configured with kill_on_drop. This synchronous cleanup also covers a
         // cancelled WebSocket task that cannot call the async close hook.
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        if let Some(temp_dir) = &self.temp_dir {
+            let _ = fs::remove_dir_all(temp_dir);
+        }
     }
+}
+
+fn helper_apply(socket: &Path, request: PrivilegedRequest) -> Result<()> {
+    let mut request_bytes = Zeroizing::new(serde_json::to_vec(&request)?);
+    if request_bytes.len() as u64 > MAX_REQUEST_BYTES {
+        bail!("Unix identity helper request exceeds its size limit")
+    }
+    let mut stream = UnixStream::connect(socket)
+        .context("connect to the HomeKhelper privileged identity helper")?;
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(8)))?;
+    stream.write_all(&request_bytes)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    request_bytes.fill(0);
+    let mut response_bytes = Zeroizing::new(Vec::new());
+    stream
+        .take(MAX_REQUEST_BYTES + 1)
+        .read_to_end(&mut response_bytes)?;
+    if response_bytes.len() as u64 > MAX_REQUEST_BYTES {
+        bail!("Unix identity helper response exceeds its size limit")
+    }
+    match serde_json::from_slice::<PrivilegedResponse>(&response_bytes)
+        .context("decode HomeKhelper Unix identity helper response")?
+    {
+        PrivilegedResponse::Applied => Ok(()),
+        PrivilegedResponse::Rejected { message } => {
+            bail!("HomeKhelper Unix identity helper rejected the operation: {message}")
+        }
+        _ => bail!("HomeKhelper Unix identity helper returned an unexpected response"),
+    }
+}
+
+async fn derive_public_key(keygen: &Path, private_key: &[u8]) -> Result<String> {
+    let directory = create_private_temp_dir()?;
+    let key_path = directory.join("identity");
+    let result = async {
+        write_private_file(&key_path, private_key)?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(8),
+            Command::new(keygen)
+                .arg("-y")
+                .arg("-f")
+                .arg(&key_path)
+                .output(),
+        )
+        .await
+        .context("derive SSH public key timed out")??;
+        if !output.status.success() || output.stdout.len() > 4096 {
+            bail!("could not derive the SSH public key from SecretStore")
+        }
+        validate_local_generated_public_key(
+            std::str::from_utf8(&output.stdout).context("derived SSH key is not UTF-8")?,
+            "",
+        )
+    }
+    .await;
+    let _ = fs::remove_dir_all(directory);
+    result
+}
+
+fn validate_local_generated_public_key(value: &str, username: &str) -> Result<String> {
+    let fields = value.split_ascii_whitespace().collect::<Vec<_>>();
+    if !(2..=3).contains(&fields.len()) || fields[0] != "ssh-ed25519" || value.len() > 4096 {
+        bail!("HomeKhelper generated an invalid Ed25519 public key")
+    }
+    let comment = format!("homekhelper:{username}");
+    if !username.is_empty() && fields.get(2).copied() != Some(comment.as_str()) {
+        bail!("HomeKhelper public-key comment does not match the account")
+    }
+    let encoded = fields[1];
+    if !encoded
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    {
+        bail!("HomeKhelper generated an invalid Ed25519 key encoding")
+    }
+    Ok(format!("ssh-ed25519 {encoded} {comment}"))
+}
+
+#[derive(Debug)]
+struct InteractiveUnixAccount {
+    username: String,
+}
+
+fn lookup_interactive_unix_account(username: &str) -> Result<InteractiveUnixAccount> {
+    if username.is_empty()
+        || username.len() > 32
+        || !username
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        bail!("HomeKhelper username is not a valid Unix account name")
+    }
+    let username_c = std::ffi::CString::new(username)?;
+    // SAFETY: sysconf only reads the process's platform configuration and accepts this constant.
+    let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let buffer_size = if suggested <= 0 {
+        16 * 1024
+    } else {
+        usize::try_from(suggested)
+            .unwrap_or(16 * 1024)
+            .clamp(1024, 1024 * 1024)
+    };
+    let mut buffer = vec![0_u8; buffer_size];
+    let mut account = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result = std::ptr::null_mut();
+    // SAFETY: username_c is NUL terminated, account and result are valid output pointers, and
+    // buffer remains allocated for the duration of getpwnam_r and all borrowed field reads.
+    let status = unsafe {
+        libc::getpwnam_r(
+            username_c.as_ptr(),
+            account.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status)).context("look up Unix account");
+    }
+    if result.is_null() {
+        bail!("no Unix account matches this HomeKhelper username")
+    }
+    // SAFETY: getpwnam_r returned a non-null result pointing to the initialized passwd value.
+    let account = unsafe { account.assume_init() };
+    if account.pw_shell.is_null() {
+        bail!("Unix account has no interactive login shell")
+    }
+    // SAFETY: pw_shell points into the live getpwnam_r buffer and is NUL terminated by libc.
+    let shell = unsafe { std::ffi::CStr::from_ptr(account.pw_shell) }.to_string_lossy();
+    if !shell.starts_with('/')
+        || ["/bin/false", "/usr/sbin/nologin", "/sbin/nologin"].contains(&shell.as_ref())
+    {
+        bail!("Unix account does not allow an interactive login shell")
+    }
+    Ok(InteractiveUnixAccount {
+        username: username.to_owned(),
+    })
 }
 
 fn open_pty(columns: u16, rows: u16) -> Result<(OwnedFd, OwnedFd)> {
@@ -700,5 +1082,11 @@ mod tests {
         let mut invalid = target();
         invalid.host_fingerprint = format!("SHA256:{}!", "A".repeat(42));
         assert!(validate_target(&invalid).is_err());
+    }
+
+    #[test]
+    fn local_terminal_requires_a_valid_existing_interactive_account_name() {
+        assert!(lookup_interactive_unix_account("bad;account").is_err());
+        assert!(lookup_interactive_unix_account("homekhelper-no-such-local-user").is_err());
     }
 }

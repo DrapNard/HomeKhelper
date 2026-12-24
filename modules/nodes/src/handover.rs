@@ -728,6 +728,7 @@ impl NodesPlugin {
 
     async fn start_graceful_handover_locked(&self, target: &str) -> Result<serde_json::Value> {
         if self.cluster_anchor()?.is_some() {
+            // TODO(nodes): implement primary-key anchor rotation protocol for graceful handover, durable quorum, and cross-host fencing.
             bail!(
                 "graceful handover is unavailable while the primary-key anchor rotation protocol is not implemented"
             )
