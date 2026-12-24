@@ -704,7 +704,11 @@
         </div>
         <p id="create-user-error" class="login-error" hidden></p>
         <label class="field-label"
-          >Username<input name="username" pattern="[a-zA-Z0-9._\-]{3,64}" required
+          >Username<input
+            name="username"
+            autocomplete="username"
+            pattern="[a-zA-Z0-9._\-]{3,64}"
+            required
         /></label>
         <label class="field-label"
           >Display name<input name="display_name" maxlength="128" required

@@ -85,7 +85,7 @@ fn operation_input_scalar(
         OperationInputScalar::Boolean(value) => Value::Bool(value),
         OperationInputScalar::Number(value)
             if value.is_finite()
-                && (value.fract() != 0.0 || value.abs() <= 9_007_199_254_740_991.0) =>
+                && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&value) =>
         {
             Value::Number(
                 serde_json::Number::from_f64(value).ok_or(ComponentTreeError::InvalidTree)?,

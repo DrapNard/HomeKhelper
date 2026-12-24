@@ -877,66 +877,66 @@ fail_reconciliation = pathlib.Path('__FAIL_RECONCILIATION__')
 batch = pathlib.Path(sys.argv[sys.argv.index('-b') + 1])
 
 def mapped(path):
-value = pathlib.PurePosixPath(path)
-if not value.is_absolute() or '..' in value.parts:
-    raise ValueError('unsafe fixture remote path')
-return remote_root.joinpath(*value.parts[1:])
+    value = pathlib.PurePosixPath(path)
+    if not value.is_absolute() or '..' in value.parts:
+        raise ValueError('unsafe fixture remote path')
+    return remote_root.joinpath(*value.parts[1:])
 
 for line in batch.read_text(encoding='utf-8').splitlines():
-if not line or line.startswith('#'):
-    continue
-args = shlex.split(line)
-if args[0] == 'lumask':
-    continue
-if args[0] == 'mkdir':
-    mapped(args[1]).mkdir()
-    continue
-if args[0] == 'put':
-    local = pathlib.Path(args[-2])
-    destination = mapped(args[-1])
-    if local.is_dir():
-        shutil.copytree(local, destination / local.name)
-    else:
-        shutil.copyfile(local, destination)
-    continue
-if args[0] == 'rename':
-    old, new = mapped(args[1]), mapped(args[2])
-    os.rename(old, new)
-    if old.name.startswith('.homekhelper-staging-') and new.name.startswith('version-'):
-        # The remote commit happened, but this subprocess disappears before acknowledging it.
-        raise SystemExit(75)
-    continue
-if args[0] == 'get':
-    if fail_reconciliation.exists():
-        fail_reconciliation.unlink()
-        print('simulated transport loss during immediate reconciliation', file=sys.stderr)
-        raise SystemExit(74)
-    shutil.copyfile(mapped(args[1]), pathlib.Path(args[2]))
-    continue
-if args[0] == 'ls':
-    for child in sorted(mapped(args[-1]).iterdir(), key=lambda entry: entry.name):
-        print(child.name)
-    continue
-if args[0] == 'cd':
-    directory = mapped(args[1])
-    if not directory.is_dir():
-        print('No such file or directory', file=sys.stderr)
-        raise SystemExit(1)
-    print(f'Remote working directory: {args[1]}')
-    continue
-if args[0] == 'pwd':
-    continue
-if args[0] == '-rm' or args[0] == 'rm':
-    mapped(args[-1]).unlink(missing_ok=True)
-    continue
-if args[0] == '-rmdir' or args[0] == 'rmdir':
-    try:
-        mapped(args[-1]).rmdir()
-    except FileNotFoundError:
-        if args[0] != '-rmdir':
-            raise
-    continue
-raise SystemExit(f'unsupported fixture SFTP command: {args[0]}')
+    if not line or line.startswith('#'):
+        continue
+    args = shlex.split(line)
+    if args[0] == 'lumask':
+        continue
+    if args[0] == 'mkdir':
+        mapped(args[1]).mkdir()
+        continue
+    if args[0] == 'put':
+        local = pathlib.Path(args[-2])
+        destination = mapped(args[-1])
+        if local.is_dir():
+            shutil.copytree(local, destination / local.name)
+        else:
+            shutil.copyfile(local, destination)
+        continue
+    if args[0] == 'rename':
+        old, new = mapped(args[1]), mapped(args[2])
+        os.rename(old, new)
+        if old.name.startswith('.homekhelper-staging-') and new.name.startswith('version-'):
+            # The remote commit happened, but this subprocess disappears before acknowledging it.
+            raise SystemExit(75)
+        continue
+    if args[0] == 'get':
+        if fail_reconciliation.exists():
+            fail_reconciliation.unlink()
+            print('simulated transport loss during immediate reconciliation', file=sys.stderr)
+            raise SystemExit(74)
+        shutil.copyfile(mapped(args[1]), pathlib.Path(args[2]))
+        continue
+    if args[0] == 'ls':
+        for child in sorted(mapped(args[-1]).iterdir(), key=lambda entry: entry.name):
+            print(child.name)
+        continue
+    if args[0] == 'cd':
+        directory = mapped(args[1])
+        if not directory.is_dir():
+            print('No such file or directory', file=sys.stderr)
+            raise SystemExit(1)
+        print(f'Remote working directory: {args[1]}')
+        continue
+    if args[0] == 'pwd':
+        continue
+    if args[0] == '-rm' or args[0] == 'rm':
+        mapped(args[-1]).unlink(missing_ok=True)
+        continue
+    if args[0] == '-rmdir' or args[0] == 'rmdir':
+        try:
+            mapped(args[-1]).rmdir()
+        except FileNotFoundError:
+            if args[0] != '-rmdir':
+                raise
+        continue
+    raise SystemExit(f'unsupported fixture SFTP command: {args[0]}')
 "##
     .replace("__REMOTE_ROOT__", &remote_root.display().to_string())
     .replace(

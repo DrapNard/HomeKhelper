@@ -9,7 +9,7 @@ rustup target list --installed | grep -q '^wasm32-unknown-unknown$' || {
     exit 2
 }
 
-cargo build --locked --offline --jobs 1 --release \
+cargo build --locked --jobs 1 --release \
     -p homekhelper-wasm-sdk \
     --target wasm32-unknown-unknown \
     --features component-model \
@@ -21,7 +21,7 @@ test -s "$guest_module" || {
 }
 
 HOMEKHELPER_TYPED_UI_GUEST_WASM="$guest_module" \
-    cargo test --locked --offline --jobs 1 \
+    cargo test --locked --jobs 1 \
         -p homekhelper-wasm-component-worker \
         --features worker \
         --lib \
