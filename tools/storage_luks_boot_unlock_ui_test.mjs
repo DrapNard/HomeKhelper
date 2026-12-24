@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the boot-unlock manager with an in-memory DOM and provider.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const validationStart = source.indexOf('function validLuksSecretReference(');
 const start = source.indexOf('async function renderLuksBootUnlockManager(');
 const end = source.indexOf('\nasync function renderVpnProviderSummary(', start);

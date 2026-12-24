@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Exercise real admin form handlers and browser FormData against an isolated policy API fixture.
 // No daemon, persistent state, network, disk provider, or VM is used.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const chromium =
   process.env.HOMEKHELPER_CHROMIUM ||

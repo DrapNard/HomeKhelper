@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Keeps the firewall selection in Server settings and guards the selection-only UX contract.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const backend = readFileSync(
   new URL('../modules/external-exposure/src/lib.rs', import.meta.url),
   'utf8',

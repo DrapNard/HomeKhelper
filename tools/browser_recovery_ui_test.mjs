@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the two-step browser recovery form without a daemon, network, or account data.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const start = app.indexOf("document.querySelector('#browser-recovery-form').onsubmit = async");
 const end = app.indexOf("\ndocument.querySelector('#passkey-login').onclick", start);
 assert.ok(start >= 0 && end > start, 'browser recovery submit handler exists');

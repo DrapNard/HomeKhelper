@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify the protected host text editor uses bounded read/write operations on the selected path.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const extensionsStart = source.indexOf('const hostTextFileExtensions = new Set(');
 const supportedStart = source.indexOf('function hostTextFileSupported(');
 const editorStart = source.indexOf('async function openHostTextFile(');

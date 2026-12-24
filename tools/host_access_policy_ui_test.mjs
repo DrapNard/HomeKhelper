@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Keep the server policy editor scoped to administrators and separate from elevation tokens.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const tab = html.match(/<button\b(?=[^>]*data-settings-tab="security")[^>]*>/s)?.[0];
 assert.ok(tab, 'server security settings tab exists');
 assert.match(tab, /data-admin-only/);

@@ -13,7 +13,7 @@ check:
 	$(MAKE) packaging-check
 	cargo clippy --workspace --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
 	node tools/wit_ui_schema_fixture_test.mjs
-	node --check web/app.js
+	npm run check:syntax
 	python3 tools/browser_cdp_test.py
 	node tools/web_elevation_test.mjs
 	node tools/oidc_provider_consent_ui_test.mjs

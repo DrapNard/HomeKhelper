@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise removable-backup plan editing and guard its operation contract without a server/device.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const between = (startText, endText) => {
   const start = source.indexOf(startText);
   const end = source.indexOf(endText, start);
@@ -184,9 +185,15 @@ const context = vm.createContext({
 });
 
 vm.runInContext(
-  `let activeView = 'plugin:backup.removable';
-   let workspaceTabs = [{ id: activeView, route: activeView }];\n` +
-    between('let removableBackupEventGeneration', 'function activeWorkspaceRoute()') +
+  `state.activeView = 'plugin:backup.removable';
+   state.workspaceTabs = [{ id: state.activeView, route: state.activeView }];
+   state.removableBackupEventGeneration = 0;
+   state.removableBackupEventSocket = null;
+   state.removableBackupEventRetryTimer = null;
+   state.removableBackupEventRefreshTimer = null;
+   state.removableBackupEventRetryAttempt = 0;\n` +
+    'const REMOVABLE_BACKUP_EVENT_MAX_RETRIES = 8;\n' +
+    between('function stopRemovableBackupEventStream', 'function activeWorkspaceRoute()') +
     between('function activeWorkspaceRoute()', 'function renderWorkspaceTabs()'),
   context,
 );

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise accessible media controls, playback failure fallback, and preview URL cleanup.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('async function renderManagedMediaPreview(');
 const end = source.indexOf('\nasync function renderFileBrowser(', start);
 assert.ok(start >= 0 && end > start, 'managed media preview renderer exists');

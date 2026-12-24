@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise file Properties ACL loading/error announcements without a server or filesystem.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('async function openFileProperties(');
 const end = source.indexOf('\n}\n', start) + 2;
 assert.ok(start >= 0 && end > start, 'file Properties ACL renderer exists');

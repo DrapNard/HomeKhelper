@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Covers the admin-only app listing separately from launcher visibility.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const appSource = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const appSource = readWebSource();
 const backendSource = readFileSync(new URL('../modules/apps/src/lib.rs', import.meta.url), 'utf8');
 const renderSource = appSource.slice(
   appSource.indexOf('async function renderServerApps('),

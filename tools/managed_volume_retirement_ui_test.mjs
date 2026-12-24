@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Focused checks for safe, receipt-bound managed-volume source retirement.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 
 function functionSource(name, nextName) {
   const start = app.indexOf(`function ${name}(`);

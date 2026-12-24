@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Check that large file action menus remain inside narrow and short viewports.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const css = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
 const start = app.indexOf('function positionFileContextMenu(');
 const end = app.indexOf('\n}\n', start) + 2;

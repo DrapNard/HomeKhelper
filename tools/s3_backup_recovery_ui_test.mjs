@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the S3 recovery UI through the real browser request helpers and a loopback-like API fixture.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 
 function functionSource(name, nextName) {
   const start = source.indexOf(name);

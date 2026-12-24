@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 // Guard the Docker Hub discovery flow's safety and accessible feedback contract.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const style = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
-const provider = readFileSync(new URL('../modules/docker-hub/src/lib.rs', import.meta.url), 'utf8');
+const provider =
+  readFileSync(new URL('../modules/docker-hub/src/lib.rs', import.meta.url), 'utf8') +
+  '\n' +
+  readFileSync(new URL('../modules/docker-hub/src/tests.rs', import.meta.url), 'utf8');
 const body = (name) => {
   const start = app.indexOf(`function ${name}(`);
   assert.ok(start >= 0, `${name} exists`);
@@ -239,7 +243,12 @@ async function exerciseCatalogFlow({
   return { requests, toasts, selectedForm };
 }
 
-async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'podman' } = {}) {
+async function exerciseContainerDeployment({
+  denyPreflight = false,
+  runtime = 'podman',
+  createStack = false,
+  joinStack = false,
+} = {}) {
   const requests = [];
   const toasts = [];
   const root = new ElementStub('main');
@@ -258,6 +267,8 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
     currentSubject: null,
     visiblePluginIds: new Set(),
     runtimePluginId: (runtime) => `containers.${runtime}`,
+    runtimeOperations: new Map(),
+    runtimeSupports: () => true,
     runtimeNameForDeployment: (deployment) =>
       typeof deployment?.runtime_name === 'string' ? deployment.runtime_name : null,
     runtimeTargetInput: (id, runtimeName = null) => ({
@@ -266,6 +277,9 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
     }),
     composeDependencyDefinitions: () => [],
     renderCatalogComposeControls: () => null,
+    reconcileStackMembership: async (stack) => {
+      requests.push(['apps.core', 'upsert_stack', stack]);
+    },
     applyCatalogDeploymentProxy: async () => {},
     managerTextField: (_label, name, value) => {
       const wrapper = new ElementStub('label');
@@ -302,9 +316,29 @@ async function exerciseContainerDeployment({ denyPreflight = false, runtime = 'p
     `async ${body('preflightCatalogWorkload')}\n${body('renderCatalogDeploymentEditor')}\nthis.render = renderCatalogDeploymentEditor;`,
     context,
   );
-  context.render(root, entry);
+  const stacks = joinStack
+    ? [
+        {
+          manifest_version: 1,
+          id: 'media',
+          name: 'Media',
+          runtime,
+          app_ids: ['plex'],
+          networks: ['media-private'],
+          enabled: true,
+        },
+      ]
+    : [];
+  context.render(root, entry, [], [], stacks, []);
   const form = root.querySelectorAll('form')[0];
   form.values = { url: 'http://nginx.test', embed_url: '' };
+  if (createStack || joinStack) {
+    const stackSelect = form
+      .querySelectorAll('select')
+      .find((select) => select.name === 'stack_id');
+    assert.ok(stackSelect, 'the deployment form contains a stack selector');
+    stackSelect.value = joinStack ? 'media' : '__new__';
+  }
   await form.onsubmit({ preventDefault() {} });
   return { requests, toasts, form };
 }
@@ -315,6 +349,19 @@ const runtimeOptionsSource = body('dockerHubRuntimeOptions');
 const deployment = body('renderCatalogDeploymentEditor');
 const workloadPreflight = body('preflightCatalogWorkload');
 const apps = body('renderAppsManager');
+const proxyPlan = body('catalogDeploymentProxyPlan');
+assert.ok(
+  deployment.includes('Stack and network') &&
+    deployment.includes('Create a new stack for this app') &&
+    deployment.includes('attach this app to its stack networks'),
+  'catalog deployment must offer real existing/new stack membership with runtime capability checks',
+);
+assert.ok(
+  deployment.includes('publicDnsZone') &&
+    deployment.includes('Configured public DNS zone') &&
+    proxyPlan.includes('inside the configured DNS zone'),
+  'application exposure must use the configured DNS zone and reject hostnames outside it',
+);
 const evaluateRuntimeOptions = new Function(
   'installedPluginIds',
   'runtimePluginId',
@@ -339,9 +386,9 @@ assert.deepEqual(
   ],
   'the catalog flow exposes only installed Docker and Podman adapters',
 );
-assert.ok(apps.includes("visiblePluginIds?.has('docker-hub.store')"));
+assert.ok(apps.includes("state.visiblePluginIds?.has('docker-hub.store')"));
 assert.ok(
-  selectView.includes("id === 'apps' && visiblePluginIds === null") &&
+  selectView.includes("id === 'apps' && state.visiblePluginIds === null") &&
     selectView.includes('pluginVisibilityReady.then'),
   'opening Apps waits for the installed-plugin inventory before rendering conditional tools',
 );
@@ -379,7 +426,7 @@ assert.ok(discovery.includes('tag !== tagInput.value.trim()'));
 assert.ok(discovery.includes("resolvedImage = '';"));
 assert.ok(discovery.includes("pluginOperation('apps.core', 'preflight_catalog'"));
 assert.ok(discovery.includes("pluginOperation('apps.core', 'upsert_catalog'"));
-assert.ok(discovery.includes('dockerHubRuntimeOptions(visiblePluginIds)'));
+assert.ok(discovery.includes('dockerHubRuntimeOptions(state.visiblePluginIds)'));
 assert.ok(discovery.includes("ui.selectField('Container runtime', 'runtime', runtimeOptions"));
 assert.ok(discovery.includes('runtimeSelect.disabled = true'));
 assert.ok(discovery.includes('if (!runtimeAvailable || !runtime)'));
@@ -509,6 +556,16 @@ assert.equal(
   `library/nginx@sha256:${'a'.repeat(64)}`,
   'the exact immutable image saved from Docker Hub must reach Podman',
 );
+const stackedDeployment = await exerciseContainerDeployment({ createStack: true });
+const stackWrite = stackedDeployment.requests.find(([, operation]) => operation === 'upsert_stack');
+assert.ok(stackWrite, 'installing into a new stack persists stack membership');
+assert.deepEqual(Array.from(stackWrite[2].app_ids), ['library-nginx']);
+assert.deepEqual(Array.from(stackWrite[2].networks), ['library-nginx-private']);
+const joinedStackDeployment = await exerciseContainerDeployment({ joinStack: true });
+const joinedStackWrite = joinedStackDeployment.requests.find(
+  ([, operation]) => operation === 'upsert_stack',
+);
+assert.deepEqual(Array.from(joinedStackWrite[2].networks), ['media-private']);
 assert.equal(podmanDeployment.requests[4][2].id, 'library-nginx');
 assert.equal(podmanDeployment.requests[5][2].url, 'http://nginx.test');
 assert.deepEqual(podmanDeployment.toasts, ['Workload deployed and started']);

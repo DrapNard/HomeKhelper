@@ -1,7 +1,8 @@
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
-const source = await readFile(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('function renderPluginBuilderInstall(root) {');
 const end = source.indexOf('\nasync function renderServerApps(root) {', start);
 assert.notEqual(start, -1, 'plugin install view exists');

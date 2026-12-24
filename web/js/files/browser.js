@@ -1,0 +1,333 @@
+// Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
+import { renderPluginError, selectPluginPage } from '../admin/management-sections.js';
+import { fileTabStates, state } from '../core/state.js';
+import { icon, ui } from '../core/ui-kit.js';
+import {
+  fileBreadcrumb,
+  fileCreationForm,
+  filePath,
+  managedFileOpeners,
+  openFileRenameDialog,
+} from './actions.js';
+import { attachFileLongPressContextMenu, openFileContextMenu } from './context-menu.js';
+import {
+  displayBytes,
+  droppedManagedFiles,
+  fileIconName,
+  fileOperation,
+  uploadManagedFiles,
+} from './core.js';
+import { renderFileEditor } from './properties-editor.js';
+import { errorMessage, toast } from '../shell/router.js';
+
+export async function renderFileBrowser(root) {
+  root.classList.add('file-workspace-page');
+  fileTabStates.set(state.activeView, {
+    path: state.fileBrowserPath,
+    query: state.fileBrowserQuery,
+    view: state.fileBrowserView,
+  });
+  root.replaceChildren();
+  const shell = document.createElement('div');
+  shell.className = 'file-browser';
+  const heading = document.createElement('div');
+  heading.className = 'file-browser-heading';
+  const actions = document.createElement('div');
+  actions.className = 'file-browser-actions';
+  if (state.fileBrowserPath) {
+    const up = ui.button('Up', {
+      variant: 'ghost',
+      icon: 'arrowUp',
+      onClick: () => {
+        state.fileBrowserPath = state.fileBrowserPath.split('/').slice(0, -1).join('/');
+        renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      },
+    });
+    actions.append(up);
+  }
+  const folder = ui.button('Create folder', {
+    variant: 'ghost',
+    icon: 'folder',
+    onClick: () => actions.after(fileCreationForm(root, 'folder')),
+  });
+  const file = ui.button('Create file', {
+    variant: 'primary',
+    icon: 'file',
+    onClick: () => actions.after(fileCreationForm(root, 'file')),
+  });
+  const upload = ui.button('Upload files', { variant: 'ghost', icon: 'upload' });
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.multiple = true;
+  picker.hidden = true;
+  picker.onchange = () => uploadManagedFiles(root, picker.files);
+  upload.onclick = () => picker.click();
+  const folderUpload = ui.button('Upload folder', { variant: 'ghost', icon: 'upload' });
+  const folderPicker = document.createElement('input');
+  folderPicker.type = 'file';
+  folderPicker.multiple = true;
+  folderPicker.hidden = true;
+  folderPicker.setAttribute('webkitdirectory', '');
+  folderPicker.setAttribute('directory', '');
+  folderPicker.onchange = () => uploadManagedFiles(root, folderPicker.files);
+  folderUpload.onclick = () => folderPicker.click();
+  actions.append(folder, file, upload, folderUpload, picker, folderPicker);
+  const search = document.createElement('label');
+  search.className = 'file-search';
+  search.append(icon('search'));
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.placeholder = 'Filter this folder';
+  searchInput.value = state.fileBrowserQuery;
+  searchInput.setAttribute('aria-label', 'Filter files in this folder');
+  searchInput.oninput = () => {
+    state.fileBrowserQuery = searchInput.value;
+    fileTabStates.set(state.activeView, {
+      path: state.fileBrowserPath,
+      query: state.fileBrowserQuery,
+      view: state.fileBrowserView,
+    });
+    const query = state.fileBrowserQuery.trim().toLocaleLowerCase();
+    const rows = [...list.querySelectorAll('.file-row')];
+    let visibleRows = 0;
+    for (const row of rows) {
+      row.hidden = query !== '' && !row.dataset.fileName?.toLocaleLowerCase().includes(query);
+      if (!row.hidden) visibleRows += 1;
+    }
+    const existingEmpty = list.querySelector('.ui-empty-state:not(.file-search-empty)');
+    if (existingEmpty) existingEmpty.hidden = query !== '';
+    let noMatches = list.querySelector('.file-search-empty');
+    if (!noMatches) {
+      noMatches = ui.emptyState(
+        'No files match this filter',
+        'Try another search, or clear the filter to show every item.',
+        { icon: 'search' },
+      );
+      noMatches.classList.add('file-search-empty');
+      list.append(noMatches);
+    }
+    noMatches.hidden = query === '' || visibleRows > 0;
+  };
+  search.append(searchInput);
+  const viewControls = document.createElement('details');
+  viewControls.className = 'file-view-controls';
+  const summary = document.createElement('summary');
+  summary.append(icon('sliders'), document.createTextNode('View options'));
+  viewControls.append(summary);
+  const menu = document.createElement('div');
+  menu.className = 'file-view-menu';
+  for (const [view, label] of [
+    ['list', 'List'],
+    ['grid', 'Grid'],
+    ['compact', 'Compact'],
+  ]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `ui-button ui-button--ghost${state.fileBrowserView === view ? ' active' : ''}`;
+    button.textContent = label;
+    button.onclick = () => {
+      state.fileBrowserView = view;
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    menu.append(button);
+  }
+  const hidden = document.createElement('label');
+  hidden.className = 'file-hidden-toggle';
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.checked = state.fileShowHidden;
+  checkbox.onchange = () => {
+    state.fileShowHidden = checkbox.checked;
+    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+  };
+  hidden.append(checkbox, document.createTextNode('Show hidden files'));
+  menu.append(hidden);
+  viewControls.append(menu);
+  const toolbar = document.createElement('div');
+  toolbar.className = 'file-toolbar';
+  toolbar.append(search, viewControls, actions);
+  heading.append(toolbar);
+  shell.append(heading);
+  const workspace = document.createElement('div');
+  workspace.className = 'file-workspace';
+  const list = document.createElement('section');
+  list.className = `file-list file-view-${state.fileBrowserView}`;
+  list.ondragover = (event) => {
+    event.preventDefault();
+    list.classList.add('file-drop-target');
+  };
+  list.ondragleave = () => list.classList.remove('file-drop-target');
+  list.ondrop = async (event) => {
+    event.preventDefault();
+    list.classList.remove('file-drop-target');
+    try {
+      uploadManagedFiles(root, await droppedManagedFiles(event.dataTransfer));
+    } catch (error) {
+      toast(errorMessage(error, 'Could not read dropped items.'));
+    }
+  };
+  const entries = await fileOperation('list', { path: state.fileBrowserPath });
+  const query = state.fileBrowserQuery.trim().toLocaleLowerCase();
+  const visibleEntries = entries.filter(
+    (entry) => state.fileShowHidden || !entry.name.startsWith('.'),
+  );
+  const matchingEntries = visibleEntries.filter(
+    (entry) => !query || entry.name.toLocaleLowerCase().includes(query),
+  );
+  visibleEntries.sort((left, right) => {
+    if (left.directory !== right.directory) return left.directory ? -1 : 1;
+    const direction = state.fileSort.ascending ? 1 : -1;
+    if (state.fileSort.field === 'date')
+      return direction * ((left.modified_unix || 0) - (right.modified_unix || 0));
+    if (state.fileSort.field === 'size')
+      return direction * ((left.bytes || 0) - (right.bytes || 0));
+    if (state.fileSort.field === 'type') {
+      const type = (entry) => (entry.directory ? 'folder' : entry.name.split('.').pop() || 'file');
+      return direction * type(left).localeCompare(type(right));
+    }
+    return direction * left.name.localeCompare(right.name);
+  });
+  if (state.fileBrowserView === 'compact') {
+    const columns = document.createElement('div');
+    columns.className = 'file-compact-columns';
+    for (const [field, label] of [
+      ['name', 'Name'],
+      ['date', 'Date'],
+      ['type', 'Type'],
+      ['size', 'Size'],
+    ]) {
+      const sort = document.createElement('button');
+      sort.type = 'button';
+      sort.textContent = `${label}${state.fileSort.field === field ? (state.fileSort.ascending ? ' ↑' : ' ↓') : ''}`;
+      sort.onclick = () => {
+        state.fileSort = {
+          field,
+          ascending: state.fileSort.field === field ? !state.fileSort.ascending : true,
+        };
+        renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      };
+      columns.append(sort);
+    }
+    list.append(columns);
+  }
+  if (!visibleEntries.length) {
+    const empty = ui.emptyState(
+      'This folder is empty',
+      'Create a file or folder, upload items, or drop them here.',
+      { icon: 'folder' },
+    );
+    list.append(empty);
+  } else if (!matchingEntries.length && query) {
+    const empty = ui.emptyState(
+      'No files match this filter',
+      'Try another search, or clear the filter to show every item.',
+      { icon: 'search' },
+    );
+    empty.classList.add('file-search-empty');
+    list.append(empty);
+  }
+  for (const entry of visibleEntries) {
+    const path = filePath(state.fileBrowserPath, entry.name);
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'file-row';
+    row.dataset.fileName = entry.name;
+    row.hidden = query !== '' && !entry.name.toLocaleLowerCase().includes(query);
+    row.setAttribute('aria-haspopup', 'menu');
+    row.setAttribute('aria-keyshortcuts', 'Shift+F10 ContextMenu');
+    row.title = `Open ${entry.name}; press Shift+F10 for actions`;
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'file-row-icon';
+    iconWrap.append(icon(fileIconName(entry)));
+    const label = document.createElement('span');
+    label.textContent = entry.name;
+    const detail = document.createElement('small');
+    const openers = entry.directory ? [] : managedFileOpeners(entry.name);
+    detail.textContent = entry.directory
+      ? 'Folder'
+      : `${displayBytes(entry.bytes)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleDateString() : 'Unknown date'}${openers.length ? ` · ${openers[0][1].title} available` : ''}`;
+    if (openers.length) detail.classList.add('file-opener-available');
+    row.append(iconWrap, label, detail);
+    const consumeLongPressClick = attachFileLongPressContextMenu(row, (event) =>
+      openFileContextMenu(event, root, entry, path, row),
+    );
+    row.onclick = () => {
+      if (consumeLongPressClick()) return;
+      if (entry.directory) {
+        state.fileBrowserPath = path;
+        renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      } else {
+        renderFileEditor(root, path, entry.name).catch((error) => renderPluginError(root, error));
+      }
+    };
+    row.oncontextmenu = (event) => openFileContextMenu(event, root, entry, path, row);
+    row.onkeydown = (event) => {
+      if (event.key === 'F2') {
+        event.preventDefault();
+        openFileRenameDialog(root, path, entry.name);
+        return;
+      }
+      if (event.key === 'Delete') {
+        event.preventDefault();
+        if (!window.confirm(`Delete ${entry.name}? This cannot be undone.`)) return;
+        fileOperation('remove', { path })
+          .then(() => {
+            toast('Item deleted');
+            return renderFileBrowser(root);
+          })
+          .catch((error) => toast(errorMessage(error, 'Could not delete this item.')));
+        return;
+      }
+      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+      event.preventDefault();
+      const bounds = row.getBoundingClientRect();
+      openFileContextMenu(
+        {
+          preventDefault() {},
+          clientX: bounds.left + Math.min(bounds.width, 120),
+          clientY: bounds.top + Math.min(bounds.height, 28),
+        },
+        root,
+        entry,
+        path,
+        row,
+      );
+    };
+    list.append(row);
+  }
+  const places = document.createElement('aside');
+  places.className = 'file-places';
+  const placesTitle = document.createElement('strong');
+  placesTitle.textContent = 'Places';
+  places.append(placesTitle);
+  const place = (label, destination, iconName = 'folder') => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'file-place';
+    button.append(icon(iconName), document.createTextNode(label));
+    button.onclick = () => {
+      state.fileBrowserPath = destination;
+      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+    };
+    places.append(button);
+  };
+  place('Managed data', '', 'folder');
+  for (const favorite of state.fileFavorites) place(favorite, favorite, 'folder');
+  if (state.pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
+    const system = document.createElement('button');
+    system.type = 'button';
+    system.className = 'file-place';
+    system.append(icon('document'), document.createTextNode('System files'));
+    system.onclick = () => selectPluginPage('files.host', 'System files');
+    places.append(system);
+  }
+  workspace.append(list, places);
+  const pathbar = fileBreadcrumb(root, state.fileBrowserPath);
+  pathbar.classList.add('file-pathbar');
+  const fileOpener = document.createElement('section');
+  fileOpener.id = 'file-editor';
+  fileOpener.className = 'file-editor';
+  fileOpener.setAttribute('aria-live', 'polite');
+  shell.append(workspace, pathbar, fileOpener);
+  root.append(shell);
+}

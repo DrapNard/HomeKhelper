@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the device step-up dialog and scoped invocation header without a runtime or host device.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 assert.match(
   source,
   /Elevated hardware access:.*bypass file ACLs; writable block devices can modify or erase host data/s,
@@ -14,9 +15,11 @@ const handlerStart = source.indexOf(
   "document.querySelector('#container-device-access-form').onsubmit = async",
 );
 const requestStart = source.indexOf('function requestContainerDeviceGrant(appId, devices)');
-const requestEnd = source.indexOf('\n\nfunction focusAdminRowAction', requestStart);
-assert.ok(handlerStart >= 0 && requestStart > handlerStart && requestEnd > requestStart);
-const handler = source.slice(handlerStart, requestStart);
+const requestEnd = source.indexOf('\n}\n', requestStart) + 3;
+// The submit handler now lives in the security module's wiring section, after the request helper.
+const handlerEnd = source.indexOf('// Generated from', handlerStart);
+assert.ok(handlerStart >= 0 && requestStart >= 0 && requestEnd > requestStart && handlerEnd > handlerStart);
+const handler = source.slice(handlerStart, handlerEnd);
 const requestFunction = source.slice(requestStart, requestEnd);
 const jsonStart = source.indexOf('async function json(url, options = {}, onRequestProgress = null)');
 const jsonEnd = source.indexOf('\n\nasync function optionalJson', jsonStart);

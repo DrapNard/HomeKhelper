@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the SFTP staging recovery UI with an in-memory fake provider.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const editorStart = source.indexOf('function sftpBackupDestinationEditor(');
 assert.ok(editorStart >= 0, 'SFTP destination editor exists');
 const editorOpen = source.indexOf('{', editorStart);

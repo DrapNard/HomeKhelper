@@ -117,7 +117,7 @@ run 'Plugin generation end-to-end test' make plugins-generation-e2e
 
 run 'Install locked web dependencies' npm ci
 run 'Web formatting check' npm exec prettier -- --check 'web/**/*.{js,css,html}'
-run 'Web JavaScript syntax check' node --check web/app.js
+run 'Web JavaScript syntax check' npm run check:syntax
 
 run 'Release daemon build for performance budget' cargo build --release -p homekhelperd
 run 'Daemon performance budget' python3 tools/perf_budget.py --enforce

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the managed Office preview path from the file-editor dispatch to the plugin request.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const moduleSource = readFileSync(
   new URL('../modules/office-preview/src/lib.rs', import.meta.url),
   'utf8',

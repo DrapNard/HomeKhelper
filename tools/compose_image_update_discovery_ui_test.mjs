@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Regression checks for the catalog image update review and recovery flow.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const provider = readFileSync(new URL('../modules/docker-hub/src/lib.rs', import.meta.url), 'utf8');
 
 function functionSource(name, nextName) {

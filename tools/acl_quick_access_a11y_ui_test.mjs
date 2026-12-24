@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify that the ACL quick-access controls have useful names for keyboard/screen-reader users.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const subjectsStart = source.indexOf('function accessSubjects()');
 const subjectsEnd = source.indexOf('\n}\n', subjectsStart) + 2;
 const idStart = source.indexOf('function quickAccessRuleId(');

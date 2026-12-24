@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Keep the administrator's update path explicit: prepare/stage first, then start installation.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('function renderCoreReleaseRefresh(');
 const end = source.indexOf('\nfunction renderGenerationJobs(', start);
 assert.ok(start >= 0 && end > start, 'core release UI renderer exists');

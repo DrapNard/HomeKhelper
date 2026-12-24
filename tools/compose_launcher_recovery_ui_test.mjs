@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise launcher URL updates and compensation independently of the live API/runtime.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const validatorStart = source.indexOf('function validateComposeLauncherUrl(');
 const validatorEnd = source.indexOf('\nfunction managedVolumeCopyRollbackInput(', validatorStart);
 assert.ok(validatorStart >= 0 && validatorEnd > validatorStart, 'launcher URL validator exists');

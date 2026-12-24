@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Focused UI semantics and keyboard behavior checks; no server or browser runtime is required.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const css = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
 const favicon = readFileSync(new URL('../web/favicon.svg', import.meta.url), 'utf8');
 

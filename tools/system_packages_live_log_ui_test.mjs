@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Prove the APT package page renders helper output while the install request is still pending.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('async function renderDynamicAptPackageManager(');
 const end = source.indexOf('\nasync function renderPluginWorkspace(', start);
 assert.ok(start >= 0 && end > start, 'dynamic Debian package manager renderer exists');

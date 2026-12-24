@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Keep the signed-in user's local OIDC grants visible and revoke through the CSRF-aware API.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('async function renderAccountOidcConsents(');
 const end = source.indexOf('\nfunction renderNav(', start);
 assert.ok(start >= 0 && end > start, 'account consent renderer exists');

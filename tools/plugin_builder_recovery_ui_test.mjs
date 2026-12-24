@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify failed plugin builder jobs can be retried from persisted server job metadata.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('async function retryPluginGenerationJob(');
 const end = source.indexOf('\nfunction watchGenerationJobStatus(', start);
 assert.ok(start >= 0 && end > start, 'plugin generation recovery helper exists');

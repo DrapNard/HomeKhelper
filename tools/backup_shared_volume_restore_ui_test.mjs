@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify shared Compose-volume restore discovery, exact confirmation, and explicit recovery flow.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const helperStart = source.indexOf('function buildSharedComposeVolumeRestoreTargets(');
 const helperEnd = source.indexOf('\nasync function backupVersionsEditor(', helperStart);
 assert.ok(helperStart >= 0 && helperEnd > helperStart, 'shared volume restore helpers exist');

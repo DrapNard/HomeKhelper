@@ -1,0 +1,371 @@
+// Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
+import { renderPluginError } from '../admin/management-sections.js';
+import { renderServerNetwork } from '../admin/server-settings.js';
+import { renderBackupsManager } from '../backup/manager.js';
+import { renderRemovableBackupsManager } from '../backup/removable.js';
+import { renderS3BackupDestinations } from '../backup/s3.js';
+import { renderSftpBackupsManager } from '../backup/sftp.js';
+import { state } from '../core/state.js';
+import { icon, ui } from '../core/ui-kit.js';
+import { renderHostFileBrowser } from '../files/host-browser.js';
+import { refresh } from '../home/dashboard.js';
+import { renderDnsWorkspace } from '../network/dns.js';
+import { renderExternalExposureWorkspace } from '../network/external-exposure.js';
+import { enhancePluginTables } from './inventory.js';
+import { renderPluginWorkspace } from './workspace.js';
+import { renderSharesManager } from '../shares/manager.js';
+import { renderNav } from '../shell/account-nav.js';
+import { selectWorkspaceSection } from '../shell/router.js';
+import { renderRaidWorkspace } from '../storage/raid.js';
+
+export function renderPluginNav() {
+  // Plugin pages are collected under the workspace groups instead of appearing as top-level tabs.
+  renderNav();
+}
+
+export function pluginToolDescription(pluginId, title) {
+  const descriptions = {
+    'vpn.core': 'Private access and connected providers',
+    'vpn.tailnet': 'Tailnet and Headscale access policy',
+    'vpn.wireguard': 'Private tunnel configuration',
+    'vpn.openvpn': 'OpenVPN server and client access',
+    'vpn.dns': 'Private DNS for connected devices',
+    'dns.core': 'Managed DNS records and resolver intent',
+    'nodes.core': 'Connected HomeKhelper nodes',
+    'nodes.mesh': 'Independent mesh connections',
+    'nodes.primary-secondary': 'Primary and secondary node roles',
+    'reverse-proxy.core': 'Internal and external application routes',
+    'storage.core': 'Volumes and managed storage',
+    'storage.apfs': 'Managed APFS workload volumes',
+    'storage.format': 'Prepare an approved disk for use',
+    'raid.core': 'Array health and attached storage',
+    'lvm.core': 'Logical volumes and capacity',
+    'zfs.core': 'ZFS pools and datasets',
+    'smart.core': 'Drive health information',
+    'backup.sftp': 'Pinned off-site backup destinations',
+    'backup.smb': 'Backup destinations on approved SMB mounts',
+    'backup.removable': 'Backups on mounted removable drives',
+    'sync.core': 'Managed folder synchronization',
+    'containers.docker': 'Docker workloads and networks',
+    'containers.podman': 'Podman workloads and networks',
+    'containers.apple': 'Apple Container workloads',
+  };
+  return descriptions[pluginId] || `${title} management`;
+}
+
+export const workspaceSectionDefinitions = {
+  files: [
+    { id: 'file', title: 'File browser', icon: 'folder', always: true },
+    { id: 'storage', title: 'Storage & volumes', icon: 'storage' },
+    { id: 'backup', title: 'Backup', icon: 'archive' },
+    { id: 'sync', title: 'Synchronization', icon: 'sync' },
+  ],
+  apps: [{ id: 'apps', title: 'Apps', icon: 'grid', always: true }],
+  network: [
+    { id: 'overview', title: 'Overview', icon: 'network', always: true },
+    { id: 'dns', title: 'DNS', icon: 'globe' },
+    { id: 'vpn', title: 'VPN', icon: 'plug' },
+    { id: 'external', title: 'External access plan', icon: 'network' },
+  ],
+  management: [
+    { id: 'overview', title: 'Overview', icon: 'settings', always: true },
+    { id: 'system', title: 'System', icon: 'server', always: true },
+    { id: 'users-groups', title: 'Users & groups', icon: 'users', always: true },
+    { id: 'oidc', title: 'OIDC', icon: 'shield', always: true },
+    { id: 'security', title: 'Security', icon: 'warning', always: true },
+    { id: 'logs', title: 'Logs', icon: 'document', always: true },
+    { id: 'plugins', title: 'Plugins & updates', icon: 'plug', always: true },
+    { id: 'maintenance', title: 'Packages & maintenance', icon: 'settings', always: true },
+    { id: 'appearance', title: 'Global theme', icon: 'image', always: true },
+  ],
+};
+
+export function workspaceGroupForPlugin(plugin) {
+  // Reverse proxy providers publish applications, even when their historical plugin IDs
+  // contain the `vpn.` prefix. Classify them before the general VPN/network rule.
+  if (
+    plugin === 'vpn.reverse-proxy' ||
+    plugin.startsWith('vpn.reverse-proxy.') ||
+    plugin === 'reverse-proxy' ||
+    plugin.startsWith('reverse-proxy.')
+  )
+    return 'apps';
+  if (
+    plugin.startsWith('dns.') ||
+    plugin === 'vpn.dns' ||
+    plugin.startsWith('vpn.') ||
+    plugin.startsWith('network.') ||
+    plugin.startsWith('nodes.') ||
+    plugin === 'tailnet.policy' ||
+    plugin === 'network.external-exposure'
+  )
+    return 'network';
+  if (
+    plugin.startsWith('files.') ||
+    plugin.startsWith('storage.') ||
+    plugin.startsWith('backup.') ||
+    plugin.startsWith('sync.') ||
+    plugin.startsWith('shares.') ||
+    ['devices.core', 'lvm.core', 'raid.core', 'smart.core', 'zfs.core'].includes(plugin)
+  )
+    return 'files';
+  if (
+    plugin.startsWith('apps.') ||
+    plugin.includes('docker') ||
+    plugin.includes('podman') ||
+    plugin.includes('container') ||
+    plugin.includes('openvscode')
+  )
+    return 'apps';
+  return 'management';
+}
+
+export function pluginSectionForPlugin(plugin) {
+  if (
+    plugin === 'vpn.reverse-proxy' ||
+    plugin.startsWith('vpn.reverse-proxy.') ||
+    plugin === 'reverse-proxy' ||
+    plugin.startsWith('reverse-proxy.')
+  )
+    return 'published';
+  if (plugin === 'files.core' || plugin === 'files.host') return 'file';
+  if (plugin === 'apps.core' || plugin === 'docker-hub.store') return 'apps';
+  if (plugin.startsWith('audit.')) return 'logs';
+  if (plugin.includes('oidc') || plugin.startsWith('identity.')) return 'oidc';
+  if (
+    plugin.startsWith('users.') ||
+    plugin.startsWith('groups.') ||
+    plugin.startsWith('policy.') ||
+    plugin.startsWith('auth.')
+  )
+    return 'users-groups';
+  if (plugin.startsWith('generation.') || plugin.startsWith('plugins.')) return 'plugins';
+  if (plugin.startsWith('dns.') || plugin === 'vpn.dns') return 'dns';
+  if (plugin.startsWith('vpn.')) return 'vpn';
+  if (
+    plugin === 'network.external-exposure' ||
+    plugin.includes('external-exposure') ||
+    plugin.startsWith('network.') ||
+    plugin.startsWith('nodes.')
+  )
+    return 'external';
+  if (plugin.includes('raid')) return 'storage';
+  if (
+    plugin.startsWith('storage.') ||
+    plugin === 'backup.sftp' ||
+    plugin === 'backup.s3' ||
+    ['devices.core', 'lvm.core', 'smart.core', 'zfs.core'].includes(plugin)
+  )
+    return 'storage';
+  if (plugin.startsWith('backup.')) return 'backup';
+  if (plugin.startsWith('sync.')) return 'sync';
+  if (plugin.startsWith('shares.')) return 'shares';
+  return 'apps';
+}
+
+export function pluginPages() {
+  return state.pluginUi.filter(
+    ([plugin, item]) =>
+      !plugin.startsWith('shares.') && (item.type === 'page' || item.type === 'workspace_page'),
+  );
+}
+
+export function pluginSectionForEntry(plugin, item) {
+  if (item.type === 'workspace_page' && item.workspace_id) {
+    const declaredId = item.workspace_id.toLowerCase().replaceAll('_', '-');
+    if (
+      workspaceGroupForPlugin(plugin) === 'files' &&
+      ['raid', 'volumes', 'storage-volumes'].includes(declaredId)
+    ) {
+      return 'storage';
+    }
+    if (workspaceGroupForPlugin(plugin) === 'apps' && declaredId === 'published') {
+      return 'published';
+    }
+    if (
+      workspaceSectionDefinitions[workspaceGroupForPlugin(plugin)]?.some(
+        (section) => section.id === declaredId,
+      )
+    ) {
+      return declaredId;
+    }
+    return `plugin:${item.workspace_id}`;
+  }
+  return pluginSectionForPlugin(plugin);
+}
+
+export function workspaceSectionsFor(workspace) {
+  const sections = [...(workspaceSectionDefinitions[workspace] || [])];
+  const custom = new Map();
+  for (const [plugin, item] of pluginPages()) {
+    if (
+      item.type !== 'workspace_page' ||
+      workspaceGroupForPlugin(plugin) !== workspace ||
+      !item.workspace_id
+    )
+      continue;
+    const declaredId = item.workspace_id.toLowerCase().replaceAll('_', '-');
+    if (workspace === 'files' && ['raid', 'volumes', 'storage-volumes'].includes(declaredId))
+      continue;
+    if (workspace === 'apps' && declaredId === 'published') continue;
+    if (sections.some((section) => section.id === declaredId)) continue;
+    const id = `plugin:${item.workspace_id}`;
+    if (!custom.has(id)) {
+      custom.set(id, {
+        id,
+        title: item.workspace_title,
+        icon: item.workspace_icon || item.icon || 'plug',
+      });
+    }
+  }
+  return [...sections, ...custom.values()];
+}
+
+export function renderWorkspaceSections(workspace) {
+  const root = document.querySelector('#workspace-sections');
+  const sections = workspaceSectionsFor(workspace);
+  const pages = pluginPages();
+  const available = sections.filter(
+    (section) =>
+      section.always ||
+      pages.some(
+        ([plugin, item]) =>
+          workspaceGroupForPlugin(plugin) === workspace &&
+          pluginSectionForEntry(plugin, item) === section.id,
+      ),
+  );
+  root.replaceChildren();
+  root.hidden = available.length < 2;
+  for (const section of available) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `workspace-section${state.activeWorkspaceSection[workspace] === section.id ? ' active' : ''}`;
+    button.setAttribute(
+      'aria-current',
+      state.activeWorkspaceSection[workspace] === section.id ? 'page' : 'false',
+    );
+    button.append(icon(section.icon), document.createTextNode(section.title));
+    button.onclick = () => selectWorkspaceSection(workspace, section.id, section.title);
+    root.append(button);
+  }
+}
+
+export function renderPluginCards(pages, root, refresh = null) {
+  if (!pages.length) {
+    root.append(
+      ui.emptyState(
+        'Nothing installed here yet',
+        'Install a provider from Management → Plugins & updates to make this section available.',
+        { icon: 'plug' },
+      ),
+    );
+    return;
+  }
+  const grid = document.createElement('div');
+  grid.className = 'plugin-inline-panels';
+  for (const [plugin, item] of pages) {
+    const panel = document.createElement('div');
+    panel.className = 'plugin-inline-panel ui-animate-in';
+    panel.dataset.pluginId = plugin;
+    panel.setAttribute('aria-label', `${item.title} controls`);
+    grid.append(panel);
+    renderEmbeddedPlugin(plugin, item, panel, refresh).catch((error) =>
+      renderPluginError(panel, error),
+    );
+  }
+  root.append(grid);
+}
+
+export async function renderEmbeddedPlugin(pluginId, item, target, refresh = null) {
+  if (pluginId === 'shares.core') await renderSharesManager(target);
+  else if (pluginId === 'backup.core') await renderBackupsManager(target);
+  else if (pluginId === 'backup.sftp') await renderSftpBackupsManager(target);
+  else if (pluginId === 'backup.s3') await renderS3BackupDestinations(target, target, refresh);
+  else if (pluginId === 'backup.removable') await renderRemovableBackupsManager(target);
+  else if (pluginId === 'network.external-exposure') await renderExternalExposureWorkspace(target);
+  else if (pluginId === 'files.host') await renderHostFileBrowser(target);
+  else if (pluginId === 'storage.raid') await renderRaidWorkspace(target);
+  else await renderPluginWorkspace(pluginId, item.title, target, { embedded: true });
+  enhancePluginTables(target);
+}
+
+export function renderPluginCategoryWorkspace(workspace, section, root) {
+  root.replaceChildren();
+  root.classList.remove('file-workspace-page');
+  const pages = pluginPages().filter(([plugin, item]) => {
+    if (workspaceGroupForPlugin(plugin) !== workspace) return false;
+    const pageSection = pluginSectionForEntry(plugin, item);
+    if (section === 'overview') return true;
+    // The device provider reports every USB peripheral (keyboards, cameras,
+    // sensors) as well as PCI topology. Keep that diagnostic inventory out of
+    // the storage workflow, which is about disks and mounted volumes.
+    if (workspace === 'files' && section === 'storage' && plugin === 'devices.core') {
+      return false;
+    }
+    if (workspace === 'files' && section === 'storage')
+      return ['storage', 'raid'].includes(pageSection);
+    return pageSection === section;
+  });
+  const intro = document.createElement('p');
+  intro.className = 'workspace-intro';
+  const descriptions = {
+    dns: 'Manage public and VPN-only records together. Public records are published only by an enabled DNS provider.',
+    vpn: 'Configure the VPN providers installed on this server. Provider setup and access policy stay connected.',
+    external:
+      'Review private and public access plans, published routes, and their network requirements.',
+    published: 'Manage app publications through the installed reverse proxy provider.',
+    storage: 'Manage disks, RAID, filesystems, volumes and backup destinations from one place.',
+    backup: 'Choose backup destinations and manage backup schedules and restores.',
+    sync: 'Manage folder synchronization and its access rules.',
+  };
+  intro.textContent =
+    descriptions[section] ||
+    'Network services and their providers, grouped by the task they perform.';
+  root.append(intro);
+  if (section === 'dns') {
+    renderDnsWorkspace(root, pages).catch((error) => renderPluginError(root, error));
+    return;
+  }
+  if (workspace === 'files' && section === 'backup') {
+    renderBackupsManager(root).catch((error) => renderPluginError(root, error));
+    return;
+  }
+  if (section === 'overview') {
+    // DNS already has a dedicated tab; do not repeat it as an overview shortcut.
+    const groups = ['vpn', 'external'];
+    for (const group of groups) {
+      const entries = pages.filter(
+        ([plugin, item]) => pluginSectionForEntry(plugin, item) === group,
+      );
+      if (!entries.length) continue;
+      if (group !== 'external') {
+        const heading = document.createElement('div');
+        heading.className = 'section-title workspace-group-title';
+        const title = document.createElement('h2');
+        title.textContent =
+          workspaceSectionsFor('network').find((item) => item.id === group)?.title || group;
+        heading.append(title);
+        root.append(heading);
+      }
+      if (entries.length) {
+        renderPluginCards(entries, root, () =>
+          renderPluginCategoryWorkspace(workspace, group, root),
+        );
+      }
+    }
+    return;
+  }
+  if (
+    workspace === 'network' &&
+    section === 'external' &&
+    state.visiblePluginIds?.has('network.external-exposure')
+  ) {
+    const firewallSettings = document.createElement('section');
+    firewallSettings.className = 'network-firewall-settings';
+    root.append(firewallSettings);
+    renderServerNetwork(firewallSettings).catch((error) =>
+      renderPluginError(firewallSettings, error),
+    );
+  }
+  renderPluginCards(pages, root, () => renderPluginCategoryWorkspace(workspace, section, root));
+}

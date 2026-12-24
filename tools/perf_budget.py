@@ -45,9 +45,11 @@ def reserve_loopback_port() -> int:
 
 
 def compressed_web_shell_bytes() -> int:
-    """Measure exactly the three assets embedded into the daemon's initial shell."""
+    """Measure the assets embedded into the daemon's initial shell (HTML, CSS, entry point and ES modules)."""
     root = Path(__file__).resolve().parents[1] / "web"
-    payload = b"".join((root / name).read_bytes() for name in ("index.html", "app.js", "style.css"))
+    names = ["index.html", "app.js", "style.css"]
+    names += sorted(str(path.relative_to(root)) for path in (root / "js").rglob("*.js"))
+    payload = b"".join((root / name).read_bytes() for name in names)
     return len(gzip.compress(payload, compresslevel=9, mtime=0))
 
 

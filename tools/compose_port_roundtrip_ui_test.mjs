@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify the installed-stack exporter preserves private and UDP Compose port declarations.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('function buildInstalledStackComposeDocument(');
 const end = source.indexOf('\nfunction stackWorkloadRuntimeStatus(', start);
 assert.ok(start >= 0 && end > start, 'installed Compose serializer exists');

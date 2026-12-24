@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Focused, local UI/API fixture for guided Compose proxy publication.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const publishedPorts = source.slice(
   source.indexOf('function catalogPublishedPorts('),
   source.indexOf('async function applyCatalogProxyRoutePlan('),

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise Samba account create, edit, apply and remove flows without a server or host mutations.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const browserHarness = readFileSync(
   new URL('./samba_account_browser_e2e.py', import.meta.url),
   'utf8',

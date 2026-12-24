@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Cover the installed Compose edit round-trip, confirmation ordering, and final-state check.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const reconciliationStart = source.indexOf('async function reconcileComposeWorkloads(');
 const reconciliationEnd = source.indexOf(
   '\nasync function removeComposeProxyPublications(',

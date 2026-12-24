@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify that restarting an installed stack preserves workloads that were already stopped.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('async function runStackLifecycle(');
 const end = source.indexOf('\nfunction buildInstalledStackComposeDocument(', start);
 assert.ok(start >= 0 && end > start, 'installed stack lifecycle UI is present');

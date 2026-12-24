@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Render the real plugin component-tree functions in Chromium's DOM, without an API or VM.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const between = (startNeedle, endNeedle) => {
   const start = source.indexOf(startNeedle);
   const end = source.indexOf(endNeedle, start);

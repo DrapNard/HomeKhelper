@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the real UI operation gateway without network or disk mutations.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const jsonClient = source.slice(
   source.indexOf('async function json('),
   source.indexOf('async function optionalJson('),

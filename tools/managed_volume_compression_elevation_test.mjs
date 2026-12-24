@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify the real browser gateway steps up before changing Btrfs compression.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('async function pluginOperation(');
 const end = source.indexOf('async function confirmAdministratorElevation(', start);
 assert.ok(start >= 0 && end > start, 'plugin operation gateway is present');

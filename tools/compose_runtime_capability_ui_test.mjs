@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify Compose runtime capabilities and installed-stack operation discovery.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const helperStart = source.indexOf('const COMPOSE_RECONCILIATION_RUNTIME_OPERATIONS =');
 const helperEnd = source.indexOf('\nasync function reconcileStackMembership(', helperStart);
 assert.ok(helperStart >= 0 && helperEnd > helperStart, 'Compose runtime capability helper exists');

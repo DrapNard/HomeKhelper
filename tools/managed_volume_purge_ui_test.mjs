@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the confirmed per-volume purge recovery helper without a daemon or runtime.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const signature = 'async function purgeDeclaredManagedVolumes(';
 const start = app.indexOf(signature);
 assert.ok(start >= 0, 'managed-volume purge helper is present');

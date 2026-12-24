@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Verify that a restored editor session gets a fresh one-use launch URL on user action.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const source = readWebSource();
 const start = source.indexOf('function renderOpenVsCodeSession(root, path, launchUrl = null) {');
 const end = source.indexOf('\nasync function startOpenVsCodeSession(', start);
 assert.ok(start >= 0 && end > start, 'OpenVSCode session renderer exists');

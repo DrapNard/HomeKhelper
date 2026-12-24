@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Check the editable managed-files path bar with a small DOM stub.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const start = app.indexOf('function fileBreadcrumb(');
 assert.ok(start >= 0, 'managed file breadcrumb renderer exists');
 const bodyStart = app.indexOf('{', start);

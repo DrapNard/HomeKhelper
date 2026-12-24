@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise the guided Nodes identity mapping UI without invoking the real API.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const signature = 'async function renderNodeIdentityMappings(';
 const start = app.indexOf(signature);
 assert.ok(start >= 0, 'Nodes identity mapping renderer exists');

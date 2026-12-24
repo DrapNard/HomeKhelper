@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Exercise admin form handlers with a fake API; no daemon, disk, or network is used.
+import { readWebSource } from './lib/web_source.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const app = readWebSource();
 const css = readFileSync(new URL('../web/style.css', import.meta.url), 'utf8');
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const browserFlow = readFileSync(new URL('./ui_browser_vm_e2e.py', import.meta.url), 'utf8');
