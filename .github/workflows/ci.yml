@@ -89,7 +89,7 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm exec prettier -- --check "web/**/*.{js,css,html}"
-      - run: node --check web/app.js
+      - run: npm run check:syntax
 
   performance:
     runs-on: ubuntu-latest

@@ -168,6 +168,11 @@ def check_component_worker_systemd() -> None:
         raise RuntimeError("helper must provision the root-protected WASM authorization directory")
 
 
+def read_rust_tree(relative_dir: str) -> str:
+    root = ROOT / relative_dir
+    return "\n".join(path.read_text() for path in sorted(root.rglob("*.rs")))
+
+
 def check_optional_builder_deployment() -> None:
     """Keep the generation worker narrow and verify public GitHub plugin release digests."""
     worker = (ROOT / "packaging/systemd/homekhelper-buildd@.service").read_text()
@@ -232,7 +237,7 @@ def check_optional_builder_deployment() -> None:
     if "verify_response_artifact" not in builder_client or "BuilderAttestation" not in builder_client:
         raise RuntimeError("the daemon must validate local builder output before staging")
 
-    api = (ROOT / "crates/homekhelper-api/src/lib.rs").read_text()
+    api = read_rust_tree("crates/homekhelper-api/src")
     for required in (
         '"install_available": configured',
         '"configured": configured',
@@ -264,7 +269,7 @@ def check_optional_builder_deployment() -> None:
         if required not in plugin_client:
             raise RuntimeError(f"daemon must independently verify plugin release provenance: {required}")
 
-    corec = (ROOT / "tools/corec/src/main.rs").read_text()
+    corec = read_rust_tree("tools/corec/src")
     for required in (
         "https://api.github.com/repos/{repository}/releases/tags/{release_tag}",
         "GitHub release asset digest does not match the pinned plugin payload",
@@ -567,7 +572,7 @@ def check_privileged_state_boundary() -> None:
         raise RuntimeError(
             "daemon unit may access only the managed-container staging root within privileged state"
         )
-    helper = (ROOT / "crates/homekhelper-privileged/src/main.rs").read_text()
+    helper = read_rust_tree("crates/homekhelper-privileged/src")
     for expected in (
         'const PRIVILEGED_STATE_DIRECTORY: &str = "/var/lib/homekhelper-privileged"',
         '"/var/lib/homekhelper-privileged/wireguard-interfaces"',

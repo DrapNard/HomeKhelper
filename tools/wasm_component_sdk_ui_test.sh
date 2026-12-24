@@ -4,7 +4,7 @@ set -euo pipefail
 readonly source_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly guest_module="$source_root/target/wasm32-unknown-unknown/release/examples/minimal_component_guest.wasm"
 
-rustup target list --installed | rg --quiet '^wasm32-unknown-unknown$' || {
+rustup target list --installed | grep -q '^wasm32-unknown-unknown$' || {
     printf '%s\n' 'Install the wasm32-unknown-unknown Rust target before running this test.' >&2
     exit 2
 }
