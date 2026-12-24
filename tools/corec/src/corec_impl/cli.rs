@@ -244,6 +244,10 @@ pub(crate) enum Command {
         generation: PathBuf,
         #[arg(long, default_value = "/var/lib/homekhelper-generations")]
         root: PathBuf,
+        /// Development-only escape hatch to install a locally built generation without querying
+        /// public GitHub release provenance. Requires `HOMEKHELPER_ALLOW_UNSAFE_LOCAL_PLUGIN_INSTALL=1`.
+        #[arg(long, hide = true)]
+        unsafe_skip_github_release_verification: bool,
     },
     Activate {
         id: Uuid,

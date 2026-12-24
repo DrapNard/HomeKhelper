@@ -333,8 +333,15 @@ fn main() -> Result<()> {
             };
             println!("verified {id}");
         }
-        Command::Install { generation, root } => {
-            if generation_has_plugin_manifests(&generation)? {
+        Command::Install {
+            generation,
+            root,
+            unsafe_skip_github_release_verification,
+        } => {
+            let skip_github_release_verification = unsafe_skip_github_release_verification
+                && std::env::var("HOMEKHELPER_ALLOW_UNSAFE_LOCAL_PLUGIN_INSTALL").as_deref()
+                    == Ok("1");
+            if !skip_github_release_verification && generation_has_plugin_manifests(&generation)? {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?

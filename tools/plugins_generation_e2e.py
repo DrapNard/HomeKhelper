@@ -133,6 +133,14 @@ def main() -> None:
                     "version": "1.0.0",
                     "kind": "wasm",
                     "payload": "generation.wasm",
+                    "source_repository": "example-owner/example-plugin",
+                    "source_commit": "a" * 40,
+                    "source_manifest_path": "generation.wasm.json",
+                    "source_payload_path": "generation.wasm",
+                    "source_release_tag": "v1.0.0",
+                    "source_release_asset": "generation.wasm",
+                    "source_manifest_sha256": "0" * 64,
+                    "source_payload_sha256": hashlib.sha256(wasm_payload.read_bytes()).hexdigest(),
                     "export": "run",
                     "capabilities": [],
                     "fuel": 10_000,
@@ -150,6 +158,14 @@ def main() -> None:
                     "version": "1.0.0",
                     "kind": "native",
                     "payload": "generation.native.so",
+                    "source_repository": "example-owner/example-plugin",
+                    "source_commit": "b" * 40,
+                    "source_manifest_path": "generation.native.json",
+                    "source_payload_path": "generation.native.so",
+                    "source_release_tag": "v1.0.0",
+                    "source_release_asset": "generation.native.so",
+                    "source_manifest_sha256": "1" * 64,
+                    "source_payload_sha256": hashlib.sha256(native_payload.read_bytes()).hexdigest(),
                 }
             )
         )
@@ -193,9 +209,21 @@ def main() -> None:
             )
 
         generation_root = root / "installed"
+        install_environment = {
+            **os.environ,
+            "HOMEKHELPER_ALLOW_UNSAFE_LOCAL_PLUGIN_INSTALL": "1",
+        }
         subprocess.run(
-            [str(COREC), "install", str(generation), "--root", str(generation_root)],
+            [
+                str(COREC),
+                "install",
+                str(generation),
+                "--root",
+                str(generation_root),
+                "--unsafe-skip-github-release-verification",
+            ],
             cwd=ROOT,
+            env=install_environment,
             check=True,
             stdout=subprocess.DEVNULL,
         )
