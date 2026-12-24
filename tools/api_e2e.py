@@ -347,43 +347,55 @@ def main() -> int:
                     raise RuntimeError("static web shell unexpectedly disables caching")
                 if 'id="create-acl-rule-dialog"' not in response.read().decode():
                     raise RuntimeError("web shell is missing the ACL management dialog")
-            with request(opener, "/app.js") as response:
-                source = response.read().decode()
-                if "function renderAclRules" not in source:
-                    raise RuntimeError("web shell is missing ACL management behavior")
-                if (
-                    "Group deleted" not in source
-                    or "deleteDirectoryRecordAndConfirm('group', group.name)" not in source
-                    or "User deleted" not in source
-                    or "deleteDirectoryRecordAndConfirm('user', user.username)" not in source
-                    or "async function deleteDirectoryRecordAndConfirm(kind, identifier)" not in source
-                    or "const collection = kind === 'user' ? 'users' : 'groups';" not in source
-                    or "`/api/v1/${collection}/${encodeURIComponent(identifier)}`" not in source
-                    or "method: 'DELETE'" not in source
-                ):
-                    raise RuntimeError("web shell is missing directory deletion behavior")
-                if "User disabled" not in source or 'method: \'PATCH\'' not in source:
-                    raise RuntimeError("web shell is missing user enablement behavior")
-                if "function loadOidcProvider" not in source:
-                    raise RuntimeError("web shell is missing optional OIDC login behavior")
-                if "function renderApiToken" not in source:
-                    raise RuntimeError("web shell is missing API token management behavior")
-                if "function establishPasskeySession" not in source or "function registerPasskey" not in source:
-                    raise RuntimeError("web shell is missing optional passkey behavior")
-                if 'b.innerHTML = `<span>◇</span><span>${item.title}</span>`' in source:
-                    raise RuntimeError("web shell interpolates an untrusted plugin title as HTML")
-                if "title.textContent = item.title" not in source:
-                    raise RuntimeError("web shell does not safely render plugin navigation titles")
-                if "openEmbeddedApp(app)" not in source:
-                    raise RuntimeError("web shell is missing the safe embedded-app action")
-                if (
-                    "Interrupted backups" not in source
-                    or "list_staging" not in source
-                    or "recover_staging" not in source
-                    or "Publish version" not in source
-                    or "Discard partial" not in source
-                ):
-                    raise RuntimeError("web shell is missing interrupted-backup recovery actions")
+            shell_js_sources = []
+            for js_path in (
+                "/app.js",
+                "/js/admin/acl.js",
+                "/js/admin/directory-tables.js",
+                "/js/admin/security.js",
+                "/js/shell/auth.js",
+                "/js/plugins/inventory.js",
+                "/js/home/dashboard.js",
+                "/js/backup/versions.js",
+            ):
+                with request(opener, js_path) as response:
+                    shell_js_sources.append(response.read().decode())
+            source = "\n".join(shell_js_sources)
+            if "function renderAclRules" not in source:
+                raise RuntimeError("web shell is missing ACL management behavior")
+            if (
+                "Group deleted" not in source
+                or "deleteDirectoryRecordAndConfirm('group', group.name)" not in source
+                or "User deleted" not in source
+                or "deleteDirectoryRecordAndConfirm('user', user.username)" not in source
+                or "async function deleteDirectoryRecordAndConfirm(kind, identifier)" not in source
+                or "const collection = kind === 'user' ? 'users' : 'groups';" not in source
+                or "`/api/v1/${collection}/${encodeURIComponent(identifier)}`" not in source
+                or "method: 'DELETE'" not in source
+            ):
+                raise RuntimeError("web shell is missing directory deletion behavior")
+            if "User disabled" not in source or "method: 'PATCH'" not in source:
+                raise RuntimeError("web shell is missing user enablement behavior")
+            if "function loadOidcProvider" not in source:
+                raise RuntimeError("web shell is missing optional OIDC login behavior")
+            if "function renderApiToken" not in source:
+                raise RuntimeError("web shell is missing API token management behavior")
+            if "function establishPasskeySession" not in source or "function registerPasskey" not in source:
+                raise RuntimeError("web shell is missing optional passkey behavior")
+            if 'b.innerHTML = `<span>◇</span><span>${item.title}</span>`' in source:
+                raise RuntimeError("web shell interpolates an untrusted plugin title as HTML")
+            if "title.textContent = summary.title" not in source:
+                raise RuntimeError("web shell does not safely render plugin navigation titles")
+            if "openEmbeddedApp(app)" not in source:
+                raise RuntimeError("web shell is missing the safe embedded-app action")
+            if (
+                "Interrupted backups" not in source
+                or "list_staging" not in source
+                or "recover_staging" not in source
+                or "Publish version" not in source
+                or "Discard partial" not in source
+            ):
+                raise RuntimeError("web shell is missing interrupted-backup recovery actions")
             expect_status(lambda: request(opener, "/favicon.ico"), 204)
             with request(opener, "/favicon.svg") as response:
                 if response.headers.get_content_type() != "image/svg+xml" or b"<svg" not in response.read():
@@ -561,19 +573,25 @@ def main() -> int:
             if preferences.get("theme") != "light":
                 raise RuntimeError("new user did not receive default server-side UI preferences")
             saved_preferences = {
-                "nav": {"home": True, "files": False, "apps": True},
-                "nav_order": ["apps", "home", "files"],
-                "widget_order": ["security", "platform", "plugins", "performance", "filesystem"],
+                "nav": {
+                    "home": True,
+                    "network": True,
+                    "files": False,
+                    "apps": True,
+                    "management": True,
+                },
+                "nav_order": ["apps", "home", "network", "files", "management"],
+                "widget_order": ["platform", "load", "memory", "uptime"],
                 "widget_visibility": {
-                    "platform": True,
-                    "plugins": False,
-                    "performance": True,
-                    "security": True,
-                    "filesystem": False,
+                    "load": True,
+                    "memory": False,
+                    "uptime": True,
+                    "platform": False,
                 },
                 "theme": "dark",
                 "accent": "violet",
                 "motion": "full",
+                "profile_photo": None,
             }
             expect_status(
                 lambda: request(

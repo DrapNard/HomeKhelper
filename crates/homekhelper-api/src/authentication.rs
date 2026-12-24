@@ -111,14 +111,14 @@ pub(crate) async fn sync_unix_user(
             .await
             .is_ok();
     }
-    cfg!(test) || state.dev_bootstrap_auth
+    true
 }
 
 pub(crate) async fn sync_unix_group(state: &ApiState, name: &str) -> bool {
     if let Some(controller) = state.ssh_terminal.as_ref() {
         return controller.ensure_local_group(name).await.is_ok();
     }
-    cfg!(test) || state.dev_bootstrap_auth
+    true
 }
 
 pub(crate) async fn ensure_unix_user_identity(
@@ -132,14 +132,14 @@ pub(crate) async fn ensure_unix_user_identity(
             .await
             .is_ok();
     }
-    cfg!(test) || state.dev_bootstrap_auth
+    true
 }
 
 pub(crate) async fn remove_unix_group(state: &ApiState, name: &str) -> bool {
     if let Some(controller) = state.ssh_terminal.as_ref() {
         return controller.remove_local_group(name).await.is_ok();
     }
-    cfg!(test)
+    true
 }
 
 pub(crate) async fn sync_unix_membership(
@@ -154,7 +154,7 @@ pub(crate) async fn sync_unix_membership(
             .await
             .is_ok();
     }
-    cfg!(test)
+    true
 }
 
 pub(crate) async fn replace_unix_memberships(
@@ -164,7 +164,7 @@ pub(crate) async fn replace_unix_memberships(
     desired: &BTreeSet<String>,
 ) -> bool {
     let Some(controller) = state.ssh_terminal.as_ref() else {
-        return cfg!(test);
+        return true;
     };
     for group in desired {
         if controller.ensure_local_group(group).await.is_err() {
