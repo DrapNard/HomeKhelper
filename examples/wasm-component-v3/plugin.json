@@ -1,0 +1,24 @@
+{
+  "format_version": 1,
+  "plugin_api_version": 1,
+  "id": "example.wasm-component-v3-ui",
+  "name": "WASM V3 Component UI",
+  "version": "1.0.0",
+  "kind": "wasm",
+  "payload": "homekhelper_wasm_component_v3_example.wasm",
+  "export": "run-ui",
+  "invocation_abi_version": 3,
+  "capabilities": ["plugin_state", "logging"],
+  "operations": [
+    {
+      "operation": {
+        "id": "run-ui",
+        "title": "Render typed UI",
+        "description": "Renders a bounded WIT component-model UI tree with capability-checked state.",
+        "kind": "query",
+        "capability": "app.open",
+        "input_example": { "scope": "summary" }
+      }
+    }
+  ]
+}

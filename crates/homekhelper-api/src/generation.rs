@@ -359,7 +359,6 @@ pub(crate) async fn plugin_catalog(State(state): State<ApiState>, headers: Heade
         .into_response();
     };
     if !controller.plugin_builder_configured() {
-        // TODO(plugins): wire default/example verified plugin catalog and buildd path for admin installs.
         return ApiErrorResponse::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "verified plugin catalog is not configured",
@@ -431,7 +430,6 @@ pub(crate) async fn install_plugin_from_builder(
         .into_response();
     };
     if !controller.plugin_builder_configured() {
-        // TODO(plugins): wire default/example verified plugin catalog and buildd path for admin installs.
         return ApiErrorResponse::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "verified plugin build service is not configured",

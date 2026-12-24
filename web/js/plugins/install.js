@@ -610,7 +610,6 @@ export function settingsLaunchButton(label, callback) {
 }
 
 export function renderPluginBuilderInstall(root) {
-  // TODO(plugins): publish official plugin catalog + packages and qualify the GitHub-digest/buildd flow in a Debian VM.
   const section = ui.card([], { className: 'settings-section' });
   const heading = document.createElement('h3');
   heading.textContent = 'Install a plugin';

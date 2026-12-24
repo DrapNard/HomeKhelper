@@ -1593,8 +1593,9 @@ mod tests {
         catalog.generated_at_unix = now;
         catalog.expires_at_unix = now + 3600;
         validate_plugin_catalog(&catalog).unwrap();
-        assert_eq!(catalog.packages.len(), 2);
+        assert_eq!(catalog.packages.len(), 3);
         assert_eq!(catalog.packages[0].id, "example.native-rust-v4-echo");
         assert_eq!(catalog.packages[1].id, "example.wasm-rust-v2-notes");
+        assert_eq!(catalog.packages[2].id, "example.wasm-component-v3-ui");
     }
 }

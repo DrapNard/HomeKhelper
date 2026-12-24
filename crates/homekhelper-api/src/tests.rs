@@ -3623,6 +3623,7 @@ impl ExternalPluginController for TestExternalPlugins {
 
 #[derive(Default)]
 struct TestGenerationJobs {
+    installs: Mutex<Vec<(String, String, String)>>,
     removals: Mutex<Vec<(String, String)>>,
     core_release_refreshes: Mutex<Vec<String>>,
     core_release_preparations: Mutex<Vec<(String, String)>>,
@@ -3670,6 +3671,75 @@ impl GenerationJobController for TestGenerationJobs {
 
     fn plugin_builder_configured(&self) -> bool {
         true
+    }
+
+    async fn plugin_catalog(&self) -> anyhow::Result<PluginCatalogSnapshot> {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../examples/plugin-catalog.example.json"
+        ))?;
+        let packages = catalog["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|package| PluginCatalogPackageSummary {
+                id: package["id"].as_str().unwrap_or_default().to_owned(),
+                version: package["version"].as_str().unwrap_or_default().to_owned(),
+                payload_sha256: package["payload_sha256"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                payload_size_bytes: package["payload_size_bytes"].as_u64().unwrap_or_default(),
+                source_repository: package["source_repository"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                source_commit: package["source_commit"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                source_release_tag: package["source_release_tag"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                source_release_asset: package["source_release_asset"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+            .collect();
+        Ok(PluginCatalogSnapshot {
+            sha256: "e".repeat(64),
+            generated_at_unix: catalog["generated_at_unix"].as_u64().unwrap_or_default(),
+            expires_at_unix: catalog["expires_at_unix"].as_u64().unwrap_or_default(),
+            packages,
+        })
+    }
+
+    async fn install_plugin(
+        &self,
+        job_id: &str,
+        plugin_id: &str,
+        version_requirement: &str,
+    ) -> anyhow::Result<GenerationJobStatus> {
+        self.installs
+            .lock()
+            .expect("test generation job lock poisoned")
+            .push((
+                job_id.to_owned(),
+                plugin_id.to_owned(),
+                version_requirement.to_owned(),
+            ));
+        Ok(GenerationJobStatus {
+            id: job_id.to_owned(),
+            activate: true,
+            core_release_tag: None,
+            state: "building".into(),
+            generation_id: None,
+            message: None,
+            plugin_id: Some(plugin_id.to_owned()),
+            version_requirement: Some(version_requirement.to_owned()),
+            plugin_operation: Some("install".into()),
+        })
     }
 
     async fn remove_plugin(
@@ -6173,6 +6243,81 @@ async fn plugin_install_validates_typed_selector_and_requires_configured_builder
     )
     .await;
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn plugin_catalog_and_install_dispatch_with_example_catalog() {
+    let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+    core.auth
+        .bootstrap_administrator("admin", "Administrator", "correct horse battery staple")
+        .unwrap();
+    let session = core
+        .auth
+        .authenticate_password("admin", "correct horse battery staple")
+        .unwrap();
+    let jobs = Arc::new(TestGenerationJobs::default());
+    let mut api_state = ApiState::new(Arc::clone(&core), false, true);
+    api_state.generation_jobs = Some(jobs.clone());
+    let host_token = core
+        .auth
+        .issue_host_access_token(session.subject.id, &session.token)
+        .unwrap();
+    let state = State(api_state);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "cookie",
+        HeaderValue::from_str(&format!("homekhelper_session={}", session.token)).unwrap(),
+    );
+    headers.insert(
+        "x-csrf-token",
+        HeaderValue::from_str(&session.csrf_token).unwrap(),
+    );
+    headers.insert(
+        "x-homekhelper-host-access",
+        HeaderValue::from_str(&host_token.token).unwrap(),
+    );
+
+    let catalog_response = plugin_catalog(state.clone(), headers.clone()).await;
+    assert_eq!(catalog_response.status(), StatusCode::OK);
+    let catalog_body = to_bytes(catalog_response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let catalog_json: serde_json::Value = serde_json::from_slice(&catalog_body).unwrap();
+    assert_eq!(catalog_json["packages"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        catalog_json["packages"][2]["id"],
+        "example.wasm-component-v3-ui"
+    );
+
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let install_response = install_plugin_from_builder(
+        state,
+        headers,
+        Json(InstallPluginRequest {
+            job_id: job_id.clone(),
+            plugin_id: "example.wasm-component-v3-ui".into(),
+            version_requirement: "1.0.0".into(),
+        }),
+    )
+    .await;
+    assert_eq!(install_response.status(), StatusCode::OK);
+    let install_body = to_bytes(install_response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let install_json: serde_json::Value = serde_json::from_slice(&install_body).unwrap();
+    assert_eq!(install_json["state"], "building");
+    assert_eq!(install_json["plugin_operation"], "install");
+
+    let recorded = jobs.installs.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![(
+            job_id,
+            "example.wasm-component-v3-ui".to_owned(),
+            "1.0.0".to_owned(),
+        )]
+    );
 }
 
 #[tokio::test]

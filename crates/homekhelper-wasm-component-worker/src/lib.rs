@@ -2774,4 +2774,60 @@ mod tests {
             Err(StateCallError::Invalid)
         );
     }
+
+    #[test]
+    fn example_wasm_component_v3_executes_run_ui_and_state() {
+        let example_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/wasm-component-v3");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(example_dir.join("plugin.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["id"], "example.wasm-component-v3-ui");
+        assert_eq!(manifest["export"], "run-ui");
+        assert_eq!(manifest["invocation_abi_version"], 3);
+
+        let guest_path = std::env::var_os("HOMEKHELPER_EXAMPLE_WASM_V3_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| example_dir.join("dist/homekhelper_wasm_component_v3_example.wasm"));
+        if !guest_path.exists() {
+            return;
+        }
+
+        let guest_module = std::fs::read(&guest_path).unwrap();
+        let component = wit_component::ComponentEncoder::default()
+            .module(&guest_module)
+            .expect("example v3 guest module contains component metadata")
+            .validate(true)
+            .encode()
+            .expect("componentize example v3 guest");
+        assert!(component.starts_with(b"\0asm\x0d\0\x01\0"));
+        assert!(component.len() <= super::MAX_COMPONENT_BYTES);
+
+        let mut req = request(&component, 1_000_000, 2 * 1024 * 1024);
+        req.invocation_abi_version = 3;
+        req.max_instances = MAX_COMPONENT_INSTANCES;
+        req.max_tables = MAX_COMPONENT_TABLES;
+        req.input = serde_json::json!({"scope": "summary"});
+        req.capabilities = vec![1, 3];
+        req.plugin_state = Some(PluginStateSeed {
+            read_allowed: true,
+            write_allowed: true,
+            delete_allowed: false,
+            entries: vec![],
+        });
+
+        let (result, mutations) = execute_component_with_state_in(&req, &std::env::temp_dir())
+            .expect("execute example v3 run-ui export");
+        assert_eq!(result["component_tree"]["title"], "WASM V3 Component UI");
+        assert_eq!(result["component_tree"]["children"][0]["text"], "WIT v3");
+        assert_eq!(
+            result["component_tree"]["children"][1]["children"][0]["text"],
+            "Render count: 1"
+        );
+        let mutations = mutations.expect("plugin state mutations");
+        assert_eq!(mutations.len(), 1);
+        assert_eq!(mutations[0].key, "ui.renders");
+        assert_eq!(mutations[0].value.as_deref(), Some(r#"{"renders":1}"#));
+    }
 }

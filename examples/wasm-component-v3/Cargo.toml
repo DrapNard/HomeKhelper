@@ -1,0 +1,14 @@
+[package]
+name = "homekhelper-wasm-component-v3-example"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "homekhelper_wasm_component_v3_example"
+crate-type = ["cdylib"]
+
+[dependencies]
+homekhelper-wasm-sdk = { path = "../../crates/homekhelper-wasm-sdk", features = ["component-model"] }
+
+[workspace]

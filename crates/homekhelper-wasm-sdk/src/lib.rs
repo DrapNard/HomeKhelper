@@ -261,7 +261,6 @@ pub fn is_invocation_abi_compatible() -> bool {
 /// A false result is returned for an incompatible host or any unknown future numeric result.
 /// The host still performs authorization on each real service call; this query is only suitable
 /// for deciding whether to render or offer an optional feature.
-// TODO(plugins): expand generated WIT v3 guest host bindings and signed package test coverage.
 pub fn has_capability(capability: Capability) -> bool {
     // SAFETY: the runtime links this exact import with the documented `(i32) -> i32` signature.
     // Native builds use a local fail-closed stub instead.
