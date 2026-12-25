@@ -240,6 +240,7 @@ export async function renderAppsManager(root) {
   grid.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table app-launcher-table';
+  table.setAttribute('aria-label', 'Application shortcuts');
   table.dataset.hasSearch = 'true';
   const thead = document.createElement('thead');
   thead.innerHTML =

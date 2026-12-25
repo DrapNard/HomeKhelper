@@ -31,6 +31,7 @@ export async function renderVpnProviderSummary(target) {
   wrap.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table';
+  table.setAttribute('aria-label', heading || 'Plugin records');
   table.dataset.hasSearch = 'true';
   table.innerHTML =
     '<thead><tr><th scope="col">Provider</th><th scope="col">Capabilities</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
@@ -215,6 +216,7 @@ export async function renderPluginInventory(pluginId, operations, target) {
     wrap.className = 'admin-table-wrap';
     const table = document.createElement('table');
     table.className = 'admin-table plugin-inventory-table';
+    table.setAttribute('aria-label', queryHeading(operation.title));
     table.dataset.hasSearch = 'true';
     const thead = document.createElement('thead');
     const headerRow = document.createElement('tr');
@@ -474,6 +476,7 @@ export function enhancePluginTables(root) {
       wrap.className = 'admin-table-wrap plugin-record-wrap';
       const table = document.createElement('table');
       table.className = 'admin-table plugin-record-table';
+      table.setAttribute('aria-label', queryHeading(operation.title));
       table.dataset.hasSearch = 'true';
       const head = document.createElement('thead');
       const header = document.createElement('tr');

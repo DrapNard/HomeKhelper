@@ -11,7 +11,7 @@
   color-scheme: light;
   --surface: rgba(255, 255, 255, 0.82);
   --border: rgba(25, 25, 35, 0.08);
-  --muted: #797b86;
+  --muted: #595c68;
   --accent: #6e6be8;
   --accent-contrast: #fff;
   --accent-soft: color-mix(in srgb, var(--accent), transparent 86%);
@@ -583,9 +583,28 @@ textarea:focus-visible,
   color: var(--accent);
   box-shadow: none;
 }
+.ui-button--secondary {
+  border-color: color-mix(in srgb, var(--accent), var(--border) 68%);
+  background: color-mix(in srgb, var(--accent-soft), var(--surface) 65%);
+  color: inherit;
+}
+.ui-button--small {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
 .ui-button--danger {
   border-color: color-mix(in srgb, #ca4055, transparent 72%);
   color: #b42539;
+}
+.ui-button:disabled,
+.ui-icon-button:disabled,
+.soft-button:disabled,
+.link-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
 }
 .ui-icon-button {
   display: inline-grid;
@@ -598,7 +617,8 @@ textarea:focus-visible,
 .ui-icon-button:focus-visible,
 .ui-segmented-button:focus-visible,
 .ui-menu-item:focus-visible,
-.ui-field-control:focus-visible {
+.ui-field-control:focus-visible,
+:is(button, a, summary, [tabindex]):focus-visible {
   outline: 3px solid var(--focus-ring);
   outline-offset: 2px;
 }
@@ -767,8 +787,12 @@ textarea:focus-visible,
   min-height: 38px;
   align-items: center;
   justify-content: center;
-  padding: 9px 14px;
-  border-radius: 11px;
+  gap: 7px;
+  padding: 8px 13px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 620;
+  cursor: pointer;
 }
 .soft-button:hover,
 .icon-button:hover {
@@ -781,24 +805,31 @@ textarea:focus-visible,
 }
 .section-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin: 25px 2px 12px;
 }
 .hint {
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--muted);
 }
 .link-button {
   display: inline-flex;
-  min-height: 32px;
+  min-height: 36px;
   align-items: center;
+  justify-content: center;
+  gap: 6px;
   border-radius: var(--radius-sm);
-  padding: 5px 7px;
+  padding: 6px 10px;
   border: 0;
   background: transparent;
   color: var(--accent);
   font-size: 13px;
+  font-weight: 620;
+  cursor: pointer;
 }
 .link-button:hover {
   background: var(--accent-soft);
@@ -1688,6 +1719,11 @@ dialog form {
     min-width: 44px;
     min-height: 44px;
     padding: 10px;
+  }
+  .ui-button:not(.ui-button--small),
+  .soft-button,
+  .link-button {
+    min-height: 44px;
   }
   /* Only hide extra primary navigation entries. `#mobile-more` is a sibling of the
      navigation element, so a sidebar-wide nth-child selector would hide the very control
@@ -3810,10 +3846,13 @@ object.file-media-preview__content {
 .danger-button {
   color: #b42539;
 }
-.workspace-intro {
+.workspace-intro,
+.access-intro,
+.muted-copy {
   max-width: 680px;
   margin-bottom: 8px;
   color: var(--muted);
+  font-size: 14px;
   line-height: 1.55;
 }
 .runtime-log-output {
@@ -3902,14 +3941,21 @@ object.file-media-preview__content {
   display: grid;
   gap: 6px;
   margin: 14px 0;
-  color: #535560;
+  color: var(--muted);
   font-size: 13px;
+  font-weight: 560;
 }
-.field-label input {
+.field-label :is(input, select, textarea) {
+  min-height: 40px;
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px;
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  background: var(--surface);
+  color: inherit;
   font: inherit;
+}
+.field-label textarea {
+  min-height: 88px;
 }
 .checkbox-label {
   display: flex;
@@ -3936,10 +3982,16 @@ object.file-media-preview__content {
   --border: rgba(235, 235, 255, 0.12);
   --muted: #b6b7c5;
   --accent: #aaa7ff;
+  --accent-contrast: #161722;
   --bloom-start: color-mix(in srgb, #a5cafa 42%, var(--accent));
   --bloom-middle: color-mix(in srgb, #b9aff5 42%, var(--accent));
   --bloom-end: color-mix(in srgb, #d8b4f4 42%, var(--accent));
   --shadow: 0 12px 40px rgba(0, 0, 0, 0.28);
+}
+[data-theme='dark'] .ui-button--danger,
+[data-theme='dark'] .danger-button {
+  border-color: color-mix(in srgb, #ff7a8a, transparent 58%);
+  color: #ff9ca8;
 }
 [data-theme='dark'] body {
   color: #f3f3f8;

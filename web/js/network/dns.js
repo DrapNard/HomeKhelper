@@ -38,6 +38,7 @@ export async function renderDnsWorkspace(root, pages) {
   wrap.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table';
+  table.setAttribute('aria-label', 'DNS records');
   table.dataset.hasSearch = 'true';
   table.innerHTML =
     '<thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Value / resolvers</th><th scope="col">Access</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';

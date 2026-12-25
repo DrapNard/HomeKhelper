@@ -203,6 +203,7 @@ export async function renderRaidWorkspace(root) {
   arraysWrap.className = 'admin-table-wrap';
   const arraysTable = document.createElement('table');
   arraysTable.className = 'admin-table';
+  arraysTable.setAttribute('aria-label', 'RAID arrays');
   arraysTable.innerHTML =
     '<thead><tr><th scope="col">Array</th><th scope="col">State</th><th scope="col">Members</th><th scope="col">Health</th></tr></thead><tbody></tbody>';
   for (const array of arrays) {

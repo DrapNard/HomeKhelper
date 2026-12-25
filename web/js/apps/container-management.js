@@ -49,6 +49,7 @@ export async function renderContainerManagement(root, runtimeOperations, runtime
   tableWrap.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table';
+  table.setAttribute('aria-label', 'Containers');
   table.innerHTML =
     '<thead><tr><th scope="col">Runtime</th><th scope="col">Container</th><th scope="col">Image</th><th scope="col">State</th><th scope="col">Ports</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
   tableWrap.append(table);

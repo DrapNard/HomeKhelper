@@ -399,7 +399,7 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
         const totalNodes = () => itemGroups.length + totalValues();
         const addList = document.createElement('button');
         addList.type = 'button';
-        addList.className = 'button button-secondary button-small';
+        addList.className = 'ui-button ui-button--secondary ui-button--small';
         addList.textContent = 'Add list';
         addList.onclick = () => addNestedList();
         const updateLimits = () => {
@@ -464,7 +464,7 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
           const rowLegend = document.createElement('legend');
           const remove = document.createElement('button');
           remove.type = 'button';
-          remove.className = 'button button-secondary button-small';
+          remove.className = 'ui-button ui-button--secondary ui-button--small';
           const inputs = [];
           const entry = { row, legend: rowLegend, remove, inputs, valueRemovals: [], add: null };
           itemGroups.push(entry);
@@ -492,7 +492,7 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
             itemLabel.append(control);
             const removeValue = document.createElement('button');
             removeValue.type = 'button';
-            removeValue.className = 'button button-secondary button-small';
+            removeValue.className = 'ui-button ui-button--secondary ui-button--small';
             removeValue.textContent = 'Remove item';
             removeValue.setAttribute(
               'aria-label',
@@ -524,7 +524,7 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
           };
           const add = document.createElement('button');
           add.type = 'button';
-          add.className = 'button button-secondary button-small';
+          add.className = 'ui-button ui-button--secondary ui-button--small';
           add.textContent = 'Add item';
           add.setAttribute('aria-label', `Add item to ${labelList()}`);
           add.onclick = () => addValue();
@@ -575,7 +575,7 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
           rowLegend.textContent = `${humanizeField(field.name)} ${itemGroups.length + 1}`;
           const remove = document.createElement('button');
           remove.type = 'button';
-          remove.className = 'button button-secondary button-small';
+          remove.className = 'ui-button ui-button--secondary ui-button--small';
           remove.textContent = 'Remove';
           remove.setAttribute(
             'aria-label',
@@ -605,7 +605,7 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
         if (Array.isArray(initial)) initial.forEach((item) => addItem(item));
         const add = document.createElement('button');
         add.type = 'button';
-        add.className = 'button button-secondary button-small';
+        add.className = 'ui-button ui-button--secondary ui-button--small';
         add.textContent = `Add ${humanizeField(field.name).replace(/s$/i, '')}`;
         add.onclick = () => addItem();
         group.append(rows, add);

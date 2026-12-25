@@ -48,6 +48,7 @@ export async function openSubjectAccessEditor(kind, value, displayName) {
   tableWrap.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table';
+  table.setAttribute('aria-label', 'Subject access rules');
   table.innerHTML =
     '<thead><tr><th>Effect</th><th>Resource</th><th>Action</th><th>Priority</th><th>Actions</th></tr></thead><tbody></tbody>';
   const feedback = document.createElement('p');
@@ -301,6 +302,7 @@ export function renderDirectoryUsersTable(host, users) {
   wrap.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table';
+  table.setAttribute('aria-label', 'Users');
   table.innerHTML =
     '<thead><tr><th scope="col">User</th><th scope="col">Groups</th><th scope="col">Access</th></tr></thead><tbody></tbody>';
   const body = table.tBodies[0];
@@ -472,6 +474,7 @@ export function renderDirectoryGroupsTable(host, groups) {
   wrap.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table';
+  table.setAttribute('aria-label', 'Groups');
   table.innerHTML =
     '<thead><tr><th scope="col">Group</th><th scope="col">Members</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
   const body = table.tBodies[0];
