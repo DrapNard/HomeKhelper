@@ -1356,6 +1356,99 @@ async fn samba_account_removal_requires_confirmation_and_revokes_only_unreferenc
     );
 }
 
+#[tokio::test]
+async fn samba_provision_failure_keeps_account_plan_intact_and_retryable() {
+    let root = root();
+    let secrets = Arc::new(TestSecrets(
+        Mutex::new(BTreeMap::new()),
+        AtomicBool::new(false),
+    ));
+    secrets
+        .put("shares.samba", "family-password", b"family-secret")
+        .await
+        .unwrap();
+    let accounts = Arc::new(CapturingSambaAccountLifecycle::default());
+    let plugin = SharesPlugin::with_share_and_samba_appliers(
+        root,
+        Arc::new(RejectingApplier),
+        secrets,
+        accounts.clone(),
+    );
+    plugin
+        .init(PluginContext {
+            events: EventBus::default(),
+            state: StateStore::open(":memory:").unwrap(),
+        })
+        .await
+        .unwrap();
+
+    plugin
+        .invoke(
+            "upsert_samba_account",
+            serde_json::json!({
+                "username": "family",
+                "password_secret_key": "family-password"
+            }),
+        )
+        .await
+        .unwrap();
+
+    accounts
+        .fail_next_provision_before_commit
+        .store(true, Ordering::SeqCst);
+    let error = plugin
+        .invoke(
+            "provision_samba_account",
+            serde_json::json!({"username": "family"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("injected provision failure before helper commit")
+    );
+    assert!(accounts.active.lock().unwrap().is_empty());
+    let listed = plugin
+        .invoke("list_samba_accounts", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!([
+            {
+                "username": "family",
+                "password_secret_key": "family-password",
+                "enabled": true
+            }
+        ])
+    );
+
+    plugin
+        .invoke(
+            "provision_samba_account",
+            serde_json::json!({"username": "family"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        accounts
+            .active
+            .lock()
+            .unwrap()
+            .get("family")
+            .map(String::as_str),
+        Some("family-secret")
+    );
+    let provisioned = accounts.provisioned.lock().unwrap();
+    assert_eq!(provisioned.len(), 1);
+    assert_eq!(
+        provisioned[0].previous_password.as_deref(),
+        Some("family-secret")
+    );
+    assert_eq!(provisioned[0].previous_enabled, Some(true));
+}
+
 #[test]
 fn rejects_unsafe_nfs_wildcard_exports() {
     for client in ["*", "0.0.0.0/0", "::/0"] {
