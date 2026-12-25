@@ -178,6 +178,19 @@ assert.equal(
 );
 
 let prevented = false;
+mount.value = '   ';
+confirmation.value = 'ENABLE LUKS BOOT UNLOCK  ON /dev/vdb MOUNT ';
+await form.onsubmit({ preventDefault: () => (prevented = true) });
+assert.equal(calls.length, actionCallStart, 'blank mount id never calls provider');
+mount.value = 'encrypted-media';
+mount.dispatchEvent({ type: 'input' });
+
+fsUuid.value = '   ';
+confirmation.value = 'ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media';
+await form.onsubmit({ preventDefault: () => (prevented = true) });
+assert.equal(calls.length, actionCallStart, 'blank filesystem UUID never calls provider');
+fsUuid.value = '00000000-0000-4000-8000-000000000001';
+
 secret.value = 'invalid reference';
 confirmation.value = 'ENABLE LUKS BOOT UNLOCK encrypted-media ON /dev/vdb MOUNT encrypted-media';
 await form.onsubmit({ preventDefault: () => (prevented = true) });

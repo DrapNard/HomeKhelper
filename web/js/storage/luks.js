@@ -10,7 +10,6 @@ export function validLuksSecretReference(value) {
   return /^[A-Za-z0-9._-]{1,128}$/.test(value);
 }
 
-// TODO(storage): complete end-to-end LUKS boot unlock & recovery qualification on a real Linux host.
 export async function renderLuksRecoveryManager(operations, target) {
   const declared = new Map(operations.map((operation) => [operation.id, operation]));
   const flows = luksRecoveryFlows.filter((flow) => {
@@ -266,11 +265,13 @@ export async function renderLuksBootUnlockManager(operations, target) {
   const device = document.createElement('select');
   device.className = 'ui-field-control';
   device.required = true;
+  device.setAttribute('aria-label', 'Encrypted device');
   deviceLabel.append(device);
   const actionLabel = ui.element('label', 'ui-field');
   actionLabel.append(document.createTextNode('Action'));
   const action = document.createElement('select');
   action.className = 'ui-field-control';
+  action.setAttribute('aria-label', 'Boot-unlock action');
   for (const [value, title] of [
     ['enable_boot_unlock', 'Enable TPM-backed boot unlock'],
     ['disable_boot_unlock', 'Disable boot unlock'],
@@ -324,6 +325,7 @@ export async function renderLuksBootUnlockManager(operations, target) {
   filesystemUuid.autocomplete = 'off';
   addField('Filesystem UUID', filesystemUuid, 'UUID of the registered filesystem');
   filesystem.required = true;
+  filesystem.setAttribute('aria-label', 'Filesystem');
   for (const value of ['btrfs', 'ext4', 'ntfs3']) {
     const option = document.createElement('option');
     option.value = value;
@@ -393,6 +395,8 @@ export async function renderLuksBootUnlockManager(operations, target) {
       );
     }
   } catch (error) {
+    device.disabled = true;
+    submit.disabled = true;
     loading.replaceWith(
       ui.alert(errorMessage(error, 'Live storage inventory is unavailable.'), {
         variant: 'danger',
@@ -403,17 +407,27 @@ export async function renderLuksBootUnlockManager(operations, target) {
 
   form.onsubmit = async (event) => {
     event.preventDefault();
+    feedback.replaceChildren();
     const selected = device.selectedOptions[0];
     const isEnable = action.value === 'enable_boot_unlock';
     const id = mountId.value.trim();
     const phrase = `${isEnable ? 'ENABLE' : 'DISABLE'} LUKS BOOT UNLOCK ${id} ON /dev/${device.value} MOUNT ${id}`;
-    if (
-      !selected?.dataset.identity ||
-      (!validLuksSecretReference(secretKey.value.trim()) && isEnable)
-    ) {
+    if (!selected?.value || !selected?.dataset.identity || !id) {
       feedback.replaceChildren(
-        ui.alert('Choose a valid device and SecretStore reference.', { variant: 'danger' }),
+        ui.alert('Choose a valid device and storage mount id.', { variant: 'danger' }),
       );
+      return;
+    }
+    if (isEnable && !validLuksSecretReference(secretKey.value.trim())) {
+      feedback.replaceChildren(
+        ui.alert('Enter a valid SecretStore reference ID.', { variant: 'danger' }),
+      );
+      secretKey.focus();
+      return;
+    }
+    if (isEnable && !filesystemUuid.value.trim()) {
+      feedback.replaceChildren(ui.alert('Enter the filesystem UUID.', { variant: 'danger' }));
+      filesystemUuid.focus();
       return;
     }
     if (confirmationInput.value !== phrase) {
@@ -449,6 +463,7 @@ export async function renderLuksBootUnlockManager(operations, target) {
           icon: 'check',
         }),
       );
+      confirmationInput.value = '';
       toast(`Boot unlock ${isEnable ? 'enabled' : 'disabled'}`);
     } catch (error) {
       feedback.replaceChildren(
