@@ -1099,3 +1099,226 @@ async fn http_adapter_bounds_chunked_responses_without_content_length() {
 
     assert!(error.contains("exceeds 1 MiB"));
 }
+
+#[tokio::test]
+async fn http_plugin_round_trip_create_update_and_delete_over_loopback_http() {
+    #[derive(Clone)]
+    struct RemoteRecord {
+        id: String,
+        content: String,
+        comment: String,
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let remote_records = Arc::new(Mutex::new(Vec::<RemoteRecord>::new()));
+    let ops = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let server_records = Arc::clone(&remote_records);
+    let server_ops = Arc::clone(&ops);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let records = Arc::clone(&server_records);
+            let ops = Arc::clone(&server_ops);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 2048];
+                let (header_end, content_length) = loop {
+                    let Ok(read) = socket.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(index) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..index + 4]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (index + 4, content_length);
+                    }
+                };
+                while request.len() < header_end + content_length {
+                    let Ok(read) = socket.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+
+                let head = String::from_utf8_lossy(&request[..header_end]);
+                let request_line = head.lines().next().unwrap_or_default();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                let path_no_query = path.split('?').next().unwrap_or(path);
+                let body = &request[header_end..header_end + content_length];
+
+                let response_json = if method == "POST" && path_no_query.ends_with("/dns_records") {
+                    let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    let id = "abcdef0123456789abcdef0123456789".to_owned();
+                    let content = payload["content"].as_str().unwrap().to_owned();
+                    let comment = payload["comment"].as_str().unwrap().to_owned();
+                    records.lock().unwrap().push(RemoteRecord {
+                        id: id.clone(),
+                        content,
+                        comment: comment.clone(),
+                    });
+                    ops.lock().unwrap().push("POST".into());
+                    serde_json::json!({
+                        "success": true,
+                        "result": { "id": id, "comment": comment }
+                    })
+                } else if method == "GET" && path_no_query.contains("/dns_records/") {
+                    let rec_id = path_no_query.rsplit('/').next().unwrap();
+                    let guard = records.lock().unwrap();
+                    let rec = guard.iter().find(|r| r.id == rec_id);
+                    if let Some(rec) = rec {
+                        serde_json::json!({
+                            "success": true,
+                            "result": { "id": rec.id, "comment": rec.comment }
+                        })
+                    } else {
+                        serde_json::json!({ "success": false })
+                    }
+                } else if method == "GET" && path_no_query.ends_with("/dns_records") {
+                    let list = records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|r| serde_json::json!({ "id": r.id, "comment": r.comment }))
+                        .collect::<Vec<_>>();
+                    serde_json::json!({
+                        "success": true,
+                        "result": list,
+                        "result_info": { "page": 1, "per_page": 100, "count": list.len(), "total_count": list.len(), "total_pages": 1 }
+                    })
+                } else if method == "PUT" && path_no_query.contains("/dns_records/") {
+                    let rec_id = path_no_query.rsplit('/').next().unwrap();
+                    let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+                    let mut guard = records.lock().unwrap();
+                    let rec = guard.iter_mut().find(|r| r.id == rec_id).unwrap();
+                    rec.content = payload["content"].as_str().unwrap().to_owned();
+                    ops.lock().unwrap().push("PUT".into());
+                    serde_json::json!({
+                        "success": true,
+                        "result": { "id": rec.id, "comment": rec.comment }
+                    })
+                } else if method == "DELETE" && path_no_query.contains("/dns_records/") {
+                    let rec_id = path_no_query.rsplit('/').next().unwrap();
+                    records.lock().unwrap().retain(|r| r.id != rec_id);
+                    ops.lock().unwrap().push("DELETE".into());
+                    serde_json::json!({
+                        "success": true,
+                        "result": { "id": rec_id }
+                    })
+                } else if method == "GET" && path_no_query.starts_with("/zones/") {
+                    serde_json::json!({
+                        "success": true,
+                        "result": { "id": "0123456789abcdef0123456789abcdef", "name": "example.test" }
+                    })
+                } else {
+                    panic!("unexpected Cloudflare API request: {method} {path}");
+                };
+
+                let response_body = response_json.to_string();
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response_body.len(),
+                            response_body
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let state = StateStore::open(":memory:").unwrap();
+    let api = Arc::new(HttpCloudflareApi::with_test_origin(format!(
+        "http://{address}"
+    )));
+    let plugin = CloudflareDnsPlugin::with_api(
+        config(),
+        Arc::new(FakeSecrets {
+            reads: Mutex::new(0),
+        }),
+        api,
+    )
+    .unwrap();
+    plugin
+        .init(PluginContext {
+            events: EventBus::default(),
+            state: state.clone(),
+        })
+        .await
+        .unwrap();
+
+    // 1. Create
+    let initial = DnsRecord {
+        id: "home".into(),
+        name: "home.example.test".into(),
+        record_type: RecordType::A,
+        value: "8.8.8.8".into(),
+        ttl_seconds: 300,
+    };
+    state
+        .put(
+            "dns.records",
+            "home",
+            &serde_json::to_string(&initial).unwrap(),
+        )
+        .unwrap();
+    plugin
+        .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+        .await
+        .unwrap();
+    assert_eq!(remote_records.lock().unwrap().len(), 1);
+    assert_eq!(remote_records.lock().unwrap()[0].content, "8.8.8.8");
+
+    // 2. Update
+    let updated = DnsRecord {
+        value: "8.8.4.4".into(),
+        ..initial
+    };
+    state
+        .put(
+            "dns.records",
+            "home",
+            &serde_json::to_string(&updated).unwrap(),
+        )
+        .unwrap();
+    plugin
+        .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+        .await
+        .unwrap();
+    assert_eq!(remote_records.lock().unwrap().len(), 1);
+    assert_eq!(remote_records.lock().unwrap()[0].content, "8.8.4.4");
+
+    // 3. Delete
+    state.delete("dns.records", "home").unwrap();
+    plugin
+        .invoke_with_context("apply", serde_json::json!({}), invocation(true))
+        .await
+        .unwrap();
+    assert!(remote_records.lock().unwrap().is_empty());
+    assert_eq!(
+        ops.lock().unwrap().as_slice(),
+        ["POST", "PUT", "PUT", "DELETE"]
+    );
+
+    server.abort();
+}
