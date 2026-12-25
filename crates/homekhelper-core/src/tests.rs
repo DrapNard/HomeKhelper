@@ -1296,3 +1296,83 @@ fn scheduler_rejects_unsafe_identifiers_and_oversized_payloads() {
             .is_err()
     );
 }
+
+#[test]
+fn file_place_and_directory_user_extension_require_valid_ids_and_declared_operations() {
+    struct SurfacePlugin {
+        ui: Vec<UiContribution>,
+        ops: Vec<homekhelper_plugin_api::PluginOperation>,
+    }
+
+    #[async_trait]
+    impl Plugin for SurfacePlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "test.surfaces".into(),
+                name: "Test surfaces".into(),
+                version: "1.0.0".into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: homekhelper_plugin_api::PluginTier::CompileTime,
+                platforms: vec![std::env::consts::OS.into()],
+            }
+        }
+
+        fn ui(&self) -> Vec<UiContribution> {
+            self.ui.clone()
+        }
+
+        fn operations(&self) -> Vec<homekhelper_plugin_api::PluginOperation> {
+            self.ops.clone()
+        }
+    }
+
+    let op = homekhelper_plugin_api::PluginOperation {
+        id: "list_places".into(),
+        title: "List places".into(),
+        description: "Test".into(),
+        kind: homekhelper_plugin_api::OperationKind::Query,
+        capability: "app.open".into(),
+        input_example: serde_json::json!({}),
+    };
+
+    let valid = SurfacePlugin {
+        ui: vec![
+            UiContribution::FilePlace {
+                id: "test.devices".into(),
+                title: "Devices".into(),
+                icon: "storage".into(),
+                operation: "list_places".into(),
+            },
+            UiContribution::DirectoryUserExtension {
+                id: "test.namespaces".into(),
+                title: "User namespaces".into(),
+                description: "Inspect user namespaces".into(),
+                operation: "list_places".into(),
+            },
+        ],
+        ops: vec![op.clone()],
+    };
+    assert!(validate_ui_contributions(&valid).is_ok());
+
+    let missing_op = SurfacePlugin {
+        ui: vec![UiContribution::FilePlace {
+            id: "test.devices".into(),
+            title: "Devices".into(),
+            icon: "storage".into(),
+            operation: "nonexistent".into(),
+        }],
+        ops: vec![op.clone()],
+    };
+    assert!(validate_ui_contributions(&missing_op).is_err());
+
+    let bad_dir_id = SurfacePlugin {
+        ui: vec![UiContribution::DirectoryUserExtension {
+            id: "../bad".into(),
+            title: "Bad".into(),
+            description: "Bad".into(),
+            operation: "list_places".into(),
+        }],
+        ops: vec![op],
+    };
+    assert!(validate_ui_contributions(&bad_dir_id).is_err());
+}

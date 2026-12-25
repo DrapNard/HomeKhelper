@@ -887,6 +887,30 @@ pub(crate) fn validate_packaged_plugin_ui(manifest: &ExternalPluginManifest) -> 
             {
                 anyhow::bail!("external plugin widget contribution is invalid")
             }
+            UiContribution::FilePlace {
+                id,
+                title,
+                icon,
+                operation,
+            } if !portable_plugin_ui_id(id)
+                || !valid_plugin_ui_text(title, 128)
+                || !valid_plugin_ui_text(icon, 64)
+                || !portable_plugin_ui_id(operation) =>
+            {
+                anyhow::bail!("external plugin file place contribution is invalid")
+            }
+            UiContribution::DirectoryUserExtension {
+                id,
+                title,
+                description,
+                operation,
+            } if !portable_plugin_ui_id(id)
+                || !valid_plugin_ui_text(title, 128)
+                || !valid_plugin_ui_text(description, 256)
+                || !portable_plugin_ui_id(operation) =>
+            {
+                anyhow::bail!("external plugin directory user extension contribution is invalid")
+            }
             _ => {}
         }
     }

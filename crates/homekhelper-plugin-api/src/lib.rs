@@ -2362,6 +2362,24 @@ pub enum UiContribution {
         download_result_field: Option<String>,
         operation: String,
     },
+    /// Declares a dynamic device/place source for the Files sidebar (`Devices` section).
+    /// The host invokes `operation` (typically a query returning mounted volumes or accessible
+    /// paths) and displays entries the authenticated user is allowed to access.
+    FilePlace {
+        id: String,
+        title: String,
+        icon: String,
+        operation: String,
+    },
+    /// Declares an extension action or panel integrated directly into the Users & groups
+    /// directory UI. The host passes `{ username, user_id }` when invoking `operation` for a
+    /// selected user.
+    DirectoryUserExtension {
+        id: String,
+        title: String,
+        description: String,
+        operation: String,
+    },
 }
 
 /// The file surface on which a plugin can offer an opener. `Host` is intentionally separate from

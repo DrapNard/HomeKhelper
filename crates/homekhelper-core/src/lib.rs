@@ -1966,6 +1966,38 @@ fn validate_ui_contributions(plugin: &dyn Plugin) -> Result<()> {
             {
                 return Err(anyhow!("workspace page contribution is invalid"));
             }
+            UiContribution::FilePlace {
+                id,
+                title,
+                icon,
+                operation,
+            } if !portable_ui_identifier(id)
+                || title.is_empty()
+                || title.len() > 128
+                || icon.is_empty()
+                || icon.len() > 64
+                || !operations
+                    .iter()
+                    .any(|candidate| candidate.id == *operation) =>
+            {
+                return Err(anyhow!("file place contribution is invalid"));
+            }
+            UiContribution::DirectoryUserExtension {
+                id,
+                title,
+                description,
+                operation,
+            } if !portable_ui_identifier(id)
+                || title.is_empty()
+                || title.len() > 128
+                || description.is_empty()
+                || description.len() > 256
+                || !operations
+                    .iter()
+                    .any(|candidate| candidate.id == *operation) =>
+            {
+                return Err(anyhow!("directory user extension contribution is invalid"));
+            }
             _ => {}
         }
         let (

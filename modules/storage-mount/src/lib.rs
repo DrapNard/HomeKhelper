@@ -220,11 +220,19 @@ impl Plugin for StorageMountPlugin {
     }
 
     fn ui(&self) -> Vec<UiContribution> {
-        vec![UiContribution::Page {
-            route: "/storage/mounts".into(),
-            title: "Storage volumes".into(),
-            icon: "drive".into(),
-        }]
+        vec![
+            UiContribution::Page {
+                route: "/storage/mounts".into(),
+                title: "Storage volumes".into(),
+                icon: "drive".into(),
+            },
+            UiContribution::FilePlace {
+                id: "storage.mounts".into(),
+                title: "Mounted volumes".into(),
+                icon: "storage".into(),
+                operation: "list".into(),
+            },
+        ]
     }
 
     fn operations(&self) -> Vec<PluginOperation> {
