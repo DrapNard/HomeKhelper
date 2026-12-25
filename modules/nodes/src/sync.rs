@@ -2702,38 +2702,55 @@ impl NodesPlugin {
         let anchor = self.cluster_anchor()?;
 
         if let Some(anchor) = anchor {
-            if let Some(active) = active {
-                let active_key = signing_key_from_secret(&active, "nodes identity secret")?;
-                if hex_encode(&active_key.verifying_key().to_bytes()) == anchor.primary_public_key {
-                    if pending.is_some() {
-                        // The database still trusts the active key, so an uncommitted staged
-                        // rollover can be safely discarded after a crash.
+            let is_primary = self
+                .configuration()?
+                .is_none_or(|config| config.local_node_id == anchor.primary_node_id);
+            if is_primary {
+                if let Some(active) = active {
+                    let active_key = signing_key_from_secret(&active, "nodes identity secret")?;
+                    if hex_encode(&active_key.verifying_key().to_bytes())
+                        == anchor.primary_public_key
+                    {
+                        if pending.is_some() {
+                            // The database still trusts the active key, so an uncommitted staged
+                            // rollover can be safely discarded after a crash.
+                            secrets
+                                .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
+                                .await?;
+                        }
+                        return Ok(active_key);
+                    }
+                }
+                if let Some(pending) = pending {
+                    let pending_key =
+                        signing_key_from_secret(&pending, "pending Nodes identity secret")?;
+                    if hex_encode(&pending_key.verifying_key().to_bytes())
+                        == anchor.primary_public_key
+                    {
+                        // The anchor transaction committed before the process stopped. Promote the
+                        // staged secret on demand so signing resumes with the key the anchor trusts.
+                        secrets
+                            .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &pending)
+                            .await?;
                         secrets
                             .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
                             .await?;
+                        return Ok(pending_key);
                     }
-                    return Ok(active_key);
                 }
+                bail!(
+                    "Nodes identity key does not match its cluster anchor; manual recovery is required"
+                )
             }
-            if let Some(pending) = pending {
-                let pending_key =
-                    signing_key_from_secret(&pending, "pending Nodes identity secret")?;
-                if hex_encode(&pending_key.verifying_key().to_bytes()) == anchor.primary_public_key
-                {
-                    // The anchor transaction committed before the process stopped. Promote the
-                    // staged secret on demand so signing resumes with the key the anchor trusts.
-                    secrets
-                        .put(IDENTITY_SECRET_NAMESPACE, IDENTITY_SECRET_KEY, &pending)
-                        .await?;
+            if let Some(active) = active {
+                if pending.is_some() {
                     secrets
                         .delete(IDENTITY_SECRET_NAMESPACE, PENDING_IDENTITY_SECRET_KEY)
                         .await?;
-                    return Ok(pending_key);
                 }
+                return signing_key_from_secret(&active, "nodes identity secret");
             }
-            bail!(
-                "Nodes identity key does not match its cluster anchor; manual recovery is required"
-            )
+            bail!("secondary node in an anchored cluster is missing its identity key")
         }
 
         if let Some(active) = active {

@@ -19,6 +19,18 @@ pub(super) struct Member {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub(super) struct AnchorRotation {
+    cluster_id: String,
+    previous_primary_public_key: String,
+    previous_membership_revision: u64,
+    previous_membership_digest: String,
+    next_primary_public_key: String,
+    next_membership_revision: u64,
+    next_membership_digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Prepare {
     version: u32,
     operation_id: String,
@@ -31,7 +43,9 @@ pub(super) struct Prepare {
     membership: Vec<Member>,
     membership_digest: String,
     issued_at_unix_seconds: u64,
-    signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) anchor_rotation: Option<AnchorRotation>,
+    pub(super) signature: String,
 }
 
 impl Prepare {
@@ -49,6 +63,8 @@ impl Prepare {
             membership: &'a [Member],
             membership_digest: &'a str,
             issued_at_unix_seconds: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            anchor_rotation: Option<&'a AnchorRotation>,
         }
         Ok(serde_json::to_vec(&Unsigned {
             version: self.version,
@@ -62,6 +78,7 @@ impl Prepare {
             membership: &self.membership,
             membership_digest: &self.membership_digest,
             issued_at_unix_seconds: self.issued_at_unix_seconds,
+            anchor_rotation: self.anchor_rotation.as_ref(),
         })?)
     }
 }
@@ -77,12 +94,16 @@ pub(super) struct Ack {
     policy_revision: u64,
     policy_digest: String,
     issued_at_unix_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor_rotation: Option<AnchorRotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_membership_revision: Option<ConsulMembershipRevision>,
     signature: String,
 }
 
 impl Ack {
     fn bytes(&self) -> Vec<u8> {
-        format!(
+        let mut message = format!(
             "homekhelper/graceful-handover-ack/v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             self.version,
             self.node_id,
@@ -92,18 +113,30 @@ impl Ack {
             self.policy_revision,
             self.policy_digest,
             self.issued_at_unix_seconds,
-        )
-        .into_bytes()
+        );
+        if let Some(rot) = &self.anchor_rotation {
+            message.push_str(&format!(
+                "\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                rot.cluster_id,
+                rot.previous_primary_public_key,
+                rot.previous_membership_revision,
+                rot.previous_membership_digest,
+                rot.next_primary_public_key,
+                rot.next_membership_revision,
+                rot.next_membership_digest,
+            ));
+        }
+        message.into_bytes()
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Commit {
-    prepare: Prepare,
-    acknowledgements: Vec<Ack>,
-    committed_at_unix_seconds: u64,
-    primary_signature: String,
+    pub(super) prepare: Prepare,
+    pub(super) acknowledgements: Vec<Ack>,
+    pub(super) committed_at_unix_seconds: u64,
+    pub(super) primary_signature: String,
 }
 
 impl Commit {
@@ -132,6 +165,68 @@ struct Journal {
 
 fn membership_digest(members: &[Member]) -> Result<String> {
     Ok(hex_encode(&Sha256::digest(serde_json::to_vec(members)?)))
+}
+
+fn consul_members_from_handover(members: &[Member]) -> Vec<ConsulMembershipMember> {
+    let mut consul_members: Vec<_> = members
+        .iter()
+        .map(|member| ConsulMembershipMember {
+            node_id: member.node_id.clone(),
+            identity_public_key: member.identity_public_key.to_ascii_lowercase(),
+        })
+        .collect();
+    consul_members.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+    consul_members
+}
+
+fn validate_anchor_rotation(
+    rot: &AnchorRotation,
+    prepare: &Prepare,
+    members: &[Member],
+) -> Result<()> {
+    validate_node_id(&rot.cluster_id)?;
+    validate_public_key(&rot.previous_primary_public_key)?;
+    validate_public_key(&rot.next_primary_public_key)?;
+    if (rot.previous_membership_revision == 0 && !rot.previous_membership_digest.is_empty())
+        || (rot.previous_membership_revision > 0
+            && (rot.previous_membership_digest.len() != 64
+                || !rot
+                    .previous_membership_digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())))
+    {
+        bail!("handover anchor rotation previous membership fields are invalid")
+    }
+    let expected_next_revision = rot
+        .previous_membership_revision
+        .checked_add(1)
+        .context("handover anchor rotation membership revision overflow")?;
+    if rot.next_membership_revision != expected_next_revision {
+        bail!("handover anchor rotation does not advance membership revision sequentially")
+    }
+    let current_member = members
+        .iter()
+        .find(|member| member.node_id == prepare.current_primary_id)
+        .context("current primary is missing from handover membership")?;
+    let target_member = members
+        .iter()
+        .find(|member| member.node_id == prepare.replacement_primary_id)
+        .context("replacement primary is missing from handover membership")?;
+    if !current_member
+        .identity_public_key
+        .eq_ignore_ascii_case(&rot.previous_primary_public_key)
+        || !target_member
+            .identity_public_key
+            .eq_ignore_ascii_case(&rot.next_primary_public_key)
+    {
+        bail!("handover anchor rotation keys do not match enrolled cluster membership")
+    }
+    let consul_members = consul_members_from_handover(members);
+    let expected_digest = hex_encode(&Sha256::digest(serde_json::to_vec(&consul_members)?));
+    if rot.next_membership_digest != expected_digest {
+        bail!("handover anchor rotation next membership digest does not match cluster membership")
+    }
+    Ok(())
 }
 
 fn canonical_rules(entries: Vec<(String, String)>, primary_id: &str) -> Result<Vec<AclRule>> {
@@ -295,7 +390,7 @@ impl NodesPlugin {
             .transpose()
     }
 
-    async fn make_prepare(&self, target: &str) -> Result<Prepare> {
+    pub(super) async fn make_prepare(&self, target: &str) -> Result<Prepare> {
         let state = self.store()?;
         let configuration = self
             .configuration()?
@@ -321,6 +416,45 @@ impl NodesPlugin {
         {
             bail!("voluntary handover cannot replace a quorum-backed authority lease")
         }
+        let members = self.handover_members().await?;
+        let anchor_rotation = match self.cluster_anchor()? {
+            Some(anchor) => {
+                if anchor.primary_node_id != configuration.local_node_id {
+                    bail!("cluster anchor does not match the local primary")
+                }
+                let local_public_key = hex_encode(
+                    &self
+                        .identity_signing_key()
+                        .await?
+                        .verifying_key()
+                        .to_bytes(),
+                );
+                if anchor.primary_public_key != local_public_key {
+                    bail!("local Nodes identity does not match the cluster anchor")
+                }
+                let target_member = members
+                    .iter()
+                    .find(|member| member.node_id == target)
+                    .context("replacement primary is missing from handover membership")?;
+                let next_membership_revision = anchor
+                    .membership_revision
+                    .checked_add(1)
+                    .context("cluster membership revision overflow")?;
+                let consul_members = consul_members_from_handover(&members);
+                let next_membership_digest =
+                    hex_encode(&Sha256::digest(serde_json::to_vec(&consul_members)?));
+                Some(AnchorRotation {
+                    cluster_id: anchor.cluster_id,
+                    previous_primary_public_key: anchor.primary_public_key,
+                    previous_membership_revision: anchor.membership_revision,
+                    previous_membership_digest: anchor.membership_digest,
+                    next_primary_public_key: target_member.identity_public_key.clone(),
+                    next_membership_revision,
+                    next_membership_digest,
+                })
+            }
+            None => None,
+        };
         if let Some(journal) = self.existing_journal()? {
             if let Some(previous_commit) = journal.commit.as_ref() {
                 if previous_commit.prepare.next_epoch != self.epoch(&state)? {
@@ -330,13 +464,13 @@ impl NodesPlugin {
                 if journal.prepare.current_primary_id == configuration.local_node_id
                     && journal.prepare.previous_epoch == self.epoch(&state)?
                     && journal.prepare.replacement_primary_id == target
+                    && journal.prepare.anchor_rotation == anchor_rotation
                 {
                     return Ok(journal.prepare);
                 }
                 bail!("a different uncommitted handover is already pending")
             }
         }
-        let members = self.handover_members().await?;
         let epoch = self.epoch(&state)?;
         let (policy_revision, policy_digest) =
             current_policy_state(&state, &configuration.local_node_id)?;
@@ -354,6 +488,7 @@ impl NodesPlugin {
             membership_digest: membership_digest(&members)?,
             membership: members,
             issued_at_unix_seconds: now_unix_seconds()?,
+            anchor_rotation,
             signature: String::new(),
         };
         prepare.signature = hex_encode(
@@ -427,6 +562,46 @@ impl NodesPlugin {
         {
             bail!("handover cannot replace an authority lease guarded by quorum/fencing providers")
         }
+        match (&prepare.anchor_rotation, self.cluster_anchor()?) {
+            (Some(rot), Some(anchor)) => {
+                if anchor.cluster_id != rot.cluster_id
+                    || anchor.primary_node_id != prepare.current_primary_id
+                    || anchor.primary_public_key != rot.previous_primary_public_key
+                    || anchor.membership_revision != rot.previous_membership_revision
+                    || anchor.membership_digest != rot.previous_membership_digest
+                {
+                    bail!(
+                        "handover anchor rotation does not match this node's persisted cluster anchor"
+                    )
+                }
+                validate_anchor_rotation(rot, prepare, &members)?;
+            }
+            (Some(rot), None) => {
+                validate_anchor_rotation(rot, prepare, &members)?;
+                if let Some(serialized) = self.store()?.get(
+                    PRIMARY_MEMBERSHIP_TRUST_NAMESPACE,
+                    PRIMARY_MEMBERSHIP_TRUST_KEY,
+                )? {
+                    let trust: PrimaryMembershipTrustRecord = serde_json::from_str(&serialized)
+                        .context("stored signed membership trust record is invalid")?;
+                    if trust.revision.cluster_id != rot.cluster_id
+                        || trust.revision.authority_node_id != prepare.current_primary_id
+                        || trust.current_primary_public_key != rot.previous_primary_public_key
+                        || trust.revision.revision > rot.previous_membership_revision
+                    {
+                        bail!(
+                            "handover anchor rotation conflicts with this node's trusted primary membership"
+                        )
+                    }
+                }
+            }
+            (None, Some(_)) => {
+                bail!(
+                    "anchored cluster requires primary-key anchor rotation during graceful handover"
+                )
+            }
+            (None, None) => {}
+        }
         Ok(members)
     }
 
@@ -463,6 +638,19 @@ impl NodesPlugin {
             .find(|member| member.node_id == config.local_node_id)
             .map(|member| member.identity_public_key.clone())
             .context("local node is absent from the handover membership")?;
+        let next_membership_revision = match &prepare.anchor_rotation {
+            Some(rot) if config.local_node_id == prepare.replacement_primary_id => {
+                let signing_key = self.identity_signing_key().await?;
+                Some(ConsulMembershipRevision::sign(
+                    rot.cluster_id.clone(),
+                    prepare.replacement_primary_id.clone(),
+                    rot.next_membership_revision,
+                    consul_members_from_handover(&members),
+                    &signing_key,
+                )?)
+            }
+            _ => None,
+        };
         let mut ack = Ack {
             version: 1,
             node_id: config.local_node_id,
@@ -472,6 +660,8 @@ impl NodesPlugin {
             policy_revision: prepare.policy_revision,
             policy_digest: prepare.policy_digest.clone(),
             issued_at_unix_seconds: now_unix_seconds()?,
+            anchor_rotation: prepare.anchor_rotation.clone(),
+            next_membership_revision,
             signature: String::new(),
         };
         ack.signature = hex_encode(
@@ -564,8 +754,35 @@ impl NodesPlugin {
                 || ack.policy_digest != commit.prepare.policy_digest
                 || ack.issued_at_unix_seconds < commit.prepare.issued_at_unix_seconds
                 || ack.issued_at_unix_seconds > commit.committed_at_unix_seconds
+                || ack.anchor_rotation != commit.prepare.anchor_rotation
             {
                 bail!("handover acknowledgement is not bound to the commit")
+            }
+            if let Some(rot) = &commit.prepare.anchor_rotation {
+                if ack.node_id == commit.prepare.replacement_primary_id {
+                    let rev = ack.next_membership_revision.as_ref().context(
+                        "replacement primary acknowledgement is missing signed membership revision",
+                    )?;
+                    rev.verify(
+                        &rot.cluster_id,
+                        &commit.prepare.replacement_primary_id,
+                        &rot.next_primary_public_key,
+                    )?;
+                    if rev.revision != rot.next_membership_revision
+                        || rev.membership_digest != rot.next_membership_digest
+                        || rev.members != consul_members_from_handover(&members)
+                    {
+                        bail!(
+                            "replacement primary signed membership revision does not match anchor rotation"
+                        )
+                    }
+                } else if ack.next_membership_revision.is_some() {
+                    bail!(
+                        "unexpected membership revision certificate on non-target acknowledgement"
+                    )
+                }
+            } else if ack.next_membership_revision.is_some() {
+                bail!("unexpected membership revision certificate without anchor rotation")
             }
             let key = keys
                 .get(ack.node_id.as_str())
@@ -710,6 +927,58 @@ impl NodesPlugin {
             if tx.query_row("SELECT 1 FROM kv WHERE namespace=?1 AND key=?2", (NODE_AUTHORITY_STATE_NAMESPACE, NODE_AUTHORITY_STATE_KEY), |_| Ok(())).optional()?.is_some() {
                 bail!("quorum lease prevents local voluntary handover")
             }
+            if let Some(rot) = &commit.prepare.anchor_rotation {
+                let existing_anchor: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM kv WHERE namespace=?1 AND key=?2",
+                        (CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY),
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(serialized) = existing_anchor.filter(|s| !s.is_empty()) {
+                    let current_anchor: NodeClusterAnchor = serde_json::from_str(&serialized)?;
+                    validate_cluster_anchor(&current_anchor)?;
+                    if current_anchor.cluster_id != rot.cluster_id
+                        || current_anchor.primary_node_id != commit.prepare.current_primary_id
+                        || current_anchor.primary_public_key != rot.previous_primary_public_key
+                        || current_anchor.membership_revision != rot.previous_membership_revision
+                        || current_anchor.membership_digest != rot.previous_membership_digest
+                    {
+                        bail!("cluster anchor changed after handover prepare")
+                    }
+                }
+                let next_rev = commit
+                    .acknowledgements
+                    .iter()
+                    .find(|ack| ack.node_id == commit.prepare.replacement_primary_id)
+                    .and_then(|ack| ack.next_membership_revision.as_ref())
+                    .context("replacement primary acknowledgement is missing signed membership revision")?;
+                let next_anchor = NodeClusterAnchor {
+                    version: 1,
+                    cluster_id: rot.cluster_id.clone(),
+                    primary_node_id: commit.prepare.replacement_primary_id.clone(),
+                    primary_public_key: rot.next_primary_public_key.clone(),
+                    membership_revision: rot.next_membership_revision,
+                    membership_digest: rot.next_membership_digest.clone(),
+                };
+                validate_cluster_anchor(&next_anchor)?;
+                tx.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (
+                        CLUSTER_ANCHOR_NAMESPACE,
+                        CLUSTER_ANCHOR_KEY,
+                        serde_json::to_string(&next_anchor)?,
+                    ),
+                )?;
+                tx.execute(
+                    "INSERT INTO kv(namespace,key,value) VALUES(?1,?2,?3) ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value",
+                    (
+                        MEMBERSHIP_REVISION_NAMESPACE,
+                        MEMBERSHIP_REVISION_KEY,
+                        serde_json::to_string(next_rev)?,
+                    ),
+                )?;
+            }
             config.master_node_id = Some(commit.prepare.replacement_primary_id.clone());
             journal.commit = Some(commit.clone());
             tx.execute("UPDATE kv SET value=?3 WHERE namespace=?1 AND key=?2", (CONFIG_NAMESPACE, CONFIG_KEY, serde_json::to_string(&config)?))?;
@@ -727,12 +996,6 @@ impl NodesPlugin {
     }
 
     async fn start_graceful_handover_locked(&self, target: &str) -> Result<serde_json::Value> {
-        if self.cluster_anchor()?.is_some() {
-            // TODO(nodes): implement primary-key anchor rotation protocol for graceful handover, durable quorum, and cross-host fencing.
-            bail!(
-                "graceful handover is unavailable while the primary-key anchor rotation protocol is not implemented"
-            )
-        }
         let prepare = self.make_prepare(target).await?;
         let mut acknowledgements = BTreeMap::new();
         let peers = self
@@ -778,6 +1041,8 @@ impl NodesPlugin {
             policy_revision: prepare.policy_revision,
             policy_digest: prepare.policy_digest.clone(),
             issued_at_unix_seconds: now_unix_seconds()?,
+            anchor_rotation: prepare.anchor_rotation.clone(),
+            next_membership_revision: None,
             signature: String::new(),
         };
         local_ack.signature = hex_encode(

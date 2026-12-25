@@ -2217,16 +2217,18 @@ async fn cluster_anchor_provisioning_persists_revision_and_guards_primary_identi
         status["primary_recovery"]["crash_failover_available"],
         false
     );
-    assert!(
-        plugin
-            .invoke(
-                "start_graceful_handover",
-                serde_json::json!({"replacement_primary_id":"home-b"}),
-            )
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("primary-key anchor rotation")
+    let unreachable_handover = plugin
+        .invoke(
+            "start_graceful_handover",
+            serde_json::json!({"replacement_primary_id":"home-b"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unreachable_handover["committed"], false);
+    assert_eq!(unreachable_handover["old_primary_still_active"], true);
+    assert_eq!(
+        plugin.cluster_anchor().unwrap().unwrap().primary_node_id,
+        "home-a"
     );
     plugin
         .invoke("revoke_peer", serde_json::json!({"node_id":"home-b"}))
@@ -7421,5 +7423,270 @@ async fn unanimous_graceful_handover_demotes_old_primary_before_repairable_commi
                 .as_deref(),
             Some("2")
         );
+    }
+}
+
+#[tokio::test]
+async fn anchored_graceful_handover_rotates_cluster_anchor_and_preserves_old_anchor_on_failure() {
+    let router = Arc::new(RoutedTransport::default());
+    let node_ids = ["node-a", "node-b", "node-c"];
+    let keys = [
+        SigningKey::from_bytes(&[121; 32]),
+        SigningKey::from_bytes(&[122; 32]),
+        SigningKey::from_bytes(&[123; 32]),
+    ];
+    let mut states = Vec::new();
+    let mut plugins = Vec::new();
+    let mut node_secrets = Vec::new();
+    let mut credentials = Vec::new();
+
+    for (index, node_id) in node_ids.iter().enumerate() {
+        let state = StateStore::open(":memory:").unwrap();
+        states.push(state.clone());
+        let secrets = Arc::new(TestSecrets::default());
+        secrets
+            .put(
+                IDENTITY_SECRET_NAMESPACE,
+                IDENTITY_SECRET_KEY,
+                &keys[index].to_bytes(),
+            )
+            .await
+            .unwrap();
+        let plugin = Arc::new(NodesPlugin::with_secret_store_and_transport(
+            secrets.clone(),
+            router.clone(),
+        ));
+        node_secrets.push(secrets.clone());
+        *plugin.state.write().unwrap() = Some(state.clone());
+        state
+            .put(
+                CONFIG_NAMESPACE,
+                CONFIG_KEY,
+                &serde_json::to_string(&NodeConfiguration {
+                    mode: NodeMode::MasterSlave,
+                    local_node_id: (*node_id).into(),
+                    master_node_id: Some("node-a".into()),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        for (peer_index, peer_id) in node_ids.iter().enumerate() {
+            if peer_index == index {
+                continue;
+            }
+            let peer = NodePeer {
+                node_id: (*peer_id).into(),
+                identity_public_key: hex_encode(&keys[peer_index].verifying_key().to_bytes()),
+                revoked: false,
+            };
+            state
+                .put(
+                    PEERS_NAMESPACE,
+                    peer_id,
+                    &serde_json::to_string(&peer).unwrap(),
+                )
+                .unwrap();
+            let endpoint = format!("https://{peer_id}.example.test/");
+            let credential_key = format!("credential-{peer_id}");
+            let token = format!("token-{peer_id}");
+            secrets
+                .put(
+                    TRANSPORT_SECRET_NAMESPACE,
+                    &credential_key,
+                    token.as_bytes(),
+                )
+                .await
+                .unwrap();
+            state
+                .put(
+                    TRANSPORT_CONFIG_NAMESPACE,
+                    peer_id,
+                    &serde_json::to_string(&NodeTransportConfiguration {
+                        node_id: (*peer_id).into(),
+                        endpoint: endpoint.clone(),
+                        credential_secret_key: credential_key,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            credentials.push((endpoint, token));
+        }
+        plugins.push(plugin);
+    }
+
+    let initial_anchor: NodeClusterAnchor = serde_json::from_value(
+        plugins[0]
+            .invoke(
+                "provision_cluster_anchor",
+                serde_json::json!({"cluster_id":"home-cluster"}),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(initial_anchor.primary_node_id, "node-a");
+    assert_eq!(initial_anchor.membership_revision, 1);
+
+    // 1. Peer refusal/unavailability preserves the old cluster_anchor on primary.
+    router.add_target(
+        "https://node-b.example.test/",
+        "token-node-b",
+        plugins[1].clone(),
+    );
+    let partial = plugins[0]
+        .invoke(
+            "start_graceful_handover",
+            serde_json::json!({"replacement_primary_id":"node-b"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial["committed"], false);
+    assert_eq!(partial["old_primary_still_active"], true);
+    assert_eq!(
+        plugins[0].cluster_anchor().unwrap().unwrap(),
+        initial_anchor
+    );
+
+    // Bring all nodes online.
+    for (index, node_id) in node_ids.iter().enumerate() {
+        let endpoint = format!("https://{node_id}.example.test/");
+        let token = credentials
+            .iter()
+            .find(|entry| entry.0 == endpoint)
+            .unwrap()
+            .1
+            .clone();
+        router.add_target(&endpoint, &token, plugins[index].clone());
+    }
+
+    // 2. Peer with conflicting cluster_anchor refuses prepare and preserves old anchor.
+    let mut wrong_anchor = initial_anchor.clone();
+    wrong_anchor.cluster_id = "other-cluster".into();
+    states[2]
+        .put(
+            CLUSTER_ANCHOR_NAMESPACE,
+            CLUSTER_ANCHOR_KEY,
+            &serde_json::to_string(&wrong_anchor).unwrap(),
+        )
+        .unwrap();
+    let refused = plugins[0]
+        .invoke(
+            "start_graceful_handover",
+            serde_json::json!({"replacement_primary_id":"node-b"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused["committed"], false);
+    assert_eq!(refused["old_primary_still_active"], true);
+    assert_eq!(
+        plugins[0].cluster_anchor().unwrap().unwrap(),
+        initial_anchor
+    );
+    assert_eq!(plugins[2].cluster_anchor().unwrap().unwrap(), wrong_anchor);
+    states[2]
+        .delete(CLUSTER_ANCHOR_NAMESPACE, CLUSTER_ANCHOR_KEY)
+        .unwrap();
+
+    // 3. Tampered prepare signature / anchor rotation payload is rejected by peer.
+    let valid_prepare = plugins[0].make_prepare("node-b").await.unwrap();
+    let mut tampered_prepare = valid_prepare.clone();
+    tampered_prepare.signature = "00".repeat(64);
+    assert!(
+        plugins[1]
+            .receive_graceful_prepare(tampered_prepare)
+            .await
+            .is_err()
+    );
+
+    let mut missing_anchor_prepare = valid_prepare.clone();
+    missing_anchor_prepare.anchor_rotation = None;
+    assert!(
+        plugins[0]
+            .receive_graceful_prepare(missing_anchor_prepare)
+            .await
+            .is_err()
+    );
+
+    // 4. Successful graceful handover rotates cluster_anchor and membership revision across all nodes.
+    let committed = plugins[0]
+        .invoke(
+            "start_graceful_handover",
+            serde_json::json!({"replacement_primary_id":"node-b"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed["committed"], true);
+    assert_eq!(committed["complete"], true);
+    assert_eq!(committed["phase"], "active");
+    assert_eq!(committed["authority_node_id"], "node-b");
+
+    let expected_key_b = hex_encode(&keys[1].verifying_key().to_bytes());
+    let anchor_a = plugins[0].cluster_anchor().unwrap().unwrap();
+    let anchor_b = plugins[1].cluster_anchor().unwrap().unwrap();
+    let anchor_c = plugins[2].cluster_anchor().unwrap().unwrap();
+    assert_eq!(anchor_a, anchor_b);
+    assert_eq!(anchor_b, anchor_c);
+    assert_eq!(anchor_b.cluster_id, "home-cluster");
+    assert_eq!(anchor_b.primary_node_id, "node-b");
+    assert_eq!(anchor_b.primary_public_key, expected_key_b);
+    assert_eq!(anchor_b.membership_revision, 2);
+
+    for plugin in &plugins {
+        let rev = plugin.signed_membership_for_export().unwrap();
+        assert_eq!(rev.revision, 2);
+        assert_eq!(rev.authority_node_id, "node-b");
+        assert_eq!(rev.membership_digest, anchor_b.membership_digest);
+    }
+
+    // 5. Invalid commit signature is rejected and preserves the persisted anchor.
+    let second_prepare = plugins[1].make_prepare("node-c").await.unwrap();
+    let ack_a: handover::Ack = serde_json::from_value(
+        plugins[0]
+            .receive_graceful_prepare(second_prepare.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let ack_c: handover::Ack = serde_json::from_value(
+        plugins[2]
+            .receive_graceful_prepare(second_prepare.clone())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bad_commit = handover::Commit {
+        prepare: second_prepare,
+        acknowledgements: vec![ack_a, ack_c],
+        committed_at_unix_seconds: now_unix_seconds().unwrap(),
+        primary_signature: "ff".repeat(64),
+    };
+    assert!(
+        plugins[2]
+            .receive_graceful_commit(bad_commit.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(plugins[2].cluster_anchor().unwrap().unwrap(), anchor_b);
+
+    // 6. Chained handover from new primary (node-b -> node-c) succeeds with the rotated anchor.
+    let chained = plugins[1]
+        .invoke(
+            "start_graceful_handover",
+            serde_json::json!({"replacement_primary_id":"node-c"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chained["committed"], true);
+    assert_eq!(chained["complete"], true);
+    assert_eq!(chained["authority_node_id"], "node-c");
+    let expected_key_c = hex_encode(&keys[2].verifying_key().to_bytes());
+    for plugin in &plugins {
+        let anchor = plugin.cluster_anchor().unwrap().unwrap();
+        assert_eq!(anchor.primary_node_id, "node-c");
+        assert_eq!(anchor.primary_public_key, expected_key_c);
+        assert_eq!(anchor.membership_revision, 3);
+        let rev = plugin.signed_membership_for_export().unwrap();
+        assert_eq!(rev.revision, 3);
+        assert_eq!(rev.authority_node_id, "node-c");
     }
 }
