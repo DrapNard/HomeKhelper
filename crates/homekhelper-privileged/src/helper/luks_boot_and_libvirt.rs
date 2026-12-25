@@ -164,38 +164,47 @@ pub(crate) fn with_managed_storage_topology_lock_at<T>(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn ensure_luks_boot_directories() -> Result<()> {
+    ensure_luks_boot_directories_at(
+        Path::new(PRIVILEGED_STATE_DIRECTORY),
+        Path::new(LUKS_BOOT_DIRECTORY),
+        Path::new(LUKS_BOOT_CREDENTIAL_DIRECTORY),
+        0,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_luks_boot_directories_at(
+    root: &Path,
+    boot_dir: &Path,
+    cred_dir: &Path,
+    owner_uid: u32,
+) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let root = Path::new(PRIVILEGED_STATE_DIRECTORY);
     let root_metadata = fs::symlink_metadata(root).context("inspect privileged state directory")?;
     if !root_metadata.is_dir()
         || root_metadata.file_type().is_symlink()
-        || root_metadata.uid() != 0
+        || root_metadata.uid() != owner_uid
         || root_metadata.mode() & 0o022 != 0
     {
         bail!("privileged state directory is not securely root-owned")
     }
-    for directory in [
-        Path::new(LUKS_BOOT_DIRECTORY),
-        Path::new(LUKS_BOOT_CREDENTIAL_DIRECTORY),
-    ] {
+    for directory in [boot_dir, cred_dir] {
         match fs::symlink_metadata(directory) {
             Ok(metadata)
                 if metadata.is_dir()
                     && !metadata.file_type().is_symlink()
-                    && metadata.uid() == 0
+                    && metadata.uid() == owner_uid
                     && metadata.mode() & 0o077 == 0 => {}
             Ok(_) => bail!("LUKS boot credential directory is not securely root-owned"),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if directory.parent() != Some(root)
-                    && directory.parent() != Some(Path::new(LUKS_BOOT_DIRECTORY))
-                {
+                if directory.parent() != Some(root) && directory.parent() != Some(boot_dir) {
                     bail!("LUKS boot credential directory escaped its fixed parent")
                 }
                 fs::create_dir(directory).context("create fixed LUKS boot credential directory")?;
                 fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
                 let metadata = fs::symlink_metadata(directory)?;
-                if metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+                if metadata.uid() != owner_uid || metadata.mode() & 0o077 != 0 {
                     bail!("new LUKS boot credential directory is not securely owned")
                 }
             }
@@ -260,10 +269,12 @@ pub(crate) fn validate_luks_boot_record(id: &str, record: &LuksBootUnlockRecord)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn read_luks_boot_registry() -> Result<BTreeMap<String, LuksBootUnlockRecord>> {
+pub(crate) fn read_luks_boot_registry_at(
+    path: &Path,
+    owner_uid: u32,
+) -> Result<BTreeMap<String, LuksBootUnlockRecord>> {
     use std::os::unix::fs::MetadataExt;
 
-    let path = Path::new(LUKS_BOOT_REGISTRY_FILE);
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -271,7 +282,7 @@ pub(crate) fn read_luks_boot_registry() -> Result<BTreeMap<String, LuksBootUnloc
     };
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
-        || metadata.uid() != 0
+        || metadata.uid() != owner_uid
         || metadata.mode() & 0o077 != 0
         || metadata.len() > 64 * 1024
     {
@@ -289,16 +300,18 @@ pub(crate) fn read_luks_boot_registry() -> Result<BTreeMap<String, LuksBootUnloc
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn write_luks_boot_registry(
+pub(crate) fn write_luks_boot_registry_at(
+    boot_dir: &Path,
+    registry_path: &Path,
     volumes: &BTreeMap<String, LuksBootUnlockRecord>,
+    owner_uid: u32,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let parent = Path::new(LUKS_BOOT_DIRECTORY);
-    let parent_metadata = fs::symlink_metadata(parent)?;
+    let parent_metadata = fs::symlink_metadata(boot_dir)?;
     if !parent_metadata.is_dir()
         || parent_metadata.file_type().is_symlink()
-        || parent_metadata.uid() != 0
+        || parent_metadata.uid() != owner_uid
         || parent_metadata.mode() & 0o077 != 0
     {
         bail!("LUKS boot registry parent is not securely root-owned")
@@ -314,7 +327,7 @@ pub(crate) fn write_luks_boot_registry(
     if bytes.len() > 64 * 1024 {
         bail!("LUKS boot registry exceeds its size limit")
     }
-    write_root_owned_atomic(Path::new(LUKS_BOOT_REGISTRY_FILE), &bytes, 0o600)
+    write_owned_atomic(registry_path, &bytes, 0o600, owner_uid)
 }
 
 #[cfg(target_os = "linux")]
@@ -858,13 +871,23 @@ pub(crate) fn check_libvirt_authority_with(
 
 #[cfg(target_os = "linux")]
 pub(crate) fn write_root_owned_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    write_owned_atomic(path, bytes, mode, 0)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_owned_atomic(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    owner_uid: u32,
+) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let parent = path.parent().context("atomic file has no parent")?;
     let parent_metadata = fs::symlink_metadata(parent)?;
     if !parent_metadata.is_dir()
         || parent_metadata.file_type().is_symlink()
-        || parent_metadata.uid() != 0
+        || parent_metadata.uid() != owner_uid
         || parent_metadata.mode() & 0o022 != 0
     {
         bail!("atomic file parent is not securely root-owned")
@@ -872,7 +895,7 @@ pub(crate) fn write_root_owned_atomic(path: &Path, bytes: &[u8], mode: u32) -> R
     if let Ok(metadata) = fs::symlink_metadata(path)
         && (metadata.file_type().is_symlink()
             || !metadata.is_file()
-            || metadata.uid() != 0
+            || metadata.uid() != owner_uid
             || metadata.mode() & 0o077 != 0)
     {
         bail!("atomic file destination is not securely root-owned")
@@ -1095,13 +1118,16 @@ pub(crate) fn with_podman_runtime_config_lock<T>(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn luks_boot_credential_path(id: &str) -> Result<PathBuf> {
+pub(crate) fn luks_boot_credential_path_in(cred_dir: &Path, id: &str) -> Result<PathBuf> {
     homekhelper_privileged::validate_luks_boot_unlock_id(id)?;
-    Ok(Path::new(LUKS_BOOT_CREDENTIAL_DIRECTORY).join(format!("{id}.cred")))
+    Ok(cred_dir.join(format!("{id}.cred")))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn read_luks_boot_credential_file(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_luks_boot_credential_file_at(
+    path: &Path,
+    owner_uid: u32,
+) -> Result<Option<Vec<u8>>> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = match fs::symlink_metadata(path) {
@@ -1111,7 +1137,7 @@ pub(crate) fn read_luks_boot_credential_file(path: &Path) -> Result<Option<Vec<u
     };
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
-        || metadata.uid() != 0
+        || metadata.uid() != owner_uid
         || metadata.mode() & 0o077 != 0
         || !(1..=homekhelper_privileged::MAX_TPM_CIPHERTEXT_BYTES as u64).contains(&metadata.len())
     {
@@ -1151,97 +1177,205 @@ pub(crate) fn encrypt_luks_boot_key(id: &str, key: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) trait LuksBootBackend {
+    fn owner_uid(&self) -> u32;
+    fn boot_dir(&self) -> &Path;
+    fn cred_dir(&self) -> &Path;
+    fn registry_path(&self) -> &Path;
+    fn verify_device_identity(&self, device: &Path, identity: &str) -> Result<()>;
+    fn test_key(&self, device: &Path, identity: &str, key: &[u8]) -> Result<bool>;
+    fn add_key(&self, device: &Path, identity: &str, old_key: &[u8], new_key: &[u8]) -> Result<()>;
+    fn remove_key(&self, device: &Path, identity: &str, key: &[u8]) -> Result<()>;
+    fn ensure_unmounted(&self, device: &Path) -> Result<()>;
+    fn ensure_no_holders(&self, device: &Path) -> Result<()>;
+    fn read_storage_mounts(&self) -> Result<BTreeMap<String, StorageMountRecord>>;
+    fn encrypt_boot_key(&self, id: &str, key: &[u8]) -> Result<Vec<u8>>;
+    fn enable_boot_unit(&self, id: &str) -> Result<()>;
+    fn disable_boot_unit(&self, id: &str) -> Result<()>;
+    fn open_and_mount(&self, command: &LuksOpenAndMountCommand) -> Result<()>;
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxLuksBootBackend;
+
+#[cfg(target_os = "linux")]
+impl LuksBootBackend for LinuxLuksBootBackend {
+    fn owner_uid(&self) -> u32 {
+        0
+    }
+
+    fn boot_dir(&self) -> &Path {
+        Path::new(LUKS_BOOT_DIRECTORY)
+    }
+
+    fn cred_dir(&self) -> &Path {
+        Path::new(LUKS_BOOT_CREDENTIAL_DIRECTORY)
+    }
+
+    fn registry_path(&self) -> &Path {
+        Path::new(LUKS_BOOT_REGISTRY_FILE)
+    }
+
+    fn verify_device_identity(&self, device: &Path, identity: &str) -> Result<()> {
+        verify_luks_device_identity(device, identity)
+    }
+
+    fn test_key(&self, device: &Path, identity: &str, key: &[u8]) -> Result<bool> {
+        test_luks_key(device, identity, key)
+    }
+
+    fn add_key(&self, device: &Path, identity: &str, old_key: &[u8], new_key: &[u8]) -> Result<()> {
+        add_luks_key(device, identity, old_key, new_key)
+    }
+
+    fn remove_key(&self, device: &Path, identity: &str, key: &[u8]) -> Result<()> {
+        remove_luks_key(device, identity, key)
+    }
+
+    fn ensure_unmounted(&self, device: &Path) -> Result<()> {
+        ensure_storage_device_is_unmounted(device)
+    }
+
+    fn ensure_no_holders(&self, device: &Path) -> Result<()> {
+        ensure_luks_device_has_no_holders(device)
+    }
+
+    fn read_storage_mounts(&self) -> Result<BTreeMap<String, StorageMountRecord>> {
+        read_storage_mount_registry()
+    }
+
+    fn encrypt_boot_key(&self, id: &str, key: &[u8]) -> Result<Vec<u8>> {
+        encrypt_luks_boot_key(id, key)
+    }
+
+    fn enable_boot_unit(&self, id: &str) -> Result<()> {
+        enable_luks_boot_unit(id)
+    }
+
+    fn disable_boot_unit(&self, id: &str) -> Result<()> {
+        disable_luks_boot_unit(id)
+    }
+
+    fn open_and_mount(&self, command: &LuksOpenAndMountCommand) -> Result<()> {
+        LinuxActions::default()
+            .open_luks_and_mount(command)
+            .map(|_| ())
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn provision_luks_boot_unlock(
     command: &LuksBootUnlockProvisionCommand,
 ) -> Result<String> {
     command.validate()?;
-    with_luks_boot_registry_lock(|| {
-        verify_luks_device_identity(&command.device, &command.device_identity)?;
-        if !test_luks_key(&command.device, &command.device_identity, &command.key.0)? {
-            bail!("LUKS boot credential does not unlock the selected device")
-        }
-        let mounts = read_storage_mount_registry()?;
-        let registered_mount = mounts
-            .get(&command.mount.id)
-            .context("LUKS boot unlock requires an already registered storage mount")?;
-        if registered_mount.filesystem_uuid != command.mount.filesystem_uuid
-            || registered_mount.filesystem != command.mount.filesystem
-            || registered_mount.device_source != Path::new("/dev/mapper").join(&command.mapper)
-        {
-            bail!("registered storage mount does not match the LUKS mapper and filesystem")
-        }
-        let name = command.credential_name()?;
-        let credential = encrypt_luks_boot_key(&command.id, &command.key.0)?;
-        let path = luks_boot_credential_path(&command.id)?;
-        let previous_credential = read_luks_boot_credential_file(&path)?;
-        let mut volumes = read_luks_boot_registry()?;
-        let previous_registry = volumes.clone();
-        let record = LuksBootUnlockRecord {
-            id: command.id.clone(),
-            device: command.device.clone(),
-            device_identity: command.device_identity.clone(),
-            mapper: command.mapper.clone(),
-            secret_key: command.secret_key.clone(),
-            mount: command.mount.clone(),
-            credential_name: name.clone(),
-        };
-        if volumes
-            .values()
-            .any(|entry| entry.device_identity == record.device_identity && entry.id != record.id)
-        {
-            bail!("selected LUKS device already has a different boot-unlock enrollment")
-        }
-        volumes.insert(command.id.clone(), record);
-        let result = (|| -> Result<()> {
-            write_root_owned_atomic(&path, &credential, 0o600)?;
-            write_luks_boot_registry(&volumes)?;
-            enable_luks_boot_unit(&command.id)
-        })();
-        if let Err(error) = result {
-            let rollback_files = restore_luks_boot_files(
-                &command.id,
-                previous_credential.as_deref(),
-                &previous_registry,
-            );
-            let rollback_unit = if previous_credential.is_none() {
-                disable_luks_boot_unit(&command.id)
-            } else {
-                Ok(())
-            };
-            if let Err(rollback_error) = rollback_files {
-                bail!(
-                    "LUKS boot enrollment failed ({error:#}); credential/registry rollback also failed ({rollback_error:#})"
-                )
-            }
-            if let Err(rollback_error) = rollback_unit {
-                bail!(
-                    "LUKS boot enrollment failed ({error:#}); unit rollback also failed ({rollback_error:#})"
-                )
-            }
-            return Err(error).context("LUKS boot enrollment failed; prior state restored");
-        }
-        Ok(name)
-    })
+    with_luks_boot_registry_lock(|| provision_luks_boot_unlock_with(command, &LinuxLuksBootBackend))
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn restore_luks_boot_files(
+pub(crate) fn provision_luks_boot_unlock_with(
+    command: &LuksBootUnlockProvisionCommand,
+    backend: &dyn LuksBootBackend,
+) -> Result<String> {
+    command.validate()?;
+    let owner_uid = backend.owner_uid();
+    backend.verify_device_identity(&command.device, &command.device_identity)?;
+    if !backend.test_key(&command.device, &command.device_identity, &command.key.0)? {
+        bail!("LUKS boot credential does not unlock the selected device")
+    }
+    let mounts = backend.read_storage_mounts()?;
+    let registered_mount = mounts
+        .get(&command.mount.id)
+        .context("LUKS boot unlock requires an already registered storage mount")?;
+    if registered_mount.filesystem_uuid != command.mount.filesystem_uuid
+        || registered_mount.filesystem != command.mount.filesystem
+        || registered_mount.device_source != Path::new("/dev/mapper").join(&command.mapper)
+    {
+        bail!("registered storage mount does not match the LUKS mapper and filesystem")
+    }
+    let name = command.credential_name()?;
+    let credential = backend.encrypt_boot_key(&command.id, &command.key.0)?;
+    let path = luks_boot_credential_path_in(backend.cred_dir(), &command.id)?;
+    let previous_credential = read_luks_boot_credential_file_at(&path, owner_uid)?;
+    let mut volumes = read_luks_boot_registry_at(backend.registry_path(), owner_uid)?;
+    let previous_registry = volumes.clone();
+    let record = LuksBootUnlockRecord {
+        id: command.id.clone(),
+        device: command.device.clone(),
+        device_identity: command.device_identity.clone(),
+        mapper: command.mapper.clone(),
+        secret_key: command.secret_key.clone(),
+        mount: command.mount.clone(),
+        credential_name: name.clone(),
+    };
+    if volumes
+        .values()
+        .any(|entry| entry.device_identity == record.device_identity && entry.id != record.id)
+    {
+        bail!("selected LUKS device already has a different boot-unlock enrollment")
+    }
+    volumes.insert(command.id.clone(), record);
+    let result = (|| -> Result<()> {
+        write_owned_atomic(&path, &credential, 0o600, owner_uid)?;
+        write_luks_boot_registry_at(
+            backend.boot_dir(),
+            backend.registry_path(),
+            &volumes,
+            owner_uid,
+        )?;
+        backend.enable_boot_unit(&command.id)
+    })();
+    if let Err(error) = result {
+        let rollback_files = restore_luks_boot_files_at(
+            backend.cred_dir(),
+            backend.boot_dir(),
+            backend.registry_path(),
+            &command.id,
+            previous_credential.as_deref(),
+            &previous_registry,
+            owner_uid,
+        );
+        let rollback_unit = if previous_credential.is_none() {
+            backend.disable_boot_unit(&command.id)
+        } else {
+            Ok(())
+        };
+        if let Err(rollback_error) = rollback_files {
+            bail!(
+                "LUKS boot enrollment failed ({error:#}); credential/registry rollback also failed ({rollback_error:#})"
+            )
+        }
+        if let Err(rollback_error) = rollback_unit {
+            bail!(
+                "LUKS boot enrollment failed ({error:#}); unit rollback also failed ({rollback_error:#})"
+            )
+        }
+        return Err(error).context("LUKS boot enrollment failed; prior state restored");
+    }
+    Ok(name)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn restore_luks_boot_files_at(
+    cred_dir: &Path,
+    boot_dir: &Path,
+    registry_path: &Path,
     id: &str,
     credential: Option<&[u8]>,
     volumes: &BTreeMap<String, LuksBootUnlockRecord>,
+    owner_uid: u32,
 ) -> Result<()> {
-    let path = luks_boot_credential_path(id)?;
+    let path = luks_boot_credential_path_in(cred_dir, id)?;
     match credential {
-        Some(bytes) => write_root_owned_atomic(&path, bytes, 0o600)?,
+        Some(bytes) => write_owned_atomic(&path, bytes, 0o600, owner_uid)?,
         None => match fs::remove_file(&path) {
-            Ok(()) => sync_directory(Path::new(LUKS_BOOT_CREDENTIAL_DIRECTORY))?,
+            Ok(()) => sync_directory(cred_dir)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(error).context("remove staged LUKS credential during rollback");
             }
         },
     }
-    write_luks_boot_registry(volumes)
+    write_luks_boot_registry_at(boot_dir, registry_path, volumes, owner_uid)
 }
 
 #[cfg(target_os = "linux")]
@@ -1279,94 +1413,118 @@ pub(crate) fn disable_luks_boot_unit(id: &str) -> Result<()> {
 #[cfg(target_os = "linux")]
 pub(crate) fn revoke_luks_boot_unlock(command: &LuksBootUnlockRevokeCommand) -> Result<()> {
     command.validate()?;
-    with_luks_boot_registry_lock(|| {
-        verify_luks_device_identity(&command.device, &command.device_identity)?;
-        let mut volumes = read_luks_boot_registry()?;
-        let record = volumes
-            .get(&command.id)
-            .context("LUKS boot-unlock enrollment is not registered")?;
-        if record.device != command.device
-            || record.device_identity != command.device_identity
-            || record.mount.id != command.mount_id
-        {
-            bail!("LUKS boot-unlock record does not match the selected device")
-        }
-        let previous_credential =
-            read_luks_boot_credential_file(&luks_boot_credential_path(&command.id)?)?
-                .context("registered LUKS boot credential is missing")?;
-        let previous_registry = volumes.clone();
-        if let Err(error) = disable_luks_boot_unit(&command.id) {
-            return match enable_luks_boot_unit(&command.id) {
-                Ok(()) => Err(error).context("could not disable LUKS boot unit; previous enablement restored"),
-                Err(rollback_error) => Err(error).context(format!(
-                    "could not disable LUKS boot unit and could not restore enablement: {rollback_error:#}"
-                )),
-            };
-        }
-        volumes.remove(&command.id);
-        let result = (|| -> Result<()> {
-            write_luks_boot_registry(&volumes)?;
-            fs::remove_file(luks_boot_credential_path(&command.id)?)?;
-            sync_directory(Path::new(LUKS_BOOT_CREDENTIAL_DIRECTORY))?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let rollback = restore_luks_boot_files(
-                &command.id,
-                Some(&previous_credential),
-                &previous_registry,
-            );
-            let reenable = enable_luks_boot_unit(&command.id);
-            if let Err(rollback_error) = rollback {
-                bail!(
-                    "revocation failed ({error:#}); state rollback also failed ({rollback_error:#})"
-                )
+    with_luks_boot_registry_lock(|| revoke_luks_boot_unlock_with(command, &LinuxLuksBootBackend))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn revoke_luks_boot_unlock_with(
+    command: &LuksBootUnlockRevokeCommand,
+    backend: &dyn LuksBootBackend,
+) -> Result<()> {
+    command.validate()?;
+    let owner_uid = backend.owner_uid();
+    backend.verify_device_identity(&command.device, &command.device_identity)?;
+    let mut volumes = read_luks_boot_registry_at(backend.registry_path(), owner_uid)?;
+    let record = volumes
+        .get(&command.id)
+        .context("LUKS boot-unlock enrollment is not registered")?;
+    if record.device != command.device
+        || record.device_identity != command.device_identity
+        || record.mount.id != command.mount_id
+    {
+        bail!("LUKS boot-unlock record does not match the selected device")
+    }
+    let cred_path = luks_boot_credential_path_in(backend.cred_dir(), &command.id)?;
+    let previous_credential = read_luks_boot_credential_file_at(&cred_path, owner_uid)?
+        .context("registered LUKS boot credential is missing")?;
+    let previous_registry = volumes.clone();
+    if let Err(error) = backend.disable_boot_unit(&command.id) {
+        return match backend.enable_boot_unit(&command.id) {
+            Ok(()) => {
+                Err(error).context("could not disable LUKS boot unit; previous enablement restored")
             }
-            if let Err(rollback_error) = reenable {
-                bail!(
-                    "revocation failed ({error:#}); unit re-enable rollback also failed ({rollback_error:#})"
-                )
-            }
-            return Err(error)
-                .context("LUKS boot-unlock revocation failed; previous state restored");
-        }
+            Err(rollback_error) => Err(error).context(format!(
+                "could not disable LUKS boot unit and could not restore enablement: {rollback_error:#}"
+            )),
+        };
+    }
+    volumes.remove(&command.id);
+    let result = (|| -> Result<()> {
+        write_luks_boot_registry_at(
+            backend.boot_dir(),
+            backend.registry_path(),
+            &volumes,
+            owner_uid,
+        )?;
+        fs::remove_file(&cred_path)?;
+        sync_directory(backend.cred_dir())?;
         Ok(())
-    })
+    })();
+    if let Err(error) = result {
+        let rollback = restore_luks_boot_files_at(
+            backend.cred_dir(),
+            backend.boot_dir(),
+            backend.registry_path(),
+            &command.id,
+            Some(&previous_credential),
+            &previous_registry,
+            owner_uid,
+        );
+        let reenable = backend.enable_boot_unit(&command.id);
+        if let Err(rollback_error) = rollback {
+            bail!("revocation failed ({error:#}); state rollback also failed ({rollback_error:#})")
+        }
+        if let Err(rollback_error) = reenable {
+            bail!(
+                "revocation failed ({error:#}); unit re-enable rollback also failed ({rollback_error:#})"
+            )
+        }
+        return Err(error).context("LUKS boot-unlock revocation failed; previous state restored");
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn rotate_luks_key_locked(command: &LuksRotateKeyCommand) -> Result<()> {
-    verify_luks_device_identity(&command.device, &command.device_identity)?;
-    ensure_storage_device_is_unmounted(&command.device)?;
-    ensure_luks_device_has_no_holders(&command.device)?;
+    rotate_luks_key_with(command, &LinuxLuksBootBackend)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn rotate_luks_key_with(
+    command: &LuksRotateKeyCommand,
+    backend: &dyn LuksBootBackend,
+) -> Result<()> {
+    backend.verify_device_identity(&command.device, &command.device_identity)?;
+    backend.ensure_unmounted(&command.device)?;
+    backend.ensure_no_holders(&command.device)?;
     if command.old_key.0 == command.new_key.0 {
         bail!("replacement LUKS key must differ from the current key")
     }
-    let old_key_works = test_luks_key(
+    let old_key_works = backend.test_key(
         &command.device,
         &command.device_identity,
         &command.old_key.0,
     )?;
-    let new_key_works = test_luks_key(
+    let new_key_works = backend.test_key(
         &command.device,
         &command.device_identity,
         &command.new_key.0,
     )?;
     if !old_key_works {
         if new_key_works {
-            sync_luks_boot_credentials_for_rotation_locked(command)?;
+            sync_luks_boot_credentials_for_rotation_with(command, backend)?;
             return Ok(());
         }
         bail!("neither supplied LUKS key is valid")
     }
     if !new_key_works {
-        add_luks_key(
+        backend.add_key(
             &command.device,
             &command.device_identity,
             &command.old_key.0,
             &command.new_key.0,
         )?;
-        if !test_luks_key(
+        if !backend.test_key(
             &command.device,
             &command.device_identity,
             &command.new_key.0,
@@ -1374,21 +1532,21 @@ pub(crate) fn rotate_luks_key_locked(command: &LuksRotateKeyCommand) -> Result<(
             bail!("replacement LUKS key verification failed; the old key remains usable")
         }
     }
-    sync_luks_boot_credentials_for_rotation_locked(command)?;
+    sync_luks_boot_credentials_for_rotation_with(command, backend)?;
     for _ in 0..32 {
-        if !test_luks_key(
+        if !backend.test_key(
             &command.device,
             &command.device_identity,
             &command.old_key.0,
         )? {
             break;
         }
-        let removal = remove_luks_key(
+        let removal = backend.remove_key(
             &command.device,
             &command.device_identity,
             &command.old_key.0,
         );
-        let old_key_still_works = test_luks_key(
+        let old_key_still_works = backend.test_key(
             &command.device,
             &command.device_identity,
             &command.old_key.0,
@@ -1401,14 +1559,14 @@ pub(crate) fn rotate_luks_key_locked(command: &LuksRotateKeyCommand) -> Result<(
             bail!("previous LUKS key remains valid after removing a matching keyslot")
         }
     }
-    if test_luks_key(
+    if backend.test_key(
         &command.device,
         &command.device_identity,
         &command.old_key.0,
     )? {
         bail!("previous LUKS key remains valid after keyslot rotation")
     }
-    if !test_luks_key(
+    if !backend.test_key(
         &command.device,
         &command.device_identity,
         &command.new_key.0,
@@ -1419,16 +1577,18 @@ pub(crate) fn rotate_luks_key_locked(command: &LuksRotateKeyCommand) -> Result<(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn sync_luks_boot_credentials_for_rotation_locked(
+pub(crate) fn sync_luks_boot_credentials_for_rotation_with(
     command: &LuksRotateKeyCommand,
+    backend: &dyn LuksBootBackend,
 ) -> Result<()> {
-    match fs::symlink_metadata(LUKS_BOOT_REGISTRY_FILE) {
+    let owner_uid = backend.owner_uid();
+    match fs::symlink_metadata(backend.registry_path()) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).context("inspect LUKS boot registry before key rotation"),
     }
     {
-        let mut volumes = read_luks_boot_registry()?;
+        let mut volumes = read_luks_boot_registry_at(backend.registry_path(), owner_uid)?;
         let ids: Vec<String> = volumes
             .iter()
             .filter(|(_, record)| {
@@ -1444,25 +1604,48 @@ pub(crate) fn sync_luks_boot_credentials_for_rotation_locked(
         let old_registry = volumes.clone();
         let mut old_credentials = BTreeMap::new();
         for id in &ids {
-            old_credentials.insert(id.clone(), fs::read(luks_boot_credential_path(id)?)?);
+            old_credentials.insert(
+                id.clone(),
+                fs::read(luks_boot_credential_path_in(backend.cred_dir(), id)?)?,
+            );
         }
         let mut encrypted = BTreeMap::new();
         for id in &ids {
-            encrypted.insert(id.clone(), encrypt_luks_boot_key(id, &command.new_key.0)?);
+            encrypted.insert(
+                id.clone(),
+                backend.encrypt_boot_key(id, &command.new_key.0)?,
+            );
             let record = volumes.get_mut(id).context("rotation record disappeared")?;
             record.secret_key.clone_from(&command.new_secret_key);
         }
         let result = (|| -> Result<()> {
             for (id, bytes) in &encrypted {
-                write_root_owned_atomic(&luks_boot_credential_path(id)?, bytes, 0o600)?;
+                write_owned_atomic(
+                    &luks_boot_credential_path_in(backend.cred_dir(), id)?,
+                    bytes,
+                    0o600,
+                    owner_uid,
+                )?;
             }
-            write_luks_boot_registry(&volumes)
+            write_luks_boot_registry_at(
+                backend.boot_dir(),
+                backend.registry_path(),
+                &volumes,
+                owner_uid,
+            )
         })();
         if let Err(error) = result {
             for (id, bytes) in &old_credentials {
-                let _ = write_root_owned_atomic(&luks_boot_credential_path(id)?, bytes, 0o600);
+                if let Ok(path) = luks_boot_credential_path_in(backend.cred_dir(), id) {
+                    let _ = write_owned_atomic(&path, bytes, 0o600, owner_uid);
+                }
             }
-            let _ = write_luks_boot_registry(&old_registry);
+            let _ = write_luks_boot_registry_at(
+                backend.boot_dir(),
+                backend.registry_path(),
+                &old_registry,
+                owner_uid,
+            );
             return Err(error)
                 .context("LUKS key rotation could not synchronize its TPM boot credential");
         }
@@ -1471,35 +1654,37 @@ pub(crate) fn sync_luks_boot_credentials_for_rotation_locked(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn read_luks_boot_key_from_systemd(id: &str) -> Result<LuksKeyMaterial> {
+pub(crate) fn read_luks_boot_key_from_systemd_at(
+    id: &str,
+    registry_path: &Path,
+    credentials_dir: &Path,
+    owner_uid: u32,
+) -> Result<LuksKeyMaterial> {
     use std::os::unix::fs::MetadataExt;
 
     homekhelper_privileged::validate_luks_boot_unlock_id(id)?;
     let expected_name = format!("homekhelper-luks-{id}");
-    let registry = read_luks_boot_registry()?;
+    let registry = read_luks_boot_registry_at(registry_path, owner_uid)?;
     let record = registry
         .get(id)
         .context("LUKS boot-unlock id is not registered")?;
     if record.credential_name != expected_name {
         bail!("LUKS boot credential name does not match its registry id")
     }
-    let directory = std::env::var_os("CREDENTIALS_DIRECTORY")
-        .context("systemd did not provide a credential directory")?;
-    let directory = PathBuf::from(directory);
     let metadata =
-        fs::symlink_metadata(&directory).context("inspect systemd credential directory")?;
+        fs::symlink_metadata(credentials_dir).context("inspect systemd credential directory")?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
-        || metadata.uid() != 0
+        || metadata.uid() != owner_uid
         || metadata.mode() & 0o077 != 0
     {
         bail!("systemd credential directory is not securely root-owned")
     }
-    let path = directory.join(expected_name);
+    let path = credentials_dir.join(expected_name);
     let metadata = fs::symlink_metadata(&path).context("inspect decrypted systemd credential")?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
-        || metadata.uid() != 0
+        || metadata.uid() != owner_uid
         || metadata.mode() & 0o077 != 0
         || !(8..=4096).contains(&(metadata.len() as usize))
     {
@@ -1517,12 +1702,28 @@ pub(crate) fn run_luks_boot_unlock(id: &str) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn run_luks_boot_unlock_locked(id: &str) -> Result<()> {
-    let volumes = read_luks_boot_registry()?;
+    let directory = std::env::var_os("CREDENTIALS_DIRECTORY")
+        .context("systemd did not provide a credential directory")?;
+    run_luks_boot_unlock_with(id, &PathBuf::from(directory), &LinuxLuksBootBackend)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_luks_boot_unlock_with(
+    id: &str,
+    credentials_dir: &Path,
+    backend: &dyn LuksBootBackend,
+) -> Result<()> {
+    let volumes = read_luks_boot_registry_at(backend.registry_path(), backend.owner_uid())?;
     let record = volumes
         .get(id)
         .context("LUKS boot-unlock id is not registered")?;
-    verify_luks_device_identity(&record.device, &record.device_identity)?;
-    let key = read_luks_boot_key_from_systemd(id)?;
+    backend.verify_device_identity(&record.device, &record.device_identity)?;
+    let key = read_luks_boot_key_from_systemd_at(
+        id,
+        backend.registry_path(),
+        credentials_dir,
+        backend.owner_uid(),
+    )?;
     let command = LuksOpenAndMountCommand {
         device: record.device.clone(),
         device_identity: record.device_identity.clone(),
@@ -1530,9 +1731,7 @@ pub(crate) fn run_luks_boot_unlock_locked(id: &str) -> Result<()> {
         key,
         mount: record.mount.clone(),
     };
-    let actions = LinuxActions::default();
-    actions
-        .open_luks_and_mount(&command)
-        .map(|_| ())
+    backend
+        .open_and_mount(&command)
         .context("LUKS boot unlock or managed mount failed")
 }

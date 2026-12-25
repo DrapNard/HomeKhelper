@@ -1053,3 +1053,104 @@ async fn managed_volume_recovery_forwards_only_confirmed_root_pair() {
     helper.await.unwrap();
     std::fs::remove_file(socket).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn orphan_backup_snapshot_cleanup_forwards_root_id_and_rejects_bad_inputs() {
+    use homekhelper_plugin_api::Plugin;
+    use homekhelper_privileged::{
+        ManagedBackupSnapshotCleanup, PrivilegedRequest, PrivilegedResponse,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let lease_id = "123e4567-e89b-42d3-a456-426614174002";
+    let socket = std::path::Path::new("/tmp").join(format!(
+        "hks-storage-orphan-{}-{}.sock",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let helper = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        match serde_json::from_slice::<PrivilegedRequest>(&bytes).unwrap() {
+            PrivilegedRequest::CleanupManagedBackupSnapshot { cleanup } => {
+                assert_eq!(cleanup.lease_id, lease_id);
+                assert_eq!(cleanup.storage_root_id.as_deref(), Some("fast-btrfs"));
+                assert_eq!(
+                    cleanup.confirmation,
+                    format!("CLEAN UP STALE BACKUP SNAPSHOT {lease_id} ON ROOT fast-btrfs")
+                );
+            }
+            other => panic!("unexpected privileged request: {other:?}"),
+        }
+        stream
+            .write_all(
+                &serde_json::to_vec(&PrivilegedResponse::ManagedBackupSnapshotCleaned {
+                    lease_id: lease_id.into(),
+                    already_released: false,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    let plugin = super::StoragePlugin::with_helper_socket(Some(socket.clone()));
+    let bad_root = ManagedBackupSnapshotCleanup {
+        lease_id: lease_id.into(),
+        storage_root_id: Some("../outside".into()),
+        confirmation: format!("CLEAN UP STALE BACKUP SNAPSHOT {lease_id}"),
+    };
+    assert!(
+        plugin
+            .invoke(
+                "cleanup_backup_snapshot_lease",
+                serde_json::to_value(bad_root).unwrap(),
+            )
+            .await
+            .is_err()
+    );
+
+    let missing_root_confirmation = ManagedBackupSnapshotCleanup {
+        lease_id: lease_id.into(),
+        storage_root_id: Some("fast-btrfs".into()),
+        confirmation: format!("CLEAN UP STALE BACKUP SNAPSHOT {lease_id}"),
+    };
+    assert!(
+        plugin
+            .invoke(
+                "cleanup_backup_snapshot_lease",
+                serde_json::to_value(missing_root_confirmation).unwrap(),
+            )
+            .await
+            .is_err()
+    );
+
+    let valid = ManagedBackupSnapshotCleanup {
+        lease_id: lease_id.into(),
+        storage_root_id: Some("fast-btrfs".into()),
+        confirmation: format!("CLEAN UP STALE BACKUP SNAPSHOT {lease_id} ON ROOT fast-btrfs"),
+    };
+    let result = plugin
+        .invoke(
+            "cleanup_backup_snapshot_lease",
+            serde_json::to_value(valid).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        serde_json::json!({"lease_id": lease_id, "already_released": false})
+    );
+
+    helper.await.unwrap();
+    std::fs::remove_file(socket).unwrap();
+}

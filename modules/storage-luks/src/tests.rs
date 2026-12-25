@@ -739,3 +739,151 @@ async fn key_rotation_authorizes_both_secrets_before_read_and_forwards_typed_req
     assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(*manager.0.lock().unwrap(), ["rotate"]);
 }
+
+#[tokio::test]
+async fn boot_unlock_lifecycle_rotates_and_propagates_manager_failures_without_leaking_keys() {
+    struct FailingBootManager {
+        fail_provision: std::sync::atomic::AtomicBool,
+        fail_revoke: std::sync::atomic::AtomicBool,
+        events: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl LuksManager for FailingBootManager {
+        async fn format(&self, _: LuksFormatCommand) -> Result<()> {
+            Ok(())
+        }
+        async fn open(&self, _: LuksOpenCommand) -> Result<bool> {
+            Ok(false)
+        }
+        async fn open_and_mount(
+            &self,
+            _: LuksOpenAndMountCommand,
+        ) -> Result<(PathBuf, bool, bool)> {
+            Ok((
+                PathBuf::from("/mnt/homekhelper/storage/encrypted-media"),
+                false,
+                false,
+            ))
+        }
+        async fn close(&self, _: LuksCloseCommand) -> Result<bool> {
+            Ok(false)
+        }
+        async fn status(&self, _: LuksStatusCommand) -> Result<bool> {
+            Ok(false)
+        }
+        async fn rotate_key(&self, command: LuksRotateKeyCommand) -> Result<()> {
+            self.events.lock().unwrap().push(format!(
+                "rotate:{}->{}",
+                command.old_secret_key, command.new_secret_key
+            ));
+            Ok(())
+        }
+        async fn provision_boot_unlock(
+            &self,
+            command: LuksBootUnlockProvisionCommand,
+        ) -> Result<()> {
+            if self
+                .fail_provision
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                bail!("systemd enable failed during boot unlock provision")
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("provision:{}:{}", command.id, command.secret_key));
+            Ok(())
+        }
+        async fn revoke_boot_unlock(&self, command: LuksBootUnlockRevokeCommand) -> Result<()> {
+            if self.fail_revoke.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("systemd disable failed during boot unlock revoke")
+            }
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("revoke:{}", command.id));
+            Ok(())
+        }
+        async fn enroll_recovery_key(&self, _: LuksEnrollRecoveryKeyCommand) -> Result<()> {
+            Ok(())
+        }
+        async fn remove_recovery_key(&self, _: LuksRemoveRecoveryKeyCommand) -> Result<()> {
+            Ok(())
+        }
+        async fn rotate_recovery_key(&self, _: LuksRotateRecoveryKeyCommand) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let manager = Arc::new(FailingBootManager {
+        fail_provision: std::sync::atomic::AtomicBool::new(true),
+        fail_revoke: std::sync::atomic::AtomicBool::new(true),
+        events: Mutex::new(Vec::new()),
+    });
+    let secrets = Arc::new(TestSecrets {
+        value: b"boot-passphrase-material".to_vec(),
+        gets: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let plugin = StorageLuksPlugin::new(secrets.clone(), manager.clone());
+
+    let mut invalid_mount = boot_unlock_input(true);
+    invalid_mount["mount_id"] = serde_json::json!("../bad");
+    assert!(
+        plugin
+            .invoke_with_context("enable_boot_unlock", invalid_mount, context(true))
+            .await
+            .is_err()
+    );
+    assert_eq!(secrets.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let err = plugin
+        .invoke_with_context("enable_boot_unlock", boot_unlock_input(true), context(true))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("systemd enable failed"));
+    assert!(!err.to_string().contains("boot-passphrase-material"));
+
+    manager
+        .fail_provision
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .invoke_with_context("enable_boot_unlock", boot_unlock_input(true), context(true))
+        .await
+        .unwrap();
+    plugin
+        .invoke_with_context("rotate_key", rotation_input(), context(true))
+        .await
+        .unwrap();
+
+    let mut disable_input = boot_unlock_input(false);
+    disable_input.as_object_mut().unwrap().remove("secret_key");
+    disable_input
+        .as_object_mut()
+        .unwrap()
+        .remove("filesystem_uuid");
+    disable_input.as_object_mut().unwrap().remove("filesystem");
+
+    let err = plugin
+        .invoke_with_context("disable_boot_unlock", disable_input.clone(), context(true))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("systemd disable failed"));
+
+    manager
+        .fail_revoke
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .invoke_with_context("disable_boot_unlock", disable_input, context(true))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *manager.events.lock().unwrap(),
+        [
+            "provision:encrypted-media:disk-key",
+            "rotate:old-key->new-key",
+            "revoke:encrypted-media",
+        ]
+    );
+}

@@ -1216,13 +1216,36 @@ pub(crate) fn cleanup_managed_backup_snapshot(
 /// being committed. The administrator must provide both its canonical lease UUID and root ID;
 /// the helper accepts only an old, read-only subvolume at that exact reserved path.
 pub(crate) fn cleanup_untracked_backup_snapshot(root_id: &str, lease_id: &str) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-
     let root = managed_volume_root(Some(root_id))?;
     if !filesystem_is_btrfs(&root)? {
         bail!("untracked backup snapshot recovery requires a registered Btrfs root")
     }
     let snapshot_root = managed_backup_snapshot_root(root_id, &root)?;
+    let now = current_unix_seconds()?;
+    cleanup_untracked_backup_snapshot_with(
+        &snapshot_root,
+        lease_id,
+        now,
+        validate_backup_snapshot_root,
+        |canonical| {
+            ensure_btrfs_subvolume(canonical)?;
+            ensure_no_nested_btrfs_subvolumes(canonical)?;
+            verify_backup_snapshot_readonly(canonical)
+        },
+        delete_managed_subvolume,
+    )
+}
+
+pub(crate) fn cleanup_untracked_backup_snapshot_with(
+    snapshot_root: &Path,
+    lease_id: &str,
+    now_unix_seconds: u64,
+    validate_root: impl FnOnce(&Path) -> Result<()>,
+    verify_btrfs_ro_subvolume: impl FnOnce(&Path) -> Result<()>,
+    delete_subvolume: impl FnOnce(&Path) -> Result<()>,
+) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
     let snapshot_path = snapshot_root.join(lease_id);
     match fs::symlink_metadata(&snapshot_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -1232,20 +1255,18 @@ pub(crate) fn cleanup_untracked_backup_snapshot(root_id: &str, lease_id: &str) -
         }
         Ok(_) => {}
     }
-    validate_backup_snapshot_root(&snapshot_root)?;
+    validate_root(snapshot_root)?;
     let canonical = fs::canonicalize(&snapshot_path)?;
-    if canonical != snapshot_path || canonical.parent() != Some(snapshot_root.as_path()) {
+    if canonical != snapshot_path || canonical.parent() != Some(snapshot_root) {
         bail!("untracked backup snapshot escaped its dedicated root")
     }
-    ensure_btrfs_subvolume(&canonical)?;
-    ensure_no_nested_btrfs_subvolumes(&canonical)?;
-    verify_backup_snapshot_readonly(&canonical)?;
+    verify_btrfs_ro_subvolume(&canonical)?;
     let metadata = fs::symlink_metadata(&canonical)?;
-    if !backup_snapshot_orphan_cleanup_age_allowed(metadata.ctime(), current_unix_seconds()?) {
+    if !backup_snapshot_orphan_cleanup_age_allowed(metadata.ctime(), now_unix_seconds) {
         bail!("untracked backup snapshot is less than 24 hours old and cannot be recovered yet")
     }
-    delete_managed_subvolume(&canonical)?;
-    sync_directory(&snapshot_root)?;
+    delete_subvolume(&canonical)?;
+    sync_directory(snapshot_root)?;
     Ok(false)
 }
 

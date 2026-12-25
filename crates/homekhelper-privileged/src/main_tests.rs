@@ -5468,3 +5468,497 @@ fn invalid_daemon_account_does_not_create_a_listening_socket() {
     assert!(serve(&path, "homekhelper-account-that-must-not-exist").is_err());
     assert!(!path.exists());
 }
+
+#[cfg(target_os = "linux")]
+mod luks_boot_and_btrfs_rescue_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct FakeLuksBootBackend {
+        owner_uid: u32,
+        boot_dir: PathBuf,
+        cred_dir: PathBuf,
+        registry_path: PathBuf,
+        mounts: BTreeMap<String, StorageMountRecord>,
+        active_keys: RefCell<BTreeSet<Vec<u8>>>,
+        enabled_units: RefCell<BTreeSet<String>>,
+        events: RefCell<Vec<String>>,
+        fail_enable: Cell<bool>,
+        fail_disable: Cell<bool>,
+        fail_encrypt: Cell<bool>,
+        mounted_keys: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl FakeLuksBootBackend {
+        fn new(root: &Path, initial_key: &[u8]) -> Self {
+            let boot_dir = root.join("luks-boot");
+            let cred_dir = boot_dir.join("credentials");
+            let registry_path = boot_dir.join("registry.json");
+            let owner_uid = unsafe { libc::geteuid() };
+            ensure_luks_boot_directories_at(root, &boot_dir, &cred_dir, owner_uid).unwrap();
+            let mut mounts = BTreeMap::new();
+            mounts.insert(
+                "archive".into(),
+                StorageMountRecord {
+                    id: "archive".into(),
+                    filesystem_uuid: "12345678-abcd-90ef-1234-567890abcdef".into(),
+                    filesystem: ManagedStorageFilesystem::Btrfs,
+                    mount_path: PathBuf::from("/mnt/homekhelper/storage/archive"),
+                    device_source: PathBuf::from("/dev/mapper/hkh-vdb"),
+                    description: storage_mount_description("archive"),
+                    legacy_mount_major_minor: None,
+                    block_device_major_minor: None,
+                },
+            );
+            Self {
+                owner_uid,
+                boot_dir,
+                cred_dir,
+                registry_path,
+                mounts,
+                active_keys: RefCell::new(BTreeSet::from([initial_key.to_vec()])),
+                enabled_units: RefCell::new(BTreeSet::new()),
+                events: RefCell::new(Vec::new()),
+                fail_enable: Cell::new(false),
+                fail_disable: Cell::new(false),
+                fail_encrypt: Cell::new(false),
+                mounted_keys: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LuksBootBackend for FakeLuksBootBackend {
+        fn owner_uid(&self) -> u32 {
+            self.owner_uid
+        }
+        fn boot_dir(&self) -> &Path {
+            &self.boot_dir
+        }
+        fn cred_dir(&self) -> &Path {
+            &self.cred_dir
+        }
+        fn registry_path(&self) -> &Path {
+            &self.registry_path
+        }
+        fn verify_device_identity(&self, device: &Path, identity: &str) -> Result<()> {
+            if device == Path::new("/dev/vdb") && identity == "252:16" {
+                Ok(())
+            } else {
+                bail!("unexpected device identity")
+            }
+        }
+        fn test_key(&self, _device: &Path, _identity: &str, key: &[u8]) -> Result<bool> {
+            Ok(self.active_keys.borrow().contains(key))
+        }
+        fn add_key(
+            &self,
+            _device: &Path,
+            _identity: &str,
+            old_key: &[u8],
+            new_key: &[u8],
+        ) -> Result<()> {
+            let mut keys = self.active_keys.borrow_mut();
+            if !keys.contains(old_key) {
+                bail!("old key rejected")
+            }
+            keys.insert(new_key.to_vec());
+            self.events.borrow_mut().push("add-key".into());
+            Ok(())
+        }
+        fn remove_key(&self, _device: &Path, _identity: &str, key: &[u8]) -> Result<()> {
+            self.active_keys.borrow_mut().remove(key);
+            self.events.borrow_mut().push("remove-key".into());
+            Ok(())
+        }
+        fn ensure_unmounted(&self, _device: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn ensure_no_holders(&self, _device: &Path) -> Result<()> {
+            Ok(())
+        }
+        fn read_storage_mounts(&self) -> Result<BTreeMap<String, StorageMountRecord>> {
+            Ok(self.mounts.clone())
+        }
+        fn encrypt_boot_key(&self, id: &str, key: &[u8]) -> Result<Vec<u8>> {
+            if self.fail_encrypt.get() {
+                bail!("injected TPM encryption failure")
+            }
+            let mut out = format!("tpm:{id}:").into_bytes();
+            out.extend_from_slice(key);
+            Ok(out)
+        }
+        fn enable_boot_unit(&self, id: &str) -> Result<()> {
+            self.events.borrow_mut().push(format!("enable:{id}"));
+            if self.fail_enable.get() {
+                bail!("injected systemd enable failure")
+            }
+            self.enabled_units.borrow_mut().insert(id.to_owned());
+            Ok(())
+        }
+        fn disable_boot_unit(&self, id: &str) -> Result<()> {
+            self.events.borrow_mut().push(format!("disable:{id}"));
+            if self.fail_disable.get() {
+                bail!("injected systemd disable failure")
+            }
+            self.enabled_units.borrow_mut().remove(id);
+            Ok(())
+        }
+        fn open_and_mount(&self, command: &LuksOpenAndMountCommand) -> Result<()> {
+            if !self.active_keys.borrow().contains(&command.key.0) {
+                bail!("LUKS key does not unlock device")
+            }
+            self.mounted_keys.borrow_mut().push(command.key.0.clone());
+            self.events
+                .borrow_mut()
+                .push(format!("mount:{}", command.mount.id));
+            Ok(())
+        }
+    }
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn provision_cmd(secret_key: &str, key: &[u8]) -> LuksBootUnlockProvisionCommand {
+        LuksBootUnlockProvisionCommand {
+            id: "archive".into(),
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            mapper: "hkh-vdb".into(),
+            secret_key: secret_key.into(),
+            key: LuksKeyMaterial(key.to_vec()),
+            mount: StorageMountCommand {
+                id: "archive".into(),
+                filesystem_uuid: "12345678-abcd-90ef-1234-567890abcdef".into(),
+                filesystem: ManagedStorageFilesystem::Btrfs,
+            },
+            confirmation: "ENABLE LUKS BOOT UNLOCK archive ON /dev/vdb MOUNT archive".into(),
+        }
+    }
+
+    #[test]
+    fn luks_boot_unlock_lifecycle_provisions_unlocks_rotates_and_revokes() {
+        let root = temp_test_dir("homekhelper-luks-boot-lifecycle");
+        let systemd_creds = root.join("systemd-creds");
+        fs::create_dir(&systemd_creds).unwrap();
+        fs::set_permissions(&systemd_creds, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let initial_key = b"initial-luks-passphrase";
+        let rotated_key = b"rotated-luks-passphrase";
+        let backend = FakeLuksBootBackend::new(&root, initial_key);
+
+        // 1. Provision boot unlock.
+        let cred_name =
+            provision_luks_boot_unlock_with(&provision_cmd("archive-key", initial_key), &backend)
+                .unwrap();
+        assert_eq!(cred_name, "homekhelper-luks-archive");
+        assert!(backend.enabled_units.borrow().contains("archive"));
+        let cred_path = luks_boot_credential_path_in(backend.cred_dir(), "archive").unwrap();
+        assert_eq!(
+            fs::read(&cred_path).unwrap(),
+            [b"tpm:archive:".as_slice(), initial_key].concat()
+        );
+
+        // 2. Unlock & verify via systemd credential directory.
+        let decrypted_path = systemd_creds.join("homekhelper-luks-archive");
+        fs::write(&decrypted_path, initial_key).unwrap();
+        fs::set_permissions(&decrypted_path, fs::Permissions::from_mode(0o600)).unwrap();
+        run_luks_boot_unlock_with("archive", &systemd_creds, &backend).unwrap();
+        assert_eq!(backend.mounted_keys.borrow().as_slice(), [initial_key]);
+
+        // Loose permissions on decrypted systemd credential must be rejected.
+        fs::set_permissions(&decrypted_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(run_luks_boot_unlock_with("archive", &systemd_creds, &backend).is_err());
+        fs::set_permissions(&decrypted_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 3. Key rotation synchronizes the boot credential and registry secret reference.
+        let rotate_cmd = LuksRotateKeyCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            old_secret_key: "archive-key".into(),
+            new_secret_key: "archive-key-v2".into(),
+            old_key: LuksKeyMaterial(initial_key.to_vec()),
+            new_key: LuksKeyMaterial(rotated_key.to_vec()),
+            confirmation: "ROTATE LUKS KEY /dev/vdb".into(),
+        };
+        rotate_luks_key_with(&rotate_cmd, &backend).unwrap();
+        assert_eq!(
+            fs::read(&cred_path).unwrap(),
+            [b"tpm:archive:".as_slice(), rotated_key].concat()
+        );
+        let registry =
+            read_luks_boot_registry_at(backend.registry_path(), backend.owner_uid()).unwrap();
+        assert_eq!(registry["archive"].secret_key, "archive-key-v2");
+
+        // Unlock with the rotated key succeeds.
+        fs::write(&decrypted_path, rotated_key).unwrap();
+        run_luks_boot_unlock_with("archive", &systemd_creds, &backend).unwrap();
+        assert_eq!(backend.mounted_keys.borrow().len(), 2);
+        assert_eq!(backend.mounted_keys.borrow()[1], rotated_key);
+
+        // 4. Revoke removes unit enablement, registry entry, and encrypted credential.
+        let revoke_cmd = LuksBootUnlockRevokeCommand {
+            id: "archive".into(),
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            mount_id: "archive".into(),
+            confirmation: "DISABLE LUKS BOOT UNLOCK archive ON /dev/vdb MOUNT archive".into(),
+        };
+        revoke_luks_boot_unlock_with(&revoke_cmd, &backend).unwrap();
+        assert!(!backend.enabled_units.borrow().contains("archive"));
+        assert!(!cred_path.exists());
+        assert!(
+            read_luks_boot_registry_at(backend.registry_path(), backend.owner_uid())
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn luks_boot_unlock_rollback_restores_prior_state_on_systemd_and_write_failures() {
+        let root = temp_test_dir("homekhelper-luks-boot-rollback");
+        let initial_key = b"initial-luks-passphrase";
+        let updated_key = b"updated-luks-passphrase";
+        let backend = FakeLuksBootBackend::new(&root, initial_key);
+        backend
+            .active_keys
+            .borrow_mut()
+            .insert(updated_key.to_vec());
+
+        // Case A: Fresh provision fails at systemd enable -> removes credential & registry.
+        backend.fail_enable.set(true);
+        let err =
+            provision_luks_boot_unlock_with(&provision_cmd("archive-key", initial_key), &backend)
+                .unwrap_err();
+        assert!(format!("{err:#}").contains("prior state restored"));
+        let cred_path = luks_boot_credential_path_in(backend.cred_dir(), "archive").unwrap();
+        assert!(!cred_path.exists());
+        assert!(
+            read_luks_boot_registry_at(backend.registry_path(), backend.owner_uid())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            backend
+                .events
+                .borrow()
+                .ends_with(&["enable:archive".into(), "disable:archive".into()])
+        );
+
+        // Now succeed so we have an existing enrollment to test update & revoke rollbacks.
+        backend.fail_enable.set(false);
+        provision_luks_boot_unlock_with(&provision_cmd("archive-key", initial_key), &backend)
+            .unwrap();
+        let original_cred_bytes = fs::read(&cred_path).unwrap();
+
+        // Case B: Re-provision fails at systemd enable -> restores previous credential & record.
+        backend.fail_enable.set(true);
+        assert!(
+            provision_luks_boot_unlock_with(
+                &provision_cmd("archive-key-new", updated_key),
+                &backend,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&cred_path).unwrap(), original_cred_bytes);
+        let registry =
+            read_luks_boot_registry_at(backend.registry_path(), backend.owner_uid()).unwrap();
+        assert_eq!(registry["archive"].secret_key, "archive-key");
+        backend.fail_enable.set(false);
+
+        // Case C: Rotation credential sync fails on registry write -> restores old credential bytes.
+        fs::set_permissions(backend.boot_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        let rotate_cmd = LuksRotateKeyCommand {
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            old_secret_key: "archive-key".into(),
+            new_secret_key: "archive-key-v2".into(),
+            old_key: LuksKeyMaterial(initial_key.to_vec()),
+            new_key: LuksKeyMaterial(updated_key.to_vec()),
+            confirmation: "ROTATE LUKS KEY /dev/vdb".into(),
+        };
+        let err = sync_luks_boot_credentials_for_rotation_with(&rotate_cmd, &backend).unwrap_err();
+        fs::set_permissions(backend.boot_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(format!("{err:#}").contains("synchronize its TPM boot credential"));
+        assert_eq!(fs::read(&cred_path).unwrap(), original_cred_bytes);
+        let registry =
+            read_luks_boot_registry_at(backend.registry_path(), backend.owner_uid()).unwrap();
+        assert_eq!(registry["archive"].secret_key, "archive-key");
+
+        // Case D: Revoke fails at systemd disable -> re-enables unit and keeps credential/registry.
+        let revoke_cmd = LuksBootUnlockRevokeCommand {
+            id: "archive".into(),
+            device: PathBuf::from("/dev/vdb"),
+            device_identity: "252:16".into(),
+            mount_id: "archive".into(),
+            confirmation: "DISABLE LUKS BOOT UNLOCK archive ON /dev/vdb MOUNT archive".into(),
+        };
+        backend.fail_disable.set(true);
+        assert!(revoke_luks_boot_unlock_with(&revoke_cmd, &backend).is_err());
+        assert!(backend.enabled_units.borrow().contains("archive"));
+        assert_eq!(fs::read(&cred_path).unwrap(), original_cred_bytes);
+        backend.fail_disable.set(false);
+
+        // Case E: Revoke fails after disable when credential removal fails on a read-only cred_dir.
+        fs::set_permissions(backend.cred_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        let err = revoke_luks_boot_unlock_with(&revoke_cmd, &backend).unwrap_err();
+        fs::set_permissions(backend.cred_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(format!("{err:#}").contains("revocation failed"));
+        assert!(format!("{err:#}").contains("state rollback also failed"));
+        assert_eq!(fs::read(&cred_path).unwrap(), original_cred_bytes);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn btrfs_orphan_snapshot_cleanup_enforces_safety_and_age_gates() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = temp_test_dir("homekhelper-btrfs-orphan-rescue");
+        let snapshot_root = root.join("backup-snapshots");
+        fs::create_dir(&snapshot_root).unwrap();
+        let lease_id = "123e4567-e89b-42d3-a456-426614174000";
+
+        // 1. Missing orphan snapshot is idempotent.
+        let mut deleted = false;
+        let already_absent = cleanup_untracked_backup_snapshot_with(
+            &snapshot_root,
+            lease_id,
+            u64::MAX,
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {
+                deleted = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(already_absent);
+        assert!(!deleted);
+
+        // 2. Symlink at snapshot path is rejected without deleting target.
+        let outside = root.join("outside-target");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "data").unwrap();
+        let snapshot_path = snapshot_root.join(lease_id);
+        std::os::unix::fs::symlink(&outside, &snapshot_path).unwrap();
+        assert!(
+            cleanup_untracked_backup_snapshot_with(
+                &snapshot_root,
+                lease_id,
+                u64::MAX,
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| {
+                    deleted = true;
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(!deleted);
+        assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "data");
+        fs::remove_file(&snapshot_path).unwrap();
+
+        // 3. Regular file at snapshot path is rejected.
+        fs::write(&snapshot_path, "not a subvolume").unwrap();
+        assert!(
+            cleanup_untracked_backup_snapshot_with(
+                &snapshot_root,
+                lease_id,
+                u64::MAX,
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| {
+                    deleted = true;
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(!deleted);
+        fs::remove_file(&snapshot_path).unwrap();
+
+        // 4. Snapshot failing Btrfs read-only/subvolume checks is rejected.
+        fs::create_dir(&snapshot_path).unwrap();
+        let ctime = u64::try_from(fs::symlink_metadata(&snapshot_path).unwrap().ctime()).unwrap();
+        assert!(
+            cleanup_untracked_backup_snapshot_with(
+                &snapshot_root,
+                lease_id,
+                ctime + 48 * 60 * 60,
+                |_| Ok(()),
+                |_| bail!("snapshot is writable or has nested subvolumes"),
+                |_| {
+                    deleted = true;
+                    Ok(())
+                },
+            )
+            .is_err()
+        );
+        assert!(!deleted);
+
+        // 5. Snapshot younger than 24 hours is rejected.
+        let err = cleanup_untracked_backup_snapshot_with(
+            &snapshot_root,
+            lease_id,
+            ctime + 3600,
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {
+                deleted = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("less than 24 hours old"));
+        assert!(!deleted);
+
+        // 6. Valid old read-only orphan snapshot is deleted and returns Ok(false).
+        let mut deleted_path = None;
+        let already_absent = cleanup_untracked_backup_snapshot_with(
+            &snapshot_root,
+            lease_id,
+            ctime + 24 * 60 * 60,
+            |_| Ok(()),
+            |_| Ok(()),
+            |path| {
+                deleted_path = Some(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!already_absent);
+        assert_eq!(deleted_path.as_deref(), Some(snapshot_path.as_path()));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn btrfs_mount_rescue_rejects_symlinked_paths_and_aliases() {
+        let root = temp_test_dir("homekhelper-btrfs-mount-rescue");
+        let real_parent = root.join("real");
+        let real_mount = real_parent.join("mnt");
+        fs::create_dir_all(&real_mount).unwrap();
+        let symlink_parent = root.join("alias");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).unwrap();
+
+        assert!(validate_no_symlink_path_components(&real_mount).is_ok());
+        assert!(validate_no_symlink_path_components(&symlink_parent.join("mnt")).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+}
