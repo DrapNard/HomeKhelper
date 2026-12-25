@@ -268,4 +268,79 @@ export const ui = {
     field.append(select);
     return field;
   },
+  confirm(
+    title,
+    message,
+    { confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = false } = {},
+  ) {
+    return new Promise((resolve) => {
+      if (typeof document === 'undefined' || typeof HTMLDialogElement === 'undefined') {
+        resolve(
+          typeof window !== 'undefined' && typeof window.confirm === 'function'
+            ? window.confirm(message)
+            : false,
+        );
+        return;
+      }
+      const dialog = document.createElement('dialog');
+      dialog.className = 'ui-dialog';
+      dialog.setAttribute('aria-label', title);
+      const card = document.createElement('div');
+      card.className = 'manager-editor';
+      const heading = document.createElement('h2');
+      heading.textContent = title;
+      const body = document.createElement('p');
+      body.className = 'workspace-intro';
+      body.textContent = message;
+      const actions = document.createElement('div');
+      actions.className = 'dialog-actions';
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (dialog.open) dialog.close();
+        resolve(value);
+      };
+      const cancel = ui.button(cancelLabel, {
+        variant: 'ghost',
+        onClick: () => finish(false),
+      });
+      const confirmBtn = ui.button(confirmLabel, {
+        variant: danger ? 'danger' : 'primary',
+        onClick: () => finish(true),
+      });
+      actions.append(cancel, confirmBtn);
+      card.append(heading, body, actions);
+      dialog.append(card);
+      dialog.addEventListener(
+        'close',
+        () => {
+          dialog.remove();
+          finish(false);
+        },
+        { once: true },
+      );
+      document.body.append(dialog);
+      dialog.showModal();
+      (danger ? cancel : confirmBtn).focus();
+    });
+  },
+  wireTablistKeyboard(tablist) {
+    if (!tablist) return;
+    tablist.addEventListener('keydown', (event) => {
+      const tabs = [...tablist.querySelectorAll('[role="tab"]:not([disabled])')];
+      if (!tabs.length) return;
+      const index = tabs.indexOf(document.activeElement);
+      if (index === -1) return;
+      let nextIndex = -1;
+      if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabs.length;
+      else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = tabs.length - 1;
+      if (nextIndex < 0) return;
+      event.preventDefault();
+      tabs[nextIndex].focus();
+      tabs[nextIndex].click();
+    });
+  },
 };

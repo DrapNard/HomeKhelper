@@ -29,6 +29,7 @@ export async function openSubjectAccessEditor(kind, value, displayName) {
   const label = `${kind === 'user' ? 'User' : 'Group'} · ${displayName}`;
   const dialog = document.createElement('dialog');
   dialog.className = 'ui-dialog subject-access-dialog';
+  dialog.setAttribute('aria-label', `Permissions · ${displayName}`);
   const shell = document.createElement('div');
   shell.className = 'manager-editor';
   const heading = document.createElement('div');
@@ -651,6 +652,7 @@ export async function openGroupAppearanceEditor(group) {
   const dialog = document.createElement('dialog');
   dialog.id = 'group-appearance-dialog';
   dialog.className = 'ui-dialog group-appearance-dialog';
+  dialog.setAttribute('aria-label', `Group appearance · ${group.display_name}`);
   const form = document.createElement('form');
   form.className = 'manager-form';
   const heading = document.createElement('div');
@@ -803,6 +805,7 @@ export function renderDirectoryWorkspace(root, users, groups) {
   tabs.className = 'admin-directory-switch';
   tabs.setAttribute('role', 'tablist');
   tabs.setAttribute('aria-label', 'User and group views');
+  if (typeof ui !== 'undefined') ui.wireTablistKeyboard?.(tabs);
   const content = document.createElement('div');
   let search = '';
   const render = () => {

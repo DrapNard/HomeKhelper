@@ -1,6 +1,7 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { pluginOperation } from '../apps/runtime.js';
 import { key } from '../core/state.js';
+import { ui } from '../core/ui-kit.js';
 import { errorMessage } from '../shell/router.js';
 import { tabDestination } from '../shell/workspace-tabs.js';
 
@@ -462,6 +463,7 @@ export function renderPluginComponentTree(value, pluginId) {
     const tabButtons = document.createElement('div');
     tabButtons.setAttribute('role', 'tablist');
     tabButtons.setAttribute('aria-label', 'Plugin sections');
+    if (typeof ui !== 'undefined') ui.wireTablistKeyboard?.(tabButtons);
     const panel = document.createElement('div');
     panel.className = 'plugin-component-tab-panel';
     const groupId = `${renderId}-${++pluginTabGroupSequence}`;

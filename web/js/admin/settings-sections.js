@@ -114,6 +114,7 @@ export async function renderServerPower(root) {
     for (const [operation, label, confirmationPrefix, capability, scheduledAction] of actions) {
       const button = document.createElement('button');
       button.type = 'button';
+      button.type = 'button';
       button.className =
         operation === 'remote_shutdown' ? 'ui-button ui-button--danger' : 'ui-button';
       button.textContent = label;
@@ -201,6 +202,7 @@ export async function renderServerPower(root) {
   controls.className = 'ui-inline';
   for (const [operation, label, confirmation, capability] of actions) {
     const button = document.createElement('button');
+    button.type = 'button';
     button.type = 'button';
     button.className = operation === 'poweroff' ? 'ui-button ui-button--danger' : 'ui-button';
     button.textContent = label;
@@ -473,6 +475,7 @@ export function renderExternalPlugins(root, plugins) {
     description.textContent = `${plugin.id} · ${plugin.kind} · v${plugin.version} · ${state}${dependencySummary}${dependentSummary}`;
     details.append(name, description);
     const button = document.createElement('button');
+    button.type = 'button';
     button.className =
       plugin.enabled && plugin.loaded
         ? 'ui-button ui-button--ghost'
@@ -612,7 +615,21 @@ export function wireSettingsSections() {
       await renderServerPower(powerRoot);
       try {
         const health = await json('/api/v1/health');
-        root.innerHTML = `<div class="setting-row"><span>Platform</span><strong>${health.platform.os} · ${health.platform.architecture}</strong></div><div class="setting-row"><span>Secret store</span><strong>${health.platform.secret_store}</strong></div><div class="setting-row"><span>Snapshot filesystem</span><strong>${health.platform.snapshot_fs}</strong></div>`;
+        const rows = [
+          ['Platform', `${health.platform.os} · ${health.platform.architecture}`],
+          ['Secret store', health.platform.secret_store],
+          ['Snapshot filesystem', health.platform.snapshot_fs],
+        ].map(([label, value]) => {
+          const row = document.createElement('div');
+          row.className = 'setting-row';
+          const span = document.createElement('span');
+          span.textContent = label;
+          const strong = document.createElement('strong');
+          strong.textContent = String(value);
+          row.append(span, strong);
+          return row;
+        });
+        root.replaceChildren(...rows);
         await renderPasskeyRegistration(root);
         renderHostFilesystemElevation(root);
       } catch (error) {

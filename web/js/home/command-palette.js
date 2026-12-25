@@ -1,6 +1,6 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { prefs, state } from '../core/state.js';
-import { icon, icons, navDefaults } from '../core/ui-kit.js';
+import { icon, icons, navDefaults, ui } from '../core/ui-kit.js';
 import { openApplication, refresh, renderWidgets } from './dashboard.js';
 import {
   defaultNavIsAvailable,
@@ -163,8 +163,14 @@ export function wireCommandPalette() {
     };
   });
 
-  document.querySelector('[data-action="reset-customization"]').onclick = () => {
-    if (!window.confirm('Reset your navigation, dashboard widgets, and theme to their defaults?')) {
+  document.querySelector('[data-action="reset-customization"]').onclick = async () => {
+    if (
+      !(await ui.confirm(
+        'Reset personalization',
+        'Reset your navigation, dashboard widgets, and theme to their defaults?',
+        { confirmLabel: 'Reset', danger: true },
+      ))
+    ) {
       return;
     }
     prefs.nav = Object.fromEntries(navDefaults.map(([id]) => [id, true]));

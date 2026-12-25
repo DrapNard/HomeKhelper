@@ -64,6 +64,7 @@ export async function renderContainerManagement(root, runtimeOperations, runtime
   const showRuntimeResult = (titleText, result) => {
     const dialog = document.createElement('dialog');
     dialog.className = 'ui-dialog container-result-dialog';
+    dialog.setAttribute('aria-label', titleText);
     const card = document.createElement('section');
     card.className = 'ui-card';
     const dialogTitle = document.createElement('h2');

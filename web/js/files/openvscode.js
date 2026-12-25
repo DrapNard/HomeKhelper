@@ -44,6 +44,7 @@ export function renderOpenVsCodeSession(root, path, launchUrl = null) {
       variant: 'primary',
       onClick: async () => {
         const editorWindow = window.open('about:blank', '_blank');
+        if (editorWindow) editorWindow.opener = null;
         if (!editorWindow) {
           toast('Allow a new tab to reopen the editor.');
           return;

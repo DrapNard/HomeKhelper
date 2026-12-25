@@ -248,6 +248,7 @@ export function openManagedFileShareDialog(path, entry) {
   const dialog = document.createElement('dialog');
   dialog.id = 'managed-file-share-dialog';
   dialog.className = 'ui-dialog managed-file-share-dialog';
+  dialog.setAttribute('aria-label', `Share ${entry.name}`);
   const form = document.createElement('form');
   form.className = 'manager-form';
   const heading = document.createElement('div');

@@ -2,7 +2,7 @@
 import { openAccessRuleForResource } from './acl.js';
 import { pluginOperation } from '../apps/runtime.js';
 import { state } from '../core/state.js';
-import { ui } from '../core/ui-kit.js';
+import { icon, ui } from '../core/ui-kit.js';
 import { settingsLaunchButton } from '../plugins/install.js';
 import { errorMessage, selectView, toast } from '../shell/router.js';
 import { save } from '../shell/session.js';
@@ -132,9 +132,11 @@ export async function renderServerNetwork(root) {
         save.textContent = 'Save provider';
         save.onclick = async () => {
           if (
-            !window.confirm(
+            !(await ui.confirm(
+              'Change firewall provider',
               `Select ${provider.value} as the host firewall provider? This does not apply or remove host rules. Disable external HTTPS publications, then successfully run “Remove managed firewall rules” on the current provider before switching.`,
-            )
+              { confirmLabel: 'Save provider' },
+            ))
           )
             return;
           save.disabled = true;

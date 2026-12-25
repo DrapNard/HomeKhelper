@@ -122,6 +122,7 @@ export async function renderAppsManager(root) {
   views.className = 'admin-directory-switch apps-workspace-switch';
   views.setAttribute('role', 'tablist');
   views.setAttribute('aria-label', 'Apps sections');
+  if (typeof ui !== 'undefined') ui.wireTablistKeyboard?.(views);
   const applicationsView = document.createElement('section');
   applicationsView.className = 'apps-workspace-view';
   applicationsView.setAttribute('role', 'tabpanel');

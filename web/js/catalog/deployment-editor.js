@@ -131,6 +131,7 @@ export function renderCatalogDeploymentEditor(
     composeTabs.className = 'admin-directory-switch compose-editor-tabs';
     composeTabs.setAttribute('role', 'tablist');
     composeTabs.setAttribute('aria-label', 'Container deployment editor');
+    if (typeof ui !== 'undefined') ui.wireTablistKeyboard?.(composeTabs);
     const visualTab = ui.button('Visual configuration', { variant: 'ghost' });
     visualTab.type = 'button';
     visualTab.setAttribute('role', 'tab');
