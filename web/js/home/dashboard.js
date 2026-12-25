@@ -1,5 +1,6 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { pluginOperation } from '../apps/runtime.js';
+import { selectPluginPage } from '../admin/management-sections.js';
 import { json, optionalJson } from '../core/api.js';
 import { prefs, state } from '../core/state.js';
 import { icon, setServerBloomState, ui } from '../core/ui-kit.js';
@@ -265,8 +266,10 @@ export async function openEmbeddedApp(app) {
     if (result.mode === 'handoff') {
       toast('This application is hosted on another node and will open in a new tab.');
       const destination = window.open('about:blank', '_blank');
-      if (destination) submitAppHandoff(destination, result.redemption_url, result.handoff);
-      else submitAppHandoff(window, result.redemption_url, result.handoff);
+      if (destination) {
+        destination.opener = null;
+        submitAppHandoff(destination, result.redemption_url, result.handoff);
+      } else submitAppHandoff(window, result.redemption_url, result.handoff);
       return;
     }
     const embedUrl = new URL(app.embed_url, window.location.href);
@@ -353,6 +356,32 @@ export function renderWidgets(health, plugins, monitoring) {
       el.append(meter);
     }
     root.append(el);
+  }
+  for (const [pluginId, contribution] of state.pluginUi) {
+    if (contribution.type !== 'widget') continue;
+    const widgetCard = document.createElement('article');
+    widgetCard.className = 'widget';
+    const labelNode = document.createElement('div');
+    labelNode.className = 'widget-label';
+    labelNode.textContent = contribution.title;
+    const valueNode = document.createElement('div');
+    valueNode.className = 'widget-value';
+    valueNode.textContent = contribution.kind || pluginId;
+    const detailNode = document.createElement('div');
+    detailNode.className = 'widget-detail';
+    const page = state.pluginUi.find(([id, item]) => id === pluginId && item.type === 'page')?.[1];
+    if (page) {
+      detailNode.append(
+        ui.button(`Open ${page.title}`, {
+          variant: 'ghost',
+          onClick: () => selectPluginPage(pluginId, page.title),
+        }),
+      );
+    } else {
+      detailNode.textContent = pluginId;
+    }
+    widgetCard.append(labelNode, valueNode, detailNode);
+    root.append(widgetCard);
   }
   wireDrag();
 }

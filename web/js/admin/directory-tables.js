@@ -15,6 +15,8 @@ import {
 } from './directory-users.js';
 import { renderSettingsSectionFailure } from './settings-sections.js';
 import { managerTextField } from '../apps/stack-membership.js';
+import { pluginOperation } from '../apps/runtime.js';
+import { appendOperationResult, renderPluginComponentTree } from '../plugins/components.js';
 import { json } from '../core/api.js';
 import { key, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
@@ -50,7 +52,7 @@ export async function openSubjectAccessEditor(kind, value, displayName) {
   table.className = 'admin-table';
   table.setAttribute('aria-label', 'Subject access rules');
   table.innerHTML =
-    '<thead><tr><th>Effect</th><th>Resource</th><th>Action</th><th>Priority</th><th>Actions</th></tr></thead><tbody></tbody>';
+    '<thead><tr><th scope="col">Effect</th><th scope="col">Resource</th><th scope="col">Action</th><th scope="col">Priority</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
   const feedback = document.createElement('p');
   feedback.className = 'login-error';
   feedback.setAttribute('role', 'alert');
@@ -134,7 +136,7 @@ export async function openSubjectAccessEditor(kind, value, displayName) {
     priority.querySelector('input').value = '100';
     save.textContent = 'Add permission';
     cancelEdit.hidden = true;
-    cancelEdit.style.display = 'none';
+    cancelEdit.hidden = true;
     feedback.hidden = true;
   };
   const renderRules = () => {
@@ -167,7 +169,7 @@ export async function openSubjectAccessEditor(kind, value, displayName) {
             priority.querySelector('input').value = String(rule.priority);
             save.textContent = 'Save permission';
             cancelEdit.hidden = false;
-            cancelEdit.style.display = '';
+            cancelEdit.hidden = false;
             feedback.hidden = true;
             resource.querySelector('input').focus();
           },
@@ -375,6 +377,66 @@ export function renderDirectoryUsersTable(host, users) {
         onClick: () => openSubjectAccessEditor('user', user.username, user.display_name),
       }),
     );
+    const userExtensions = state.pluginUi.filter(
+      ([, item]) => item.type === 'directory_user_extension',
+    );
+    const openUserExtension = async (pluginId, ext) => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'ui-dialog';
+      dialog.setAttribute('aria-label', `${ext.title} — ${user.username}`);
+      const card = document.createElement('div');
+      card.className = 'manager-editor';
+      const head = document.createElement('div');
+      head.className = 'section-title';
+      const title = document.createElement('h2');
+      title.textContent = `${ext.title} · ${user.username}`;
+      const closeBtn = ui.button('Close', {
+        variant: 'ghost',
+        onClick: () => dialog.close(),
+      });
+      head.append(title, closeBtn);
+      const intro = document.createElement('p');
+      intro.className = 'workspace-intro';
+      intro.textContent = ext.description;
+      const bodyHost = document.createElement('div');
+      const status = document.createElement('p');
+      status.className = 'hint';
+      status.textContent = 'Loading…';
+      bodyHost.append(status);
+      card.append(head, intro, bodyHost);
+      dialog.append(card);
+      dialog.addEventListener('close', () => dialog.remove(), { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+      try {
+        const result = await pluginOperation(pluginId, ext.operation, {
+          username: user.username,
+          user_id: user.id,
+        });
+        bodyHost.replaceChildren();
+        if (result?.component_tree) {
+          renderPluginComponentTree(pluginId, ext.title, result.component_tree, bodyHost);
+        } else {
+          appendOperationResult(bodyHost, result);
+        }
+      } catch (err) {
+        bodyHost.replaceChildren(
+          ui.alert(errorMessage(err, `Could not load ${ext.title}.`), {
+            variant: 'danger',
+            icon: 'warning',
+          }),
+        );
+      }
+    };
+    for (const [pluginId, ext] of userExtensions) {
+      badges.append(
+        ui.button(ext.title, {
+          variant: 'ghost',
+          icon: 'plug',
+          onClick: () => void openUserExtension(pluginId, ext),
+        }),
+      );
+    }
     access.append(badges);
     row.oncontextmenu = (event) =>
       showDirectoryContextMenu(event, [

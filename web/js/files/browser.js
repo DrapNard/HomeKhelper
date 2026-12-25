@@ -1,5 +1,6 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { renderPluginError, selectPluginPage } from '../admin/management-sections.js';
+import { optionalJson } from '../core/api.js';
 import { fileTabStates, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
 import {
@@ -320,6 +321,57 @@ export async function renderFileBrowser(root) {
     system.append(icon('document'), document.createTextNode('System files'));
     system.onclick = () => selectPluginPage('files.host', 'System files');
     places.append(system);
+  }
+  const filePlaces = state.pluginUi.filter(([, item]) => item.type === 'file_place');
+  if (filePlaces.length) {
+    const devicesTitle = document.createElement('strong');
+    devicesTitle.textContent = 'Devices';
+    places.append(devicesTitle);
+    const devicesHost = document.createElement('div');
+    devicesHost.className = 'file-devices-list';
+    places.append(devicesHost);
+    void (async () => {
+      for (const [pluginId, contribution] of filePlaces) {
+        const result = await optionalJson(
+          `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(contribution.operation)}`,
+          null,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          },
+        );
+        const entries = Array.isArray(result)
+          ? result
+          : result?.mounts || result?.volumes || result?.places || result?.items || [];
+        if (Array.isArray(entries) && entries.length) {
+          for (const entry of entries) {
+            const label =
+              entry.label || entry.id || entry.mount_path || entry.mountpoint || contribution.title;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'file-place';
+            button.title = entry.mount_path || entry.mountpoint || label;
+            button.append(
+              icon(contribution.icon || 'storage'),
+              document.createTextNode(String(label)),
+            );
+            button.onclick = () => selectPluginPage(pluginId, contribution.title);
+            devicesHost.append(button);
+          }
+        } else {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'file-place';
+          button.append(
+            icon(contribution.icon || 'storage'),
+            document.createTextNode(contribution.title),
+          );
+          button.onclick = () => selectPluginPage(pluginId, contribution.title);
+          devicesHost.append(button);
+        }
+      }
+    })();
   }
   workspace.append(list, places);
   const pathbar = fileBreadcrumb(root, state.fileBrowserPath);
