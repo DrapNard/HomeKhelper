@@ -27,6 +27,12 @@
   --motion-fast: 140ms;
   --motion-medium: 200ms;
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --z-base: 1;
+  --z-nav: 10;
+  --z-dropdown: 20;
+  --z-modal: 30;
+  --z-toast: 40;
+  --z-tooltip: 1000;
 }
 [data-motion='reduced'] {
   --motion-fast: 70ms;
@@ -627,6 +633,22 @@ textarea:focus-visible,
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-shadow: var(--shadow);
+}
+.ui-dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 20px 22px;
+  background: var(--surface);
+  color: inherit;
+  box-shadow: var(--shadow);
+}
+.ui-dialog::backdrop {
+  background: rgba(18, 20, 28, 0.48);
+  backdrop-filter: blur(4px);
 }
 .ui-card--interactive:hover {
   transform: translateY(-2px);

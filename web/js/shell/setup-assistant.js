@@ -92,15 +92,18 @@ export function updateSetupAssistantFields() {
 export async function signOut() {
   try {
     await json('/api/v1/auth/logout', { method: 'POST' });
+  } catch (error) {
+    toast(errorMessage(error, 'Session closed locally.'));
+  } finally {
     sessionStorage.removeItem(csrfKey);
+    sessionStorage.removeItem('homekhelper.openvscode-session');
+    sessionStorage.removeItem('homekhelper.pendingPluginInstall');
     clearHostFilesystemElevation();
     state.preferencesLoaded = false;
     resetWorkspaceForSession();
     setCurrentSubject(null);
-    document.querySelector('#account-dialog').close();
+    document.querySelector('#account-dialog')?.close();
     showLogin();
-  } catch (error) {
-    toast(errorMessage(error, 'Could not sign out.'));
   }
 }
 

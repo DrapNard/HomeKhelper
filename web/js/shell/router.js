@@ -26,10 +26,44 @@ import {
 import { homeKicker, openWorkspaceTab, renderWorkspaceTabs } from './workspace-tabs.js';
 import { renderSshTerminalWorkspace } from '../terminal/ssh-terminal.js';
 
+function applyRouteFromHash() {
+  const raw = (location.hash || '').replace(/^#\/?/, '');
+  if (!raw || raw === 'home') return false;
+  const [workspace, section] = raw.split('/');
+  if (workspace === 'management' && section) {
+    selectWorkspaceSection('management', section);
+    return true;
+  }
+  if (workspace === 'network' && section) {
+    selectWorkspaceSection('network', section);
+    return true;
+  }
+  if (['files', 'apps', 'network', 'management', 'terminal'].includes(workspace)) {
+    const label = workspace[0].toUpperCase() + workspace.slice(1);
+    selectView(workspace, label);
+    return true;
+  }
+  return false;
+}
+
 export function selectView(id, label, tabId = id) {
   stopRemovableBackupEventStream();
+  state.navigationController?.abort?.();
+  state.navigationController = typeof AbortController === 'function' ? new AbortController() : null;
+  state.navigationSignal = state.navigationController?.signal || null;
   state.activeView = tabId;
   openWorkspaceTab(tabId, id, label);
+  if (
+    typeof location !== 'undefined' &&
+    ['home', 'files', 'apps', 'network', 'management', 'terminal'].includes(id) &&
+    location.hash !== `#${id}`
+  ) {
+    try {
+      history.replaceState(null, '', `#${id}`);
+    } catch {
+      location.hash = `#${id}`;
+    }
+  }
   if (id === 'files') {
     const state = fileTabStates.get(tabId) || { path: '', query: '', view: 'list' };
     state.fileBrowserPath = state.path;
@@ -112,8 +146,22 @@ export function selectView(id, label, tabId = id) {
 }
 
 export function selectWorkspaceSection(workspace, section, label) {
+  state.navigationController?.abort?.();
+  state.navigationController = typeof AbortController === 'function' ? new AbortController() : null;
+  state.navigationSignal = state.navigationController?.signal || null;
   state.activeWorkspaceSection[workspace] = section;
   renderWorkspaceSections(workspace);
+  if (
+    typeof location !== 'undefined' &&
+    ['files', 'apps', 'network', 'management'].includes(workspace) &&
+    location.hash !== `#${workspace}/${section}`
+  ) {
+    try {
+      history.replaceState(null, '', `#${workspace}/${section}`);
+    } catch {
+      location.hash = `#${workspace}/${section}`;
+    }
+  }
   if (workspace === 'management') {
     state.activeView = workspace;
     openWorkspaceTab(workspace, workspace, 'Management');
@@ -188,16 +236,19 @@ export function compareReleaseVersions(left, right) {
 }
 
 export async function initialize() {
-  const response = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
-  if (response.ok) {
-    const session = await response.json();
-    sessionStorage.setItem(csrfKey, session.csrf_token);
-    resetWorkspaceForSession();
-    setCurrentSubject(session.subject);
-    await loadPasskeyAvailability();
-    await loadPreferences();
-    await refresh();
-    return;
+  try {
+    const response = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
+    if (response.ok) {
+      const session = await response.json();
+      sessionStorage.setItem(csrfKey, session.csrf_token);
+      resetWorkspaceForSession();
+      setCurrentSubject(session.subject);
+      await Promise.all([loadPasskeyAvailability(), loadPreferences(), refresh()]);
+      applyRouteFromHash();
+      return;
+    }
+  } catch (error) {
+    toast(errorMessage(error, 'Could not reach the HomeKhelper server.'));
   }
   try {
     const status = await fetch('/api/v1/auth/status', { credentials: 'same-origin' });
@@ -217,6 +268,9 @@ export async function initialize() {
 }
 
 export function wireRouter() {
+  window.addEventListener('hashchange', () => {
+    if (state.currentSubject) applyRouteFromHash();
+  });
   applyTheme();
 
   applySidebarState();

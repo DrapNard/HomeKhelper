@@ -116,6 +116,10 @@ export function applyProfilePhoto() {
   if (remove) remove.hidden = !photo;
 }
 
+export function fileFavoritesStorageKey(subject = state.currentSubject) {
+  return subject?.id ? `homekhelper.file-favorites:${subject.id}` : 'homekhelper.file-favorites';
+}
+
 export function setCurrentSubject(subject) {
   if (state.currentSubject?.id !== subject?.id) {
     state.sshTerminalPermissionGeneration += 1;
@@ -123,6 +127,13 @@ export function setCurrentSubject(subject) {
     state.sshTerminalPermissionChecked = false;
     state.sshTerminalPermissionCheck = null;
     state.sshTerminalUsername = '';
+    try {
+      state.fileFavorites = subject
+        ? JSON.parse(localStorage.getItem(fileFavoritesStorageKey(subject)) || '[]')
+        : [];
+    } catch {
+      state.fileFavorites = [];
+    }
   }
   state.currentSubject = subject;
   const account = document.querySelector('#logout');

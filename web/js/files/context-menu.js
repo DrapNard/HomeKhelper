@@ -17,6 +17,7 @@ import { downloadManagedFile, fileOperation } from './core.js';
 import { renderOpenVsCodeSession, startOpenVsCodeSession } from './openvscode.js';
 import { openFileProperties, renderFileEditor } from './properties-editor.js';
 import { errorMessage, toast } from '../shell/router.js';
+import { fileFavoritesStorageKey } from '../shell/session.js';
 import { save } from '../shell/session.js';
 import { menuFocusDestination } from '../shell/workspace-tabs.js';
 
@@ -150,7 +151,7 @@ export function openFileContextMenu(event, root, entry, path, invoker = null) {
       state.fileFavorites = favorite
         ? state.fileFavorites.filter((candidate) => candidate !== path)
         : [...state.fileFavorites, path];
-      localStorage.setItem('homekhelper.file-favorites', JSON.stringify(state.fileFavorites));
+      localStorage.setItem(fileFavoritesStorageKey(), JSON.stringify(state.fileFavorites));
       toast(favorite ? 'Removed from favorites' : 'Added to favorites');
       renderFileBrowser(root).catch((error) => renderPluginError(root, error));
     });

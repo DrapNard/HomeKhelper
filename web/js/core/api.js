@@ -25,7 +25,16 @@ export async function json(url, options = {}, onRequestProgress = null) {
     error.status = r.status;
     throw error;
   }
-  const payload = await r.json();
+  if (r.status === 204 || r.headers?.get?.('content-length') === '0') {
+    onRequestProgress?.('response decoded');
+    return null;
+  }
+  let payload = null;
+  try {
+    payload = await r.json();
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
   onRequestProgress?.('response decoded');
   return payload;
 }
