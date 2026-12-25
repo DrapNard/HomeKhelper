@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 
 const app = readWebSource();
 const backend = readFileSync(
-  new URL('../modules/external-exposure/src/lib.rs', import.meta.url),
+  new URL('../modules/external-exposure/src/plugin_impl.rs', import.meta.url),
   'utf8',
 );
 const settings = app.slice(

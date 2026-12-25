@@ -1535,3 +1535,862 @@ async fn lost_pcp_ack_after_mapping_apply_restores_previous_complete_mapping_set
     assert_eq!(fixture.dns.lock().unwrap()[0].value, "8.8.8.8");
     assert!(fixture.nat_calls.lock().unwrap().contains(&"compensate"));
 }
+
+#[tokio::test]
+async fn end_to_end_loopback_http_tls_pcp_firewall_and_proxy_health_round_trip() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp_dir = std::env::temp_dir().join(format!("hk-ext-exp-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let ca_key_path = temp_dir.join("ca-key.pem");
+    let ca_cert_path = temp_dir.join("ca-cert.pem");
+    let cert_csr_path = temp_dir.join("leaf.csr");
+    let cert_pem_path = temp_dir.join("cert.pem");
+    let key_pem_path = temp_dir.join("key.pem");
+    let cert_der_path = temp_dir.join("cert.der");
+    let key_der_path = temp_dir.join("key.der");
+    let ext_path = temp_dir.join("ext.cnf");
+    std::fs::write(
+        &ext_path,
+        "subjectAltName=DNS:photos.example.test,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+
+    // Generate a test CA and a leaf certificate signed by it (rustls-webpki rejects CaUsedAsEndEntity).
+    let status = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            ca_key_path.to_str().unwrap(),
+            "-out",
+            ca_cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=HomeKhelper Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ])
+        .status()
+        .expect("openssl is required for loopback TLS integration test");
+    assert!(status.success(), "openssl CA generation failed");
+
+    let status = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key_pem_path.to_str().unwrap(),
+            "-out",
+            cert_csr_path.to_str().unwrap(),
+            "-subj",
+            "/CN=photos.example.test",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "openssl CSR generation failed");
+
+    let status = std::process::Command::new("openssl")
+        .args([
+            "x509",
+            "-req",
+            "-in",
+            cert_csr_path.to_str().unwrap(),
+            "-CA",
+            ca_cert_path.to_str().unwrap(),
+            "-CAkey",
+            ca_key_path.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            cert_pem_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            ext_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "openssl leaf signing failed");
+
+    let status = std::process::Command::new("openssl")
+        .args([
+            "x509",
+            "-in",
+            cert_pem_path.to_str().unwrap(),
+            "-outform",
+            "DER",
+            "-out",
+            cert_der_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let status = std::process::Command::new("openssl")
+        .args([
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            key_pem_path.to_str().unwrap(),
+            "-outform",
+            "DER",
+            "-out",
+            key_der_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let cert_pem = std::fs::read(&ca_cert_path).unwrap();
+    let cert_der = rustls::pki_types::CertificateDer::from(std::fs::read(&cert_der_path).unwrap());
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(std::fs::read(&key_der_path).unwrap()),
+    );
+    let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+    // 1. Loopback HTTPS Cloudflare DNS API server
+    let cf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cf_addr = cf_listener.local_addr().unwrap();
+    let cf_records = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let cf_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cf_server_records = Arc::clone(&cf_records);
+    let cf_server_methods = Arc::clone(&cf_methods);
+    let cf_acceptor = tls_acceptor.clone();
+    let cf_server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = cf_listener.accept().await else {
+                break;
+            };
+            let acceptor = cf_acceptor.clone();
+            let records = Arc::clone(&cf_server_records);
+            let methods = Arc::clone(&cf_server_methods);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut req = Vec::new();
+                let mut buf = [0_u8; 2048];
+                let (header_end, content_length) = loop {
+                    let Ok(n) = tls.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req[..pos + 4]);
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (pos + 4, len);
+                    }
+                };
+                while req.len() < header_end + content_length {
+                    let Ok(n) = tls.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&req[..header_end]);
+                let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default();
+                let body = &req[header_end..header_end + content_length];
+                methods.lock().unwrap().push(method.to_owned());
+
+                let json_resp = if method == "POST" && path.ends_with("/dns_records") {
+                    let payload: Value = serde_json::from_slice(body).unwrap();
+                    let remote_id = "cf-remote-0001".to_owned();
+                    let content = payload["content"].as_str().unwrap().to_owned();
+                    records.lock().unwrap().push((remote_id.clone(), content));
+                    json!({ "success": true, "result": { "id": remote_id } })
+                } else if method == "PATCH" && path.contains("/dns_records/") {
+                    let remote_id = path.rsplit('/').next().unwrap();
+                    let payload: Value = serde_json::from_slice(body).unwrap();
+                    let content = payload["content"].as_str().unwrap().to_owned();
+                    let mut guard = records.lock().unwrap();
+                    let entry = guard.iter_mut().find(|(id, _)| id == remote_id).unwrap();
+                    entry.1 = content;
+                    json!({ "success": true, "result": { "id": remote_id } })
+                } else if method == "DELETE" && path.contains("/dns_records/") {
+                    let remote_id = path.rsplit('/').next().unwrap();
+                    records.lock().unwrap().retain(|(id, _)| id != remote_id);
+                    json!({ "success": true, "result": { "id": remote_id } })
+                } else {
+                    json!({ "success": false })
+                };
+                let resp_str = json_resp.to_string();
+                let _ = tls
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_str.len(),
+                            resp_str
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // 2. Loopback UDP PCP v2 gateway
+    let pcp_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let pcp_addr = pcp_socket.local_addr().unwrap();
+    let pcp_packets = Arc::new(Mutex::new(Vec::<(u32, [u8; 4])>::new()));
+    let pcp_server_packets = Arc::clone(&pcp_packets);
+    let pcp_server = tokio::spawn(async move {
+        let mut buf = [0_u8; 64];
+        loop {
+            let Ok((len, peer)) = pcp_socket.recv_from(&mut buf).await else {
+                break;
+            };
+            if len != 60 || buf[0] != 2 || buf[1] != 1 {
+                continue;
+            }
+            let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            let ext_ip = [buf[56], buf[57], buf[58], buf[59]];
+            pcp_server_packets.lock().unwrap().push((lifetime, ext_ip));
+            let mut resp = buf[..60].to_vec();
+            resp[1] = 0x81; // MAP response
+            resp[3] = 0; // SUCCESS
+            let _ = pcp_socket.send_to(&resp, peer).await;
+        }
+    });
+
+    // 3. Loopback HTTPS Reverse Proxy + ACME/health endpoint
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_active = Arc::new(AtomicBool::new(false));
+    let proxy_server_active = Arc::clone(&proxy_active);
+    let proxy_acceptor = tls_acceptor;
+    let proxy_server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let acceptor = proxy_acceptor.clone();
+            let active = Arc::clone(&proxy_server_active);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut req = [0_u8; 1024];
+                let _ = tls.read(&mut req).await;
+                let (status_line, body) = if active.load(Ordering::SeqCst) {
+                    ("HTTP/1.1 200 OK", "ok")
+                } else {
+                    ("HTTP/1.1 503 Service Unavailable", "disabled")
+                };
+                let _ = tls
+                    .write_all(
+                        format!(
+                            "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    // Shared HTTPS client trusting our loopback cert
+    let root_cert = reqwest::Certificate::from_pem(&cert_pem).unwrap();
+    let https_client = reqwest::Client::builder()
+        .add_root_certificate(root_cert)
+        .https_only(true)
+        .no_proxy()
+        .resolve("photos.example.test", proxy_addr)
+        .build()
+        .unwrap();
+
+    // Providers wired to the real loopback protocols
+    struct LoopbackCloudflarePlugin {
+        client: reqwest::Client,
+        origin: String,
+        remote_id: Mutex<Option<String>>,
+        core_state: StateStore,
+    }
+
+    #[async_trait]
+    impl Plugin for LoopbackCloudflarePlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: "dns.cloudflare".into(),
+                name: "Loopback Cloudflare DNS".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec!["linux".into(), "macos".into()],
+            }
+        }
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![PluginOperation {
+                id: "apply".into(),
+                title: "Apply".into(),
+                description: "Sync DNS records".into(),
+                kind: OperationKind::Command,
+                capability: "dns.public.publish".into(),
+                input_example: json!({}),
+            }]
+        }
+        async fn init(&self, _: homekhelper_plugin_api::PluginContext) -> Result<()> {
+            Ok(())
+        }
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            _: Value,
+            _: InvocationContext,
+        ) -> Result<Value> {
+            if operation != "apply" {
+                bail!("unexpected operation {operation}");
+            }
+            let desired: Vec<DnsRecord> = self
+                .core_state
+                .list("dns.core.records")?
+                .into_iter()
+                .map(|(_, raw)| Ok(serde_json::from_str(&raw)?))
+                .collect::<Result<Vec<_>>>()?;
+
+            let current_remote = self.remote_id.lock().unwrap().clone();
+            match (desired.first(), current_remote) {
+                (Some(rec), None) => {
+                    let resp: Value = self
+                        .client
+                        .post(format!("{}/zones/0123456789abcdef0123456789abcdef/dns_records", self.origin))
+                        .json(&json!({ "type": "A", "name": rec.name, "content": rec.value, "proxied": false }))
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json()
+                        .await?;
+                    let id = resp["result"]["id"].as_str().unwrap().to_owned();
+                    *self.remote_id.lock().unwrap() = Some(id);
+                }
+                (Some(rec), Some(id)) => {
+                    self.client
+                        .patch(format!("{}/zones/0123456789abcdef0123456789abcdef/dns_records/{id}", self.origin))
+                        .json(&json!({ "type": "A", "name": rec.name, "content": rec.value, "proxied": false }))
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                }
+                (None, Some(id)) => {
+                    self.client
+                        .delete(format!(
+                            "{}/zones/0123456789abcdef0123456789abcdef/dns_records/{id}",
+                            self.origin
+                        ))
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    *self.remote_id.lock().unwrap() = None;
+                }
+                (None, None) => {}
+            }
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    struct LoopbackPcpProvider {
+        gateway: std::net::SocketAddr,
+        active: Mutex<Vec<PortForward>>,
+    }
+
+    #[async_trait]
+    impl NatProvider for LoopbackPcpProvider {
+        async fn apply(&self, forwards: Vec<PortForward>) -> Result<()> {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            sock.connect(self.gateway).await?;
+            let targets = if forwards.is_empty() {
+                self.active
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|f| (f.clone(), 0_u32))
+                    .collect::<Vec<_>>()
+            } else {
+                forwards.iter().map(|f| (f.clone(), 3600_u32)).collect()
+            };
+            for (forward, lifetime) in targets {
+                let mut pkt = [0_u8; 60];
+                pkt[0] = 2; // PCP v2
+                pkt[1] = 1; // MAP
+                pkt[4..8].copy_from_slice(&lifetime.to_be_bytes());
+                pkt[24..36].copy_from_slice(b"hk-pcp-nonce");
+                pkt[36] = 6; // TCP
+                pkt[40..42].copy_from_slice(&forward.internal_port.to_be_bytes());
+                pkt[42..44].copy_from_slice(&forward.external_port.to_be_bytes());
+                if let std::net::IpAddr::V4(v4) = forward.public_address {
+                    pkt[44..56].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+                    pkt[56..60].copy_from_slice(&v4.octets());
+                }
+                sock.send(&pkt).await?;
+                let mut resp = [0_u8; 60];
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv(&mut resp))
+                        .await??;
+                assert_eq!(n, 60);
+                assert_eq!(resp[1], 0x81);
+                assert_eq!(resp[3], 0);
+            }
+            *self.active.lock().unwrap() = forwards;
+            Ok(())
+        }
+        fn id(&self) -> &'static str {
+            "router.pcp"
+        }
+    }
+
+    struct LoopbackDnsCorePlugin {
+        state: StateStore,
+    }
+
+    #[async_trait]
+    impl Plugin for LoopbackDnsCorePlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: DNS_PLUGIN.into(),
+                name: "DNS Core".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec!["linux".into(), "macos".into()],
+            }
+        }
+        fn operations(&self) -> Vec<PluginOperation> {
+            ["list", "upsert", "remove", "apply"]
+                .into_iter()
+                .map(|op| PluginOperation {
+                    id: op.into(),
+                    title: op.into(),
+                    description: op.into(),
+                    kind: if op == "list" {
+                        OperationKind::Query
+                    } else {
+                        OperationKind::Command
+                    },
+                    capability: "dns.manage".into(),
+                    input_example: json!({}),
+                })
+                .collect()
+        }
+        async fn init(&self, _: homekhelper_plugin_api::PluginContext) -> Result<()> {
+            Ok(())
+        }
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            input: Value,
+            _: InvocationContext,
+        ) -> Result<Value> {
+            match operation {
+                "list" => {
+                    let list = self
+                        .state
+                        .list("dns.core.records")?
+                        .into_iter()
+                        .map(|(_, raw)| Ok(serde_json::from_str::<DnsRecord>(&raw)?))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(serde_json::to_value(list)?)
+                }
+                "upsert" => {
+                    let rec: DnsRecord = serde_json::from_value(input)?;
+                    self.state
+                        .put("dns.core.records", &rec.id, &serde_json::to_string(&rec)?)?;
+                    Ok(json!({ "ok": true }))
+                }
+                "remove" => {
+                    let id = input["id"].as_str().unwrap();
+                    self.state.delete("dns.core.records", id)?;
+                    Ok(json!({ "ok": true }))
+                }
+                "apply" => Ok(json!({ "ok": true })),
+                _ => bail!("unexpected dns.core operation {operation}"),
+            }
+        }
+    }
+
+    struct LoopbackProxyPlugin {
+        publication: Arc<Mutex<Option<Publication>>>,
+    }
+
+    #[async_trait]
+    impl Plugin for LoopbackProxyPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: PROXY_PLUGIN.into(),
+                name: "Reverse Proxy".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec!["linux".into(), "macos".into()],
+            }
+        }
+        fn operations(&self) -> Vec<PluginOperation> {
+            vec![
+                PluginOperation {
+                    id: "list".into(),
+                    title: "list".into(),
+                    description: "list".into(),
+                    kind: OperationKind::Query,
+                    capability: "proxy.view".into(),
+                    input_example: json!({}),
+                },
+                PluginOperation {
+                    id: "upsert".into(),
+                    title: "upsert".into(),
+                    description: "upsert".into(),
+                    kind: OperationKind::Command,
+                    capability: "proxy.manage".into(),
+                    input_example: json!({}),
+                },
+            ]
+        }
+        async fn init(&self, _: homekhelper_plugin_api::PluginContext) -> Result<()> {
+            Ok(())
+        }
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            input: Value,
+            _: InvocationContext,
+        ) -> Result<Value> {
+            match operation {
+                "list" => Ok(serde_json::to_value(
+                    self.publication
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )?),
+                "upsert" => {
+                    let pub_item: Publication = serde_json::from_value(input)?;
+                    *self.publication.lock().unwrap() = Some(pub_item);
+                    Ok(json!({ "ok": true }))
+                }
+                _ => bail!("unexpected proxy operation {operation}"),
+            }
+        }
+    }
+
+    struct LoopbackCaddyPlugin {
+        publication: Arc<Mutex<Option<Publication>>>,
+        proxy_active: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Plugin for LoopbackCaddyPlugin {
+        fn metadata(&self) -> PluginMetadata {
+            PluginMetadata {
+                id: CADDY_PLUGIN.into(),
+                name: "Caddy Reverse Proxy".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                plugin_api_version: homekhelper_plugin_api::PLUGIN_API_VERSION,
+                tier: PluginTier::CompileTime,
+                platforms: vec!["linux".into(), "macos".into()],
+            }
+        }
+        fn operations(&self) -> Vec<PluginOperation> {
+            ["preflight_apply", "apply"]
+                .into_iter()
+                .map(|op| PluginOperation {
+                    id: op.into(),
+                    title: op.into(),
+                    description: op.into(),
+                    kind: if op == "preflight_apply" {
+                        OperationKind::Query
+                    } else {
+                        OperationKind::Command
+                    },
+                    capability: "proxy.apply".into(),
+                    input_example: json!({}),
+                })
+                .collect()
+        }
+        async fn init(&self, _: homekhelper_plugin_api::PluginContext) -> Result<()> {
+            Ok(())
+        }
+        async fn invoke_with_context(
+            &self,
+            operation: &str,
+            _: Value,
+            _: InvocationContext,
+        ) -> Result<Value> {
+            match operation {
+                "preflight_apply" => Ok(json!({ "ok": true })),
+                "apply" => {
+                    let enabled = self
+                        .publication
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|p| p.mode == ExposureMode::ExternalTls);
+                    self.proxy_active.store(enabled, Ordering::SeqCst);
+                    Ok(json!({ "ok": true }))
+                }
+                _ => bail!("unexpected caddy operation {operation}"),
+            }
+        }
+    }
+
+    struct LoopbackFirewall {
+        bindings: Mutex<Vec<ExternalFirewallBinding>>,
+        fail_once: AtomicBool,
+    }
+
+    #[async_trait]
+    impl FirewallProvider for LoopbackFirewall {
+        async fn apply(&self, bindings: Vec<ExternalFirewallBinding>) -> Result<()> {
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                bail!("simulated host firewall apply failure")
+            }
+            *self.bindings.lock().unwrap() = bindings;
+            Ok(())
+        }
+        fn id(&self) -> &'static str {
+            "firewall.nftables"
+        }
+    }
+
+    let core = Arc::new(Core::new(StateStore::open(":memory:").unwrap()));
+    core.plugins
+        .register(Arc::new(LoopbackDnsCorePlugin {
+            state: core.state.clone(),
+        }))
+        .await
+        .unwrap();
+    core.plugins
+        .register(Arc::new(LoopbackCloudflarePlugin {
+            client: https_client.clone(),
+            origin: format!("https://127.0.0.1:{}", cf_addr.port()),
+            remote_id: Mutex::new(None),
+            core_state: core.state.clone(),
+        }))
+        .await
+        .unwrap();
+    let shared_publication = Arc::new(Mutex::new(Some(fixture_publication())));
+    core.plugins
+        .register(Arc::new(LoopbackProxyPlugin {
+            publication: Arc::clone(&shared_publication),
+        }))
+        .await
+        .unwrap();
+    core.plugins
+        .register(Arc::new(LoopbackCaddyPlugin {
+            publication: Arc::clone(&shared_publication),
+            proxy_active: Arc::clone(&proxy_active),
+        }))
+        .await
+        .unwrap();
+
+    let firewall = Arc::new(LoopbackFirewall {
+        bindings: Mutex::new(Vec::new()),
+        fail_once: AtomicBool::new(false),
+    });
+    let nat = Arc::new(LoopbackPcpProvider {
+        gateway: pcp_addr,
+        active: Mutex::new(Vec::new()),
+    });
+    let integration = CoreExternalExposureIntegration::with_public_dns_provider(
+        Arc::clone(&core),
+        nat,
+        Arc::clone(&firewall) as Arc<dyn FirewallProvider>,
+        true,
+        Some("dns.cloudflare".into()),
+    );
+    let context = InvocationContext::new(Subject::bootstrap_admin(), Arc::new(AllowFixture));
+
+    // Step 1: Apply initial exposure (8.8.8.8) -> HTTPS DNS POST + UDP PCP MAP + Firewall + TLS proxy health
+    let exp1 = fixture_exposure("8.8.8.8");
+    let fwd1 = fixture_forward();
+    let fw1 = fixture_firewall_binding();
+    integration
+        .apply(
+            &exp1,
+            Vec::new(),
+            vec![fwd1.clone()],
+            Vec::new(),
+            vec![fw1.clone()],
+            context.clone(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        cf_records.lock().unwrap().as_slice(),
+        [("cf-remote-0001".into(), "8.8.8.8".into())]
+    );
+    assert_eq!(cf_methods.lock().unwrap().as_slice(), ["POST"]);
+    assert_eq!(
+        pcp_packets.lock().unwrap().as_slice(),
+        [(3600, [8, 8, 8, 8])]
+    );
+    assert_eq!(
+        firewall.bindings.lock().unwrap().as_slice(),
+        std::slice::from_ref(&fw1)
+    );
+
+    let health = https_client
+        .get(format!(
+            "https://photos.example.test:{}/healthz",
+            proxy_addr.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    let acme = https_client
+        .get(format!(
+            "https://photos.example.test:{}/.well-known/acme-challenge/health",
+            proxy_addr.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acme.status(), reqwest::StatusCode::OK);
+
+    // Step 2: Update exposure (8.8.4.4) -> HTTPS DNS PATCH + UDP PCP MAP
+    let exp2 = fixture_exposure("8.8.4.4");
+    let fwd2 = PortForward {
+        public_address: exp2.public_address,
+        ..fwd1.clone()
+    };
+    integration
+        .apply(
+            &exp2,
+            vec![fwd1],
+            vec![fwd2.clone()],
+            vec![fw1.clone()],
+            vec![fw1.clone()],
+            context.clone(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        cf_records.lock().unwrap().as_slice(),
+        [("cf-remote-0001".into(), "8.8.4.4".into())]
+    );
+    assert_eq!(cf_methods.lock().unwrap().as_slice(), ["POST", "PATCH"]);
+    assert_eq!(
+        pcp_packets.lock().unwrap().as_slice(),
+        [(3600, [8, 8, 8, 8]), (3600, [8, 8, 4, 4])]
+    );
+
+    // Step 3: Inject firewall failure on update to 1.1.1.1 -> verifies rollback across DNS, PCP, Proxy, Firewall
+    firewall.fail_once.store(true, Ordering::SeqCst);
+    let exp3 = fixture_exposure("1.1.1.1");
+    let fwd3 = PortForward {
+        public_address: exp3.public_address,
+        ..fwd2.clone()
+    };
+    let err = integration
+        .apply(
+            &exp3,
+            vec![fwd2.clone()],
+            vec![fwd3],
+            vec![fw1.clone()],
+            vec![fw1.clone()],
+            context.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("simulated host firewall apply failure"));
+    assert_eq!(
+        cf_records.lock().unwrap().as_slice(),
+        [("cf-remote-0001".into(), "8.8.4.4".into())]
+    );
+    assert_eq!(
+        cf_methods.lock().unwrap().as_slice(),
+        ["POST", "PATCH", "PATCH", "PATCH"]
+    );
+    assert_eq!(
+        pcp_packets.lock().unwrap().last().copied(),
+        Some((3600, [8, 8, 4, 4]))
+    );
+    assert_eq!(
+        firewall.bindings.lock().unwrap().as_slice(),
+        std::slice::from_ref(&fw1)
+    );
+    let health_after_rollback = https_client
+        .get(format!(
+            "https://photos.example.test:{}/healthz",
+            proxy_addr.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_after_rollback.status(), reqwest::StatusCode::OK);
+
+    // Step 4: Disable exposure -> Proxy disabled (503) + UDP PCP MAP delete (lifetime 0) + HTTPS DNS DELETE + Firewall cleared
+    integration
+        .disable(
+            &exp2,
+            vec![fwd2],
+            Vec::new(),
+            vec![fw1],
+            Vec::new(),
+            context,
+        )
+        .await
+        .unwrap();
+
+    assert!(cf_records.lock().unwrap().is_empty());
+    assert_eq!(
+        cf_methods.lock().unwrap().as_slice(),
+        ["POST", "PATCH", "PATCH", "PATCH", "DELETE"]
+    );
+    assert_eq!(
+        pcp_packets.lock().unwrap().last().copied(),
+        Some((0, [8, 8, 4, 4]))
+    );
+    assert!(firewall.bindings.lock().unwrap().is_empty());
+    let health_after_disable = https_client
+        .get(format!(
+            "https://photos.example.test:{}/healthz",
+            proxy_addr.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        health_after_disable.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    cf_server.abort();
+    pcp_server.abort();
+    proxy_server.abort();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

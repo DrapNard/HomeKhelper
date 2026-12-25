@@ -5,7 +5,7 @@ import { ui } from '../core/ui-kit.js';
 import { refresh } from '../home/dashboard.js';
 import { errorMessage } from '../shell/router.js';
 
-// TODO(network): validate external-exposure (Cloudflare DNS, PCP, iptables/nftables, public TLS) against a live router/firewall/DNS environment.
+// TODO(network): validate external-exposure against a live physical router/firewall/Cloudflare account (loopback HTTP/TLS, PCP, firewall, and proxy health saga are covered in Rust tests).
 export async function renderExternalExposureWorkspace(root) {
   root.replaceChildren();
   const workspace = document.createElement('section');
@@ -47,7 +47,7 @@ export async function renderExternalExposureWorkspace(root) {
   const publicAddressInput = document.createElement('input');
   publicAddressInput.required = true;
   publicAddressInput.type = 'text';
-  publicAddressInput.inputMode = 'decimal';
+  publicAddressInput.inputMode = 'text';
   publicAddressInput.placeholder = 'Public IPv4 or IPv6 address';
   publicAddressInput.setAttribute('aria-label', 'Public IPv4 or IPv6 address');
   const vpnBindAddressInput = document.createElement('input');
@@ -59,7 +59,7 @@ export async function renderExternalExposureWorkspace(root) {
   const saveIntent = ui.button('Save exposure intent', { variant: 'primary' });
   saveIntent.type = 'submit';
   intentForm.append(publicationSelect, publicAddressInput, vpnBindAddressInput, saveIntent);
-  const intentData = { exposures: [], publications: [] };
+  const intentData = { exposures: [], publications: [], feedbackById: new Map() };
   const renderIntents = async () => {
     intentStatus.textContent = 'Loading exposure intents…';
     intentList.replaceChildren();
@@ -115,6 +115,11 @@ export async function renderExternalExposureWorkspace(root) {
         result.className = 'hint';
         result.setAttribute('role', 'status');
         result.setAttribute('aria-live', 'polite');
+        const savedFeedback = intentData.feedbackById.get(exposure.id);
+        if (savedFeedback) {
+          result.textContent = savedFeedback;
+          intentData.feedbackById.delete(exposure.id);
+        }
         applyExposure.onclick = async () => {
           if (
             !window.confirm(
@@ -123,12 +128,20 @@ export async function renderExternalExposureWorkspace(root) {
           )
             return;
           applyExposure.disabled = true;
+          disableExposure.disabled = true;
+          removeExposure.disabled = true;
           result.textContent = 'Applying proxy, optional PCP, and DNS changes…';
           try {
             await pluginOperation('network.external-exposure', 'apply', { id: exposure.id });
-            result.textContent = 'Exposure applied through configured providers.';
+            intentData.feedbackById.set(
+              exposure.id,
+              'Exposure applied through configured providers.',
+            );
           } catch (error) {
-            result.textContent = errorMessage(error, 'Exposure could not be applied.');
+            intentData.feedbackById.set(
+              exposure.id,
+              errorMessage(error, 'Exposure could not be applied.'),
+            );
           }
           await renderIntents();
           await renderPlan();
@@ -136,13 +149,18 @@ export async function renderExternalExposureWorkspace(root) {
         disableExposure.onclick = async () => {
           if (!window.confirm(`Disable ${exposure.hostname} and remove its managed DNS record?`))
             return;
+          applyExposure.disabled = true;
           disableExposure.disabled = true;
+          removeExposure.disabled = true;
           result.textContent = 'Disabling proxy, optional PCP, and DNS publication…';
           try {
             await pluginOperation('network.external-exposure', 'disable', { id: exposure.id });
-            result.textContent = 'Exposure disabled.';
+            intentData.feedbackById.set(exposure.id, 'Exposure disabled.');
           } catch (error) {
-            result.textContent = errorMessage(error, 'Exposure could not be disabled.');
+            intentData.feedbackById.set(
+              exposure.id,
+              errorMessage(error, 'Exposure could not be disabled.'),
+            );
           }
           await renderIntents();
           await renderPlan();
@@ -152,12 +170,19 @@ export async function renderExternalExposureWorkspace(root) {
             result.textContent = 'Disable the exposure before removing its intent.';
             return;
           }
+          applyExposure.disabled = true;
+          disableExposure.disabled = true;
+          removeExposure.disabled = true;
           try {
             await pluginOperation('network.external-exposure', 'remove', { id: exposure.id });
+            intentStatus.textContent = `Removed exposure intent ${exposure.id}.`;
             await renderIntents();
             await renderPlan();
           } catch (error) {
             result.textContent = errorMessage(error, 'Exposure intent could not be removed.');
+            applyExposure.disabled = active;
+            disableExposure.disabled = !active;
+            removeExposure.disabled = false;
           }
         };
         controls.append(applyExposure, disableExposure, removeExposure);
@@ -247,10 +272,12 @@ export async function renderExternalExposureWorkspace(root) {
       const canApplyFirewall = plan.firewall_provider !== 'firewall.unconfigured';
       applyFirewall.disabled = !canApplyFirewall;
       rollbackFirewall.disabled = !canApplyFirewall;
+      let tableCounter = 0;
       const tableSection = (headingText, rows, columns, emptyText) => {
         const section = document.createElement('section');
         section.className = 'ui-card';
         const sectionTitle = document.createElement('h3');
+        sectionTitle.id = `external-exposure-table-${++tableCounter}`;
         sectionTitle.textContent = headingText;
         section.append(sectionTitle);
         if (!rows.length) {
@@ -262,6 +289,7 @@ export async function renderExternalExposureWorkspace(root) {
         }
         const table = document.createElement('table');
         table.className = 'csv-preview-table';
+        table.setAttribute('aria-labelledby', sectionTitle.id);
         const head = document.createElement('thead');
         const headRow = document.createElement('tr');
         for (const [key, label] of columns) {
@@ -354,6 +382,7 @@ export async function renderExternalExposureWorkspace(root) {
     )
       return;
     applyFirewall.disabled = true;
+    rollbackFirewall.disabled = true;
     firewallStatus.textContent = 'Applying managed host firewall rules…';
     try {
       const result = await pluginOperation('network.external-exposure', 'apply_firewall', {});
@@ -371,6 +400,7 @@ export async function renderExternalExposureWorkspace(root) {
       )
     )
       return;
+    applyFirewall.disabled = true;
     rollbackFirewall.disabled = true;
     firewallStatus.textContent = 'Removing HomeKhelper-managed firewall rules…';
     try {
