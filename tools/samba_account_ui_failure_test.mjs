@@ -43,7 +43,7 @@ assert.ok(
   'test checks the stable rollback error exposed by the API',
 );
 const shareUi = source.slice(
-  source.indexOf('function shareEditor('),
+  source.indexOf('async function shareEditor('),
   source.indexOf('function backupEditor('),
 );
 assert.ok(shareUi.includes('function renderSharesManager(root)'), 'shares UI source is available');

@@ -733,6 +733,43 @@ fn symlink_source_and_retention_entries_fail_closed() {
 }
 
 #[test]
+fn retention_with_mount_check_fails_closed_before_removing_versions() {
+    let root = root("retention-mount-check");
+    let destination = root.join("mounts/nas/homekhelper/documents");
+    for version in [
+        "00000000000000000001",
+        "00000000000000000002",
+        "00000000000000000003",
+    ] {
+        fs::create_dir_all(destination.join(version)).unwrap();
+    }
+    let pinned = PinnedDirectory::open(&destination).unwrap();
+    let checks = AtomicUsize::new(0);
+    let error = apply_retention_with_mount_check(&pinned, 1, &|| {
+        if checks.fetch_add(1, Ordering::SeqCst) >= 1 {
+            anyhow::bail!("SMB mount changed before retention delete");
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("SMB mount changed before retention delete")
+    );
+    assert!(destination.join("00000000000000000001").is_dir());
+    assert!(destination.join("00000000000000000002").is_dir());
+    assert!(destination.join("00000000000000000003").is_dir());
+
+    let removed = apply_retention_with_mount_check(&pinned, 1, &|| Ok(())).unwrap();
+    assert_eq!(removed, 2);
+    assert!(!destination.join("00000000000000000001").exists());
+    assert!(!destination.join("00000000000000000002").exists());
+    assert!(destination.join("00000000000000000003").is_dir());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn backup_stops_before_writing_when_smb_mount_identity_changes() {
     let root = root("mount-replaced");
     fs::create_dir_all(root.join("source/documents")).unwrap();
