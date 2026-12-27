@@ -224,7 +224,7 @@ export async function renderPluginInventory(pluginId, operations, target) {
     for (const column of columns) {
       const cell = document.createElement('th');
       cell.scope = 'col';
-      cell.textContent = column.label;
+      cell.textContent = column.key === 'rotational' ? 'Drive type' : column.label;
       headerRow.append(cell);
     }
     if (commands.length) {
@@ -267,7 +267,12 @@ export async function renderPluginInventory(pluginId, operations, target) {
           text.append(title);
           if (summary.details.length) {
             const hint = document.createElement('small');
-            hint.textContent = summary.details.join(' · ');
+            const details = isDiskRecord
+              ? summary.details.map((item) =>
+                  item.startsWith('Rotational:') ? `Drive type: ${diskTypeLabel}` : item,
+                )
+              : summary.details;
+            hint.textContent = details.join(' · ');
             text.append(hint);
           }
           identity.append(text);
@@ -492,7 +497,10 @@ export function enhancePluginTables(root) {
       wrap.className = 'admin-table-wrap plugin-record-wrap';
       const table = document.createElement('table');
       table.className = 'admin-table plugin-record-table';
-      table.setAttribute('aria-label', queryHeading(operation.title));
+      table.setAttribute(
+        'aria-label',
+        grid.previousElementSibling?.textContent?.trim() || 'Plugin records',
+      );
       table.dataset.hasSearch = 'true';
       const head = document.createElement('thead');
       const header = document.createElement('tr');
