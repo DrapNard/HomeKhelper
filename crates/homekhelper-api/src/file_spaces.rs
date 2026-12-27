@@ -72,6 +72,24 @@ pub(crate) struct SharedFileEntry {
     pub path: String,
     pub directory: bool,
     pub size_bytes: u64,
+    pub modified_unix: u64,
+    pub folder_color: Option<String>,
+    pub folder_icon: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SharedFolderAppearanceRequest {
+    pub path: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub icon: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SharedRenameRequest {
+    pub path: String,
+    pub new_path: String,
 }
 
 fn normalize_host_path(raw: &str) -> Result<String, ApiErrorResponse> {
@@ -541,6 +559,68 @@ fn ensure_not_symlink_escape(path: &Path) -> Result<(), ApiErrorResponse> {
     Ok(())
 }
 
+fn read_folder_appearance(dir: &Path) -> (Option<String>, Option<String>) {
+    let sidecar = dir.join(".homekhelper-folder.json");
+    if let Ok(raw) = std::fs::read_to_string(&sidecar)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let color = parsed
+            .get("color")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let icon = parsed
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return (color, icon);
+    }
+    (None, None)
+}
+
+fn kde_folder_icon_for_color(color: &str, icon_name: &str) -> String {
+    if !icon_name.is_empty() && icon_name != "folder" {
+        return format!("folder-{icon_name}");
+    }
+    match color.to_ascii_lowercase().as_str() {
+        "#3b82f6" => "folder-blue".into(),
+        "#10b981" => "folder-green".into(),
+        "#f59e0b" => "folder-yellow".into(),
+        "#ef4444" | "#f43f5e" => "folder-red".into(),
+        "#7c6bff" | "#8b5cf6" => "folder-violet".into(),
+        "#06b6d4" => "folder-cyan".into(),
+        _ => "folder".into(),
+    }
+}
+
+fn write_folder_appearance(dir: &Path, color: &str, icon_name: &str) -> std::io::Result<()> {
+    let sidecar = dir.join(".homekhelper-folder.json");
+    let kde_file = dir.join(".directory");
+    let win_file = dir.join("desktop.ini");
+    if color.is_empty() && icon_name.is_empty() {
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = std::fs::remove_file(&kde_file);
+        let _ = std::fs::remove_file(&win_file);
+        return Ok(());
+    }
+    let json_payload = serde_json::json!({ "color": color, "icon": icon_name });
+    std::fs::write(
+        &sidecar,
+        serde_json::to_string_pretty(&json_payload).unwrap_or_default(),
+    )?;
+    let kde_icon = kde_folder_icon_for_color(color, icon_name);
+    let kde_content = format!(
+        "[Desktop Entry]\nIcon={kde_icon}\nX-HomeKhelper-Color={color}\nX-HomeKhelper-Icon={icon_name}\n"
+    );
+    std::fs::write(&kde_file, kde_content)?;
+    let win_content = format!(
+        "[.ShellClassInfo]\nIconResource=%SystemRoot%\\System32\\shell32.dll,4\nInfoTip=HomeKhelper customized folder\n[HomeKhelper]\nColor={color}\nIcon={icon_name}\n"
+    );
+    std::fs::write(&win_file, win_content)?;
+    Ok(())
+}
+
 pub(crate) async fn shared_files_list(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -573,11 +653,25 @@ pub(crate) async fn shared_files_list(
         } else {
             format!("{norm}/{name}")
         };
+        let (folder_color, folder_icon) = if meta.is_dir() {
+            read_folder_appearance(&entry.path())
+        } else {
+            (None, None)
+        };
+        let modified_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         entries.push(SharedFileEntry {
             name,
             path: entry_path,
             directory: meta.is_dir(),
             size_bytes: if meta.is_dir() { 0 } else { meta.len() },
+            modified_unix,
+            folder_color,
+            folder_icon,
         });
     }
     entries.sort_by(|a, b| {
@@ -742,4 +836,114 @@ pub(crate) async fn shared_files_download(
         )
         .body(axum::body::Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) async fn shared_files_set_folder_appearance(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<SharedFolderAppearanceRequest>,
+) -> Response {
+    let (_subject, norm) =
+        match authorize_file_path(&state, &headers, &req.path, "files.write", true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let path = Path::new(&norm);
+    if let Err(err) = ensure_not_symlink_escape(path) {
+        return err.into_response();
+    }
+    if !path.is_dir() {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "target must be a directory")
+            .into_response();
+    }
+    let color = req.color.trim();
+    let icon = req.icon.trim();
+    if color.len() > 32
+        || icon.len() > 32
+        || color.contains('\n')
+        || icon.contains('\n')
+        || color.contains('\r')
+        || icon.contains('\r')
+    {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid folder appearance value")
+            .into_response();
+    }
+    match write_folder_appearance(path, color, icon) {
+        Ok(()) => {
+            Json(serde_json::json!({ "path": norm, "color": color, "icon": icon })).into_response()
+        }
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to update folder appearance",
+        )
+        .into_response(),
+    }
+}
+
+pub(crate) async fn shared_files_rename(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<SharedRenameRequest>,
+) -> Response {
+    let (_subject, src) =
+        match authorize_file_path(&state, &headers, &req.path, "files.write", true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let (_subject, dst) =
+        match authorize_file_path(&state, &headers, &req.new_path, "files.write", true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let src_path = Path::new(&src);
+    let dst_path = Path::new(&dst);
+    if let Err(err) = ensure_not_symlink_escape(src_path) {
+        return err.into_response();
+    }
+    if let Some(parent) = dst_path.parent()
+        && let Err(err) = ensure_not_symlink_escape(parent)
+    {
+        return err.into_response();
+    }
+    if dst_path.exists() {
+        return ApiErrorResponse::new(StatusCode::CONFLICT, "destination already exists")
+            .into_response();
+    }
+    match std::fs::rename(src_path, dst_path) {
+        Ok(()) => Json(serde_json::json!({ "path": dst })).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "failed to rename")
+            .into_response(),
+    }
+}
+
+pub(crate) async fn shared_files_delete(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<SharedPathRequest>,
+) -> Response {
+    let (_subject, norm) =
+        match authorize_file_path(&state, &headers, &req.path, "files.write", true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    if norm == "/" {
+        return ApiErrorResponse::new(StatusCode::FORBIDDEN, "cannot delete root").into_response();
+    }
+    let path = Path::new(&norm);
+    if let Err(err) = ensure_not_symlink_escape(path) {
+        return err.into_response();
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "path not found").into_response();
+    };
+    let res = if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    match res {
+        Ok(()) => Json(serde_json::json!({ "deleted": norm })).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "failed to delete")
+            .into_response(),
+    }
 }

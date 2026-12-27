@@ -139,6 +139,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/files/shared/read_text", post(shared_files_read_text))
         .route("/api/v1/files/shared/write_text", post(shared_files_write_text))
         .route("/api/v1/files/shared/mkdir", post(shared_files_mkdir))
+        .route(
+            "/api/v1/files/shared/set_folder_appearance",
+            post(shared_files_set_folder_appearance),
+        )
+        .route("/api/v1/files/shared/rename", post(shared_files_rename))
+        .route("/api/v1/files/shared/delete", post(shared_files_delete))
         .route("/api/v1/files/shared/download", get(shared_files_download))
         .route("/api/v1/plugins", get(plugins))
         .route(
