@@ -51,16 +51,52 @@ export function computeVolumeUsage(entry) {
 }
 
 /**
- * Group mounted volumes and nested subvolumes/child mounts into a Windows/Dolphin tree.
+ * Group physical disks + mounted volumes and nested subvolumes into a Windows/Dolphin tree.
  */
-export function buildVolumeSubvolTree(mounts = []) {
+export function buildVolumeSubvolTree(mounts = [], devices = []) {
   const normalized = mounts.map((entry) => ({
     ...entry,
     _mp: String(entry.mountpoint || entry.mount_path || entry.target || ''),
     _subvols: Array.isArray(entry.subvolumes) ? [...entry.subvolumes] : [],
   }));
   const roots = [];
-  const sorted = [...normalized].sort((a, b) => a._mp.length - b._mp.length);
+  const assigned = new Set();
+
+  for (const dev of devices) {
+    const devId = String(dev.id || '');
+    if (!devId) continue;
+    const idLower = devId.toLowerCase();
+    const isNvme = idLower.includes('nvme');
+    const isRot = dev.rotational === true || String(dev.rotational).toLowerCase() === 'yes';
+    const diskIcon = isNvme ? 'nvme' : isRot ? 'hdd' : 'ssd';
+    const matching = normalized.filter((m) => {
+      const src = String(m.device_source || m.source || m.device || '');
+      return m._diskId === devId || (src && src.includes(devId));
+    });
+    for (const m of matching) assigned.add(m);
+    const primaryLabel =
+      matching.find((m) => m.label && !String(m.label).startsWith('/'))?.label ||
+      dev.label ||
+      dev.model ||
+      `${isNvme ? 'NVMe SSD' : isRot ? 'HDD' : 'SSD'} (${devId})`;
+    const usageSource = matching.find((m) => Number(m.total_bytes || m.size_bytes) > 0);
+    roots.push({
+      id: devId,
+      label: primaryLabel,
+      icon: diskIcon,
+      total_bytes: usageSource?.total_bytes ?? dev.size_bytes ?? 0,
+      used_bytes: usageSource?.used_bytes,
+      free_bytes: usageSource?.free_bytes ?? usageSource?.available_bytes,
+      _pluginId: 'storage.core',
+      _subvols: matching.map((m) => ({
+        ...m,
+        label: m._mp || m.label || m.id,
+      })),
+    });
+  }
+
+  const remaining = normalized.filter((m) => !assigned.has(m));
+  const sorted = [...remaining].sort((a, b) => a._mp.length - b._mp.length);
   for (const item of sorted) {
     const parent =
       item._mp && item._mp !== '/'
@@ -69,10 +105,7 @@ export function buildVolumeSubvolTree(mounts = []) {
               candidate._mp &&
               candidate._mp !== '/' &&
               item._mp !== candidate._mp &&
-              (item._mp.startsWith(`${candidate._mp}/`) ||
-                (item.device_source &&
-                  candidate.device_source &&
-                  item.device_source === candidate.device_source)),
+              item._mp.startsWith(`${candidate._mp}/`),
           )
         : null;
     if (parent) parent._subvols.push(item);
@@ -211,7 +244,16 @@ export function createSidebarDeviceTreeNode(
         : itemLabel;
     const top = document.createElement('span');
     top.className = 'file-place-device-row';
-    top.append(icon(isSub ? 'folder' : item.icon || 'storage'), document.createTextNode(itemLabel));
+    const labelNode = document.createElement('span');
+    labelNode.className = 'file-place-device-label';
+    labelNode.textContent = itemLabel;
+    top.append(icon(isSub ? 'folder' : item.icon || 'storage'), labelNode);
+    if (!isSub && usage.ratio !== null) {
+      const pct = document.createElement('small');
+      pct.className = 'file-place-device-pct';
+      pct.textContent = `${Math.round(usage.ratio * 100)}%`;
+      top.append(pct);
+    }
     btn.append(top);
     if (!isSub && usage.ratio !== null) {
       const bar = document.createElement('span');

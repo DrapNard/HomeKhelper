@@ -3488,6 +3488,19 @@ object.file-media-preview__content {
   gap: 8px;
   min-width: 0;
 }
+.file-place-device-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-place-device-pct {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 .file-device-meter,
 .explorer-volume-meter {
   display: block;

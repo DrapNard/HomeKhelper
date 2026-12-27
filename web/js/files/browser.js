@@ -525,17 +525,20 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         }
       }
       if (state.visiblePluginIds?.has('storage.core')) {
-        const fsResult = await optionalJson(
-          '/api/v1/plugins/storage.core/operations/list_filesystems',
-          [],
-          {
+        const [fsResult, devResult] = await Promise.all([
+          optionalJson('/api/v1/plugins/storage.core/operations/list_filesystems', [], {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: '{}',
-          },
-        );
+          }),
+          optionalJson('/api/v1/plugins/storage.core/operations/list', [], {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          }),
+        ]);
         const fsList = Array.isArray(fsResult) ? fsResult : [];
-        const devList = [];
+        const devList = Array.isArray(devResult) ? devResult : [];
         const pseudoFs = new Set([
           'proc',
           'sysfs',
@@ -601,11 +604,14 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
             ...fs,
             label,
             icon: diskIcon,
+            _diskId: dev?.id || null,
+            _diskSizeBytes: dev?.size_bytes ?? null,
             _pluginId: 'storage.core',
           });
         }
+        mounts._devices = devList;
       }
-      const volumeTree = buildVolumeSubvolTree(mounts);
+      const volumeTree = buildVolumeSubvolTree(mounts, mounts._devices || []);
       for (const entry of volumeTree) {
         const node = createSidebarDeviceTreeNode(entry, {
           onOpen: (target) =>

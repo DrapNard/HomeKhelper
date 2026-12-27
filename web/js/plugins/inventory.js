@@ -176,7 +176,7 @@ export async function renderPluginInventory(pluginId, operations, target) {
       : [];
   const storageDevices =
     pluginId === 'storage.core'
-      ? (results.find(([op]) => op.id === 'list_devices')?.[1] || []).filter(
+      ? (results.find(([op]) => op.id === 'list')?.[1] || []).filter(
           (r) => r && typeof r === 'object',
         )
       : [];
@@ -191,11 +191,7 @@ export async function renderPluginInventory(pluginId, operations, target) {
       if (storageDevices.length) continue;
       records = records.filter((record) => record?.managed_workloads === true);
     }
-    if (
-      pluginId === 'storage.core' &&
-      operation.id === 'list_devices' &&
-      storageFilesystems.length
-    ) {
+    if (pluginId === 'storage.core' && operation.id === 'list' && storageFilesystems.length) {
       records = records.map((dev) => {
         const fs = storageFilesystems.find((f) => {
           const src = String(f.device_source || f.source || f.device || '');
