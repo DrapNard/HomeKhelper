@@ -82,7 +82,8 @@ export async function renderVpnProviderSummary(target) {
 }
 
 export function queryHeading(title) {
-  return title.replace(/^list\s+/i, '').replace(/\s+plans?$/i, '');
+  const cleaned = title.replace(/^list\s+/i, '').replace(/\s+plans?$/i, '');
+  return cleaned ? cleaned[0].toUpperCase() + cleaned.slice(1) : cleaned;
 }
 
 export function recordSummary(record) {
@@ -258,7 +259,13 @@ export async function renderPluginInventory(pluginId, operations, target) {
     for (const column of columns) {
       const cell = document.createElement('th');
       cell.scope = 'col';
-      cell.textContent = column.key === 'rotational' ? 'Drive type' : column.label;
+      const labelMap = {
+        rotational: 'Drive type',
+        size_bytes: 'Size',
+        mac_address: 'MAC Address',
+        mtu: 'MTU',
+      };
+      cell.textContent = labelMap[column.key] || column.label;
       headerRow.append(cell);
     }
     if (commands.length) {
@@ -299,7 +306,7 @@ export async function renderPluginInventory(pluginId, operations, target) {
                 ? `${summary.title} · ${diskTypeLabel}`
                 : summary.title;
           text.append(title);
-          if (summary.details.length) {
+          if (summary.details.length && columns.length <= 1) {
             const hint = document.createElement('small');
             const details = isDiskRecord
               ? summary.details.map((item) =>

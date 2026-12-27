@@ -12,7 +12,7 @@ export function renderManagementWorkspace(root) {
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
-    'Server administration at a glance. Choose a section above to work with its settings here.';
+    'Server administration at a glance. Choose a section on the left to work with its settings here.';
   if (state.currentSubject?.roles?.includes('administrator')) {
     const setupButton = ui.button('Run setup assistant', {
       variant: 'secondary',

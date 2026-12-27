@@ -151,7 +151,6 @@ export async function renderSftpBackupsManager(root) {
   headingActions.append(
     ui.button('+ Add destination', {
       variant: 'primary',
-      icon: 'plus',
       onClick: () => sftpBackupDestinationEditor(root),
     }),
     ui.button('Restore center', {

@@ -272,7 +272,28 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
       ? 'Folder'
       : `${displayBytes(entry.bytes)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleDateString() : 'Unknown date'}${openers.length ? ` · ${openers[0][1].title} available` : ''}`;
     if (openers.length) detail.classList.add('file-opener-available');
-    row.append(iconWrap, label, detail);
+    const rowMenuBtn = ui.button('Actions', {
+      variant: 'ghost',
+      size: 'small',
+      onClick: (event) => {
+        event.stopPropagation();
+        const rect = rowMenuBtn.getBoundingClientRect();
+        openFileContextMenu(
+          {
+            preventDefault() {},
+            clientX: rect.left,
+            clientY: rect.bottom + 4,
+          },
+          root,
+          entry,
+          path,
+          rowMenuBtn,
+        );
+      },
+    });
+    rowMenuBtn.classList.add('file-row-menu-btn');
+    rowMenuBtn.setAttribute('aria-label', `Actions for ${entry.name}`);
+    row.append(iconWrap, label, detail, rowMenuBtn);
     const consumeLongPressClick = attachFileLongPressContextMenu(row, (event) =>
       openFileContextMenu(event, root, entry, path, row),
     );
@@ -345,14 +366,20 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     }
   };
 
+  const pathbar = fileBreadcrumb(root, state.fileBrowserPath);
+  pathbar.classList.add('file-pathbar');
+  pathbar.hidden = state.activeFilesPane !== 'file';
+
   const openInlineSection = (paneId, triggerButton, loader) => {
     state.activeFilesPane = paneId;
     setActivePlace(triggerButton);
     heading.hidden = paneId !== 'file';
+    pathbar.hidden = paneId !== 'file';
     const sectionRoot = document.createElement('section');
     sectionRoot.className = 'file-inline-section';
     paneHost.replaceChildren(sectionRoot);
     loader(sectionRoot);
+    document.querySelector('#main-content')?.scrollTo({ top: 0 });
   };
 
   const placesTitle = document.createElement('strong');
@@ -502,20 +529,67 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
             headers: { 'content-type': 'application/json' },
             body: '{}',
           }),
-          optionalJson('/api/v1/plugins/storage.core/operations/list_devices', [], {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: '{}',
-          }),
+          state.visiblePluginIds?.has('devices.core')
+            ? optionalJson('/api/v1/plugins/devices.core/operations/list_devices', [], {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: '{}',
+              })
+            : Promise.resolve([]),
         ]);
         const fsList = Array.isArray(fsResult) ? fsResult : [];
         const devList = Array.isArray(devResult) ? devResult : [];
+        const pseudoFs = new Set([
+          'proc',
+          'sysfs',
+          'devtmpfs',
+          'devpts',
+          'tmpfs',
+          'cgroup',
+          'cgroup2',
+          'pstore',
+          'bpf',
+          'tracefs',
+          'debugfs',
+          'securityfs',
+          'configfs',
+          'fusectl',
+          'mqueue',
+          'hugetlbfs',
+          'efivarfs',
+          'autofs',
+          'ramfs',
+          'rpc_pipefs',
+          'nsfs',
+          'overlay',
+        ]);
+        const isRealMount = (fs) => {
+          const mp = String(fs.mountpoint || fs.mount_path || fs.target || '');
+          const fstype = String(fs.filesystem || fs.filesystem_type || '').toLowerCase();
+          if (fs.managed_workloads === true) return true;
+          if (pseudoFs.has(fstype)) return false;
+          if (
+            mp === '/dev' ||
+            mp.startsWith('/dev/') ||
+            mp === '/proc' ||
+            mp.startsWith('/proc/') ||
+            mp === '/sys' ||
+            mp.startsWith('/sys/') ||
+            mp === '/run' ||
+            mp.startsWith('/run/') ||
+            mp === '/misc' ||
+            mp === '/net'
+          ) {
+            return false;
+          }
+          return Boolean(mp);
+        };
         const findDevice = (fs) =>
           devList.find((d) => {
             const src = String(fs.device_source || fs.source || fs.device || '');
             return src && (src.includes(String(d.id || '')) || String(d.id || '') === src);
           });
-        for (const fs of fsList) {
+        for (const fs of fsList.filter(isRealMount)) {
           const mp = fs.mountpoint || fs.mount_path || fs.target || '';
           const key = String(mp || fs.id || fs.label || '');
           if (key && seenKeys.has(key)) continue;
@@ -739,12 +813,10 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     renderPluginCategoryWorkspace('files', state.activeFilesPane, paneHost);
   }
   workspace.append(places, paneHost);
-  const pathbar = fileBreadcrumb(root, state.fileBrowserPath);
-  pathbar.classList.add('file-pathbar');
   const fileOpener = document.createElement('section');
   fileOpener.id = 'file-editor';
   fileOpener.className = 'file-editor';
   fileOpener.setAttribute('aria-live', 'polite');
-  shell.append(workspace, pathbar, fileOpener);
+  shell.append(pathbar, workspace, fileOpener);
   root.append(shell);
 }
