@@ -3476,10 +3476,12 @@ object.file-media-preview__content {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.file-place--device {
+.file-place.file-place--device {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 5px;
   justify-items: stretch;
+  width: 100%;
   text-align: left;
 }
 .file-place-device-row {
@@ -3635,8 +3637,27 @@ object.file-media-preview__content {
   gap: 2px;
 }
 .explorer-tree-summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   list-style: none;
   cursor: pointer;
+}
+.explorer-tree-summary::-webkit-details-marker {
+  display: none;
+}
+.explorer-tree-chevron {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  color: var(--muted);
+  font-size: 12px;
+  transition: transform 140ms ease;
+}
+.explorer-tree-branch[open] > .explorer-tree-summary .explorer-tree-chevron {
+  transform: rotate(90deg);
 }
 .explorer-tree-children {
   display: grid;

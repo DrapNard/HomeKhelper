@@ -75,9 +75,9 @@ export function buildVolumeSubvolTree(mounts = [], devices = []) {
     });
     for (const m of matching) assigned.add(m);
     const primaryLabel =
+      dev.model ||
       matching.find((m) => m.label && !String(m.label).startsWith('/'))?.label ||
       dev.label ||
-      dev.model ||
       `${isNvme ? 'NVMe SSD' : isRot ? 'HDD' : 'SSD'} (${devId})`;
     const usageSource = matching.find((m) => Number(m.total_bytes || m.size_bytes) > 0);
     roots.push({
@@ -277,11 +277,15 @@ export function createSidebarDeviceTreeNode(
   details.open = true;
   const summary = document.createElement('summary');
   summary.className = 'explorer-tree-summary';
+  const chevron = document.createElement('span');
+  chevron.className = 'explorer-tree-chevron';
+  chevron.setAttribute('aria-hidden', 'true');
+  chevron.textContent = '▸';
   const parentBtn = makeButton(
     { ...volume, label, total_bytes: total, free_bytes: free, ratio },
     false,
   );
-  summary.append(parentBtn);
+  summary.append(chevron, parentBtn);
   const children = document.createElement('div');
   children.className = 'explorer-tree-children';
   for (const sub of subvols) {

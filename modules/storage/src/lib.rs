@@ -24,6 +24,7 @@ pub struct StorageDevice {
     pub id: String,
     pub size_bytes: u64,
     pub rotational: Option<bool>,
+    pub model: Option<String>,
     /// Live Linux block major:minor, used by destructive providers to detect device replacement
     /// between inventory and the privileged operation. Not a hardware serial number.
     pub identity: Option<String>,
@@ -49,6 +50,9 @@ pub struct StorageFilesystem {
     /// Btrfs policy is prefixed with `force:` (for example, `force:zstd:3`). This is not the
     /// per-subvolume policy used for managed application data.
     pub active_mount_compression: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
     pub note: String,
 }
 
@@ -179,10 +183,15 @@ fn inventory() -> Result<Vec<StorageDevice>> {
                     )
                 })
             });
+        let model = std::fs::read_to_string(entry.path().join("device/model"))
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|value| !value.is_empty());
         devices.push(StorageDevice {
             id,
             size_bytes,
             rotational,
+            model,
             identity,
         });
     }
@@ -289,6 +298,9 @@ fn filesystem_inventory_from_mountinfo(input: &str) -> Vec<StorageFilesystem> {
             subvolumes,
             read_only: Some(mount_options.contains(&"ro")),
             active_mount_compression,
+            total_bytes: None,
+            used_bytes: None,
+            free_bytes: None,
             note: note.into(),
         });
     }
@@ -354,10 +366,73 @@ fn inspect_managed_workload_target(
 }
 
 #[cfg(target_os = "linux")]
+fn statvfs_usage(mount_path: &str) -> Option<(u64, u64, u64)> {
+    use std::ffi::CString;
+    let c_path = CString::new(mount_path).ok()?;
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `stats` is a stack-allocated
+    // `libc::statvfs` struct initialized to zero.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) };
+    if rc != 0 || stats.f_blocks == 0 {
+        return None;
+    }
+    let block_size = if stats.f_frsize > 0 {
+        stats.f_frsize as u64
+    } else {
+        stats.f_bsize as u64
+    };
+    let total = (stats.f_blocks as u64).saturating_mul(block_size);
+    let avail = (stats.f_bavail as u64).saturating_mul(block_size);
+    let free = (stats.f_bfree as u64).saturating_mul(block_size);
+    let used = total.saturating_sub(free);
+    Some((total, used, avail))
+}
+
+#[cfg(target_os = "linux")]
 fn filesystem_inventory() -> Result<Vec<StorageFilesystem>> {
-    Ok(filesystem_inventory_from_mountinfo(
-        &std::fs::read_to_string("/proc/self/mountinfo")?,
-    ))
+    let mut filesystems =
+        filesystem_inventory_from_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo")?);
+    for fs in &mut filesystems {
+        let is_pseudo = matches!(
+            fs.filesystem_type.as_str(),
+            "proc"
+                | "sysfs"
+                | "devtmpfs"
+                | "devpts"
+                | "tmpfs"
+                | "cgroup"
+                | "cgroup2"
+                | "pstore"
+                | "bpf"
+                | "tracefs"
+                | "debugfs"
+                | "securityfs"
+                | "configfs"
+                | "fusectl"
+                | "mqueue"
+                | "hugetlbfs"
+                | "efivarfs"
+                | "autofs"
+                | "ramfs"
+                | "rpc_pipefs"
+                | "nsfs"
+                | "overlay"
+        );
+        if is_pseudo
+            || fs.mount_path.starts_with("/proc")
+            || fs.mount_path.starts_with("/sys")
+            || fs.mount_path.starts_with("/dev")
+            || fs.mount_path.starts_with("/run")
+        {
+            continue;
+        }
+        if let Some((total, used, free)) = statvfs_usage(&fs.mount_path) {
+            fs.total_bytes = Some(total);
+            fs.used_bytes = Some(used);
+            fs.free_bytes = Some(free);
+        }
+    }
+    Ok(filesystems)
 }
 
 /// Decode diskutil's documented property-list output through the system property-list tool.
@@ -444,6 +519,7 @@ fn macos_devices(value: &serde_json::Value) -> Result<Vec<StorageDevice>> {
             id: id.into(),
             size_bytes,
             rotational: None,
+            model: None,
             identity: None,
         });
     }
@@ -543,6 +619,9 @@ fn filesystem_inventory() -> Result<Vec<StorageFilesystem>> {
                 subvolumes: false,
                 read_only: volume["ReadOnlyVolume"].as_bool(),
                 active_mount_compression: None,
+                total_bytes: None,
+                used_bytes: None,
+                free_bytes: None,
                 note: note.into(),
             });
         }
