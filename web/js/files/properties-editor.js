@@ -1,6 +1,8 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { openRuleDialog, subjectLabel } from '../admin/acl.js';
 import { json } from '../core/api.js';
+import { state } from '../core/state.js';
+import { ui } from '../core/ui-kit.js';
 import { closeFileContextMenu, managedFileOpeners, openFileRenameDialog } from './actions.js';
 import { renderFileBrowser } from './browser.js';
 import { filePolicyRuleApplies } from './context-menu.js';
@@ -100,6 +102,17 @@ export async function openFileProperties(path, entry) {
     };
     addPermissionRule('files.read', 'Add read access');
     addPermissionRule('files.write', 'Add write access');
+    const backupBtn = ui.button(entry.directory ? 'Backup this folder' : 'Backup this file', {
+      variant: 'secondary',
+      icon: 'archive',
+      onClick: () => {
+        dialog.close();
+        state.activeFilesPane = 'backup';
+        const page = document.querySelector('#plugin-page');
+        if (page) void renderFileBrowser(page, 'backup');
+      },
+    });
+    root.append(backupBtn);
   } catch (error) {
     status.className = 'ui-alert ui-alert--warning';
     status.setAttribute('role', 'alert');

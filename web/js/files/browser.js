@@ -4,6 +4,12 @@ import { optionalJson } from '../core/api.js';
 import { fileTabStates, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
 import {
+  createSidebarDeviceButton,
+  getRecentExplorerItems,
+  recordRecentExplorerItem,
+  renderExplorerHome,
+} from './explorer-ui.js';
+import {
   pluginPages,
   pluginSectionForEntry,
   renderPluginCategoryWorkspace,
@@ -28,8 +34,9 @@ import {
 import { renderFileEditor } from './properties-editor.js';
 import { errorMessage, toast } from '../shell/router.js';
 
-export async function renderFileBrowser(root, activePane = state.activeFilesPane || 'file') {
+export async function renderFileBrowser(root, activePane = state.activeFilesPane || 'home') {
   state.activeFilesPane = activePane;
+  if (state.fileBrowserPath || state.fileBrowserQuery) state.activeFilesPane = 'file';
   root.classList.add('file-workspace-page');
   fileTabStates.set(state.activeView, {
     path: state.fileBrowserPath,
@@ -262,9 +269,11 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     );
     row.onclick = () => {
       if (consumeLongPressClick()) return;
+      recordRecentExplorerItem({ path, name: entry.name, directory: Boolean(entry.directory) });
       if (entry.directory) {
+        state.activeFilesPane = 'file';
         state.fileBrowserPath = path;
-        renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+        renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
       } else {
         renderFileEditor(root, path, entry.name).catch((error) => renderPluginError(root, error));
       }
@@ -341,22 +350,60 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
   placesTitle.textContent = 'Places';
   places.append(placesTitle);
 
-  const place = (label, destination, iconName = 'folder') => {
+  const place = (
+    label,
+    destination,
+    iconName = 'folder',
+    directory = true,
+    fullPath = destination,
+  ) => {
     const button = document.createElement('button');
     button.type = 'button';
-    const isActive = state.activeFilesPane === 'file' && state.fileBrowserPath === destination;
+    const isActive =
+      directory && state.activeFilesPane === 'file' && state.fileBrowserPath === destination;
     button.className = `file-place${isActive ? ' active' : ''}`;
     if (isActive) button.setAttribute('aria-current', 'page');
     button.append(icon(iconName), document.createTextNode(label));
     button.onclick = () => {
-      state.activeFilesPane = 'file';
-      state.fileBrowserPath = destination;
-      renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
+      if (directory) {
+        state.activeFilesPane = 'file';
+        state.fileBrowserPath = destination;
+        if (destination)
+          recordRecentExplorerItem({ path: destination, name: label, directory: true });
+        renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
+      } else {
+        state.activeFilesPane = 'file';
+        state.fileBrowserPath = fullPath.includes('/')
+          ? fullPath.slice(0, fullPath.lastIndexOf('/'))
+          : '';
+        recordRecentExplorerItem({ path: fullPath, name: label, directory: false });
+        renderFileBrowser(root, 'file')
+          .then(() => renderFileEditor(root, fullPath, label))
+          .catch((error) => renderPluginError(root, error));
+      }
     };
     places.append(button);
   };
-  place('Managed data', '', 'folder');
-  for (const favorite of state.fileFavorites) place(favorite, favorite, 'folder');
+  const homeBtn = document.createElement('button');
+  homeBtn.type = 'button';
+  homeBtn.className = `file-place${state.activeFilesPane === 'home' ? ' active' : ''}`;
+  if (state.activeFilesPane === 'home') homeBtn.setAttribute('aria-current', 'page');
+  homeBtn.append(icon('home'), document.createTextNode('Home'));
+  homeBtn.onclick = () => {
+    state.fileBrowserPath = '';
+    state.fileBrowserQuery = '';
+    state.activeFilesPane = 'home';
+    renderFileBrowser(root, 'home').catch((error) => renderPluginError(root, error));
+  };
+  places.append(homeBtn);
+  place('Managed data', '', 'folder', true);
+  for (const favorite of state.fileFavorites) {
+    const favPath = typeof favorite === 'string' ? favorite : favorite.path;
+    const favName =
+      typeof favorite === 'string' ? favorite.split('/').pop() || favorite : favorite.name;
+    const isDir = typeof favorite === 'string' ? true : favorite.directory !== false;
+    place(favName, favPath, isDir ? 'folder' : 'file', isDir, favPath);
+  }
 
   if (state.pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
     const system = document.createElement('button');
@@ -413,7 +460,8 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         );
       devicesHost.append(storageBtn);
     }
-    void (async () => {
+    const loadExplorerHomeData = async () => {
+      const mounts = [];
       for (const [pluginId, contribution] of filePlaces) {
         const result = await optionalJson(
           `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(contribution.operation)}`,
@@ -429,42 +477,129 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
           : result?.mounts || result?.volumes || result?.places || result?.items || [];
         if (Array.isArray(entries) && entries.length) {
           for (const entry of entries) {
-            const label =
-              entry.label || entry.id || entry.mount_path || entry.mountpoint || contribution.title;
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'file-place';
-            button.title = entry.mount_path || entry.mountpoint || label;
-            button.append(
-              icon(contribution.icon || 'storage'),
-              document.createTextNode(String(label)),
-            );
-            button.onclick = () =>
-              openInlineSection(
-                `plugin:${pluginId}`,
-                button,
-                (host) => void renderPluginWorkspace(pluginId, host),
-              );
-            devicesHost.append(button);
+            mounts.push({ ...entry, _pluginId: pluginId, icon: contribution.icon || 'storage' });
           }
-        } else {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'file-place';
-          button.append(
-            icon(contribution.icon || 'storage'),
-            document.createTextNode(contribution.title),
-          );
-          button.onclick = () =>
-            openInlineSection(
-              `plugin:${pluginId}`,
-              button,
-              (host) => void renderPluginWorkspace(pluginId, host),
-            );
-          devicesHost.append(button);
         }
       }
-    })();
+      for (const entry of mounts) {
+        const btn = createSidebarDeviceButton(entry, {
+          onOpen: () =>
+            openInlineSection(
+              `plugin:${entry._pluginId}`,
+              null,
+              (host) => void renderPluginWorkspace(entry._pluginId, host),
+            ),
+          onProperties: () =>
+            openInlineSection(
+              `plugin:${entry._pluginId}`,
+              null,
+              (host) => void renderPluginWorkspace(entry._pluginId, host),
+            ),
+          onBackup: () =>
+            openInlineSection('backup', null, (host) =>
+              renderPluginCategoryWorkspace('files', 'backup', host),
+            ),
+        });
+        devicesHost.append(btn);
+      }
+      if (!mounts.length && filePlaces.length) {
+        for (const [pluginId, contribution] of filePlaces) {
+          const btn = createSidebarDeviceButton(
+            { id: pluginId, label: contribution.title, icon: contribution.icon || 'storage' },
+            {
+              onOpen: () =>
+                openInlineSection(
+                  `plugin:${pluginId}`,
+                  null,
+                  (host) => void renderPluginWorkspace(pluginId, host),
+                ),
+              onProperties: () =>
+                openInlineSection(
+                  `plugin:${pluginId}`,
+                  null,
+                  (host) => void renderPluginWorkspace(pluginId, host),
+                ),
+              onBackup: () =>
+                openInlineSection('backup', null, (host) =>
+                  renderPluginCategoryWorkspace('files', 'backup', host),
+                ),
+            },
+          );
+          devicesHost.append(btn);
+        }
+      }
+      if (state.activeFilesPane === 'home') {
+        const shares = state.visiblePluginIds?.has('shares.core')
+          ? await optionalJson('/api/v1/plugins/shares.core/operations/list', [], {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            })
+          : [];
+        renderExplorerHome(paneHost, {
+          mounts,
+          shares: Array.isArray(shares) ? shares : shares?.shares || [],
+          favorites: state.fileFavorites || [],
+          recent: getRecentExplorerItems(),
+          onOpenManagedRoot: () => {
+            state.activeFilesPane = 'file';
+            state.fileBrowserPath = '';
+            renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
+          },
+          onOpenFavorite: (fav) => {
+            if (fav.directory) {
+              state.activeFilesPane = 'file';
+              state.fileBrowserPath = fav.path;
+              renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
+            } else {
+              state.activeFilesPane = 'file';
+              state.fileBrowserPath = fav.path.includes('/')
+                ? fav.path.slice(0, fav.path.lastIndexOf('/'))
+                : '';
+              renderFileBrowser(root, 'file')
+                .then(() => renderFileEditor(root, fav.path, fav.name))
+                .catch((error) => renderPluginError(root, error));
+            }
+          },
+          onOpenRecent: (item) => {
+            if (item.directory) {
+              state.activeFilesPane = 'file';
+              state.fileBrowserPath = item.path;
+              renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
+            } else {
+              state.activeFilesPane = 'file';
+              state.fileBrowserPath = item.path.includes('/')
+                ? item.path.slice(0, item.path.lastIndexOf('/'))
+                : '';
+              renderFileBrowser(root, 'file')
+                .then(() => renderFileEditor(root, item.path, item.name))
+                .catch((error) => renderPluginError(root, error));
+            }
+          },
+          onOpenVolume: (volume) =>
+            openInlineSection(
+              `plugin:${volume._pluginId || 'storage.mounts'}`,
+              null,
+              (host) => void renderPluginWorkspace(volume._pluginId || 'storage.mounts', host),
+            ),
+          onOpenVolumeProperties: (volume) =>
+            openInlineSection(
+              `plugin:${volume._pluginId || 'storage.mounts'}`,
+              null,
+              (host) => void renderPluginWorkspace(volume._pluginId || 'storage.mounts', host),
+            ),
+          onOpenShare: () =>
+            openInlineSection('shares', null, (host) =>
+              renderPluginCategoryWorkspace('files', 'shares', host),
+            ),
+          onOpenBackup: () =>
+            openInlineSection('backup', null, (host) =>
+              renderPluginCategoryWorkspace('files', 'backup', host),
+            ),
+        });
+      }
+    };
+    void loadExplorerHomeData();
   }
 
   const hasBackup = hasSectionPlugins('backup');
@@ -488,7 +623,26 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     }
   }
 
-  if (state.activeFilesPane === 'file') {
+  if (state.activeFilesPane === 'home') {
+    heading.hidden = true;
+    if (!filePlaces.length && !hasStorageSection) {
+      renderExplorerHome(paneHost, {
+        mounts: [],
+        shares: [],
+        favorites: state.fileFavorites || [],
+        recent: getRecentExplorerItems(),
+        onOpenManagedRoot: () => {
+          state.activeFilesPane = 'file';
+          state.fileBrowserPath = '';
+          renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
+        },
+        onOpenBackup: () =>
+          openInlineSection('backup', null, (host) =>
+            renderPluginCategoryWorkspace('files', 'backup', host),
+          ),
+      });
+    }
+  } else if (state.activeFilesPane === 'file') {
     heading.hidden = false;
     paneHost.append(list);
   } else if (state.activeFilesPane === 'files.host') {

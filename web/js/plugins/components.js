@@ -261,7 +261,7 @@ export function renderPluginComponentTree(value, pluginId) {
   const actionFeedback = (node, parent, submit) => {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = submit ? 'ui-button ui-button--primary' : 'soft-button';
+    button.className = submit ? 'ui-button ui-button--primary' : 'ui-button ui-button--secondary';
     button.textContent = submit ? node.submit_label : node.label;
     const feedback = document.createElement('div');
     feedback.className = 'plugin-component-feedback';
@@ -484,7 +484,7 @@ export function renderPluginComponentTree(value, pluginId) {
     node.items.forEach((item, index) => {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'soft-button';
+      button.className = 'ui-button ui-button--ghost';
       button.id = `plugin-tab-${groupId}-${index}`;
       button.setAttribute('aria-controls', panel.id);
       button.setAttribute('role', 'tab');

@@ -1,5 +1,6 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { state as appState } from './state.js';
+import { contextMenuKit } from './context-menu-kit.js';
 
 export const navDefaults = [
   ['home', 'home', 'Home'],
@@ -347,4 +348,5 @@ export const ui = {
       tabs[nextIndex].click();
     });
   },
+  contextMenu: contextMenuKit,
 };

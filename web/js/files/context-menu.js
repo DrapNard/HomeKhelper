@@ -145,17 +145,20 @@ export function openFileContextMenu(event, root, entry, path, invoker = null) {
       action(unavailableReason, () => {}, false, true);
     }
   }
-  if (entry.directory) {
-    const favorite = state.fileFavorites.includes(path);
-    action(favorite ? 'Remove from favorites' : 'Add to favorites', () => {
-      state.fileFavorites = favorite
-        ? state.fileFavorites.filter((candidate) => candidate !== path)
-        : [...state.fileFavorites, path];
-      localStorage.setItem(fileFavoritesStorageKey(), JSON.stringify(state.fileFavorites));
-      toast(favorite ? 'Removed from favorites' : 'Added to favorites');
-      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
-    });
-  }
+  const favIndex = state.fileFavorites.findIndex(
+    (candidate) => (typeof candidate === 'string' ? candidate : candidate.path) === path,
+  );
+  const favorite = favIndex >= 0;
+  action(favorite ? 'Remove from favorites' : 'Add to favorites', () => {
+    state.fileFavorites = favorite
+      ? state.fileFavorites.filter(
+          (candidate) => (typeof candidate === 'string' ? candidate : candidate.path) !== path,
+        )
+      : [...state.fileFavorites, { path, name: entry.name, directory: Boolean(entry.directory) }];
+    localStorage.setItem(fileFavoritesStorageKey(), JSON.stringify(state.fileFavorites));
+    toast(favorite ? 'Removed from favorites' : 'Added to favorites');
+    renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+  });
   action('Copy managed path', async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
@@ -208,6 +211,12 @@ export function openFileContextMenu(event, root, entry, path, invoker = null) {
     });
   }
   action('Share…', () => openManagedFileShareDialog(path, entry));
+  if (entry.directory) {
+    action('Backup…', () => {
+      state.activeFilesPane = 'backup';
+      void renderFileBrowser(root, 'backup');
+    });
+  }
   action('Properties & permissions', () => openFileProperties(path, entry));
   action(
     'Delete',

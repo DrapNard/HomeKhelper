@@ -120,7 +120,10 @@ export function selectView(id, label, tabId = id) {
   if (id === 'files') {
     dashboard.hidden = true;
     page.hidden = false;
-    renderFileBrowser(page).catch((error) => renderPluginError(page, error));
+    if (!state.fileBrowserPath && !state.fileBrowserQuery) state.activeFilesPane = 'home';
+    renderFileBrowser(page, state.activeFilesPane || 'home').catch((error) =>
+      renderPluginError(page, error),
+    );
     return;
   }
   if (id === 'apps') {

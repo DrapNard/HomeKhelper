@@ -3464,6 +3464,67 @@ object.file-media-preview__content {
   background: var(--accent-soft);
   color: var(--accent);
 }
+.file-place--device {
+  display: grid;
+  gap: 5px;
+  justify-items: stretch;
+  text-align: left;
+}
+.file-place-device-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.file-device-meter,
+.explorer-volume-meter {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border), transparent 20%);
+  overflow: hidden;
+}
+.explorer-volume-meter {
+  height: 6px;
+}
+.file-device-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.file-device-meter-fill.is-critical {
+  background: #e11d48;
+}
+.explorer-home {
+  display: grid;
+  gap: 18px;
+}
+.explorer-volume-grid,
+.explorer-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
+  gap: 12px;
+}
+.explorer-volume-card,
+.explorer-quick-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px;
+  cursor: pointer;
+}
+.explorer-volume-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ui-context-menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
 .file-places {
   display: grid;
   align-self: start;
