@@ -56,6 +56,7 @@ export function pluginToolDescription(pluginId, title) {
 export const workspaceSectionDefinitions = {
   files: [
     { id: 'file', title: 'File browser', icon: 'folder', always: true },
+    { id: 'shares', title: 'Shares', icon: 'users' },
     { id: 'storage', title: 'Storage & volumes', icon: 'storage' },
     { id: 'backup', title: 'Backup', icon: 'archive' },
     { id: 'sync', title: 'Synchronization', icon: 'sync' },
@@ -65,7 +66,7 @@ export const workspaceSectionDefinitions = {
     { id: 'overview', title: 'Overview', icon: 'network', always: true },
     { id: 'dns', title: 'DNS', icon: 'globe' },
     { id: 'vpn', title: 'VPN', icon: 'plug' },
-    { id: 'external', title: 'External access plan', icon: 'network' },
+    { id: 'external', title: 'External access plan', icon: 'shield' },
   ],
   management: [
     { id: 'overview', title: 'Overview', icon: 'settings', always: true },
@@ -228,6 +229,9 @@ export function renderWorkspaceSections(workspace) {
   const available = sections.filter(
     (section) =>
       section.always ||
+      (workspace === 'files' &&
+        section.id === 'shares' &&
+        state.visiblePluginIds?.has('shares.core')) ||
       pages.some(
         ([plugin, item]) =>
           workspaceGroupForPlugin(plugin) === workspace &&

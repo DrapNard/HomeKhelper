@@ -6,7 +6,11 @@ import { csrfKey, fileTabStates, prefs, state } from '../core/state.js';
 import { hydrateBlooms, hydrateStaticIcons } from '../core/ui-kit.js';
 import { renderFileBrowser } from '../files/browser.js';
 import { refresh } from '../home/dashboard.js';
-import { renderPluginCategoryWorkspace, renderWorkspaceSections } from '../plugins/nav.js';
+import {
+  renderPluginCategoryWorkspace,
+  renderWorkspaceSections,
+  workspaceSectionDefinitions,
+} from '../plugins/nav.js';
 import { renderNav } from './account-nav.js';
 import {
   loadOidcProvider,
@@ -26,16 +30,18 @@ import {
 import { homeKicker, openWorkspaceTab, renderWorkspaceTabs } from './workspace-tabs.js';
 import { renderSshTerminalWorkspace } from '../terminal/ssh-terminal.js';
 
+function workspaceSectionLabel(workspace, section, fallback = '') {
+  if (fallback) return fallback;
+  const match = workspaceSectionDefinitions[workspace]?.find((entry) => entry.id === section);
+  return match?.title || section;
+}
+
 function applyRouteFromHash() {
   const raw = (location.hash || '').replace(/^#\/?/, '');
   if (!raw || raw === 'home') return false;
   const [workspace, section] = raw.split('/');
-  if (workspace === 'management' && section) {
-    selectWorkspaceSection('management', section);
-    return true;
-  }
-  if (workspace === 'network' && section) {
-    selectWorkspaceSection('network', section);
+  if (['files', 'apps', 'network', 'management'].includes(workspace) && section) {
+    selectWorkspaceSection(workspace, section, workspaceSectionLabel(workspace, section));
     return true;
   }
   if (['files', 'apps', 'network', 'management', 'terminal'].includes(workspace)) {
@@ -132,7 +138,11 @@ export function selectView(id, label, tabId = id) {
   if (id === 'network') {
     dashboard.hidden = true;
     page.hidden = false;
-    renderPluginCategoryWorkspace('network', 'overview', page);
+    try {
+      renderPluginCategoryWorkspace('network', 'overview', page);
+    } catch (error) {
+      renderPluginError(page, error);
+    }
     return;
   }
   if (id === 'management') {
@@ -165,7 +175,11 @@ export function selectWorkspaceSection(workspace, section, label) {
   if (workspace === 'management') {
     state.activeView = workspace;
     openWorkspaceTab(workspace, workspace, 'Management');
-    document.querySelector('#page-title').textContent = label || section;
+    document.querySelector('#page-title').textContent = workspaceSectionLabel(
+      workspace,
+      section,
+      label,
+    );
     document.querySelector('#page-kicker').textContent = 'Workspace · Management';
     document.querySelector('#main-content').classList.remove('file-mode');
     document.querySelector('#dashboard-content').hidden = true;
@@ -187,7 +201,7 @@ export function selectWorkspaceSection(workspace, section, label) {
   }
   state.activeView = workspace;
   openWorkspaceTab(workspace, workspace, workspace[0].toUpperCase() + workspace.slice(1));
-  const heading = label || section;
+  const heading = workspaceSectionLabel(workspace, section, label);
   document.querySelector('#page-title').textContent = heading;
   document.querySelector('#page-kicker').textContent =
     `Workspace · ${workspace[0].toUpperCase()}${workspace.slice(1)}`;
@@ -199,8 +213,11 @@ export function selectWorkspaceSection(workspace, section, label) {
   renderWorkspaceSections(workspace);
   renderNav();
   renderWorkspaceTabs();
-  if (workspace === 'apps') renderPluginCategoryWorkspace('apps', section, page);
-  else renderPluginCategoryWorkspace(workspace, section, page);
+  try {
+    renderPluginCategoryWorkspace(workspace, section, page);
+  } catch (error) {
+    renderPluginError(page, error);
+  }
 }
 
 export function toast(message) {

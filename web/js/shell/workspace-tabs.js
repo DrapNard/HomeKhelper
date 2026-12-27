@@ -18,7 +18,21 @@ export function renderWorkspaceTabs() {
     button.type = 'button';
     button.className = 'workspace-tab';
     if (tab.id === state.activeView) button.setAttribute('aria-current', 'page');
-    button.append(icon(tab.route === 'files' ? 'folder' : tab.route === 'apps' ? 'grid' : 'plug'));
+    const tabIcon =
+      tab.route === 'home'
+        ? 'home'
+        : tab.route === 'files'
+          ? 'folder'
+          : tab.route === 'apps'
+            ? 'grid'
+            : tab.route === 'network'
+              ? 'network'
+              : tab.route === 'terminal'
+                ? 'terminal'
+                : tab.route === 'management'
+                  ? 'settings'
+                  : 'plug';
+    button.append(icon(tabIcon));
     const label = document.createElement('span');
     label.textContent = tab.label;
     button.append(label);
