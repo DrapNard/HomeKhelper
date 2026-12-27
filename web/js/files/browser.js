@@ -485,7 +485,7 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
 
   const filePlaces = state.pluginUi.filter(([, item]) => item.type === 'file_place');
   const hasStorageSection = hasSectionPlugins('storage');
-  if (filePlaces.length || hasStorageSection) {
+  {
     const devicesTitle = document.createElement('strong');
     devicesTitle.textContent = 'Devices';
     places.append(devicesTitle);
@@ -567,122 +567,119 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
           folders.push(...spaces.folders);
         }
         mounts._folders = folders;
-        return mounts;
-      }
-      if (!isAdmin) {
-        mounts._devices = [];
-        mounts._folders = [];
-        return mounts;
-      }
-      for (const [pluginId, contribution] of filePlaces) {
-        const result = await optionalJson(
-          `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(contribution.operation)}`,
-          null,
-          {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: '{}',
-          },
-        );
-        const entries = Array.isArray(result)
-          ? result
-          : result?.mounts || result?.volumes || result?.places || result?.items || [];
-        if (Array.isArray(entries) && entries.length) {
-          for (const entry of entries) {
-            const key = String(
-              entry.mount_path || entry.mountpoint || entry.id || entry.label || '',
-            );
+      } else if (isAdmin) {
+        for (const [pluginId, contribution] of filePlaces) {
+          const result = await optionalJson(
+            `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(contribution.operation)}`,
+            null,
+            {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            },
+          );
+          const entries = Array.isArray(result)
+            ? result
+            : result?.mounts || result?.volumes || result?.places || result?.items || [];
+          if (Array.isArray(entries) && entries.length) {
+            for (const entry of entries) {
+              const key = String(
+                entry.mount_path || entry.mountpoint || entry.id || entry.label || '',
+              );
+              if (key) seenKeys.add(key);
+              mounts.push({ ...entry, _pluginId: pluginId, icon: contribution.icon || 'storage' });
+            }
+          }
+        }
+        if (state.visiblePluginIds?.has('storage.core')) {
+          const [fsResult, devResult] = await Promise.all([
+            optionalJson('/api/v1/plugins/storage.core/operations/list_filesystems', [], {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            }),
+            optionalJson('/api/v1/plugins/storage.core/operations/list', [], {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}',
+            }),
+          ]);
+          const fsList = Array.isArray(fsResult) ? fsResult : [];
+          const devList = Array.isArray(devResult) ? devResult : [];
+          const pseudoFs = new Set([
+            'proc',
+            'sysfs',
+            'devtmpfs',
+            'devpts',
+            'tmpfs',
+            'cgroup',
+            'cgroup2',
+            'pstore',
+            'bpf',
+            'tracefs',
+            'debugfs',
+            'securityfs',
+            'configfs',
+            'fusectl',
+            'mqueue',
+            'hugetlbfs',
+            'efivarfs',
+            'autofs',
+            'ramfs',
+            'rpc_pipefs',
+            'nsfs',
+            'overlay',
+          ]);
+          const isRealMount = (fs) => {
+            const mp = String(fs.mountpoint || fs.mount_path || fs.target || '');
+            const fstype = String(fs.filesystem || fs.filesystem_type || '').toLowerCase();
+            if (fs.managed_workloads === true) return true;
+            if (pseudoFs.has(fstype)) return false;
+            if (
+              mp === '/dev' ||
+              mp.startsWith('/dev/') ||
+              mp === '/proc' ||
+              mp.startsWith('/proc/') ||
+              mp === '/sys' ||
+              mp.startsWith('/sys/') ||
+              mp === '/run' ||
+              mp.startsWith('/run/') ||
+              mp === '/misc' ||
+              mp === '/net'
+            ) {
+              return false;
+            }
+            return Boolean(mp);
+          };
+          const findDevice = (fs) =>
+            devList.find((d) => {
+              const src = String(fs.device_source || fs.source || fs.device || '');
+              return src && (src.includes(String(d.id || '')) || String(d.id || '') === src);
+            });
+          for (const fs of fsList.filter(isRealMount)) {
+            const mp = fs.mountpoint || fs.mount_path || fs.target || '';
+            const key = String(mp || fs.id || fs.label || '');
+            if (key && seenKeys.has(key)) continue;
             if (key) seenKeys.add(key);
-            mounts.push({ ...entry, _pluginId: pluginId, icon: contribution.icon || 'storage' });
+            const dev = findDevice(fs);
+            const idText = String(dev?.id || fs.device_source || fs.id || '').toLowerCase();
+            const isNvme = idText.includes('nvme');
+            const isRot =
+              dev?.rotational === true || String(dev?.rotational).toLowerCase() === 'yes';
+            const diskIcon = isNvme ? 'nvme' : dev ? (isRot ? 'hdd' : 'ssd') : 'storage';
+            const label =
+              fs.label || fs.description || mp || dev?.model || fs.id || 'Mounted volume';
+            mounts.push({
+              ...fs,
+              label,
+              icon: diskIcon,
+              _diskId: dev?.id || null,
+              _diskSizeBytes: dev?.size_bytes ?? null,
+              _pluginId: 'storage.core',
+            });
           }
+          mounts._devices = devList;
         }
-      }
-      if (state.visiblePluginIds?.has('storage.core')) {
-        const [fsResult, devResult] = await Promise.all([
-          optionalJson('/api/v1/plugins/storage.core/operations/list_filesystems', [], {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: '{}',
-          }),
-          optionalJson('/api/v1/plugins/storage.core/operations/list', [], {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: '{}',
-          }),
-        ]);
-        const fsList = Array.isArray(fsResult) ? fsResult : [];
-        const devList = Array.isArray(devResult) ? devResult : [];
-        const pseudoFs = new Set([
-          'proc',
-          'sysfs',
-          'devtmpfs',
-          'devpts',
-          'tmpfs',
-          'cgroup',
-          'cgroup2',
-          'pstore',
-          'bpf',
-          'tracefs',
-          'debugfs',
-          'securityfs',
-          'configfs',
-          'fusectl',
-          'mqueue',
-          'hugetlbfs',
-          'efivarfs',
-          'autofs',
-          'ramfs',
-          'rpc_pipefs',
-          'nsfs',
-          'overlay',
-        ]);
-        const isRealMount = (fs) => {
-          const mp = String(fs.mountpoint || fs.mount_path || fs.target || '');
-          const fstype = String(fs.filesystem || fs.filesystem_type || '').toLowerCase();
-          if (fs.managed_workloads === true) return true;
-          if (pseudoFs.has(fstype)) return false;
-          if (
-            mp === '/dev' ||
-            mp.startsWith('/dev/') ||
-            mp === '/proc' ||
-            mp.startsWith('/proc/') ||
-            mp === '/sys' ||
-            mp.startsWith('/sys/') ||
-            mp === '/run' ||
-            mp.startsWith('/run/') ||
-            mp === '/misc' ||
-            mp === '/net'
-          ) {
-            return false;
-          }
-          return Boolean(mp);
-        };
-        const findDevice = (fs) =>
-          devList.find((d) => {
-            const src = String(fs.device_source || fs.source || fs.device || '');
-            return src && (src.includes(String(d.id || '')) || String(d.id || '') === src);
-          });
-        for (const fs of fsList.filter(isRealMount)) {
-          const mp = fs.mountpoint || fs.mount_path || fs.target || '';
-          const key = String(mp || fs.id || fs.label || '');
-          if (key && seenKeys.has(key)) continue;
-          if (key) seenKeys.add(key);
-          const dev = findDevice(fs);
-          const idText = String(dev?.id || fs.device_source || fs.id || '').toLowerCase();
-          const isNvme = idText.includes('nvme');
-          const isRot = dev?.rotational === true || String(dev?.rotational).toLowerCase() === 'yes';
-          const diskIcon = isNvme ? 'nvme' : dev ? (isRot ? 'hdd' : 'ssd') : 'storage';
-          const label = fs.label || fs.description || mp || dev?.model || fs.id || 'Mounted volume';
-          mounts.push({
-            ...fs,
-            label,
-            icon: diskIcon,
-            _diskId: dev?.id || null,
-            _diskSizeBytes: dev?.size_bytes ?? null,
-            _pluginId: 'storage.core',
-          });
-        }
-        mounts._devices = devList;
       }
       const volumeTree = buildVolumeSubvolTree(mounts, mounts._devices || []);
       const sharedFolders = Array.isArray(mounts._folders) ? mounts._folders : [];
