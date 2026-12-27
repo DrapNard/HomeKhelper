@@ -24,7 +24,7 @@ export async function openFileProperties(path, entry) {
   const scopedResource = entry.directory ? `${resource}/*` : resource;
   title.textContent = entry.name;
   document.querySelector('#file-properties-path').textContent =
-    `${entry.directory ? 'Folder' : 'File'} · /${path} · ${entry.directory ? '—' : displayBytes(entry.bytes)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleString() : 'modified date unavailable'}${entry.readonly ? ' · read-only' : ''}`;
+    `${entry.directory ? 'Folder' : 'File'} · /${path} · ${entry.directory ? '—' : displayBytes(entry.bytes ?? 0)} · ${entry.modified_unix ? new Date(entry.modified_unix * 1000).toLocaleString() : 'modified date unavailable'}${entry.readonly ? ' · read-only' : ''}`;
   const root = document.querySelector('#file-properties-rules');
   const status = document.createElement('p');
   status.className = 'hint';

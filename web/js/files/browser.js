@@ -6,6 +6,7 @@ import { icon, ui } from '../core/ui-kit.js';
 import {
   createSidebarDeviceButton,
   getRecentExplorerItems,
+  openVolumePropertiesDialog,
   recordRecentExplorerItem,
   renderExplorerHome,
 } from './explorer-ui.js';
@@ -490,11 +491,12 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
               (host) => void renderPluginWorkspace(entry._pluginId, host),
             ),
           onProperties: () =>
-            openInlineSection(
-              `plugin:${entry._pluginId}`,
-              null,
-              (host) => void renderPluginWorkspace(entry._pluginId, host),
-            ),
+            openVolumePropertiesDialog(entry, {
+              onBackup: () =>
+                openInlineSection('backup', null, (host) =>
+                  renderPluginCategoryWorkspace('files', 'backup', host),
+                ),
+            }),
           onBackup: () =>
             openInlineSection('backup', null, (host) =>
               renderPluginCategoryWorkspace('files', 'backup', host),
@@ -514,10 +516,14 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
                   (host) => void renderPluginWorkspace(pluginId, host),
                 ),
               onProperties: () =>
-                openInlineSection(
-                  `plugin:${pluginId}`,
-                  null,
-                  (host) => void renderPluginWorkspace(pluginId, host),
+                openVolumePropertiesDialog(
+                  { id: pluginId, label: contribution.title },
+                  {
+                    onBackup: () =>
+                      openInlineSection('backup', null, (host) =>
+                        renderPluginCategoryWorkspace('files', 'backup', host),
+                      ),
+                  },
                 ),
               onBackup: () =>
                 openInlineSection('backup', null, (host) =>
@@ -583,11 +589,12 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
               (host) => void renderPluginWorkspace(volume._pluginId || 'storage.mounts', host),
             ),
           onOpenVolumeProperties: (volume) =>
-            openInlineSection(
-              `plugin:${volume._pluginId || 'storage.mounts'}`,
-              null,
-              (host) => void renderPluginWorkspace(volume._pluginId || 'storage.mounts', host),
-            ),
+            openVolumePropertiesDialog(volume, {
+              onBackup: () =>
+                openInlineSection('backup', null, (host) =>
+                  renderPluginCategoryWorkspace('files', 'backup', host),
+                ),
+            }),
           onOpenShare: () =>
             openInlineSection('shares', null, (host) =>
               renderPluginCategoryWorkspace('files', 'shares', host),

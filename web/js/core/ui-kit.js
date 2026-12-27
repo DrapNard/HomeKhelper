@@ -55,6 +55,9 @@ export const icons = {
   shield: '<path d="M12 3l7 3v6c0 5-3.5 8-7 9-3.5-1-7-4-7-9V6l7-3z"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   apps: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>',
+  nvme: '<rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 11h4v2H7zM14 11h3M14 13h3M6 17v2M10 17v2"/>',
+  ssd: '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M8 9h8M8 13h5M8 16h2"/>',
+  hdd: '<rect x="4" y="3" width="16" height="18" rx="2"/><circle cx="12" cy="10" r="4"/><circle cx="12" cy="10" r="1"/><path d="M8 17h8"/>',
 };
 
 export function icon(name, label = '') {

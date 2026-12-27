@@ -50,6 +50,78 @@ export function computeVolumeUsage(entry) {
   return { total, used, free, ratio };
 }
 
+export function openVolumePropertiesDialog(volume, { onBackup } = {}) {
+  document.querySelector('#volume-properties-dialog')?.remove();
+  const label = String(
+    volume.label || volume.id || volume.mount_path || volume.mountpoint || 'Volume',
+  );
+  const { total, used, free, ratio } = computeVolumeUsage(volume);
+  const dialog = document.createElement('dialog');
+  dialog.id = 'volume-properties-dialog';
+  dialog.className = 'ui-dialog';
+  dialog.setAttribute('aria-label', `Properties · ${label}`);
+
+  const card = document.createElement('div');
+  card.className = 'manager-form';
+
+  const head = document.createElement('div');
+  head.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = label;
+  const close = ui.button('Close', { variant: 'ghost', onClick: () => dialog.close() });
+  head.append(title, close);
+
+  const meta = document.createElement('p');
+  meta.className = 'workspace-intro';
+  const parts = [
+    volume.mountpoint || volume.mount_path
+      ? `Mount: ${volume.mountpoint || volume.mount_path}`
+      : null,
+    volume.filesystem ? `FS: ${volume.filesystem}` : null,
+    volume.device_source || volume.device
+      ? `Device: ${volume.device_source || volume.device}`
+      : null,
+  ].filter(Boolean);
+  meta.textContent = parts.length ? parts.join(' · ') : 'Managed storage volume';
+
+  card.append(head, meta);
+
+  if (ratio !== null) {
+    const meter = document.createElement('div');
+    meter.className = 'explorer-volume-meter';
+    const fill = document.createElement('span');
+    fill.className = `file-device-meter-fill${ratio >= 0.85 ? ' is-critical' : ''}`;
+    fill.style.width = `${Math.round(ratio * 100)}%`;
+    meter.append(fill);
+    const usage = document.createElement('p');
+    usage.className = 'hint';
+    usage.textContent = `${displayBytes(free)} free of ${displayBytes(total)} (${displayBytes(used)} used · ${Math.round(ratio * 100)}%)`;
+    card.append(meter, usage);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  if (onBackup) {
+    actions.append(
+      ui.button('Backup this volume', {
+        variant: 'secondary',
+        icon: 'archive',
+        onClick: () => {
+          dialog.close();
+          onBackup(volume);
+        },
+      }),
+    );
+  }
+  actions.append(ui.button('Done', { variant: 'primary', onClick: () => dialog.close() }));
+  card.append(actions);
+
+  dialog.append(card);
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 export function openVolumeContextMenu(event, volume, { onOpen, onProperties, onBackup } = {}) {
   const label = volume.label || volume.id || volume.mount_path || volume.mountpoint || 'Volume';
   contextMenuKit.open(

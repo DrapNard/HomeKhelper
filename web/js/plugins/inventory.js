@@ -239,6 +239,14 @@ export async function renderPluginInventory(pluginId, operations, target) {
     for (const record of records.slice(0, 250)) {
       const row = body.insertRow();
       row.dataset.inventorySearch = inventorySearchText(record);
+      const idText = String(record.id || record.name || '').toLowerCase();
+      const isNvme =
+        idText.includes('nvme') || String(record.transport || '').toLowerCase() === 'nvme';
+      const isRotational =
+        record.rotational === true || String(record.rotational).toLowerCase() === 'yes';
+      const isDiskRecord = 'rotational' in record || isNvme;
+      const diskTypeLabel = isNvme ? 'NVMe SSD' : isRotational ? 'HDD' : 'SSD';
+      const diskIcon = isDiskRecord ? (isNvme ? 'nvme' : isRotational ? 'hdd' : 'ssd') : 'info';
       for (const column of columns) {
         const cell = row.insertCell();
         const value = column.value(record);
@@ -246,10 +254,16 @@ export async function renderPluginInventory(pluginId, operations, target) {
           const summary = recordSummary(record);
           const identity = document.createElement('div');
           identity.className = 'directory-identity';
-          identity.append(icon('info'));
+          identity.append(icon(diskIcon));
           const text = document.createElement('span');
           const title = document.createElement('strong');
-          title.textContent = summary.title;
+          const diskLabel = record.model || record.label || record.product;
+          title.textContent =
+            isDiskRecord && diskLabel
+              ? `${diskLabel} (${summary.title})`
+              : isDiskRecord
+                ? `${summary.title} · ${diskTypeLabel}`
+                : summary.title;
           text.append(title);
           if (summary.details.length) {
             const hint = document.createElement('small');
@@ -258,6 +272,8 @@ export async function renderPluginInventory(pluginId, operations, target) {
           }
           identity.append(text);
           cell.append(identity);
+        } else if (isDiskRecord && column.key === 'rotational') {
+          cell.textContent = diskTypeLabel;
         } else {
           cell.textContent = value == null ? '—' : formatInventoryValue(column.key, value);
         }
