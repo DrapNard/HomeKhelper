@@ -3273,6 +3273,30 @@ object.file-media-preview__content {
   margin-top: 10px;
   accent-color: var(--accent);
 }
+.widget--wide {
+  grid-column: span 2;
+}
+.custom-widget-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.custom-widget-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+.custom-widget-frame {
+  width: 100%;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.widget-creator-token-box {
+  display: grid;
+  gap: 8px;
+}
 .workspace-tab-shell {
   display: inline-flex;
   flex: 0 0 auto;
@@ -3403,9 +3427,19 @@ object.file-media-preview__content {
   display: grid;
   min-height: 0;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr) 220px;
+  grid-template-columns: 232px minmax(0, 1fr);
   gap: 18px;
   min-width: 0;
+}
+.file-pane-host {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.file-place.active {
+  border-color: color-mix(in srgb, var(--accent), var(--border) 45%);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .file-places {
   display: grid;

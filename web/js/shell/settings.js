@@ -1,6 +1,7 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { key, prefs, state } from '../core/state.js';
 import { renderWidgets } from '../home/dashboard.js';
+import { openWidgetCreatorDialog } from '../home/widget-creator.js';
 import { defaultNavIsAvailable, orderedNavDefaults, renderNav } from './account-nav.js';
 import { toast } from './router.js';
 import { applyTheme, save } from './session.js';
@@ -64,7 +65,18 @@ export function renderSettings(
   const widgetsHeading = document.createElement('h3');
   widgetsHeading.className = 'customize-heading';
   widgetsHeading.textContent = 'Dashboard widgets';
-  root.append(widgetsHeading);
+  const createWidgetBtn = document.createElement('button');
+  createWidgetBtn.type = 'button';
+  createWidgetBtn.className = 'ui-button ui-button--secondary ui-button--small';
+  createWidgetBtn.textContent = '+ Create custom widget';
+  createWidgetBtn.onclick = () =>
+    openWidgetCreatorDialog(null, () => {
+      if (state.latestDashboard) {
+        const { health, plugins, monitoring } = state.latestDashboard;
+        renderWidgets(health, plugins, monitoring);
+      }
+    });
+  root.append(widgetsHeading, createWidgetBtn);
   const widgetLabels = {
     load: 'Server load',
     memory: 'Memory',

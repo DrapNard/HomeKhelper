@@ -6,6 +6,8 @@ import { prefs, state } from '../core/state.js';
 import { icon, setServerBloomState, ui } from '../core/ui-kit.js';
 import { displayBytes } from '../files/core.js';
 import { selectCustomizeTab } from './command-palette.js';
+import { renderCustomWidgets } from './custom-widgets.js';
+import { openWidgetCreatorDialog } from './widget-creator.js';
 import {
   renderPluginCategoryWorkspace,
   renderWorkspaceSections,
@@ -383,6 +385,7 @@ export function renderWidgets(health, plugins, monitoring) {
     widgetCard.append(labelNode, valueNode, detailNode);
     root.append(widgetCard);
   }
+  renderCustomWidgets(root, () => refresh());
   wireDrag();
 }
 
@@ -415,6 +418,10 @@ export function wireDashboard() {
 
   document.querySelector('[data-action="close-embed-app"]').onclick = () =>
     document.querySelector('#embed-app-dialog').close();
+
+  document.querySelector('[data-action="create-widget"]')?.addEventListener('click', () => {
+    openWidgetCreatorDialog(null, () => refresh());
+  });
 
   document.querySelector('[data-action="customize"]').onclick = () => {
     renderSettings(false, undefined, false);
