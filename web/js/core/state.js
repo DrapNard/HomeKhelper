@@ -29,6 +29,10 @@ state.commandSelection = 0;
 
 state.fileBrowserPath = '';
 
+state.activeVolumeRoot = null;
+
+state.activeVolumeLabel = null;
+
 state.fileBrowserQuery = '';
 
 state.fileBrowserView = 'list';

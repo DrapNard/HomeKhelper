@@ -1,6 +1,5 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { renderPluginError } from '../admin/management-sections.js';
-import { renderSharedFileBrowser } from './shared-browser.js';
 import { optionalJson } from '../core/api.js';
 import { fileTabStates, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
@@ -429,6 +428,8 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
   if (state.activeFilesPane === 'home') homeBtn.setAttribute('aria-current', 'page');
   homeBtn.append(icon('home'), document.createTextNode('Home'));
   homeBtn.onclick = () => {
+    state.activeVolumeRoot = null;
+    state.activeVolumeLabel = null;
     state.fileBrowserPath = '';
     state.fileBrowserQuery = '';
     state.activeFilesPane = 'home';
@@ -438,7 +439,18 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
   const canAccessManaged = isAdmin || state.visiblePluginIds?.has('files.core') === true;
   places.append(homeBtn);
   if (canAccessManaged) {
-    place('Managed data', '', 'folder', true);
+    const managedBtn = document.createElement('button');
+    managedBtn.type = 'button';
+    managedBtn.className = `file-place${state.activeFilesPane === 'file' && !state.activeVolumeRoot ? ' active' : ''}`;
+    managedBtn.append(icon('folder'), document.createTextNode('Managed data'));
+    managedBtn.onclick = () => {
+      state.activeVolumeRoot = null;
+      state.activeVolumeLabel = null;
+      state.fileBrowserPath = '';
+      state.activeFilesPane = 'file';
+      renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
+    };
+    places.append(managedBtn);
   }
   for (const favorite of state.fileFavorites) {
     const favPath = typeof favorite === 'string' ? favorite : favorite.path;
@@ -505,21 +517,14 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     }
     const openTargetSpace = (target) => {
       const targetPath = target.mount_path || target.mountpoint || target._mp || target.path || '';
-      if (targetPath && isAdmin && state.visiblePluginIds?.has('files.host')) {
-        state.hostFileBrowserPath = targetPath;
-        state.activeFilesPane = 'files.host';
-        renderFileBrowser(root, 'files.host').catch((error) => renderPluginError(root, error));
-        return;
-      }
       if (targetPath) {
-        state.sharedFileBrowserRoot = targetPath;
-        state.sharedFileBrowserPath = targetPath;
-        state.sharedFileBrowserLabel =
+        state.activeVolumeRoot = targetPath;
+        state.activeVolumeLabel =
           target.subvolume_name || target.label || target.name || targetPath;
-        state.sharedFileBrowserReadOnly =
-          target.acl_read_only === true || target.read_only === true;
-        state.activeFilesPane = 'shared';
-        renderFileBrowser(root, 'shared').catch((error) => renderPluginError(root, error));
+        state.fileBrowserPath = '';
+        state.fileBrowserQuery = '';
+        state.activeFilesPane = 'file';
+        renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
         return;
       }
       openInlineSection(
@@ -787,6 +792,8 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
           favorites: state.fileFavorites || [],
           recent: getRecentExplorerItems(),
           onOpenManagedRoot: () => {
+            state.activeVolumeRoot = null;
+            state.activeVolumeLabel = null;
             state.activeFilesPane = 'file';
             state.fileBrowserPath = '';
             renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
@@ -882,6 +889,8 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         favorites: state.fileFavorites || [],
         recent: getRecentExplorerItems(),
         onOpenManagedRoot: () => {
+          state.activeVolumeRoot = null;
+          state.activeVolumeLabel = null;
           state.activeFilesPane = 'file';
           state.fileBrowserPath = '';
           renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
@@ -898,9 +907,6 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
   } else if (state.activeFilesPane === 'files.host') {
     heading.hidden = true;
     void renderPluginWorkspace('files.host', paneHost);
-  } else if (state.activeFilesPane === 'shared') {
-    heading.hidden = true;
-    void renderSharedFileBrowser(paneHost);
   } else {
     heading.hidden = true;
     renderPluginCategoryWorkspace('files', state.activeFilesPane, paneHost);

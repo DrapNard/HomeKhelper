@@ -16,9 +16,9 @@ export function filePath(parent, name) {
 export function fileBreadcrumb(root, path) {
   const nav = document.createElement('nav');
   nav.className = 'file-breadcrumb';
-  const home = ui.button('Managed files', {
+  const home = ui.button(state.activeVolumeLabel || 'Managed files', {
     variant: 'ghost',
-    icon: 'folder',
+    icon: state.activeVolumeRoot ? 'storage' : 'folder',
     onClick: () => {
       state.fileBrowserPath = '';
       renderFileBrowser(root).catch((error) => renderPluginError(root, error));

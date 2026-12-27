@@ -9,6 +9,8 @@ use std::path::{Component, Path, PathBuf};
 
 const QUOTA_NAMESPACE: &str = "storage.quotas";
 const MAX_SHARED_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_SHARED_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_SHARED_BINARY_BYTES: usize = 12 * 1024 * 1024;
 const MAX_SHARED_DOWNLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DIR_SIZE_ENTRIES: usize = 20_000;
 
@@ -71,10 +73,23 @@ pub(crate) struct SharedFileEntry {
     pub name: String,
     pub path: String,
     pub directory: bool,
-    pub size_bytes: u64,
+    pub bytes: u64,
     pub modified_unix: u64,
     pub folder_color: Option<String>,
     pub folder_icon: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SharedReadChunkRequest {
+    pub path: String,
+    pub offset: u64,
+    pub limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct SharedWriteBinaryRequest {
+    pub path: String,
+    pub base64: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,7 +104,8 @@ pub(crate) struct SharedFolderAppearanceRequest {
 #[derive(Debug, Deserialize)]
 pub(crate) struct SharedRenameRequest {
     pub path: String,
-    pub new_path: String,
+    #[serde(alias = "new_path")]
+    pub destination: String,
 }
 
 fn normalize_host_path(raw: &str) -> Result<String, ApiErrorResponse> {
@@ -668,7 +684,7 @@ pub(crate) async fn shared_files_list(
             name,
             path: entry_path,
             directory: meta.is_dir(),
-            size_bytes: if meta.is_dir() { 0 } else { meta.len() },
+            bytes: if meta.is_dir() { 0 } else { meta.len() },
             modified_unix,
             folder_color,
             folder_icon,
@@ -891,7 +907,7 @@ pub(crate) async fn shared_files_rename(
             Err(resp) => return resp,
         };
     let (_subject, dst) =
-        match authorize_file_path(&state, &headers, &req.new_path, "files.write", true).await {
+        match authorize_file_path(&state, &headers, &req.destination, "files.write", true).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -944,6 +960,113 @@ pub(crate) async fn shared_files_delete(
     match res {
         Ok(()) => Json(serde_json::json!({ "deleted": norm })).into_response(),
         Err(_) => ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "failed to delete")
+            .into_response(),
+    }
+}
+
+pub(crate) async fn shared_files_read_chunk(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<SharedReadChunkRequest>,
+) -> Response {
+    use std::io::{Read, Seek, SeekFrom};
+    let (_subject, norm) =
+        match authorize_file_path(&state, &headers, &req.path, "files.read", false).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    if req.limit == 0 || req.limit > MAX_SHARED_CHUNK_BYTES {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "chunk limit must be between 1 byte and 1 MiB",
+        )
+        .into_response();
+    }
+    let path = Path::new(&norm);
+    if let Err(err) = ensure_not_symlink_escape(path) {
+        return err.into_response();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "file not found").into_response();
+    };
+    let Ok(meta) = file.metadata() else {
+        return ApiErrorResponse::new(StatusCode::NOT_FOUND, "file not found").into_response();
+    };
+    let size = meta.len();
+    if req.offset > size {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "read offset is beyond end of file")
+            .into_response();
+    }
+    if file.seek(SeekFrom::Start(req.offset)).is_err() {
+        return ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "failed to seek file")
+            .into_response();
+    }
+    let available = ((size - req.offset).min(req.limit as u64)) as usize;
+    let mut buf = vec![0u8; available];
+    let Ok(count) = file.read(&mut buf) else {
+        return ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "failed to read file")
+            .into_response();
+    };
+    buf.truncate(count);
+    Json(serde_json::json!({
+        "base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, buf),
+        "size": size,
+        "next_offset": req.offset + count as u64,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn shared_files_write_binary(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<SharedWriteBinaryRequest>,
+) -> Response {
+    let (subject, norm) =
+        match authorize_file_path(&state, &headers, &req.path, "files.write", true).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &req.base64)
+    else {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, "invalid base64 upload")
+            .into_response();
+    };
+    if bytes.len() > MAX_SHARED_BINARY_BYTES {
+        return ApiErrorResponse::new(
+            StatusCode::BAD_REQUEST,
+            "upload exceeds the 12 MiB browser transfer limit",
+        )
+        .into_response();
+    }
+    let path = Path::new(&norm);
+    if let Some(parent) = path.parent()
+        && let Err(err) = ensure_not_symlink_escape(parent)
+    {
+        return err.into_response();
+    }
+    let quotas = load_quotas(&state);
+    for ancestor in path.ancestors() {
+        let anc_str = ancestor.to_string_lossy();
+        if let Some(quota_bytes) = effective_quota_for_path(&quotas, &subject, &anc_str) {
+            let used = bounded_dir_usage(ancestor);
+            let existing_len = std::fs::symlink_metadata(path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let projected = used
+                .saturating_sub(existing_len)
+                .saturating_add(bytes.len() as u64);
+            if projected > quota_bytes {
+                return ApiErrorResponse::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "storage quota exceeded for this path",
+                )
+                .into_response();
+            }
+        }
+    }
+    match std::fs::write(path, &bytes) {
+        Ok(()) => Json(serde_json::json!({ "path": norm, "bytes": bytes.len() })).into_response(),
+        Err(_) => ApiErrorResponse::new(StatusCode::INTERNAL_SERVER_ERROR, "failed to write file")
             .into_response(),
     }
 }

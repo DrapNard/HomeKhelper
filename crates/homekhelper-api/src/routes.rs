@@ -145,6 +145,14 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/files/shared/rename", post(shared_files_rename))
         .route("/api/v1/files/shared/delete", post(shared_files_delete))
+        .route(
+            "/api/v1/files/shared/read_chunk",
+            post(shared_files_read_chunk),
+        )
+        .route(
+            "/api/v1/files/shared/write_binary",
+            post(shared_files_write_binary),
+        )
         .route("/api/v1/files/shared/download", get(shared_files_download))
         .route("/api/v1/plugins", get(plugins))
         .route(

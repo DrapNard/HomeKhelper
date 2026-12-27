@@ -6,7 +6,42 @@ import { filePath } from './actions.js';
 import { renderFileBrowser } from './browser.js';
 import { errorMessage, toast } from '../shell/router.js';
 
-export async function fileOperation(operation, input) {
+export function resolveVolumePath(volumeRoot, relativePath = '') {
+  const rel = String(relativePath || '').replace(/^\/+|\/+$/g, '');
+  if (!rel) return volumeRoot;
+  return volumeRoot === '/' ? `/${rel}` : `${volumeRoot}/${rel}`;
+}
+
+export async function fileOperation(operation, input = {}) {
+  if (state.activeVolumeRoot) {
+    const endpointMap = {
+      list: '/api/v1/files/shared/list',
+      read_text: '/api/v1/files/shared/read_text',
+      write_text: '/api/v1/files/shared/write_text',
+      write_binary: '/api/v1/files/shared/write_binary',
+      read_chunk: '/api/v1/files/shared/read_chunk',
+      mkdir: '/api/v1/files/shared/mkdir',
+      rename: '/api/v1/files/shared/rename',
+      remove: '/api/v1/files/shared/delete',
+      set_folder_appearance: '/api/v1/files/shared/set_folder_appearance',
+    };
+    const url = endpointMap[operation];
+    if (!url) {
+      throw new Error(`Operation "${operation}" is not supported on this volume.`);
+    }
+    const payload = {
+      ...input,
+      path: resolveVolumePath(state.activeVolumeRoot, input.path),
+    };
+    if (operation === 'rename' && input.destination !== undefined) {
+      payload.destination = resolveVolumePath(state.activeVolumeRoot, input.destination);
+    }
+    return json(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
   return json(`/api/v1/plugins/files.core/operations/${operation}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
