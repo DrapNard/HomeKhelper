@@ -148,10 +148,10 @@ export function openWidgetCreatorDialog(existing = null, onSaved = null) {
     'Data source type',
     'widget-source-type',
     [
-      { value: 'json', label: 'JSON / HTTP endpoint' },
-      { value: 'websocket', label: 'WebSocket stream (live)' },
-      { value: 'iframe', label: 'Data-driven iframe (scoped micro-page)' },
-      { value: 'plugin', label: 'Installed plugin operation' },
+      ['json', 'JSON / HTTP endpoint'],
+      ['websocket', 'WebSocket stream (live)'],
+      ['iframe', 'Data-driven iframe (scoped micro-page)'],
+      ['plugin', 'Installed plugin operation'],
     ],
     { value: existing?.sourceType || 'json' },
   );
@@ -217,17 +217,19 @@ export function openWidgetCreatorDialog(existing = null, onSaved = null) {
   previewBox.className = 'hint';
   previewBox.setAttribute('role', 'status');
 
+  const ctrl = (field) => field.querySelector('input, select, textarea');
+
   const syncVisibility = () => {
-    const kind = sourceSelect.control.value;
+    const kind = ctrl(sourceSelect).value;
     const isPlugin = kind === 'plugin';
     const isIframe = kind === 'iframe';
     const isPolling = kind === 'json' || kind === 'plugin';
     urlField.hidden = isPlugin;
-    urlField.control.required = !isPlugin;
+    ctrl(urlField).required = !isPlugin;
     pluginIdField.hidden = !isPlugin;
-    pluginIdField.control.required = isPlugin;
+    ctrl(pluginIdField).required = isPlugin;
     operationField.hidden = !isPlugin;
-    operationField.control.required = isPlugin;
+    ctrl(operationField).required = isPlugin;
     jsonPathField.hidden = isIframe;
     suffixField.hidden = isIframe;
     refreshField.hidden = !isPolling;
@@ -235,17 +237,17 @@ export function openWidgetCreatorDialog(existing = null, onSaved = null) {
     tokenWrap.hidden = !isIframe;
     scopedTokenField.hidden = !isIframe || !tokenToggle.checked;
   };
-  sourceSelect.control.onchange = syncVisibility;
+  ctrl(sourceSelect).onchange = syncVisibility;
   tokenToggle.onchange = syncVisibility;
   syncVisibility();
 
   const testBtn = ui.button('Test source', {
     variant: 'ghost',
     onClick: async () => {
-      const kind = sourceSelect.control.value;
+      const kind = ctrl(sourceSelect).value;
       if (kind === 'iframe' || kind === 'websocket') {
         try {
-          const parsed = new URL(urlField.control.value.trim(), window.location.href);
+          const parsed = new URL(ctrl(urlField).value.trim(), window.location.href);
           previewBox.textContent = `Valid ${kind} target: ${parsed.origin}${parsed.pathname}`;
         } catch {
           previewBox.textContent = 'Invalid URL.';
@@ -257,11 +259,11 @@ export function openWidgetCreatorDialog(existing = null, onSaved = null) {
         const data =
           kind === 'plugin'
             ? await json(
-                `/api/v1/plugins/${encodeURIComponent(pluginIdField.control.value.trim())}/operations/${encodeURIComponent(operationField.control.value.trim())}`,
+                `/api/v1/plugins/${encodeURIComponent(ctrl(pluginIdField).value.trim())}/operations/${encodeURIComponent(ctrl(operationField).value.trim())}`,
                 { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
               )
-            : await json(urlField.control.value.trim());
-        const extracted = extractJsonPath(data, jsonPathField.control.value.trim());
+            : await json(ctrl(urlField).value.trim());
+        const extracted = extractJsonPath(data, ctrl(jsonPathField).value.trim());
         previewBox.textContent = `Preview: ${typeof extracted === 'object' ? JSON.stringify(extracted).slice(0, 120) : String(extracted)}`;
       } catch (err) {
         previewBox.textContent = `Test failed: ${err?.message || err}`;
@@ -281,18 +283,18 @@ export function openWidgetCreatorDialog(existing = null, onSaved = null) {
     const isForced = Boolean(canManageGlobal && forcedToggle.checked);
     const entry = {
       id: existing?.id || `widget-${Date.now()}`,
-      title: titleField.control.value.trim(),
-      subtitle: subtitleField.control.value.trim(),
-      sourceType: sourceSelect.control.value,
-      url: urlField.control.value.trim(),
-      pluginId: pluginIdField.control.value.trim(),
-      operation: operationField.control.value.trim(),
-      jsonPath: jsonPathField.control.value.trim(),
-      suffix: suffixField.control.value.trim(),
-      refreshSeconds: Number(refreshField.control.value) || 0,
-      iframeHeight: Number(iframeHeightField.control.value) || 160,
+      title: ctrl(titleField).value.trim(),
+      subtitle: ctrl(subtitleField).value.trim(),
+      sourceType: ctrl(sourceSelect).value,
+      url: ctrl(urlField).value.trim(),
+      pluginId: ctrl(pluginIdField).value.trim(),
+      operation: ctrl(operationField).value.trim(),
+      jsonPath: ctrl(jsonPathField).value.trim(),
+      suffix: ctrl(suffixField).value.trim(),
+      refreshSeconds: Number(ctrl(refreshField).value) || 0,
+      iframeHeight: Number(ctrl(iframeHeightField).value) || 160,
       passAccessToken: tokenToggle.checked,
-      scopedToken: tokenToggle.checked ? scopedTokenField.control.value : '',
+      scopedToken: tokenToggle.checked ? ctrl(scopedTokenField).value : '',
       forced: isForced,
     };
     if (isForced) {
