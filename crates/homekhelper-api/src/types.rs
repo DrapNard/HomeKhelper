@@ -222,6 +222,43 @@ pub(crate) struct OidcProviderSummary {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CustomWidgetConfig {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) subtitle: String,
+    pub(crate) source_type: String,
+    #[serde(default)]
+    pub(crate) url: String,
+    #[serde(default)]
+    pub(crate) plugin_id: String,
+    #[serde(default)]
+    pub(crate) operation: String,
+    #[serde(default)]
+    pub(crate) json_path: String,
+    #[serde(default)]
+    pub(crate) suffix: String,
+    #[serde(default)]
+    pub(crate) refresh_seconds: u32,
+    #[serde(default)]
+    pub(crate) iframe_height: u16,
+    #[serde(default)]
+    pub(crate) pass_access_token: bool,
+    #[serde(default)]
+    pub(crate) scoped_token: String,
+    #[serde(default)]
+    pub(crate) forced: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct GlobalWidgetsPayload {
+    pub(crate) can_create_local: bool,
+    pub(crate) can_manage_global: bool,
+    pub(crate) forced_widgets: Vec<CustomWidgetConfig>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct UiPreferences {
     pub(crate) nav: BTreeMap<String, bool>,
     #[serde(default = "default_nav_order")]
@@ -238,6 +275,8 @@ pub(crate) struct UiPreferences {
     pub(crate) motion: String,
     #[serde(default)]
     pub(crate) profile_photo: Option<String>,
+    #[serde(default)]
+    pub(crate) custom_widgets: Vec<CustomWidgetConfig>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -349,6 +388,7 @@ impl Default for UiPreferences {
             accent: default_accent(),
             motion: default_motion(),
             profile_photo: None,
+            custom_widgets: Vec::new(),
         }
     }
 }

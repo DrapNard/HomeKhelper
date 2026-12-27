@@ -1,5 +1,5 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
-import { json } from '../core/api.js';
+import { json, optionalJson } from '../core/api.js';
 import { stopRemovableBackupEventStream } from '../core/backup-events.js';
 import { fileTabStates, key, prefs, state } from '../core/state.js';
 import { icon, navDefaults } from '../core/ui-kit.js';
@@ -41,6 +41,17 @@ export async function loadPreferences() {
   prefs.accent = stored.accent ?? 'violet';
   prefs.motion = stored.motion ?? 'full';
   prefs.profilePhoto = stored.profile_photo ?? null;
+  prefs.customWidgets = Array.isArray(stored.custom_widgets) ? stored.custom_widgets : [];
+  const globalWidgets = await optionalJson('/api/v1/widgets/global', null);
+  if (globalWidgets && typeof globalWidgets === 'object') {
+    state.forcedWidgets = Array.isArray(globalWidgets.forced_widgets)
+      ? globalWidgets.forced_widgets
+      : [];
+    state.widgetAcl = {
+      canCreateLocal: globalWidgets.can_create_local !== false,
+      canManageGlobal: Boolean(globalWidgets.can_manage_global),
+    };
+  }
   localStorage.setItem(key, JSON.stringify(prefs));
   state.preferencesLoaded = true;
   applyTheme();
@@ -61,6 +72,7 @@ export async function persistPreferences() {
       accent: prefs.accent,
       motion: prefs.motion,
       profile_photo: prefs.profilePhoto ?? null,
+      custom_widgets: Array.isArray(prefs.customWidgets) ? prefs.customWidgets : [],
     }),
   });
 }

@@ -38,13 +38,15 @@ export async function dashboardApps() {
 export async function refresh() {
   setServerBloomState('loading');
   try {
-    const [health, plugins, ui, apps, editorStatus] = await Promise.all([
+    const [health, plugins, ui, apps, editorStatus, catalog] = await Promise.all([
       json('/api/v1/health'),
       json('/api/v1/plugins'),
       optionalJson('/api/v1/ui/contributions', []),
       dashboardApps(),
       optionalJson('/api/v1/openvscode/status', { ready: false, reason: 'unavailable' }),
+      optionalJson('/api/v1/apps/catalog', []),
     ]);
+    state.catalogEntries = Array.isArray(catalog) ? catalog : [];
     state.openVsCodeReadiness = editorStatus;
     state.pluginUi = ui;
     state.visiblePluginIds = new Set(plugins.map((plugin) => plugin.id));
@@ -384,6 +386,11 @@ export function renderWidgets(health, plugins, monitoring) {
     }
     widgetCard.append(labelNode, valueNode, detailNode);
     root.append(widgetCard);
+  }
+  const createWidgetBtn = document.querySelector('[data-action="create-widget"]');
+  if (createWidgetBtn) {
+    createWidgetBtn.hidden =
+      state.widgetAcl?.canCreateLocal === false && !state.widgetAcl?.canManageGlobal;
   }
   renderCustomWidgets(root, () => refresh());
   wireDrag();

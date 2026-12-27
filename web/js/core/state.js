@@ -19,6 +19,12 @@ state.activeDirectoryView = 'users';
 
 state.installedApps = [];
 
+state.catalogEntries = [];
+
+state.forcedWidgets = [];
+
+state.widgetAcl = { canCreateLocal: true, canManageGlobal: false };
+
 state.commandSelection = 0;
 
 state.fileBrowserPath = '';

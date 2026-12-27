@@ -159,11 +159,74 @@ function renderIframeWidget(widget, card) {
   card.append(frame);
 }
 
+export async function saveForcedWidgets(widgets) {
+  const saved = await json('/api/v1/widgets/global', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(widgets),
+  });
+  state.forcedWidgets = Array.isArray(saved) ? saved : widgets;
+  return state.forcedWidgets;
+}
+
+export function collectWidgetLibraryEntries() {
+  const entries = [];
+  for (const app of [...(state.installedApps || []), ...(state.catalogEntries || [])]) {
+    const manifestWidgets = app.widgets || app.manifest?.widgets || [];
+    if (!Array.isArray(manifestWidgets)) continue;
+    for (const widget of manifestWidgets) {
+      entries.push({
+        source: `App · ${app.name}`,
+        config: {
+          id: `app-${app.id}-${widget.id || widget.title}`,
+          title: widget.title || app.name,
+          subtitle: widget.description || widget.subtitle || app.name,
+          sourceType: widget.sourceType || widget.source_type || 'json',
+          url: widget.url || '',
+          pluginId: widget.pluginId || widget.plugin_id || '',
+          operation: widget.operation || '',
+          jsonPath: widget.jsonPath || widget.json_path || '',
+          suffix: widget.suffix || '',
+          refreshSeconds: widget.refreshSeconds ?? 30,
+          iframeHeight: widget.iframeHeight ?? 160,
+          passAccessToken: Boolean(widget.passAccessToken || widget.pass_access_token),
+        },
+      });
+    }
+  }
+  for (const [pluginId, contribution] of state.pluginUi || []) {
+    if (contribution.type !== 'widget') continue;
+    entries.push({
+      source: `Plugin · ${pluginId}`,
+      config: {
+        id: `plugin-${pluginId}-${contribution.id || 'widget'}`,
+        title: contribution.title,
+        subtitle: contribution.description || pluginId,
+        sourceType: 'plugin',
+        pluginId,
+        operation: contribution.operation || 'stats',
+        jsonPath: '',
+        suffix: '',
+        refreshSeconds: 30,
+      },
+    });
+  }
+  return entries;
+}
+
 export function renderCustomWidgets(root, onRefresh) {
   cleanupCustomWidgetConnections();
-  const list = Array.isArray(prefs.customWidgets) ? prefs.customWidgets : [];
+  const forced = Array.isArray(state.forcedWidgets)
+    ? state.forcedWidgets.map((w) => ({ ...w, forced: true }))
+    : [];
+  const local = Array.isArray(prefs.customWidgets) ? prefs.customWidgets : [];
+  const list = [...forced, ...local];
   const signal = state.navigationSignal || undefined;
   for (const widget of list) {
+    const isForced = Boolean(widget.forced);
+    const canEdit = isForced
+      ? Boolean(state.widgetAcl?.canManageGlobal)
+      : state.widgetAcl?.canCreateLocal !== false;
     const card = document.createElement('article');
     card.className =
       'widget widget--custom' + (widget.sourceType === 'iframe' ? ' widget--wide' : '');
@@ -171,32 +234,38 @@ export function renderCustomWidgets(root, onRefresh) {
     head.className = 'custom-widget-head';
     const labelNode = document.createElement('div');
     labelNode.className = 'widget-label';
-    labelNode.textContent = widget.title;
+    labelNode.textContent = isForced ? `${widget.title} · Required` : widget.title;
     const actions = document.createElement('div');
     actions.className = 'custom-widget-actions';
-    const editBtn = ui.button('Edit', {
-      variant: 'ghost',
-      size: 'small',
-      onClick: () => openWidgetCreatorDialog(widget, onRefresh),
-    });
-    const removeBtn = ui.button('×', {
-      variant: 'ghost',
-      size: 'small',
-      onClick: async () => {
-        if (
-          !(await ui.confirm('Remove widget', `Remove custom widget “${widget.title}”?`, {
-            confirmLabel: 'Remove',
-            danger: true,
-          }))
-        )
-          return;
-        prefs.customWidgets = (prefs.customWidgets || []).filter((w) => w.id !== widget.id);
-        save();
-        onRefresh?.();
-      },
-    });
-    removeBtn.setAttribute('aria-label', `Remove ${widget.title}`);
-    actions.append(editBtn, removeBtn);
+    if (canEdit) {
+      const editBtn = ui.button('Edit', {
+        variant: 'ghost',
+        size: 'small',
+        onClick: () => openWidgetCreatorDialog(widget, onRefresh),
+      });
+      const removeBtn = ui.button('×', {
+        variant: 'ghost',
+        size: 'small',
+        onClick: async () => {
+          if (
+            !(await ui.confirm('Remove widget', `Remove widget “${widget.title}”?`, {
+              confirmLabel: 'Remove',
+              danger: true,
+            }))
+          )
+            return;
+          if (isForced) {
+            await saveForcedWidgets((state.forcedWidgets || []).filter((w) => w.id !== widget.id));
+          } else {
+            prefs.customWidgets = (prefs.customWidgets || []).filter((w) => w.id !== widget.id);
+            save();
+          }
+          onRefresh?.();
+        },
+      });
+      removeBtn.setAttribute('aria-label', `Remove ${widget.title}`);
+      actions.append(editBtn, removeBtn);
+    }
     head.append(labelNode, actions);
     card.append(head);
 

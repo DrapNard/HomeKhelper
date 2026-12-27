@@ -70,6 +70,29 @@ pub(crate) fn validate_ui_preferences(preferences: &UiPreferences) -> Result<(),
             return Err("profile photo exceeds the size limit");
         }
     }
+    validate_custom_widgets(&preferences.custom_widgets)?;
+    Ok(())
+}
+
+pub(crate) fn validate_custom_widgets(widgets: &[CustomWidgetConfig]) -> Result<(), &'static str> {
+    if widgets.len() > 32 {
+        return Err("custom widget limit exceeded");
+    }
+    for widget in widgets {
+        if widget.id.is_empty()
+            || widget.id.len() > 128
+            || widget.title.trim().is_empty()
+            || widget.title.len() > 128
+            || !matches!(
+                widget.source_type.as_str(),
+                "json" | "websocket" | "iframe" | "plugin"
+            )
+            || widget.url.len() > 2048
+            || widget.scoped_token.len() > 4096
+        {
+            return Err("custom widget configuration is invalid");
+        }
+    }
     Ok(())
 }
 
@@ -490,6 +513,67 @@ pub(crate) async fn import_global_theme(
         Err(_) => ApiErrorResponse::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not save global themes",
+        )
+        .into_response(),
+    }
+}
+
+pub(crate) async fn get_global_widgets(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(error) = authorize(&state, &headers, "ui.preferences", "ui.preferences.manage").await
+    {
+        return error.into_response();
+    }
+    let can_create_local = authorize(
+        &state,
+        &headers,
+        "ui.widgets.local",
+        "ui.preferences.manage",
+    )
+    .await
+    .is_ok();
+    let can_manage_global = authorize(&state, &headers, "server:widgets", "widgets.manage")
+        .await
+        .is_ok();
+    let forced_widgets = match state.core.state.get(GLOBAL_WIDGETS_NAMESPACE, "forced") {
+        Ok(Some(raw)) => serde_json::from_str::<Vec<CustomWidgetConfig>>(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Json(GlobalWidgetsPayload {
+        can_create_local,
+        can_manage_global,
+        forced_widgets,
+    })
+    .into_response()
+}
+
+pub(crate) async fn put_global_widgets(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(mut widgets): Json<Vec<CustomWidgetConfig>>,
+) -> Response {
+    if let Err(error) =
+        authorize_mutating(&state, &headers, "server:widgets", "widgets.manage").await
+    {
+        return error.into_response();
+    }
+    for widget in &mut widgets {
+        widget.forced = true;
+    }
+    if let Err(error) = validate_custom_widgets(&widgets) {
+        return ApiErrorResponse::new(StatusCode::BAD_REQUEST, error).into_response();
+    }
+    match state.core.state.put(
+        GLOBAL_WIDGETS_NAMESPACE,
+        "forced",
+        &serde_json::to_string(&widgets).expect("global widgets serialize"),
+    ) {
+        Ok(()) => Json(widgets).into_response(),
+        Err(_) => ApiErrorResponse::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not save global widgets",
         )
         .into_response(),
     }

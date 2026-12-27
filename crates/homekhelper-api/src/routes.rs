@@ -104,6 +104,10 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/themes/global",
             get(global_themes).post(import_global_theme),
         )
+        .route(
+            "/api/v1/widgets/global",
+            get(get_global_widgets).put(put_global_widgets),
+        )
         .route("/api/v1/auth/session", get(browser_session))
         .route("/api/v1/users", get(users).post(create_user))
         .route(

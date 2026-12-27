@@ -11,6 +11,7 @@ pub(crate) const MAX_REQUEST_BODY_BYTES: usize = 17 * 1024 * 1024;
 pub(crate) const MAX_GENERATION_REQUEST_BODY_BYTES: usize = 90 * 1024 * 1024;
 pub(crate) const UI_PREFERENCES_NAMESPACE: &str = "ui.preferences";
 pub(crate) const GLOBAL_THEMES_NAMESPACE: &str = "ui.global-themes";
+pub(crate) const GLOBAL_WIDGETS_NAMESPACE: &str = "ui.global-widgets";
 pub(crate) const HOST_ACCESS_POLICY_VERSION: u8 = 1;
 pub(crate) const MAX_GLOBAL_THEME_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_GROUP_PHOTO_BYTES: usize = 180 * 1024;
