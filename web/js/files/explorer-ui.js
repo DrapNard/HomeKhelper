@@ -50,6 +50,37 @@ export function computeVolumeUsage(entry) {
   return { total, used, free, ratio };
 }
 
+/**
+ * Group mounted volumes and nested subvolumes/child mounts into a Windows/Dolphin tree.
+ */
+export function buildVolumeSubvolTree(mounts = []) {
+  const normalized = mounts.map((entry) => ({
+    ...entry,
+    _mp: String(entry.mountpoint || entry.mount_path || entry.target || ''),
+    _subvols: Array.isArray(entry.subvolumes) ? [...entry.subvolumes] : [],
+  }));
+  const roots = [];
+  const sorted = [...normalized].sort((a, b) => a._mp.length - b._mp.length);
+  for (const item of sorted) {
+    const parent =
+      item._mp && item._mp !== '/'
+        ? roots.find(
+            (candidate) =>
+              candidate._mp &&
+              candidate._mp !== '/' &&
+              item._mp !== candidate._mp &&
+              (item._mp.startsWith(`${candidate._mp}/`) ||
+                (item.device_source &&
+                  candidate.device_source &&
+                  item.device_source === candidate.device_source)),
+          )
+        : null;
+    if (parent) parent._subvols.push(item);
+    else roots.push(item);
+  }
+  return roots;
+}
+
 export function openVolumePropertiesDialog(volume, { onBackup } = {}) {
   document.querySelector('#volume-properties-dialog')?.remove();
   const label = String(
@@ -122,50 +153,100 @@ export function openVolumePropertiesDialog(volume, { onBackup } = {}) {
   dialog.showModal();
 }
 
-export function openVolumeContextMenu(event, volume, { onOpen, onProperties, onBackup } = {}) {
+export function openVolumeContextMenu(
+  event,
+  volume,
+  { onOpen, onProperties, onBackup, onStorage, onShares } = {},
+) {
   const label = volume.label || volume.id || volume.mount_path || volume.mountpoint || 'Volume';
   contextMenuKit.open(
     event,
     [
-      { label: 'Open volume', icon: 'storage', onSelect: () => onOpen?.(volume) },
-      { label: 'Properties', icon: 'info', onSelect: () => onProperties?.(volume) },
+      { label: 'Open', icon: 'storage', onSelect: () => onOpen?.(volume) },
       { separator: true },
-      { label: 'Backup volume…', icon: 'archive', onSelect: () => onBackup?.(volume) },
+      {
+        label: 'Give access to',
+        icon: 'users',
+        children: [
+          { label: 'Manage shares…', icon: 'users', onSelect: () => onShares?.(volume) },
+          { label: 'Storage & permissions…', icon: 'shield', onSelect: () => onStorage?.(volume) },
+        ],
+      },
+      {
+        label: 'Backup & restore',
+        icon: 'archive',
+        children: [
+          { label: 'Backup volume…', icon: 'archive', onSelect: () => onBackup?.(volume) },
+          { label: 'Storage & subvolumes…', icon: 'storage', onSelect: () => onStorage?.(volume) },
+        ],
+      },
+      { separator: true },
+      { label: 'Properties', icon: 'info', onSelect: () => onProperties?.(volume) },
     ],
     { label: `Actions for ${label}`, invoker: event?.currentTarget || null },
   );
 }
 
-export function createSidebarDeviceButton(volume, { onOpen, onProperties, onBackup } = {}) {
+export function createSidebarDeviceTreeNode(
+  volume,
+  { onOpen, onProperties, onBackup, onStorage, onShares } = {},
+) {
   const label = String(
     volume.label || volume.id || volume.mount_path || volume.mountpoint || 'Volume',
   );
   const { total, free, ratio } = computeVolumeUsage(volume);
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'file-place file-place--device';
-  button.title =
-    total > 0 ? `${label} · ${displayBytes(free)} free of ${displayBytes(total)}` : label;
+  const subvols = Array.isArray(volume._subvols) ? volume._subvols : [];
 
-  const top = document.createElement('span');
-  top.className = 'file-place-device-row';
-  top.append(icon(volume.icon || 'storage'), document.createTextNode(label));
-  button.append(top);
+  const makeButton = (item, isSub = false) => {
+    const itemLabel = String(
+      item.label || item.name || item.id || item.mount_path || item.mountpoint || 'Subvolume',
+    );
+    const usage = computeVolumeUsage(item);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `file-place file-place--device${isSub ? ' file-place--subvol' : ''}`;
+    btn.title =
+      usage.total > 0
+        ? `${itemLabel} · ${displayBytes(usage.free)} free of ${displayBytes(usage.total)}`
+        : itemLabel;
+    const top = document.createElement('span');
+    top.className = 'file-place-device-row';
+    top.append(icon(isSub ? 'folder' : item.icon || 'storage'), document.createTextNode(itemLabel));
+    btn.append(top);
+    if (!isSub && usage.ratio !== null) {
+      const bar = document.createElement('span');
+      bar.className = 'file-device-meter';
+      const fill = document.createElement('span');
+      fill.className = `file-device-meter-fill${usage.ratio >= 0.85 ? ' is-critical' : ''}`;
+      fill.style.width = `${Math.round(usage.ratio * 100)}%`;
+      bar.append(fill);
+      btn.append(bar);
+    }
+    btn.onclick = () => onOpen?.(item);
+    btn.oncontextmenu = (event) =>
+      openVolumeContextMenu(event, item, { onOpen, onProperties, onBackup, onStorage, onShares });
+    return btn;
+  };
 
-  if (ratio !== null) {
-    const bar = document.createElement('span');
-    bar.className = 'file-device-meter';
-    const fill = document.createElement('span');
-    fill.className = `file-device-meter-fill${ratio >= 0.85 ? ' is-critical' : ''}`;
-    fill.style.width = `${Math.round(ratio * 100)}%`;
-    bar.append(fill);
-    button.append(bar);
+  if (!subvols.length) return makeButton(volume, false);
+
+  const details = document.createElement('details');
+  details.className = 'explorer-tree-branch';
+  details.open = true;
+  const summary = document.createElement('summary');
+  summary.className = 'explorer-tree-summary';
+  const parentBtn = makeButton(
+    { ...volume, label, total_bytes: total, free_bytes: free, ratio },
+    false,
+  );
+  summary.append(parentBtn);
+  const children = document.createElement('div');
+  children.className = 'explorer-tree-children';
+  for (const sub of subvols) {
+    children.append(makeButton(sub, true));
   }
-
-  button.onclick = () => onOpen?.(volume);
-  button.oncontextmenu = (event) =>
-    openVolumeContextMenu(event, volume, { onOpen, onProperties, onBackup });
-  return button;
+  details.append(summary, children);
+  return details;
 }
 
 export function renderExplorerHome(
@@ -181,60 +262,93 @@ export function renderExplorerHome(
     onOpenVolume,
     onOpenShare,
     onOpenBackup,
+    onOpenStorage,
     onOpenVolumeProperties,
+    onRefresh,
   },
 ) {
   paneHost.replaceChildren();
   const home = document.createElement('div');
-  home.className = 'explorer-home';
+  home.className = 'explorer-home win-explorer-home';
 
-  // 1. Volumes & Devices (Windows Explorer "Devices and drives")
-  const volumesHead = document.createElement('div');
-  volumesHead.className = 'section-title';
-  const volumesTitle = document.createElement('h2');
-  volumesTitle.textContent = 'Volumes & storage';
-  const volumesHint = document.createElement('span');
-  volumesHint.className = 'hint';
-  volumesHint.textContent = 'Right-click a volume for Properties or Backup';
-  volumesHead.append(volumesTitle, volumesHint);
-  home.append(volumesHead);
+  // Windows Explorer Ribbon + Address/Search Bar
+  const ribbon = document.createElement('div');
+  ribbon.className = 'explorer-ribbon';
+  const ribbonActions = document.createElement('div');
+  ribbonActions.className = 'explorer-ribbon-actions';
+  ribbonActions.append(
+    ui.button('Open Managed data', {
+      variant: 'secondary',
+      size: 'small',
+      icon: 'folder',
+      onClick: () => onOpenManagedRoot?.(),
+    }),
+    ui.button('Storage & subvolumes', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'storage',
+      onClick: () => onOpenStorage?.(),
+    }),
+    ui.button('Backup', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'archive',
+      onClick: () => onOpenBackup?.({ id: 'managed', label: 'Managed data' }),
+    }),
+    ui.button('Refresh', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'refresh',
+      onClick: () => onRefresh?.(),
+    }),
+  );
+
+  const addressBar = document.createElement('div');
+  addressBar.className = 'explorer-address-bar';
+  const crumb = document.createElement('div');
+  crumb.className = 'explorer-address-crumb';
+  crumb.append(icon('server'), document.createTextNode('This PC'));
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.className = 'ui-field-control explorer-address-search';
+  searchInput.placeholder = 'Search This PC…';
+  searchInput.setAttribute('aria-label', 'Search This PC');
+  addressBar.append(crumb, searchInput);
+  ribbon.append(ribbonActions, addressBar);
+  home.append(ribbon);
+
+  // 1. Collapsible "Devices and drives" (Windows Explorer style)
+  const drivesGroup = document.createElement('details');
+  drivesGroup.className = 'explorer-group';
+  drivesGroup.open = true;
+  const drivesSummary = document.createElement('summary');
+  drivesSummary.textContent = `Devices and drives (${mounts.length + 1})`;
+  drivesGroup.append(drivesSummary);
 
   const volumeGrid = document.createElement('section');
   volumeGrid.className = 'explorer-volume-grid';
 
-  const managedCard = ui.card([], { className: 'explorer-volume-card', interactive: true });
-  const managedTop = document.createElement('div');
-  managedTop.className = 'explorer-volume-top';
-  managedTop.append(icon('folder'), document.createTextNode('Managed data'));
-  const managedSub = document.createElement('div');
-  managedSub.className = 'hint';
-  managedSub.textContent = 'HomeKhelper primary file store';
-  managedCard.append(managedTop, managedSub);
-  managedCard.onclick = () => onOpenManagedRoot?.();
-  managedCard.oncontextmenu = (event) =>
-    openVolumeContextMenu(
-      event,
-      { id: 'managed', label: 'Managed data', mountpoint: '/' },
-      {
-        onOpen: () => onOpenManagedRoot?.(),
-        onProperties: () => onOpenVolumeProperties?.({ id: 'managed', label: 'Managed data' }),
-        onBackup: () => onOpenBackup?.({ id: 'managed', label: 'Managed data', mountpoint: '/' }),
-      },
-    );
-  volumeGrid.append(managedCard);
+  const makeDriveTile = (drive, isManaged = false) => {
+    const label = isManaged
+      ? 'Managed data'
+      : String(drive.label || drive.id || drive.mount_path || drive.mountpoint || 'Volume');
+    const { total, used, free, ratio } = computeVolumeUsage(drive);
+    const tile = document.createElement('article');
+    tile.className = 'ui-card ui-card--interactive explorer-drive-tile';
+    tile.tabIndex = 0;
+    tile.dataset.searchText =
+      `${label} ${drive.mountpoint || drive.mount_path || ''} ${drive.filesystem || ''}`.toLowerCase();
 
-  for (const volume of mounts) {
-    const label = String(
-      volume.label || volume.id || volume.mount_path || volume.mountpoint || 'Volume',
-    );
-    const { total, used, free, ratio } = computeVolumeUsage(volume);
-    const card = ui.card([], { className: 'explorer-volume-card', interactive: true });
-    const top = document.createElement('div');
-    top.className = 'explorer-volume-top';
+    const iconBox = document.createElement('div');
+    iconBox.className = 'explorer-drive-icon';
+    iconBox.append(icon(isManaged ? 'folder' : drive.icon || 'storage'));
+
+    const info = document.createElement('div');
+    info.className = 'explorer-drive-info';
     const name = document.createElement('strong');
     name.textContent = label;
-    top.append(icon(volume.icon || 'storage'), name);
-    card.append(top);
+    info.append(name);
+
     if (ratio !== null) {
       const meter = document.createElement('div');
       meter.className = 'explorer-volume-meter';
@@ -244,46 +358,79 @@ export function renderExplorerHome(
       meter.append(fill);
       const detail = document.createElement('div');
       detail.className = 'hint';
-      detail.textContent = `${displayBytes(free)} free of ${displayBytes(total)} (${displayBytes(used)} used)`;
-      card.append(meter, detail);
+      detail.textContent = `${displayBytes(free)} free of ${displayBytes(total)}`;
+      info.append(meter, detail);
     } else {
       const detail = document.createElement('div');
       detail.className = 'hint';
-      detail.textContent =
-        volume.mountpoint || volume.mount_path || volume.filesystem || 'Mounted volume';
-      card.append(detail);
+      detail.textContent = isManaged
+        ? 'HomeKhelper primary file store'
+        : drive.mountpoint || drive.mount_path || drive.filesystem || 'Mounted volume';
+      info.append(detail);
     }
-    card.onclick = () => onOpenVolume?.(volume);
-    card.oncontextmenu = (event) =>
-      openVolumeContextMenu(event, volume, {
-        onOpen: onOpenVolume,
-        onProperties: onOpenVolumeProperties,
-        onBackup,
-      });
-    volumeGrid.append(card);
-  }
-  home.append(volumeGrid);
 
-  // 2. Shared folders & volumes (shared with / by user)
+    tile.append(iconBox, info);
+    tile.onclick = () => (isManaged ? onOpenManagedRoot?.() : onOpenVolume?.(drive));
+    tile.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        tile.click();
+      }
+    };
+    tile.oncontextmenu = (event) =>
+      openVolumeContextMenu(
+        event,
+        isManaged ? { id: 'managed', label: 'Managed data', mountpoint: '/' } : drive,
+        {
+          onOpen: () => (isManaged ? onOpenManagedRoot?.() : onOpenVolume?.(drive)),
+          onProperties: () =>
+            onOpenVolumeProperties?.(isManaged ? { id: 'managed', label: 'Managed data' } : drive),
+          onBackup: () =>
+            onOpenBackup?.(
+              isManaged ? { id: 'managed', label: 'Managed data', mountpoint: '/' } : drive,
+            ),
+          onStorage: () => onOpenStorage?.(),
+          onShares: () => onOpenShare?.(),
+        },
+      );
+    return tile;
+  };
+
+  volumeGrid.append(makeDriveTile({}, true));
+  for (const volume of mounts) volumeGrid.append(makeDriveTile(volume, false));
+  drivesGroup.append(volumeGrid);
+  home.append(drivesGroup);
+
+  // 2. Network locations (Shares)
   if (shares.length) {
-    const sharesHead = document.createElement('div');
-    sharesHead.className = 'section-title';
-    const sharesTitle = document.createElement('h2');
-    sharesTitle.textContent = 'Shared folders & volumes';
-    sharesHead.append(sharesTitle);
-    home.append(sharesHead);
+    const netGroup = document.createElement('details');
+    netGroup.className = 'explorer-group';
+    netGroup.open = true;
+    const netSummary = document.createElement('summary');
+    netSummary.textContent = `Network locations (${shares.length})`;
+    netGroup.append(netSummary);
+
     const sharesGrid = document.createElement('section');
-    sharesGrid.className = 'explorer-quick-grid';
+    sharesGrid.className = 'explorer-volume-grid';
     for (const share of shares) {
-      const card = ui.card([], { className: 'explorer-quick-card', interactive: true });
+      const tile = document.createElement('article');
+      tile.className = 'ui-card ui-card--interactive explorer-drive-tile';
+      tile.tabIndex = 0;
+      tile.dataset.searchText = `${share.name || share.id} ${share.path || ''}`.toLowerCase();
+      const iconBox = document.createElement('div');
+      iconBox.className = 'explorer-drive-icon';
+      iconBox.append(icon('network'));
+      const info = document.createElement('div');
+      info.className = 'explorer-drive-info';
       const title = document.createElement('strong');
       title.textContent = share.name || share.id;
-      const meta = document.createElement('span');
+      const meta = document.createElement('div');
       meta.className = 'hint';
       meta.textContent = `${share.protocol || 'Share'} · ${share.path || '/'}`;
-      card.append(title, meta);
-      card.onclick = () => onOpenShare?.(share);
-      card.oncontextmenu = (event) =>
+      info.append(title, meta);
+      tile.append(iconBox, info);
+      tile.onclick = () => onOpenShare?.(share);
+      tile.oncontextmenu = (event) =>
         contextMenuKit.open(
           event,
           [
@@ -292,63 +439,62 @@ export function renderExplorerHome(
           ],
           { label: `Actions for ${share.name || share.id}` },
         );
-      sharesGrid.append(card);
+      sharesGrid.append(tile);
     }
-    home.append(sharesGrid);
+    netGroup.append(sharesGrid);
+    home.append(netGroup);
   }
 
-  // 3. Favorites (files & folders)
-  if (favorites.length) {
-    const favHead = document.createElement('div');
-    favHead.className = 'section-title';
-    const favTitle = document.createElement('h2');
-    favTitle.textContent = 'Favorites';
-    favHead.append(favTitle);
-    home.append(favHead);
-    const favGrid = document.createElement('section');
-    favGrid.className = 'explorer-quick-grid';
+  // 3. Quick access (Favorites + Recent)
+  if (favorites.length || recent.length) {
+    const quickGroup = document.createElement('details');
+    quickGroup.className = 'explorer-group';
+    quickGroup.open = true;
+    const quickSummary = document.createElement('summary');
+    quickSummary.textContent = 'Quick access';
+    quickGroup.append(quickSummary);
+
+    const quickGrid = document.createElement('section');
+    quickGrid.className = 'explorer-quick-grid';
     for (const fav of favorites) {
       const favPath = typeof fav === 'string' ? fav : fav.path;
       const favName = typeof fav === 'string' ? fav.split('/').pop() || fav : fav.name;
       const isDir = typeof fav === 'string' ? true : fav.directory !== false;
       const card = ui.card([], { className: 'explorer-quick-card', interactive: true });
+      card.dataset.searchText = `${favName} ${favPath}`.toLowerCase();
       const row = document.createElement('div');
       row.className = 'explorer-volume-top';
       row.append(icon(isDir ? 'folder' : 'file'), document.createTextNode(favName));
       const meta = document.createElement('span');
       meta.className = 'hint';
-      meta.textContent = `/${favPath}`;
+      meta.textContent = `Pinned · /${favPath}`;
       card.append(row, meta);
       card.onclick = () => onOpenFavorite?.({ path: favPath, name: favName, directory: isDir });
-      favGrid.append(card);
+      quickGrid.append(card);
     }
-    home.append(favGrid);
-  }
-
-  // 4. Recent items
-  if (recent.length) {
-    const recHead = document.createElement('div');
-    recHead.className = 'section-title';
-    const recTitle = document.createElement('h2');
-    recTitle.textContent = 'Recent files & locations';
-    recHead.append(recTitle);
-    home.append(recHead);
-    const recGrid = document.createElement('section');
-    recGrid.className = 'explorer-quick-grid';
     for (const item of recent.slice(0, 6)) {
       const card = ui.card([], { className: 'explorer-quick-card', interactive: true });
+      card.dataset.searchText = `${item.name} ${item.path}`.toLowerCase();
       const row = document.createElement('div');
       row.className = 'explorer-volume-top';
       row.append(icon(item.directory ? 'folder' : 'file'), document.createTextNode(item.name));
       const meta = document.createElement('span');
       meta.className = 'hint';
-      meta.textContent = `/${item.path}`;
+      meta.textContent = `Recent · /${item.path}`;
       card.append(row, meta);
       card.onclick = () => onOpenRecent?.(item);
-      recGrid.append(card);
+      quickGrid.append(card);
     }
-    home.append(recGrid);
+    quickGroup.append(quickGrid);
+    home.append(quickGroup);
   }
+
+  searchInput.oninput = () => {
+    const q = searchInput.value.trim().toLowerCase();
+    for (const el of home.querySelectorAll('[data-search-text]')) {
+      el.hidden = Boolean(q && !el.dataset.searchText.includes(q));
+    }
+  };
 
   paneHost.append(home);
 }

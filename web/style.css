@@ -3520,6 +3520,110 @@ object.file-media-preview__content {
   gap: 8px;
   min-width: 0;
 }
+.ui-context-menu-label {
+  flex: 1;
+}
+.ui-context-menu-caret {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
+.ui-context-submenu {
+  z-index: 45;
+}
+.explorer-ribbon {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface), white 18%);
+}
+.explorer-ribbon-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.explorer-address-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.explorer-address-crumb {
+  display: inline-flex;
+  flex: 1;
+  min-width: 140px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 560;
+}
+.explorer-address-search {
+  width: min(260px, 100%);
+  min-height: 34px;
+}
+.explorer-group > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+.explorer-drive-tile {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  cursor: pointer;
+}
+.explorer-drive-icon {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.explorer-drive-icon .ui-icon {
+  width: 24px;
+  height: 24px;
+}
+.explorer-drive-info {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.explorer-drive-info > strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.explorer-tree-branch {
+  display: grid;
+  gap: 2px;
+}
+.explorer-tree-summary {
+  list-style: none;
+  cursor: pointer;
+}
+.explorer-tree-children {
+  display: grid;
+  gap: 2px;
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+.file-place--subvol {
+  font-size: 12px;
+  padding-block: 5px;
+}
 .ui-context-menu-separator {
   height: 1px;
   margin: 4px 6px;

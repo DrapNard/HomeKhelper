@@ -4,7 +4,8 @@ import { optionalJson } from '../core/api.js';
 import { fileTabStates, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
 import {
-  createSidebarDeviceButton,
+  buildVolumeSubvolTree,
+  createSidebarDeviceTreeNode,
   getRecentExplorerItems,
   openVolumePropertiesDialog,
   recordRecentExplorerItem,
@@ -533,16 +534,21 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
           });
         }
       }
-      for (const entry of mounts) {
-        const btn = createSidebarDeviceButton(entry, {
-          onOpen: () =>
+      const volumeTree = buildVolumeSubvolTree(mounts);
+      for (const entry of volumeTree) {
+        const node = createSidebarDeviceTreeNode(entry, {
+          onOpen: (target) =>
             openInlineSection(
-              `plugin:${entry._pluginId}`,
+              `plugin:${target._pluginId || entry._pluginId || 'storage.core'}`,
               null,
-              (host) => void renderPluginWorkspace(entry._pluginId, host),
+              (host) =>
+                void renderPluginWorkspace(
+                  target._pluginId || entry._pluginId || 'storage.core',
+                  host,
+                ),
             ),
-          onProperties: () =>
-            openVolumePropertiesDialog(entry, {
+          onProperties: (target) =>
+            openVolumePropertiesDialog(target, {
               onBackup: () =>
                 openInlineSection('backup', null, (host) =>
                   renderPluginCategoryWorkspace('files', 'backup', host),
@@ -552,12 +558,20 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
             openInlineSection('backup', null, (host) =>
               renderPluginCategoryWorkspace('files', 'backup', host),
             ),
+          onStorage: () =>
+            openInlineSection('storage', null, (host) =>
+              renderPluginCategoryWorkspace('files', 'storage', host),
+            ),
+          onShares: () =>
+            openInlineSection('shares', null, (host) =>
+              renderPluginCategoryWorkspace('files', 'shares', host),
+            ),
         });
-        devicesHost.append(btn);
+        devicesHost.append(node);
       }
       if (!mounts.length && filePlaces.length) {
         for (const [pluginId, contribution] of filePlaces) {
-          const btn = createSidebarDeviceButton(
+          const node = createSidebarDeviceTreeNode(
             { id: pluginId, label: contribution.title, icon: contribution.icon || 'storage' },
             {
               onOpen: () =>
@@ -580,9 +594,17 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
                 openInlineSection('backup', null, (host) =>
                   renderPluginCategoryWorkspace('files', 'backup', host),
                 ),
+              onStorage: () =>
+                openInlineSection('storage', null, (host) =>
+                  renderPluginCategoryWorkspace('files', 'storage', host),
+                ),
+              onShares: () =>
+                openInlineSection('shares', null, (host) =>
+                  renderPluginCategoryWorkspace('files', 'shares', host),
+                ),
             },
           );
-          devicesHost.append(btn);
+          devicesHost.append(node);
         }
       }
       if (state.activeFilesPane === 'home') {
@@ -654,6 +676,12 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
             openInlineSection('backup', null, (host) =>
               renderPluginCategoryWorkspace('files', 'backup', host),
             ),
+          onOpenStorage: () =>
+            openInlineSection('storage', null, (host) =>
+              renderPluginCategoryWorkspace('files', 'storage', host),
+            ),
+          onRefresh: () =>
+            renderFileBrowser(root, 'home').catch((error) => renderPluginError(root, error)),
         });
       }
     };
