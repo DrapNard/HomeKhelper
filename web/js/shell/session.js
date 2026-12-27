@@ -60,12 +60,20 @@ export async function loadPreferences() {
 }
 
 export async function persistPreferences() {
+  const persistedNavIds = ['home', 'network', 'files', 'apps', 'management'];
+  const nav = Object.fromEntries(persistedNavIds.map((id) => [id, prefs.nav?.[id] ?? true]));
+  const navOrder = [
+    ...new Set([
+      ...(prefs.navOrder || []).filter((id) => persistedNavIds.includes(id)),
+      ...persistedNavIds,
+    ]),
+  ];
   await json('/api/v1/ui/preferences', {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      nav: prefs.nav,
-      nav_order: prefs.navOrder,
+      nav,
+      nav_order: navOrder,
       widget_order: prefs.widgetOrder,
       widget_visibility: prefs.widgetVisibility,
       theme: prefs.theme,
