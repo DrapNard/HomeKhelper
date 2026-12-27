@@ -224,6 +224,11 @@ export function workspaceSectionsFor(workspace) {
 
 export function renderWorkspaceSections(workspace) {
   const root = document.querySelector('#workspace-sections');
+  if (workspace === 'files') {
+    root.replaceChildren();
+    root.hidden = true;
+    return;
+  }
   const sections = workspaceSectionsFor(workspace);
   const pages = pluginPages();
   const available = sections.filter(

@@ -1,8 +1,15 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
-import { renderPluginError, selectPluginPage } from '../admin/management-sections.js';
+import { renderPluginError } from '../admin/management-sections.js';
 import { optionalJson } from '../core/api.js';
 import { fileTabStates, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
+import {
+  pluginPages,
+  pluginSectionForEntry,
+  renderPluginCategoryWorkspace,
+  workspaceGroupForPlugin,
+} from '../plugins/nav.js';
+import { renderPluginWorkspace } from '../plugins/workspace.js';
 import {
   fileBreadcrumb,
   fileCreationForm,
@@ -21,7 +28,8 @@ import {
 import { renderFileEditor } from './properties-editor.js';
 import { errorMessage, toast } from '../shell/router.js';
 
-export async function renderFileBrowser(root) {
+export async function renderFileBrowser(root, activePane = state.activeFilesPane || 'file') {
+  state.activeFilesPane = activePane;
   root.classList.add('file-workspace-page');
   fileTabStates.set(state.activeView, {
     path: state.fileBrowserPath,
@@ -307,38 +315,104 @@ export async function renderFileBrowser(root) {
   }
   const places = document.createElement('aside');
   places.className = 'file-places';
+  places.setAttribute('aria-label', 'File places and tools');
+  const paneHost = document.createElement('div');
+  paneHost.className = 'file-pane-host';
+
+  const setActivePlace = (targetButton) => {
+    for (const candidate of places.querySelectorAll('.file-place')) {
+      const isCurrent = candidate === targetButton;
+      candidate.classList.toggle('active', isCurrent);
+      candidate.setAttribute('aria-current', isCurrent ? 'page' : 'false');
+    }
+  };
+
+  const openInlineSection = (paneId, triggerButton, loader) => {
+    state.activeFilesPane = paneId;
+    setActivePlace(triggerButton);
+    heading.hidden = paneId !== 'file';
+    const sectionRoot = document.createElement('section');
+    sectionRoot.className = 'file-inline-section';
+    paneHost.replaceChildren(sectionRoot);
+    loader(sectionRoot);
+  };
+
   const placesTitle = document.createElement('strong');
   placesTitle.textContent = 'Places';
   places.append(placesTitle);
+
   const place = (label, destination, iconName = 'folder') => {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'file-place';
+    const isActive = state.activeFilesPane === 'file' && state.fileBrowserPath === destination;
+    button.className = `file-place${isActive ? ' active' : ''}`;
+    if (isActive) button.setAttribute('aria-current', 'page');
     button.append(icon(iconName), document.createTextNode(label));
     button.onclick = () => {
+      state.activeFilesPane = 'file';
       state.fileBrowserPath = destination;
-      renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+      renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
     };
     places.append(button);
   };
   place('Managed data', '', 'folder');
   for (const favorite of state.fileFavorites) place(favorite, favorite, 'folder');
+
   if (state.pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
     const system = document.createElement('button');
     system.type = 'button';
-    system.className = 'file-place';
+    system.className = `file-place${state.activeFilesPane === 'files.host' ? ' active' : ''}`;
     system.append(icon('document'), document.createTextNode('System files'));
-    system.onclick = () => selectPluginPage('files.host', 'System files');
+    system.onclick = () =>
+      openInlineSection(
+        'files.host',
+        system,
+        (host) => void renderPluginWorkspace('files.host', host),
+      );
     places.append(system);
   }
+
+  const hasSectionPlugins = (sectionId) =>
+    pluginPages().some(
+      ([plugin, item]) =>
+        workspaceGroupForPlugin(plugin) === 'files' &&
+        pluginSectionForEntry(plugin, item) === sectionId,
+    );
+
+  if (state.visiblePluginIds?.has('shares.core')) {
+    const netTitle = document.createElement('strong');
+    netTitle.textContent = 'Network';
+    const sharesBtn = document.createElement('button');
+    sharesBtn.type = 'button';
+    sharesBtn.className = `file-place${state.activeFilesPane === 'shares' ? ' active' : ''}`;
+    sharesBtn.append(icon('users'), document.createTextNode('Shares'));
+    sharesBtn.onclick = () =>
+      openInlineSection('shares', sharesBtn, (host) =>
+        renderPluginCategoryWorkspace('files', 'shares', host),
+      );
+    places.append(netTitle, sharesBtn);
+  }
+
   const filePlaces = state.pluginUi.filter(([, item]) => item.type === 'file_place');
-  if (filePlaces.length) {
+  const hasStorageSection = hasSectionPlugins('storage');
+  if (filePlaces.length || hasStorageSection) {
     const devicesTitle = document.createElement('strong');
     devicesTitle.textContent = 'Devices';
     places.append(devicesTitle);
     const devicesHost = document.createElement('div');
     devicesHost.className = 'file-devices-list';
     places.append(devicesHost);
+    if (hasStorageSection) {
+      const storageBtn = document.createElement('button');
+      storageBtn.type = 'button';
+      storageBtn.className = `file-place${state.activeFilesPane === 'storage' ? ' active' : ''}`;
+      storageBtn.append(icon('storage'), document.createTextNode('Storage & volumes'));
+      storageBtn.onclick = () =>
+        openInlineSection('storage', storageBtn, (host) =>
+          renderPluginCategoryWorkspace('files', 'storage', host),
+        );
+      devicesHost.append(storageBtn);
+    }
     void (async () => {
       for (const [pluginId, contribution] of filePlaces) {
         const result = await optionalJson(
@@ -365,7 +439,12 @@ export async function renderFileBrowser(root) {
               icon(contribution.icon || 'storage'),
               document.createTextNode(String(label)),
             );
-            button.onclick = () => selectPluginPage(pluginId, contribution.title);
+            button.onclick = () =>
+              openInlineSection(
+                `plugin:${pluginId}`,
+                button,
+                (host) => void renderPluginWorkspace(pluginId, host),
+              );
             devicesHost.append(button);
           }
         } else {
@@ -376,13 +455,50 @@ export async function renderFileBrowser(root) {
             icon(contribution.icon || 'storage'),
             document.createTextNode(contribution.title),
           );
-          button.onclick = () => selectPluginPage(pluginId, contribution.title);
+          button.onclick = () =>
+            openInlineSection(
+              `plugin:${pluginId}`,
+              button,
+              (host) => void renderPluginWorkspace(pluginId, host),
+            );
           devicesHost.append(button);
         }
       }
     })();
   }
-  workspace.append(list, places);
+
+  const hasBackup = hasSectionPlugins('backup');
+  const hasSync = hasSectionPlugins('sync');
+  if (hasBackup || hasSync) {
+    const toolsTitle = document.createElement('strong');
+    toolsTitle.textContent = 'Tools';
+    places.append(toolsTitle);
+    for (const [id, title, iconName, enabled] of [
+      ['backup', 'Backup', 'archive', hasBackup],
+      ['sync', 'Synchronization', 'sync', hasSync],
+    ]) {
+      if (!enabled) continue;
+      const toolBtn = document.createElement('button');
+      toolBtn.type = 'button';
+      toolBtn.className = `file-place${state.activeFilesPane === id ? ' active' : ''}`;
+      toolBtn.append(icon(iconName), document.createTextNode(title));
+      toolBtn.onclick = () =>
+        openInlineSection(id, toolBtn, (host) => renderPluginCategoryWorkspace('files', id, host));
+      places.append(toolBtn);
+    }
+  }
+
+  if (state.activeFilesPane === 'file') {
+    heading.hidden = false;
+    paneHost.append(list);
+  } else if (state.activeFilesPane === 'files.host') {
+    heading.hidden = true;
+    void renderPluginWorkspace('files.host', paneHost);
+  } else {
+    heading.hidden = true;
+    renderPluginCategoryWorkspace('files', state.activeFilesPane, paneHost);
+  }
+  workspace.append(places, paneHost);
   const pathbar = fileBreadcrumb(root, state.fileBrowserPath);
   pathbar.classList.add('file-pathbar');
   const fileOpener = document.createElement('section');

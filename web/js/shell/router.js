@@ -191,8 +191,20 @@ export function selectWorkspaceSection(workspace, section, label) {
     void renderManagementSection(section, page);
     return;
   }
-  if (workspace === 'files' && section === 'file') {
-    selectView('files', 'Files');
+  if (workspace === 'files') {
+    state.activeView = workspace;
+    state.activeFilesPane = section || 'file';
+    openWorkspaceTab(workspace, workspace, 'Files');
+    document.querySelector('#page-title').textContent = 'Files';
+    document.querySelector('#page-kicker').textContent = 'Workspace · Files';
+    document.querySelector('#main-content').classList.add('file-mode');
+    document.querySelector('#dashboard-content').hidden = true;
+    const page = document.querySelector('#plugin-page');
+    page.hidden = false;
+    renderWorkspaceSections(workspace);
+    renderNav();
+    renderWorkspaceTabs();
+    renderFileBrowser(page, section || 'file').catch((error) => renderPluginError(page, error));
     return;
   }
   if (workspace === 'apps' && section === 'apps') {
