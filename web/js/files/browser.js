@@ -380,6 +380,8 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     paneHost.replaceChildren(sectionRoot);
     loader(sectionRoot);
     document.querySelector('#main-content')?.scrollTo({ top: 0 });
+    paneHost.scrollTo({ top: 0 });
+    window.scrollTo({ top: 0 });
   };
 
   const placesTitle = document.createElement('strong');
@@ -523,22 +525,17 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         }
       }
       if (state.visiblePluginIds?.has('storage.core')) {
-        const [fsResult, devResult] = await Promise.all([
-          optionalJson('/api/v1/plugins/storage.core/operations/list_filesystems', [], {
+        const fsResult = await optionalJson(
+          '/api/v1/plugins/storage.core/operations/list_filesystems',
+          [],
+          {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: '{}',
-          }),
-          state.visiblePluginIds?.has('devices.core')
-            ? optionalJson('/api/v1/plugins/devices.core/operations/list_devices', [], {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: '{}',
-              })
-            : Promise.resolve([]),
-        ]);
+          },
+        );
         const fsList = Array.isArray(fsResult) ? fsResult : [];
-        const devList = Array.isArray(devResult) ? devResult : [];
+        const devList = [];
         const pseudoFs = new Set([
           'proc',
           'sysfs',
