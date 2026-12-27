@@ -1955,6 +1955,29 @@ dialog form {
 .apps-workspace-view .ui-button[hidden] {
   display: none !important;
 }
+@media (min-width: 721px) {
+  .apps-workspace-shell {
+    display: grid;
+    grid-template-columns: 232px minmax(0, 1fr);
+    gap: 18px;
+    align-items: start;
+  }
+  .apps-workspace-shell > .section-title {
+    grid-column: 1 / -1;
+  }
+  .apps-workspace-switch {
+    display: grid;
+    gap: 6px;
+    padding: 13px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--surface), white 16%);
+  }
+  .apps-workspace-switch > button {
+    justify-content: flex-start;
+    width: 100%;
+  }
+}
 .apps-more-actions {
   position: relative;
 }

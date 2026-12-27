@@ -19,6 +19,7 @@ import { renderHostFileBrowser } from '../files/host-browser.js';
 import { renderExternalExposureWorkspace } from '../network/external-exposure.js';
 import { renderGenerationJobs } from '../plugins/install.js';
 import {
+  mountDolphinSidebar,
   pluginPages,
   pluginSectionForEntry,
   renderWorkspaceSections,
@@ -35,10 +36,11 @@ import { renderSystemPackageManager } from '../system/packages.js';
 export async function renderManagementSection(section, root) {
   root.replaceChildren();
   root.classList.remove('file-workspace-page');
-  if (section === 'overview') return renderManagementWorkspace(root);
+  const paneHost = mountDolphinSidebar(root, 'management', section, 'Management sections');
+  if (section === 'overview') return renderManagementWorkspace(paneHost);
   const panel = document.createElement('div');
   panel.className = 'management-inline-panel';
-  root.append(panel);
+  paneHost.append(panel);
   try {
     if (section === 'system') {
       await renderManagementSystem(panel);

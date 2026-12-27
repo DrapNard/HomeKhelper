@@ -222,16 +222,10 @@ export function workspaceSectionsFor(workspace) {
   return [...sections, ...custom.values()];
 }
 
-export function renderWorkspaceSections(workspace) {
-  const root = document.querySelector('#workspace-sections');
-  if (workspace === 'files') {
-    root.replaceChildren();
-    root.hidden = true;
-    return;
-  }
+export function availableWorkspaceSections(workspace) {
   const sections = workspaceSectionsFor(workspace);
   const pages = pluginPages();
-  const available = sections.filter(
+  return sections.filter(
     (section) =>
       section.always ||
       (workspace === 'files' &&
@@ -243,6 +237,42 @@ export function renderWorkspaceSections(workspace) {
           pluginSectionForEntry(plugin, item) === section.id,
       ),
   );
+}
+
+export function mountDolphinSidebar(root, workspace, activeSection, ariaLabel) {
+  const shell = document.createElement('div');
+  shell.className = 'file-workspace dolphin-workspace';
+  const sidebar = document.createElement('aside');
+  sidebar.className = 'file-places';
+  sidebar.setAttribute('aria-label', ariaLabel);
+  const heading = document.createElement('strong');
+  heading.textContent = workspace[0].toUpperCase() + workspace.slice(1);
+  sidebar.append(heading);
+  for (const section of availableWorkspaceSections(workspace)) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    const isActive = activeSection === section.id;
+    button.className = `file-place${isActive ? ' active' : ''}`;
+    if (isActive) button.setAttribute('aria-current', 'page');
+    button.append(icon(section.icon), document.createTextNode(section.title));
+    button.onclick = () => selectWorkspaceSection(workspace, section.id, section.title);
+    sidebar.append(button);
+  }
+  const paneHost = document.createElement('div');
+  paneHost.className = 'file-pane-host';
+  shell.append(sidebar, paneHost);
+  root.append(shell);
+  return paneHost;
+}
+
+export function renderWorkspaceSections(workspace) {
+  const root = document.querySelector('#workspace-sections');
+  if (['files', 'network', 'management'].includes(workspace)) {
+    root.replaceChildren();
+    root.hidden = true;
+    return;
+  }
+  const available = availableWorkspaceSections(workspace);
   root.replaceChildren();
   root.hidden = available.length < 2;
   for (const section of available) {
@@ -301,6 +331,10 @@ export async function renderEmbeddedPlugin(pluginId, item, target, refresh = nul
 export function renderPluginCategoryWorkspace(workspace, section, root) {
   root.replaceChildren();
   root.classList.remove('file-workspace-page');
+  let target = root;
+  if (workspace === 'network' && root.id === 'plugin-page') {
+    target = mountDolphinSidebar(root, 'network', section, 'Network sections');
+  }
   const pages = pluginPages().filter(([plugin, item]) => {
     if (workspaceGroupForPlugin(plugin) !== workspace) return false;
     const pageSection = pluginSectionForEntry(plugin, item);
@@ -330,13 +364,17 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
   intro.textContent =
     descriptions[section] ||
     'Network services and their providers, grouped by the task they perform.';
-  root.append(intro);
+  target.append(intro);
   if (section === 'dns') {
-    renderDnsWorkspace(root, pages).catch((error) => renderPluginError(root, error));
+    renderDnsWorkspace(target, pages).catch((error) => renderPluginError(target, error));
+    return;
+  }
+  if (workspace === 'files' && section === 'shares') {
+    renderSharesManager(target).catch((error) => renderPluginError(target, error));
     return;
   }
   if (workspace === 'files' && section === 'backup') {
-    renderBackupsManager(root).catch((error) => renderPluginError(root, error));
+    renderBackupsManager(target).catch((error) => renderPluginError(target, error));
     return;
   }
   if (section === 'overview') {
@@ -354,10 +392,10 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
         title.textContent =
           workspaceSectionsFor('network').find((item) => item.id === group)?.title || group;
         heading.append(title);
-        root.append(heading);
+        target.append(heading);
       }
       if (entries.length) {
-        renderPluginCards(entries, root, () =>
+        renderPluginCards(entries, target, () =>
           renderPluginCategoryWorkspace(workspace, group, root),
         );
       }
@@ -371,10 +409,10 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
   ) {
     const firewallSettings = document.createElement('section');
     firewallSettings.className = 'network-firewall-settings';
-    root.append(firewallSettings);
+    target.append(firewallSettings);
     renderServerNetwork(firewallSettings).catch((error) =>
       renderPluginError(firewallSettings, error),
     );
   }
-  renderPluginCards(pages, root, () => renderPluginCategoryWorkspace(workspace, section, root));
+  renderPluginCards(pages, target, () => renderPluginCategoryWorkspace(workspace, section, root));
 }
