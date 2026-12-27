@@ -3525,6 +3525,20 @@ object.file-media-preview__content {
   margin: 4px 6px;
   background: var(--border);
 }
+.folder-appearance-box {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.folder-appearance-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
 .file-places {
   display: grid;
   align-self: start;

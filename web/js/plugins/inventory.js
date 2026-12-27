@@ -167,6 +167,19 @@ export async function renderPluginInventory(pluginId, operations, target) {
   // The inventory's Add item control is the canonical entry point for create
   // operations. Do not repeat the same form again below as an action card.
   for (const command of addCommands) handledCommandIds.add(command.id);
+  const storageFilesystems =
+    pluginId === 'storage.core'
+      ? (results.find(([op]) => op.id === 'list_filesystems')?.[1] || []).filter(
+          (r) => r && typeof r === 'object',
+        )
+      : [];
+  const storageDevices =
+    pluginId === 'storage.core'
+      ? (results.find(([op]) => op.id === 'list_devices')?.[1] || []).filter(
+          (r) => r && typeof r === 'object',
+        )
+      : [];
+
   for (const [operation, result] of results) {
     let records = Array.isArray(result)
       ? result
@@ -174,7 +187,28 @@ export async function renderPluginInventory(pluginId, operations, target) {
         ? [result]
         : [];
     if (pluginId === 'storage.core' && operation.id === 'list_filesystems') {
+      if (storageDevices.length) continue;
       records = records.filter((record) => record?.managed_workloads === true);
+    }
+    if (
+      pluginId === 'storage.core' &&
+      operation.id === 'list_devices' &&
+      storageFilesystems.length
+    ) {
+      records = records.map((dev) => {
+        const fs = storageFilesystems.find((f) => {
+          const src = String(f.device_source || f.source || f.device || '');
+          return src && src.includes(String(dev.id || ''));
+        });
+        return fs
+          ? {
+              ...dev,
+              label: fs.label || fs.description || fs.mountpoint || dev.label || dev.model,
+              mountpoint: fs.mountpoint || fs.mount_path,
+              filesystem: fs.filesystem,
+            }
+          : dev;
+      });
     }
     const section = document.createElement('section');
     section.className = 'plugin-inventory-section';
@@ -257,10 +291,10 @@ export async function renderPluginInventory(pluginId, operations, target) {
           identity.append(icon(diskIcon));
           const text = document.createElement('span');
           const title = document.createElement('strong');
-          const diskLabel = record.model || record.label || record.product;
+          const diskLabel = record.label || record.model || record.product || record.mountpoint;
           title.textContent =
             isDiskRecord && diskLabel
-              ? `${diskLabel} (${summary.title})`
+              ? `${diskLabel} · ${diskTypeLabel}`
               : isDiskRecord
                 ? `${summary.title} · ${diskTypeLabel}`
                 : summary.title;

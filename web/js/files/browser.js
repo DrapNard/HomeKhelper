@@ -186,7 +186,9 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
   const entries = await fileOperation('list', { path: state.fileBrowserPath });
   const query = state.fileBrowserQuery.trim().toLocaleLowerCase();
   const visibleEntries = entries.filter(
-    (entry) => state.fileShowHidden || !entry.name.startsWith('.'),
+    (entry) =>
+      state.fileShowHidden ||
+      (!entry.name.startsWith('.') && entry.name.toLowerCase() !== 'desktop.ini'),
   );
   const matchingEntries = visibleEntries.filter(
     (entry) => !query || entry.name.toLocaleLowerCase().includes(query),
@@ -255,7 +257,12 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     row.title = `Open ${entry.name}; press Shift+F10 for actions`;
     const iconWrap = document.createElement('span');
     iconWrap.className = 'file-row-icon';
-    iconWrap.append(icon(fileIconName(entry)));
+    iconWrap.append(
+      icon(entry.directory && entry.folder_icon ? entry.folder_icon : fileIconName(entry)),
+    );
+    if (entry.directory && entry.folder_color) {
+      iconWrap.style.color = entry.folder_color;
+    }
     const label = document.createElement('span');
     label.textContent = entry.name;
     const detail = document.createElement('small');
@@ -463,6 +470,7 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     }
     const loadExplorerHomeData = async () => {
       const mounts = [];
+      const seenKeys = new Set();
       for (const [pluginId, contribution] of filePlaces) {
         const result = await optionalJson(
           `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(contribution.operation)}`,
@@ -478,8 +486,51 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
           : result?.mounts || result?.volumes || result?.places || result?.items || [];
         if (Array.isArray(entries) && entries.length) {
           for (const entry of entries) {
+            const key = String(
+              entry.mount_path || entry.mountpoint || entry.id || entry.label || '',
+            );
+            if (key) seenKeys.add(key);
             mounts.push({ ...entry, _pluginId: pluginId, icon: contribution.icon || 'storage' });
           }
+        }
+      }
+      if (state.visiblePluginIds?.has('storage.core')) {
+        const [fsResult, devResult] = await Promise.all([
+          optionalJson('/api/v1/plugins/storage.core/operations/list_filesystems', [], {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          }),
+          optionalJson('/api/v1/plugins/storage.core/operations/list_devices', [], {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          }),
+        ]);
+        const fsList = Array.isArray(fsResult) ? fsResult : [];
+        const devList = Array.isArray(devResult) ? devResult : [];
+        const findDevice = (fs) =>
+          devList.find((d) => {
+            const src = String(fs.device_source || fs.source || fs.device || '');
+            return src && (src.includes(String(d.id || '')) || String(d.id || '') === src);
+          });
+        for (const fs of fsList) {
+          const mp = fs.mountpoint || fs.mount_path || fs.target || '';
+          const key = String(mp || fs.id || fs.label || '');
+          if (key && seenKeys.has(key)) continue;
+          if (key) seenKeys.add(key);
+          const dev = findDevice(fs);
+          const idText = String(dev?.id || fs.device_source || fs.id || '').toLowerCase();
+          const isNvme = idText.includes('nvme');
+          const isRot = dev?.rotational === true || String(dev?.rotational).toLowerCase() === 'yes';
+          const diskIcon = isNvme ? 'nvme' : dev ? (isRot ? 'hdd' : 'ssd') : 'storage';
+          const label = fs.label || fs.description || mp || dev?.model || fs.id || 'Mounted volume';
+          mounts.push({
+            ...fs,
+            label,
+            icon: diskIcon,
+            _pluginId: 'storage.core',
+          });
         }
       }
       for (const entry of mounts) {

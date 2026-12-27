@@ -261,6 +261,14 @@ impl Plugin for FilesPlugin {
                 capability: "files.write".into(),
                 input_example: serde_json::json!({"path":"notes/hello.txt"}),
             },
+            PluginOperation {
+                id: "set_folder_appearance".into(),
+                title: "Set folder appearance".into(),
+                description: "Set folder color and icon metadata across Linux (.directory), Windows (desktop.ini), and macOS.".into(),
+                kind: OperationKind::Command,
+                capability: "files.write".into(),
+                input_example: serde_json::json!({"path":"documents","color":"#7c6bff","icon":"folder"}),
+            },
         ]
     }
     fn operation_resource(&self, operation: &str, input: &serde_json::Value) -> Result<String> {
@@ -315,12 +323,19 @@ impl Plugin for FilesPlugin {
                         .ok()
                         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                         .map_or(0, |duration| duration.as_secs());
+                    let (folder_color, folder_icon) = if m.is_dir() {
+                        read_folder_appearance(&e.path())
+                    } else {
+                        (None, None)
+                    };
                     out.push(serde_json::json!({
                         "name": e.file_name().to_string_lossy(),
                         "directory": m.is_dir(),
                         "bytes": m.len(),
                         "modified_unix": modified_unix,
                         "readonly": m.permissions().readonly(),
+                        "folder_color": folder_color,
+                        "folder_icon": folder_icon,
                     }));
                 }
                 Ok(serde_json::Value::Array(out))
@@ -413,9 +428,110 @@ impl Plugin for FilesPlugin {
                 };
                 Ok(serde_json::json!({"removed":rel}))
             }
+            "set_folder_appearance" => {
+                let dir = self.path(rel, false)?;
+                if !dir.is_dir() {
+                    return Err(anyhow!("target path must be an existing directory"));
+                }
+                let color = input
+                    .get("color")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let icon_name = input
+                    .get("icon")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !color.is_empty()
+                    && (color.len() != 7
+                        || !color.starts_with('#')
+                        || !color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit))
+                {
+                    return Err(anyhow!("folder color must be a #RRGGBB hex value"));
+                }
+                if !icon_name.is_empty()
+                    && (icon_name.len() > 32
+                        || !icon_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                {
+                    return Err(anyhow!("folder icon name is invalid"));
+                }
+                write_folder_appearance(&dir, color, icon_name)?;
+                Ok(serde_json::json!({
+                    "path": rel,
+                    "color": color,
+                    "icon": icon_name,
+                }))
+            }
             _ => Err(anyhow!("unknown operation {op}")),
         }
     }
+}
+
+fn read_folder_appearance(dir: &Path) -> (Option<String>, Option<String>) {
+    let sidecar = dir.join(".homekhelper-folder.json");
+    if let Ok(raw) = fs::read_to_string(&sidecar)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let color = parsed
+            .get("color")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let icon = parsed
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return (color, icon);
+    }
+    (None, None)
+}
+
+fn kde_folder_icon_for_color(color: &str, icon_name: &str) -> String {
+    if !icon_name.is_empty() && icon_name != "folder" {
+        return format!("folder-{icon_name}");
+    }
+    match color.to_ascii_lowercase().as_str() {
+        "#3b82f6" => "folder-blue".into(),
+        "#10b981" => "folder-green".into(),
+        "#f59e0b" => "folder-yellow".into(),
+        "#ef4444" | "#f43f5e" => "folder-red".into(),
+        "#7c6bff" | "#8b5cf6" => "folder-violet".into(),
+        "#06b6d4" => "folder-cyan".into(),
+        _ => "folder".into(),
+    }
+}
+
+fn write_folder_appearance(dir: &Path, color: &str, icon_name: &str) -> Result<()> {
+    let sidecar = dir.join(".homekhelper-folder.json");
+    let kde_file = dir.join(".directory");
+    let win_file = dir.join("desktop.ini");
+    if color.is_empty() && icon_name.is_empty() {
+        let _ = fs::remove_file(&sidecar);
+        let _ = fs::remove_file(&kde_file);
+        let _ = fs::remove_file(&win_file);
+        return Ok(());
+    }
+    let json_payload = serde_json::json!({
+        "color": color,
+        "icon": icon_name,
+    });
+    fs::write(&sidecar, serde_json::to_string_pretty(&json_payload)?)?;
+
+    let kde_icon = kde_folder_icon_for_color(color, icon_name);
+    let kde_content = format!(
+        "[Desktop Entry]\nIcon={kde_icon}\nX-HomeKhelper-Color={color}\nX-HomeKhelper-Icon={icon_name}\n"
+    );
+    fs::write(&kde_file, kde_content)?;
+
+    let win_content = format!(
+        "[.ShellClassInfo]\nIconResource=%SystemRoot%\\System32\\shell32.dll,4\nInfoTip=HomeKhelper customized folder\n[HomeKhelper]\nColor={color}\nIcon={icon_name}\n"
+    );
+    fs::write(&win_file, win_content)?;
+    Ok(())
 }
 
 #[cfg(test)]

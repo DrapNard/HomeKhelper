@@ -212,6 +212,7 @@ export function openFileContextMenu(event, root, entry, path, invoker = null) {
   }
   action('Share…', () => openManagedFileShareDialog(path, entry));
   if (entry.directory) {
+    action('Customize color & icon…', () => openFileProperties(path, entry));
     action('Backup…', () => {
       state.activeFilesPane = 'backup';
       void renderFileBrowser(root, 'backup');

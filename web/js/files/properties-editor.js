@@ -102,6 +102,70 @@ export async function openFileProperties(path, entry) {
     };
     addPermissionRule('files.read', 'Add read access');
     addPermissionRule('files.write', 'Add write access');
+    if (entry.directory) {
+      const appearBox = document.createElement('div');
+      appearBox.className = 'folder-appearance-box';
+      const appearTitle = document.createElement('strong');
+      appearTitle.textContent = 'Folder appearance (Windows / macOS / Linux)';
+      const colorRow = document.createElement('div');
+      colorRow.className = 'folder-appearance-row';
+      const colorInput = document.createElement('input');
+      colorInput.type = 'color';
+      colorInput.value = entry.folder_color || '#7c6bff';
+      colorInput.setAttribute('aria-label', 'Folder color');
+      const iconSelect = ui.selectField(
+        'Folder icon',
+        'folder-appearance-icon',
+        [
+          ['folder', 'Default folder'],
+          ['archive', 'Archive / Backups'],
+          ['image', 'Photos / Media'],
+          ['document', 'Documents'],
+          ['code', 'Code / Projects'],
+          ['storage', 'Storage / Data'],
+          ['shield', 'Private / Security'],
+          ['users', 'Shared'],
+        ],
+        { value: entry.folder_icon || 'folder' },
+      );
+      const applyBtn = ui.button('Apply appearance', {
+        variant: 'secondary',
+        size: 'small',
+        onClick: async () => {
+          try {
+            await fileOperation('set_folder_appearance', {
+              path,
+              color: colorInput.value,
+              icon: iconSelect.querySelector('select').value,
+            });
+            toast('Folder appearance updated (.directory & desktop.ini)');
+            dialog.close();
+            const page = document.querySelector('#plugin-page');
+            if (page) void renderFileBrowser(page, 'file');
+          } catch (err) {
+            toast(errorMessage(err, 'Could not update folder appearance.'));
+          }
+        },
+      });
+      const resetBtn = ui.button('Reset', {
+        variant: 'ghost',
+        size: 'small',
+        onClick: async () => {
+          try {
+            await fileOperation('set_folder_appearance', { path, color: '', icon: '' });
+            toast('Folder appearance reset');
+            dialog.close();
+            const page = document.querySelector('#plugin-page');
+            if (page) void renderFileBrowser(page, 'file');
+          } catch (err) {
+            toast(errorMessage(err, 'Could not reset folder appearance.'));
+          }
+        },
+      });
+      colorRow.append(colorInput, iconSelect, applyBtn, resetBtn);
+      appearBox.append(appearTitle, colorRow);
+      root.append(appearBox);
+    }
     const backupBtn = ui.button(entry.directory ? 'Backup this folder' : 'Backup this file', {
       variant: 'secondary',
       icon: 'archive',
