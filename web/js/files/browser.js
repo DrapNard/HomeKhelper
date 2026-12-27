@@ -1,5 +1,6 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { renderPluginError } from '../admin/management-sections.js';
+import { renderSharedFileBrowser } from './shared-browser.js';
 import { optionalJson } from '../core/api.js';
 import { fileTabStates, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
@@ -433,8 +434,12 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     state.activeFilesPane = 'home';
     renderFileBrowser(root, 'home').catch((error) => renderPluginError(root, error));
   };
+  const isAdmin = state.currentSubject?.roles?.includes('administrator') === true;
+  const canAccessManaged = isAdmin || state.visiblePluginIds?.has('files.core') === true;
   places.append(homeBtn);
-  place('Managed data', '', 'folder', true);
+  if (canAccessManaged) {
+    place('Managed data', '', 'folder', true);
+  }
   for (const favorite of state.fileFavorites) {
     const favPath = typeof favorite === 'string' ? favorite : favorite.path;
     const favName =
@@ -498,9 +503,77 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         );
       devicesHost.append(storageBtn);
     }
+    const openTargetSpace = (target) => {
+      const targetPath = target.mount_path || target.mountpoint || target._mp || target.path || '';
+      if (targetPath && isAdmin && state.visiblePluginIds?.has('files.host')) {
+        state.hostFileBrowserPath = targetPath;
+        state.activeFilesPane = 'files.host';
+        renderFileBrowser(root, 'files.host').catch((error) => renderPluginError(root, error));
+        return;
+      }
+      if (targetPath) {
+        state.sharedFileBrowserRoot = targetPath;
+        state.sharedFileBrowserPath = targetPath;
+        state.sharedFileBrowserLabel =
+          target.subvolume_name || target.label || target.name || targetPath;
+        state.sharedFileBrowserReadOnly =
+          target.acl_read_only === true || target.read_only === true;
+        state.activeFilesPane = 'shared';
+        renderFileBrowser(root, 'shared').catch((error) => renderPluginError(root, error));
+        return;
+      }
+      openInlineSection(
+        `plugin:${target._pluginId || 'storage.core'}`,
+        null,
+        (host) => void renderPluginWorkspace(target._pluginId || 'storage.core', host),
+      );
+    };
+
     const loadExplorerHomeData = async () => {
       const mounts = [];
+      const folders = [];
       const seenKeys = new Set();
+      const spaces = await optionalJson('/api/v1/files/spaces', null);
+      if (spaces && Array.isArray(spaces.filesystems)) {
+        const devList = Array.isArray(spaces.devices) ? spaces.devices : [];
+        const fsList = spaces.filesystems;
+        const findDevice = (fs) =>
+          devList.find((d) => {
+            const src = String(fs.device_source || fs.source || fs.device || '');
+            return src && (src.includes(String(d.id || '')) || String(d.id || '') === src);
+          });
+        for (const fs of fsList) {
+          const mp = fs.mountpoint || fs.mount_path || fs.target || '';
+          const key = String(mp || fs.id || fs.label || '');
+          if (key && seenKeys.has(key)) continue;
+          if (key) seenKeys.add(key);
+          const dev = findDevice(fs);
+          const idText = String(dev?.id || fs.device_source || fs.id || '').toLowerCase();
+          const isNvme = idText.includes('nvme');
+          const isRot = dev?.rotational === true || String(dev?.rotational).toLowerCase() === 'yes';
+          const diskIcon = isNvme ? 'nvme' : dev ? (isRot ? 'hdd' : 'ssd') : 'storage';
+          const label = fs.label || fs.description || mp || dev?.model || fs.id || 'Mounted volume';
+          mounts.push({
+            ...fs,
+            label,
+            icon: diskIcon,
+            _diskId: dev?.id || null,
+            _diskSizeBytes: dev?.size_bytes ?? null,
+            _pluginId: 'storage.core',
+          });
+        }
+        mounts._devices = devList;
+        if (Array.isArray(spaces.folders)) {
+          folders.push(...spaces.folders);
+        }
+        mounts._folders = folders;
+        return mounts;
+      }
+      if (!isAdmin) {
+        mounts._devices = [];
+        mounts._folders = [];
+        return mounts;
+      }
       for (const [pluginId, contribution] of filePlaces) {
         const result = await optionalJson(
           `/api/v1/plugins/${encodeURIComponent(pluginId)}/operations/${encodeURIComponent(contribution.operation)}`,
@@ -612,18 +685,10 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         mounts._devices = devList;
       }
       const volumeTree = buildVolumeSubvolTree(mounts, mounts._devices || []);
+      const sharedFolders = Array.isArray(mounts._folders) ? mounts._folders : [];
       for (const entry of volumeTree) {
         const node = createSidebarDeviceTreeNode(entry, {
-          onOpen: (target) =>
-            openInlineSection(
-              `plugin:${target._pluginId || entry._pluginId || 'storage.core'}`,
-              null,
-              (host) =>
-                void renderPluginWorkspace(
-                  target._pluginId || entry._pluginId || 'storage.core',
-                  host,
-                ),
-            ),
+          onOpen: (target) => openTargetSpace(target),
           onProperties: (target) =>
             openVolumePropertiesDialog(target, {
               onBackup: () =>
@@ -644,6 +709,29 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
               renderPluginCategoryWorkspace('files', 'shares', host),
             ),
         });
+        devicesHost.append(node);
+      }
+      for (const folder of sharedFolders) {
+        const node = createSidebarDeviceTreeNode(
+          {
+            ...folder,
+            id: folder.path,
+            label: folder.name,
+            mount_path: folder.path,
+            icon: 'folder',
+            isFolder: true,
+          },
+          {
+            onOpen: (target) => openTargetSpace(target),
+            onProperties: (target) =>
+              openVolumePropertiesDialog(target, {
+                onBackup: () =>
+                  openInlineSection('backup', null, (host) =>
+                    renderPluginCategoryWorkspace('files', 'backup', host),
+                  ),
+              }),
+          },
+        );
         devicesHost.append(node);
       }
       if (!mounts.length && filePlaces.length) {
@@ -695,6 +783,9 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         renderExplorerHome(paneHost, {
           mounts,
           volumeTree,
+          folders: sharedFolders,
+          isAdmin,
+          canAccessManaged,
           shares: Array.isArray(shares) ? shares : shares?.shares || [],
           favorites: state.fileFavorites || [],
           recent: getRecentExplorerItems(),
@@ -733,12 +824,7 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
                 .catch((error) => renderPluginError(root, error));
             }
           },
-          onOpenVolume: (volume) =>
-            openInlineSection(
-              `plugin:${volume._pluginId || 'storage.mounts'}`,
-              null,
-              (host) => void renderPluginWorkspace(volume._pluginId || 'storage.mounts', host),
-            ),
+          onOpenVolume: (volume) => openTargetSpace(volume),
           onOpenVolumeProperties: (volume) =>
             openVolumePropertiesDialog(volume, {
               onBackup: () =>
@@ -792,6 +878,9 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     if (!filePlaces.length && !hasStorageSection) {
       renderExplorerHome(paneHost, {
         mounts: [],
+        folders: [],
+        isAdmin,
+        canAccessManaged,
         shares: [],
         favorites: state.fileFavorites || [],
         recent: getRecentExplorerItems(),
@@ -812,6 +901,9 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
   } else if (state.activeFilesPane === 'files.host') {
     heading.hidden = true;
     void renderPluginWorkspace('files.host', paneHost);
+  } else if (state.activeFilesPane === 'shared') {
+    heading.hidden = true;
+    void renderSharedFileBrowser(paneHost);
   } else {
     heading.hidden = true;
     renderPluginCategoryWorkspace('files', state.activeFilesPane, paneHost);

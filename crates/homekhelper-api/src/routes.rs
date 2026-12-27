@@ -126,6 +126,20 @@ pub fn router(state: ApiState) -> Router {
             "/api/v1/policy/rules/{id}",
             put(replace_acl_rule).delete(delete_acl_rule),
         )
+        .route(
+            "/api/v1/storage/quotas",
+            get(list_storage_quotas).post(upsert_storage_quota),
+        )
+        .route(
+            "/api/v1/storage/quotas/{id}",
+            delete(delete_storage_quota),
+        )
+        .route("/api/v1/files/spaces", get(file_spaces))
+        .route("/api/v1/files/shared/list", post(shared_files_list))
+        .route("/api/v1/files/shared/read_text", post(shared_files_read_text))
+        .route("/api/v1/files/shared/write_text", post(shared_files_write_text))
+        .route("/api/v1/files/shared/mkdir", post(shared_files_mkdir))
+        .route("/api/v1/files/shared/download", get(shared_files_download))
         .route("/api/v1/plugins", get(plugins))
         .route(
             "/api/v1/generations/jobs",

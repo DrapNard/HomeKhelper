@@ -86,14 +86,49 @@ export function buildVolumeSubvolTree(mounts = [], devices = []) {
       dev.label ||
       dev.model ||
       `${isNvme ? 'NVMe SSD' : isRot ? 'HDD' : 'SSD'} (${devId})`;
+    if (matching.length === 1) {
+      const single = matching[0];
+      const singleLabel =
+        single.subvolume_name ||
+        (single.label && !String(single.label).startsWith('/') ? single.label : null) ||
+        primaryLabel;
+      roots.push({
+        ...single,
+        id: devId,
+        label: singleLabel,
+        icon: diskIcon,
+        mount_path: single.mount_path || single.mountpoint || single._mp,
+        total_bytes: single.total_bytes ?? dev.size_bytes ?? 0,
+        used_bytes: single.used_bytes,
+        free_bytes: single.free_bytes ?? single.available_bytes,
+        _pluginId: single._pluginId || 'storage.core',
+        _subvols: [],
+      });
+      continue;
+    }
+
+    const quotaSubvols = matching.filter((m) => Number(m.quota_bytes) > 0);
     const usageSource = rankedMatching.find((m) => Number(m.total_bytes || m.size_bytes) > 0);
+    const diskTotal =
+      quotaSubvols.length > 0
+        ? quotaSubvols.reduce((acc, m) => acc + Number(m.total_bytes || m.quota_bytes || 0), 0)
+        : (usageSource?.total_bytes ?? dev.size_bytes ?? 0);
+    const diskUsed =
+      quotaSubvols.length > 0
+        ? quotaSubvols.reduce((acc, m) => acc + Number(m.used_bytes || 0), 0)
+        : usageSource?.used_bytes;
+    const diskFree =
+      quotaSubvols.length > 0
+        ? quotaSubvols.reduce((acc, m) => acc + Number(m.free_bytes || 0), 0)
+        : (usageSource?.free_bytes ?? usageSource?.available_bytes);
+
     roots.push({
       id: devId,
       label: primaryLabel,
       icon: diskIcon,
-      total_bytes: usageSource?.total_bytes ?? dev.size_bytes ?? 0,
-      used_bytes: usageSource?.used_bytes,
-      free_bytes: usageSource?.free_bytes ?? usageSource?.available_bytes,
+      total_bytes: diskTotal,
+      used_bytes: diskUsed,
+      free_bytes: diskFree,
       _pluginId: 'storage.core',
       _subvols: matching.map((m) => ({
         ...m,
@@ -265,14 +300,17 @@ export function createSidebarDeviceTreeNode(
     labelNode.className = 'file-place-device-label';
     labelNode.textContent = itemLabel;
     top.append(icon(isSub ? 'folder' : item.icon || 'storage'), labelNode);
-    if (!isSub && usage.ratio !== null) {
+    const showUsage =
+      (!isSub && !item.isFolder && usage.ratio !== null) ||
+      (Number(item.quota_bytes) > 0 && usage.ratio !== null);
+    if (showUsage) {
       const pct = document.createElement('small');
       pct.className = 'file-place-device-pct';
       pct.textContent = `${Math.round(usage.ratio * 100)}%`;
       top.append(pct);
     }
     btn.append(top);
-    if (!isSub && usage.ratio !== null) {
+    if (showUsage) {
       const bar = document.createElement('span');
       bar.className = 'file-device-meter';
       const fill = document.createElement('span');
@@ -317,6 +355,9 @@ export function renderExplorerHome(
   {
     mounts = [],
     volumeTree = null,
+    folders = [],
+    isAdmin = true,
+    canAccessManaged = true,
     shares = [],
     favorites = [],
     recent = [],
@@ -422,7 +463,7 @@ export function renderExplorerHome(
     name.textContent = label;
     info.append(name);
 
-    if (ratio !== null) {
+    if (ratio !== null && (!drive.isFolder || Number(drive.quota_bytes) > 0)) {
       const meter = document.createElement('div');
       meter.className = 'explorer-volume-meter';
       const fill = document.createElement('span');
@@ -438,7 +479,9 @@ export function renderExplorerHome(
       detail.className = 'hint';
       detail.textContent = isManaged
         ? 'HomeKhelper primary file store'
-        : drive.filesystem || mountPath || 'Mounted volume';
+        : drive.isFolder
+          ? mountPath || 'Shared folder'
+          : drive.filesystem || mountPath || 'Mounted volume';
       info.append(detail);
     }
 
@@ -485,9 +528,31 @@ export function renderExplorerHome(
     volumeGrid.replaceChildren();
     if (!selectedDisk) {
       crumb.append(document.createTextNode('This PC'));
-      drivesSummary.textContent = `Devices and drives (${disks.length + 1})`;
-      volumeGrid.append(makeDriveTile({}, { isManaged: true }));
+      const totalItems = (isAdmin || canAccessManaged ? 1 : 0) + disks.length + folders.length;
+      drivesSummary.textContent = `Devices and drives (${totalItems})`;
+      if (!isAdmin && !canAccessManaged && !disks.length && !folders.length) {
+        const restricted = document.createElement('p');
+        restricted.className = 'empty-state';
+        restricted.textContent =
+          'File and disk access is restricted to system administrators by default. Ask an administrator to grant an ACL rule for a volume or folder.';
+        volumeGrid.append(restricted);
+        return;
+      }
+      if (isAdmin || canAccessManaged) {
+        volumeGrid.append(makeDriveTile({}, { isManaged: true }));
+      }
       for (const disk of disks) volumeGrid.append(makeDriveTile(disk));
+      for (const folder of folders) {
+        volumeGrid.append(
+          makeDriveTile({
+            ...folder,
+            label: folder.name,
+            mount_path: folder.path,
+            icon: 'folder',
+            isFolder: true,
+          }),
+        );
+      }
       return;
     }
     const backBtn = ui.button('This PC', {

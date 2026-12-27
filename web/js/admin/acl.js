@@ -1,8 +1,9 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { focusAdminRowAction } from './directory-users.js';
 import { renderQuickAccess } from './quick-access.js';
-import { json } from '../core/api.js';
+import { json, optionalJson } from '../core/api.js';
 import { state } from '../core/state.js';
+import { displayBytes } from '../files/core.js';
 import { errorMessage, toast } from '../shell/router.js';
 
 export function subjectLabel(subject) {
@@ -108,6 +109,93 @@ export function renderAclRules(rules) {
     actions.append(edit, remove);
     row.append(description, actions);
     root.append(row);
+  }
+
+  const quotaSection = document.createElement('section');
+  quotaSection.className = 'storage-quotas-section';
+  root.append(quotaSection);
+  void renderStorageQuotasSection(quotaSection);
+}
+
+async function renderStorageQuotasSection(container) {
+  const quotas = await optionalJson('/api/v1/storage/quotas', []);
+  container.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'section-title';
+  const title = document.createElement('h2');
+  title.textContent = 'Storage quotas (volumes & folders)';
+  heading.append(title);
+  container.append(heading);
+
+  const form = document.createElement('form');
+  form.className = 'ui-inline setting-row';
+  const kind = document.createElement('select');
+  kind.className = 'ui-field-control';
+  kind.innerHTML = '<option value="user">user</option><option value="group">group</option>';
+  const subjectInput = document.createElement('input');
+  subjectInput.className = 'ui-field-control';
+  subjectInput.placeholder = 'username or group';
+  subjectInput.required = true;
+  const pathInput = document.createElement('input');
+  pathInput.className = 'ui-field-control';
+  pathInput.placeholder = '/mnt/avali/GTA';
+  pathInput.required = true;
+  const gibInput = document.createElement('input');
+  gibInput.className = 'ui-field-control';
+  gibInput.type = 'number';
+  gibInput.min = '1';
+  gibInput.step = '1';
+  gibInput.placeholder = 'GiB';
+  gibInput.required = true;
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'submit';
+  saveBtn.className = 'ui-button ui-button--primary';
+  saveBtn.textContent = 'Set quota';
+  form.append(kind, subjectInput, pathInput, gibInput, saveBtn);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const gib = Number(gibInput.value);
+    if (!Number.isFinite(gib) || gib <= 0) return;
+    try {
+      await json('/api/v1/storage/quotas', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          subject_kind: kind.value,
+          subject_value: subjectInput.value.trim(),
+          path: pathInput.value.trim(),
+          quota_bytes: Math.round(gib * 1024 * 1024 * 1024),
+        }),
+      });
+      toast('Storage quota saved');
+      await renderStorageQuotasSection(container);
+    } catch (err) {
+      toast(errorMessage(err, 'Failed to save quota.'));
+    }
+  };
+  container.append(form);
+
+  for (const quota of Array.isArray(quotas) ? quotas : []) {
+    const row = document.createElement('div');
+    row.className = 'setting-row';
+    const [[qKind, qVal]] = Object.entries(quota.subject || {});
+    const label = document.createElement('span');
+    label.textContent = `${qKind}:${qVal} · ${quota.path} · ${displayBytes(quota.quota_bytes)}`;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'ui-button ui-button--danger';
+    del.textContent = 'Remove';
+    del.onclick = async () => {
+      try {
+        await json(`/api/v1/storage/quotas/${encodeURIComponent(quota.id)}`, { method: 'DELETE' });
+        toast('Quota removed');
+        await renderStorageQuotasSection(container);
+      } catch (err) {
+        toast(errorMessage(err, 'Failed to remove quota.'));
+      }
+    };
+    row.append(label, del);
+    container.append(row);
   }
 }
 
