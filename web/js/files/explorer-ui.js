@@ -74,12 +74,19 @@ export function buildVolumeSubvolTree(mounts = [], devices = []) {
       return m._diskId === devId || (src && src.includes(devId));
     });
     for (const m of matching) assigned.add(m);
+    const rankedMatching = [...matching].sort((a, b) => {
+      if (a._mp === '/' && b._mp !== '/') return -1;
+      if (b._mp === '/' && a._mp !== '/') return 1;
+      return (
+        Number(b.total_bytes || b.size_bytes || 0) - Number(a.total_bytes || a.size_bytes || 0)
+      );
+    });
     const primaryLabel =
-      dev.model ||
-      matching.find((m) => m.label && !String(m.label).startsWith('/'))?.label ||
+      rankedMatching.find((m) => m.label && !String(m.label).startsWith('/'))?.label ||
       dev.label ||
+      dev.model ||
       `${isNvme ? 'NVMe SSD' : isRot ? 'HDD' : 'SSD'} (${devId})`;
-    const usageSource = matching.find((m) => Number(m.total_bytes || m.size_bytes) > 0);
+    const usageSource = rankedMatching.find((m) => Number(m.total_bytes || m.size_bytes) > 0);
     roots.push({
       id: devId,
       label: primaryLabel,

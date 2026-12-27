@@ -50,6 +50,7 @@ pub struct StorageFilesystem {
     /// Btrfs policy is prefixed with `force:` (for example, `force:zstd:3`). This is not the
     /// per-subvolume policy used for managed application data.
     pub active_mount_compression: Option<String>,
+    pub label: Option<String>,
     pub total_bytes: Option<u64>,
     pub used_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
@@ -298,6 +299,7 @@ fn filesystem_inventory_from_mountinfo(input: &str) -> Vec<StorageFilesystem> {
             subvolumes,
             read_only: Some(mount_options.contains(&"ro")),
             active_mount_compression,
+            label: None,
             total_bytes: None,
             used_bytes: None,
             free_bytes: None,
@@ -389,9 +391,28 @@ fn statvfs_usage(mount_path: &str) -> Option<(u64, u64, u64)> {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_partition_labels() -> std::collections::HashMap<String, String> {
+    let mut labels = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/dev/disk/by-label") else {
+        return labels;
+    };
+    for entry in entries.flatten() {
+        let label = entry.file_name().to_string_lossy().into_owned();
+        if label.is_empty() {
+            continue;
+        }
+        if let Ok(target) = std::fs::canonicalize(entry.path()) {
+            labels.insert(target.to_string_lossy().into_owned(), label);
+        }
+    }
+    labels
+}
+
+#[cfg(target_os = "linux")]
 fn filesystem_inventory() -> Result<Vec<StorageFilesystem>> {
     let mut filesystems =
         filesystem_inventory_from_mountinfo(&std::fs::read_to_string("/proc/self/mountinfo")?);
+    let partition_labels = linux_partition_labels();
     for fs in &mut filesystems {
         let is_pseudo = matches!(
             fs.filesystem_type.as_str(),
@@ -425,6 +446,13 @@ fn filesystem_inventory() -> Result<Vec<StorageFilesystem>> {
             || fs.mount_path.starts_with("/run")
         {
             continue;
+        }
+        if let Some(label) = partition_labels.get(&fs.source).or_else(|| {
+            std::fs::canonicalize(&fs.source)
+                .ok()
+                .and_then(|resolved| partition_labels.get(&resolved.to_string_lossy().into_owned()))
+        }) {
+            fs.label = Some(label.clone());
         }
         if let Some((total, used, free)) = statvfs_usage(&fs.mount_path) {
             fs.total_bytes = Some(total);
@@ -619,6 +647,7 @@ fn filesystem_inventory() -> Result<Vec<StorageFilesystem>> {
                 subvolumes: false,
                 read_only: volume["ReadOnlyVolume"].as_bool(),
                 active_mount_compression: None,
+                label: None,
                 total_bytes: None,
                 used_bytes: None,
                 free_bytes: None,
