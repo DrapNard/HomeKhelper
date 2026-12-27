@@ -212,7 +212,13 @@ export function openFileContextMenu(event, root, entry, path, invoker = null) {
   action(
     'Delete',
     async () => {
-      if (!window.confirm(`Delete ${entry.name}? This cannot be undone.`)) return;
+      if (
+        !(await ui.confirm('Delete item', `Delete ${entry.name}? This cannot be undone.`, {
+          confirmLabel: 'Delete',
+          danger: true,
+        }))
+      )
+        return;
       try {
         await fileOperation('remove', { path });
         toast('Item deleted');

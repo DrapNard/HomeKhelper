@@ -335,7 +335,13 @@ export async function renderAppsManager(root) {
     remove.className = 'ui-button ui-button--danger';
     remove.textContent = 'Remove';
     remove.onclick = async () => {
-      if (!window.confirm(`Remove the ${app.name} launcher? The app itself is not deleted.`))
+      if (
+        !(await ui.confirm(
+          'Remove launcher',
+          `Remove the ${app.name} launcher? The app itself is not deleted.`,
+          { confirmLabel: 'Remove', danger: true },
+        ))
+      )
         return;
       remove.disabled = true;
       try {
@@ -402,12 +408,19 @@ export async function renderAppsManager(root) {
     const savedHint = document.createElement('span');
     savedHint.className = 'hint';
     savedHint.textContent = 'Installed apps and definitions ready to install';
-    savedHeading.append(savedTitle, savedHint);
+    const savedSearch = document.createElement('input');
+    savedSearch.type = 'search';
+    savedSearch.className = 'ui-field-control';
+    savedSearch.placeholder = 'Filter workloads and stacks…';
+    savedSearch.setAttribute('aria-label', 'Filter workloads and stacks');
+    savedHeading.append(savedTitle, savedHint, savedSearch);
     const catalogGrid = document.createElement('section');
     catalogGrid.className = 'apps-manager-grid';
     for (const entry of catalog.sort((left, right) => left.name.localeCompare(right.name))) {
       const card = document.createElement('article');
       card.className = 'ui-card ui-animate-in app-manager-card app-manager-definition';
+      card.dataset.searchText =
+        `${entry.name} ${entry.description || ''} ${entry.package?.image || ''} ${entry.runtime || ''}`.toLowerCase();
       const installedApp = apps.find((app) => app.id === entry.id);
       const installed = Boolean(installedApp);
       const identity = document.createElement('div');
@@ -638,7 +651,13 @@ export async function renderAppsManager(root) {
       remove.className = 'ui-button ui-button--danger';
       remove.textContent = 'Remove definition';
       remove.onclick = async () => {
-        if (!window.confirm(`Remove catalog entry ${entry.name}? No workload will be deleted.`))
+        if (
+          !(await ui.confirm(
+            'Remove catalog entry',
+            `Remove catalog entry ${entry.name}? No workload will be deleted.`,
+            { confirmLabel: 'Remove', danger: true },
+          ))
+        )
           return;
         remove.disabled = true;
         try {
@@ -656,7 +675,11 @@ export async function renderAppsManager(root) {
         open.className = 'ui-button ui-button--ghost';
         open.textContent = 'Open';
         open.onclick = () => openApplication(installedApp);
-        controls.append(open);
+        const containersBtn = ui.button('Containers', {
+          variant: 'ghost',
+          onClick: () => selectAppsView('containers'),
+        });
+        controls.append(open, containersBtn);
       }
       if (!installed) controls.append(deploy);
       controls.append(edit, update, retireData, retireSources, remove);
@@ -681,6 +704,7 @@ export async function renderAppsManager(root) {
       card.className =
         'ui-card ui-card--interactive ui-animate-in app-manager-card' +
         (stack.enabled ? '' : ' disabled');
+      card.dataset.searchText = `${stack.name} ${stack.runtime || ''}`.toLowerCase();
       const name = document.createElement('strong');
       name.textContent = stack.name;
       const metadata = document.createElement('span');
@@ -769,7 +793,14 @@ export async function renderAppsManager(root) {
       remove.className = 'ui-button ui-button--danger';
       remove.textContent = 'Remove stack';
       remove.onclick = async () => {
-        if (!window.confirm(`Remove stack ${stack.name}? Workloads are left unchanged.`)) return;
+        if (
+          !(await ui.confirm(
+            'Remove stack',
+            `Remove stack ${stack.name}? Workloads are left unchanged.`,
+            { confirmLabel: 'Remove stack', danger: true },
+          ))
+        )
+          return;
         remove.disabled = true;
         try {
           // A stack may be removed as metadata while its workloads keep running. Their shared
@@ -788,6 +819,15 @@ export async function renderAppsManager(root) {
       stackGrid.append(card);
     }
     applicationsView.append(stackHeading, stackGrid);
+  }
+  const filterInput = applicationsView.querySelector('input[type="search"]');
+  if (filterInput) {
+    filterInput.oninput = () => {
+      const q = filterInput.value.trim().toLowerCase();
+      for (const card of applicationsView.querySelectorAll('.app-manager-card[data-search-text]')) {
+        card.hidden = Boolean(q && !card.dataset.searchText.includes(q));
+      }
+    };
   }
   enhancePluginTables(shell);
   root.append(shell);

@@ -270,13 +270,22 @@ export async function renderFileBrowser(root) {
       }
       if (event.key === 'Delete') {
         event.preventDefault();
-        if (!window.confirm(`Delete ${entry.name}? This cannot be undone.`)) return;
-        fileOperation('remove', { path })
-          .then(() => {
+        void (async () => {
+          if (
+            !(await ui.confirm('Delete item', `Delete ${entry.name}? This cannot be undone.`, {
+              confirmLabel: 'Delete',
+              danger: true,
+            }))
+          )
+            return;
+          try {
+            await fileOperation('remove', { path });
             toast('Item deleted');
-            return renderFileBrowser(root);
-          })
-          .catch((error) => toast(errorMessage(error, 'Could not delete this item.')));
+            await renderFileBrowser(root);
+          } catch (error) {
+            toast(errorMessage(error, 'Could not delete this item.'));
+          }
+        })();
         return;
       }
       if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;

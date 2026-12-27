@@ -159,7 +159,14 @@ export async function renderBackupsManager(root) {
     controls.className = 'app-manager-controls';
     const run = ui.button('Run now', { variant: 'ghost' });
     run.onclick = async () => {
-      if (!window.confirm(`Run ${job.name} now? This will create a backup version.`)) return;
+      if (
+        !(await ui.confirm(
+          'Run backup now',
+          `Run ${job.name} now? This will create a backup version.`,
+          { confirmLabel: 'Run now' },
+        ))
+      )
+        return;
       run.disabled = true;
       try {
         await pluginOperation('backup.core', 'run', { id: job.id });
@@ -182,7 +189,14 @@ export async function renderBackupsManager(root) {
     });
     const remove = ui.button('Remove', { variant: 'danger' });
     remove.onclick = async () => {
-      if (!window.confirm(`Remove ${job.name}? Existing backup versions are kept.`)) return;
+      if (
+        !(await ui.confirm(
+          'Remove backup job',
+          `Remove ${job.name}? Existing backup versions are kept.`,
+          { confirmLabel: 'Remove', danger: true },
+        ))
+      )
+        return;
       remove.disabled = true;
       try {
         await pluginOperation('backup.core', 'remove', { id: job.id });

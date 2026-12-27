@@ -90,7 +90,13 @@ export async function renderDnsWorkspace(root, pages) {
       const remove = ui.button('Remove', {
         variant: 'ghost',
         onClick: async () => {
-          if (!window.confirm(`Remove DNS record ${record.name || record.domain || record.id}?`))
+          if (
+            !(await ui.confirm(
+              'Remove DNS record',
+              `Remove DNS record ${record.name || record.domain || record.id}?`,
+              { confirmLabel: 'Remove', danger: true },
+            ))
+          )
             return;
           try {
             await pluginOperation(record.plugin, 'remove', { id: record.id });

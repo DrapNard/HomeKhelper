@@ -64,7 +64,14 @@ export async function renderSharesManager(root) {
     });
     const remove = ui.button('Remove', { variant: 'danger' });
     remove.onclick = async () => {
-      if (!window.confirm(`Remove the ${share.name} definition? Its files are kept.`)) return;
+      if (
+        !(await ui.confirm(
+          'Remove share',
+          `Remove the ${share.name} definition? Its files are kept.`,
+          { confirmLabel: 'Remove share', danger: true },
+        ))
+      )
+        return;
       remove.disabled = true;
       try {
         await pluginOperation('shares.core', 'remove', { id: share.id });

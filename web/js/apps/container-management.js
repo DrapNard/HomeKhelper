@@ -151,7 +151,11 @@ export async function renderContainerManagement(root, runtimeOperations, runtime
           const runAction = async (operation, label, destructive = false) => {
             if (
               destructive &&
-              !window.confirm(`Remove container ${name}? Its managed data is retained.`)
+              !(await ui.confirm(
+                'Remove container',
+                `Remove container ${name}? Its managed data is retained.`,
+                { confirmLabel: 'Remove container', danger: true },
+              ))
             )
               return;
             const button = actions.querySelector(`[data-container-action="${operation}"]`);
