@@ -15,14 +15,23 @@ export function renderSettings(
     if (!defaultNavIsAvailable(id)) continue;
     const requiredAdminEntry =
       id === 'management' && state.currentSubject?.roles?.includes('administrator');
-    const row = document.createElement('label');
+    const row = document.createElement('div');
     row.className = 'setting-row setting-row--control';
-    row.innerHTML = `<span>${label}${requiredAdminEntry ? ' · required for server administration' : ''}</span><input type="checkbox" ${prefs.nav[id] || requiredAdminEntry ? 'checked' : ''} ${requiredAdminEntry ? 'disabled' : ''}>`;
-    row.querySelector('input').onchange = (e) => {
+    const labelNode = document.createElement('label');
+    labelNode.className = 'setting-row-label';
+    const labelText = document.createElement('span');
+    labelText.textContent = `${label}${requiredAdminEntry ? ' · required for server administration' : ''}`;
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = Boolean(prefs.nav[id] || requiredAdminEntry);
+    checkbox.disabled = Boolean(requiredAdminEntry);
+    checkbox.onchange = (e) => {
       prefs.nav[id] = e.target.checked;
       save();
       renderNav();
     };
+    labelNode.append(labelText, checkbox);
+    row.append(labelNode);
     const order = document.createElement('span');
     order.className = 'customize-order';
     for (const [offset, text, title] of [

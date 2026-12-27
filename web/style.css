@@ -1526,6 +1526,18 @@ dialog form {
 .setting-row--control {
   cursor: pointer;
 }
+.setting-row-label {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+}
+.directory-row-actions {
+  display: inline-block;
+}
 .setting-row--control:focus-within {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--focus-ring);

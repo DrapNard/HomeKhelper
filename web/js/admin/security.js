@@ -80,6 +80,7 @@ export function renderApiToken(root) {
   button.textContent = 'Create API token';
   const output = document.createElement('code');
   output.tabIndex = -1;
+  output.hidden = true;
   const copy = document.createElement('button');
   copy.type = 'button';
   copy.className = 'ui-button ui-button--ghost';
@@ -106,10 +107,12 @@ export function renderApiToken(root) {
     try {
       const token = await json('/api/v1/auth/tokens', { method: 'POST', body: '{}' });
       output.textContent = token.token;
+      output.hidden = false;
       copy.hidden = false;
       toast('Copy the API token now; it will not be shown again.');
     } catch (error) {
       output.textContent = errorMessage(error, 'Could not create API token.');
+      output.hidden = false;
     } finally {
       button.disabled = false;
     }

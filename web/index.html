@@ -80,7 +80,9 @@
           </section>
           <div class="section-title">
             <h2>Apps & services</h2>
-            <button class="link-button" data-action="add-app">+ Add app</button>
+            <button class="ui-button ui-button--secondary ui-button--small" data-action="add-app">
+              + Add app
+            </button>
           </div>
           <section id="apps" class="apps-grid" aria-live="polite">
             <div class="loading-card"><span></span><span></span><span></span></div>
@@ -504,7 +506,7 @@
       <section class="account-consents">
         <div>
           <h3>API access</h3>
-          <p>Create a token for homectl or automation. The token is shown once.</p>
+          <p>Manage personal tokens for homectl and automation.</p>
         </div>
         <div id="account-api-token" class="account-consent-list"></div>
       </section>
@@ -847,6 +849,7 @@
           server.
         </p>
         <p id="reset-user-password-error" class="login-error" hidden></p>
+        <input type="hidden" name="username" autocomplete="username" />
         <label class="field-label"
           >New password<input
             name="password"

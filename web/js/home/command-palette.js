@@ -2,13 +2,14 @@
 import { prefs, state } from '../core/state.js';
 import { icon, icons, navDefaults, ui } from '../core/ui-kit.js';
 import { openApplication, refresh, renderWidgets } from './dashboard.js';
+import { workspaceSectionsFor } from '../plugins/nav.js';
 import {
   defaultNavIsAvailable,
   openAccountMenu,
   orderedNavDefaults,
   renderNav,
 } from '../shell/account-nav.js';
-import { selectView, toast } from '../shell/router.js';
+import { selectView, selectWorkspaceSection, toast } from '../shell/router.js';
 import { applyTheme, save } from '../shell/session.js';
 import { renderSettings } from '../shell/settings.js';
 import { tabDestination } from '../shell/workspace-tabs.js';
@@ -44,11 +45,26 @@ export function commandEntries() {
       open: () => openApplication(app),
     });
   }
-  // Plugin pages are navigated through their owning workspace category. Listing each
-  // plugin here repeats destinations already represented by Files, Apps, Network and
-  // Management, and turns the quick search into a second plugin sidebar.
-  // The mobile bar intentionally keeps only primary pages visible. Its More button
-  // opens this palette, so personal and account actions stay reachable on touch screens.
+  for (const [workspaceId, , workspaceLabel] of orderedNavDefaults()) {
+    if (!['files', 'apps', 'network', 'management'].includes(workspaceId)) continue;
+    if (!defaultNavIsAvailable(workspaceId)) continue;
+    for (const section of workspaceSectionsFor(workspaceId)) {
+      if (
+        section.id === workspaceId ||
+        section.id === 'overview' ||
+        section.id === 'file' ||
+        section.id === 'apps'
+      )
+        continue;
+      entries.push({
+        kind: workspaceLabel,
+        icon: section.icon || 'plug',
+        label: section.title,
+        detail: `${workspaceLabel} · ${section.title}`,
+        open: () => selectWorkspaceSection(workspaceId, section.id, section.title),
+      });
+    }
+  }
   entries.push(
     {
       kind: 'Workspace',

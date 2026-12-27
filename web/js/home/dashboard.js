@@ -366,7 +366,7 @@ export function renderWidgets(health, plugins, monitoring) {
     labelNode.textContent = contribution.title;
     const valueNode = document.createElement('div');
     valueNode.className = 'widget-value';
-    valueNode.textContent = contribution.kind || pluginId;
+    valueNode.textContent = contribution.description || 'Plugin widget';
     const detailNode = document.createElement('div');
     detailNode.className = 'widget-detail';
     const page = state.pluginUi.find(([id, item]) => id === pluginId && item.type === 'page')?.[1];

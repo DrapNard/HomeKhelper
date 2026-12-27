@@ -30,10 +30,10 @@ export function renderManagementWorkspace(root) {
   const grid = document.createElement('div');
   grid.className = 'management-overview-grid';
   const entries = [
-    ['Accounts', '/api/v1/users', 'user accounts'],
-    ['Groups', '/api/v1/groups', 'groups'],
-    ['Installed plugins', '/api/v1/plugins', 'plugins'],
-    ['Recent audit events', '/api/v1/audit', 'events'],
+    ['Accounts', '/api/v1/users', 'configured user accounts'],
+    ['Groups', '/api/v1/groups', 'configured groups'],
+    ['Installed plugins', '/api/v1/plugins', 'active & disabled plugins'],
+    ['Recent audit events', '/api/v1/audit', 'recorded audit entries'],
   ];
   for (const [title, endpoint, noun] of entries) {
     const card = ui.card([], { className: 'management-overview-card' });

@@ -438,79 +438,110 @@ export function renderDirectoryUsersTable(host, users) {
         }),
       );
     }
+    const userActions = [
+      { label: 'Manage groups', run: () => openMembershipEditor(user) },
+      { label: 'Reset password', run: () => openPasswordReset(user) },
+      {
+        label: user.enabled ? 'Disable account' : 'Enable account',
+        run: async () => {
+          if (
+            user.enabled &&
+            !(await ui.confirm(
+              'Disable account',
+              `Disable ${user.username} and revoke its sessions?`,
+              {
+                confirmLabel: 'Disable account',
+                danger: true,
+              },
+            ))
+          )
+            return;
+          try {
+            const nextEnabled = !user.enabled;
+            await patchUserAndConfirm(
+              user.username,
+              { enabled: nextEnabled },
+              (updated) => updated.enabled === nextEnabled,
+            );
+            toast(nextEnabled ? 'User enabled' : 'User disabled');
+          } catch (error) {
+            toast(errorMessage(error, 'The account could not be updated.'));
+          }
+        },
+      },
+      {
+        label: user.roles.includes('administrator') ? 'Remove administrator' : 'Make administrator',
+        run: async () => {
+          const next = !user.roles.includes('administrator');
+          if (
+            !(await ui.confirm(
+              next ? 'Grant administrator access' : 'Remove administrator access',
+              `${next ? 'Grant' : 'Remove'} administrator access ${next ? 'to' : 'from'} ${user.username}?`,
+              { confirmLabel: next ? 'Grant access' : 'Remove access', danger: !next },
+            ))
+          )
+            return;
+          try {
+            await patchUserAndConfirm(
+              user.username,
+              { administrator: next },
+              (updated) => updated.roles.includes('administrator') === next,
+            );
+            toast(next ? 'Administrator access granted' : 'Administrator access removed');
+          } catch (error) {
+            toast(errorMessage(error, 'The role could not be changed.'));
+          }
+        },
+      },
+      {
+        label: 'Edit display name',
+        run: () => openDirectoryDisplayNameEditor('user', user.username, user.display_name),
+      },
+      {
+        label: 'Delete user',
+        danger: true,
+        run: async () => {
+          if (
+            !(await ui.confirm(
+              'Delete user',
+              `Delete ${user.username}? This immediately revokes the account’s access.`,
+              { confirmLabel: 'Delete user', danger: true },
+            ))
+          )
+            return;
+          try {
+            await deleteDirectoryRecordAndConfirm('user', user.username);
+            toast('User deleted');
+          } catch (error) {
+            toast(errorMessage(error, 'The user could not be deleted.'));
+          }
+        },
+      },
+    ];
+    const more = document.createElement('details');
+    more.className = 'apps-more-actions directory-row-actions';
+    const moreSummary = document.createElement('summary');
+    moreSummary.className = 'ui-button ui-button--ghost ui-button--small';
+    moreSummary.textContent = 'Actions';
+    const moreMenu = document.createElement('div');
+    moreMenu.className = 'apps-more-menu';
+    moreMenu.setAttribute('role', 'menu');
+    for (const item of userActions) {
+      const btn = ui.button(item.label, {
+        variant: item.danger ? 'danger' : 'ghost',
+        size: 'small',
+        onClick: () => {
+          more.open = false;
+          void item.run();
+        },
+      });
+      btn.setAttribute('role', 'menuitem');
+      moreMenu.append(btn);
+    }
+    more.append(moreSummary, moreMenu);
+    badges.append(more);
     access.append(badges);
-    row.oncontextmenu = (event) =>
-      showDirectoryContextMenu(event, [
-        { label: 'Manage groups', run: () => openMembershipEditor(user) },
-        { label: 'Reset password', run: () => openPasswordReset(user) },
-        {
-          label: user.enabled ? 'Disable account' : 'Enable account',
-          run: async () => {
-            if (
-              user.enabled &&
-              !window.confirm(`Disable ${user.username} and revoke its sessions?`)
-            )
-              return;
-            try {
-              const nextEnabled = !user.enabled;
-              await patchUserAndConfirm(
-                user.username,
-                { enabled: nextEnabled },
-                (updated) => updated.enabled === nextEnabled,
-              );
-              toast(nextEnabled ? 'User enabled' : 'User disabled');
-            } catch (error) {
-              toast(errorMessage(error, 'The account could not be updated.'));
-            }
-          },
-        },
-        {
-          label: user.roles.includes('administrator')
-            ? 'Remove administrator'
-            : 'Make administrator',
-          run: async () => {
-            const next = !user.roles.includes('administrator');
-            if (
-              !window.confirm(
-                `${next ? 'Grant' : 'Remove'} administrator access ${next ? 'to' : 'from'} ${user.username}?`,
-              )
-            )
-              return;
-            try {
-              await patchUserAndConfirm(
-                user.username,
-                { administrator: next },
-                (updated) => updated.roles.includes('administrator') === next,
-              );
-              toast(next ? 'Administrator access granted' : 'Administrator access removed');
-            } catch (error) {
-              toast(errorMessage(error, 'The role could not be changed.'));
-            }
-          },
-        },
-        {
-          label: 'Edit display name',
-          run: () => openDirectoryDisplayNameEditor('user', user.username, user.display_name),
-        },
-        {
-          label: 'Delete user',
-          danger: true,
-          run: async () => {
-            if (
-              !window.confirm(
-                `Delete ${user.username}? This immediately revokes the account’s access.`,
-              )
-            )
-              return;
-            try {
-              await deleteDirectoryRecordAndConfirm('user', user.username);
-              toast('User deleted');
-            } catch (error) {
-              toast(errorMessage(error, 'The user could not be deleted.'));
-            }
-          },
-        },
-      ]);
+    row.oncontextmenu = (event) => showDirectoryContextMenu(event, userActions);
   }
   wrap.append(table);
   host.append(wrap);
@@ -614,33 +645,57 @@ export function renderDirectoryGroupsTable(host, groups) {
         onClick: () => openGroupAppearanceEditor(group),
       }),
     );
-    row.oncontextmenu = (event) =>
-      showDirectoryContextMenu(event, [
-        { label: 'Manage members', run: () => openGroupMembersEditor(group) },
-        {
-          label: 'Edit display name',
-          run: () => openDirectoryDisplayNameEditor('group', group.name, group.display_name),
+    const groupActions = [
+      { label: 'Manage members', run: () => openGroupMembersEditor(group) },
+      {
+        label: 'Edit display name',
+        run: () => openDirectoryDisplayNameEditor('group', group.name, group.display_name),
+      },
+      { label: 'Edit icon, photo and color', run: () => openGroupAppearanceEditor(group) },
+      {
+        label: 'Delete group',
+        danger: true,
+        run: async () => {
+          if (
+            !(await ui.confirm(
+              'Delete group',
+              `Delete ${group.display_name}? Its membership and group access rules will be removed.`,
+              { confirmLabel: 'Delete group', danger: true },
+            ))
+          )
+            return;
+          try {
+            await deleteDirectoryRecordAndConfirm('group', group.name);
+            toast('Group deleted');
+          } catch (error) {
+            toast(errorMessage(error, 'The group could not be deleted.'));
+          }
         },
-        { label: 'Edit icon, photo and color', run: () => openGroupAppearanceEditor(group) },
-        {
-          label: 'Delete group',
-          danger: true,
-          run: async () => {
-            if (
-              !window.confirm(
-                `Delete ${group.display_name}? Its membership and group access rules will be removed.`,
-              )
-            )
-              return;
-            try {
-              await deleteDirectoryRecordAndConfirm('group', group.name);
-              toast('Group deleted');
-            } catch (error) {
-              toast(errorMessage(error, 'The group could not be deleted.'));
-            }
-          },
+      },
+    ];
+    const groupMore = document.createElement('details');
+    groupMore.className = 'apps-more-actions directory-row-actions';
+    const groupSummary = document.createElement('summary');
+    groupSummary.className = 'ui-button ui-button--ghost ui-button--small';
+    groupSummary.textContent = 'Actions';
+    const groupMenu = document.createElement('div');
+    groupMenu.className = 'apps-more-menu';
+    groupMenu.setAttribute('role', 'menu');
+    for (const item of groupActions) {
+      const btn = ui.button(item.label, {
+        variant: item.danger ? 'danger' : 'ghost',
+        size: 'small',
+        onClick: () => {
+          groupMore.open = false;
+          void item.run();
         },
-      ]);
+      });
+      btn.setAttribute('role', 'menuitem');
+      groupMenu.append(btn);
+    }
+    groupMore.append(groupSummary, groupMenu);
+    actions.append(groupMore);
+    row.oncontextmenu = (event) => showDirectoryContextMenu(event, groupActions);
   }
   wrap.append(table);
   host.append(wrap);
