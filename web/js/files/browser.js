@@ -394,15 +394,22 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     iconName = 'folder',
     directory = true,
     fullPath = destination,
+    volumeRoot = null,
+    volumeLabel = null,
   ) => {
     const button = document.createElement('button');
     button.type = 'button';
     const isActive =
-      directory && state.activeFilesPane === 'file' && state.fileBrowserPath === destination;
+      directory &&
+      state.activeFilesPane === 'file' &&
+      state.fileBrowserPath === destination &&
+      (state.activeVolumeRoot || null) === (volumeRoot || null);
     button.className = `file-place${isActive ? ' active' : ''}`;
     if (isActive) button.setAttribute('aria-current', 'page');
     button.append(icon(iconName), document.createTextNode(label));
     button.onclick = () => {
+      state.activeVolumeRoot = volumeRoot || null;
+      state.activeVolumeLabel = volumeLabel || null;
       if (directory) {
         state.activeFilesPane = 'file';
         state.fileBrowserPath = destination;
@@ -452,12 +459,26 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     };
     places.append(managedBtn);
   }
-  for (const favorite of state.fileFavorites) {
+  for (const favorite of Array.isArray(state.fileFavorites) ? state.fileFavorites : []) {
+    if (!favorite) continue;
     const favPath = typeof favorite === 'string' ? favorite : favorite.path;
+    if (typeof favPath !== 'string') continue;
     const favName =
-      typeof favorite === 'string' ? favorite.split('/').pop() || favorite : favorite.name;
+      typeof favorite === 'string'
+        ? favPath.split('/').pop() || favPath
+        : favorite.name || favPath.split('/').pop() || favPath;
     const isDir = typeof favorite === 'string' ? true : favorite.directory !== false;
-    place(favName, favPath, isDir ? 'folder' : 'file', isDir, favPath);
+    const favVolumeRoot = typeof favorite === 'string' ? null : favorite.volumeRoot || null;
+    const favVolumeLabel = typeof favorite === 'string' ? null : favorite.volumeLabel || null;
+    place(
+      favName,
+      favPath,
+      isDir ? 'folder' : 'file',
+      isDir,
+      favPath,
+      favVolumeRoot,
+      favVolumeLabel,
+    );
   }
 
   if (state.pluginUi.some(([pluginId]) => pluginId === 'files.host')) {
@@ -775,6 +796,7 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
         }
       }
       if (state.activeFilesPane === 'home') {
+        pathbar.hidden = true;
         const shares = state.visiblePluginIds?.has('shares.core')
           ? await optionalJson('/api/v1/plugins/shares.core/operations/list', [], {
               method: 'POST',
@@ -799,6 +821,9 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
             renderFileBrowser(root, 'file').catch((error) => renderPluginError(root, error));
           },
           onOpenFavorite: (fav) => {
+            if (!fav || typeof fav.path !== 'string') return;
+            state.activeVolumeRoot = fav.volumeRoot || null;
+            state.activeVolumeLabel = fav.volumeLabel || null;
             if (fav.directory) {
               state.activeFilesPane = 'file';
               state.fileBrowserPath = fav.path;
@@ -879,6 +904,7 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
 
   if (state.activeFilesPane === 'home') {
     heading.hidden = true;
+    pathbar.hidden = true;
     if (!filePlaces.length && !hasStorageSection) {
       renderExplorerHome(paneHost, {
         mounts: [],

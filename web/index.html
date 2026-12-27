@@ -25,6 +25,10 @@
           <span data-icon="panel"></span><span class="sr-only">Collapse navigation</span>
         </button>
         <nav id="nav"></nav>
+        <div class="sidebar-tabs-split">
+          <span class="sidebar-section-label">Open tabs</span>
+          <nav id="workspace-tabs" class="workspace-tabs" aria-label="Open workspaces"></nav>
+        </div>
         <button
           id="mobile-more"
           class="nav-item mobile-more"
@@ -56,13 +60,12 @@
         </div>
       </aside>
       <main id="main-content" tabindex="-1">
-        <header>
+        <header class="sr-only">
           <div>
             <div class="eyebrow" id="page-kicker">Good evening</div>
             <h1 id="page-title">Home</h1>
           </div>
         </header>
-        <nav id="workspace-tabs" class="workspace-tabs" aria-label="Open workspaces"></nav>
         <nav
           id="workspace-sections"
           class="workspace-sections"

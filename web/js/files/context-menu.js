@@ -145,17 +145,40 @@ export function openFileContextMenu(event, root, entry, path, invoker = null) {
       action(unavailableReason, () => {}, false, true);
     }
   }
-  const favIndex = state.fileFavorites.findIndex(
-    (candidate) => (typeof candidate === 'string' ? candidate : candidate.path) === path,
+  const currentVolumeRoot = state.activeVolumeRoot || null;
+  const currentVolumeLabel = state.activeVolumeLabel || null;
+  const favIndex = (Array.isArray(state.fileFavorites) ? state.fileFavorites : []).findIndex(
+    (candidate) =>
+      candidate &&
+      (typeof candidate === 'string' ? candidate : candidate.path) === path &&
+      (typeof candidate === 'string' ? null : candidate.volumeRoot || null) === currentVolumeRoot,
   );
   const favorite = favIndex >= 0;
   action(favorite ? 'Remove from favorites' : 'Add to favorites', () => {
+    const existing = Array.isArray(state.fileFavorites) ? state.fileFavorites : [];
     state.fileFavorites = favorite
-      ? state.fileFavorites.filter(
-          (candidate) => (typeof candidate === 'string' ? candidate : candidate.path) !== path,
+      ? existing.filter(
+          (candidate) =>
+            !candidate ||
+            (typeof candidate === 'string' ? candidate : candidate.path) !== path ||
+            (typeof candidate === 'string' ? null : candidate.volumeRoot || null) !==
+              currentVolumeRoot,
         )
-      : [...state.fileFavorites, { path, name: entry.name, directory: Boolean(entry.directory) }];
-    localStorage.setItem(fileFavoritesStorageKey(), JSON.stringify(state.fileFavorites));
+      : [
+          ...existing,
+          {
+            path,
+            name: entry.name,
+            directory: Boolean(entry.directory),
+            volumeRoot: currentVolumeRoot,
+            volumeLabel: currentVolumeLabel,
+          },
+        ];
+    try {
+      localStorage.setItem(fileFavoritesStorageKey(), JSON.stringify(state.fileFavorites));
+    } catch {
+      // Ignore storage quota / privacy restrictions.
+    }
     toast(favorite ? 'Removed from favorites' : 'Added to favorites');
     renderFileBrowser(root).catch((error) => renderPluginError(root, error));
   });
