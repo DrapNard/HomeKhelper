@@ -5495,6 +5495,7 @@ mod luks_boot_and_btrfs_rescue_tests {
             let boot_dir = root.join("luks-boot");
             let cred_dir = boot_dir.join("credentials");
             let registry_path = boot_dir.join("registry.json");
+            // SAFETY: `libc::geteuid` has no preconditions and reads the current process effective UID.
             let owner_uid = unsafe { libc::geteuid() };
             ensure_luks_boot_directories_at(root, &boot_dir, &cred_dir, owner_uid).unwrap();
             let mut mounts = BTreeMap::new();
