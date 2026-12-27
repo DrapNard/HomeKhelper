@@ -19,12 +19,18 @@ export function getRecentExplorerItems() {
 
 export function recordRecentExplorerItem(entry) {
   if (!entry?.path) return;
-  const current = getRecentExplorerItems().filter((item) => item.path !== entry.path);
+  const volRoot = entry.volumeRoot || state.activeVolumeRoot || null;
+  const volLabel = entry.volumeLabel || state.activeVolumeLabel || null;
+  const current = getRecentExplorerItems().filter(
+    (item) => item.path !== entry.path || (item.volumeRoot || null) !== volRoot,
+  );
   const next = [
     {
       path: entry.path,
       name: entry.name || entry.path.split('/').pop() || entry.path,
       directory: Boolean(entry.directory),
+      volumeRoot: volRoot,
+      volumeLabel: volLabel,
       visited_at: Date.now(),
     },
     ...current,

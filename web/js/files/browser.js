@@ -1,6 +1,7 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { renderPluginError } from '../admin/management-sections.js';
 import { optionalJson } from '../core/api.js';
+import { openContextMenu } from '../core/context-menu-kit.js';
 import { fileTabStates, state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
 import {
@@ -35,6 +36,7 @@ import {
 } from './core.js';
 import { renderFileEditor } from './properties-editor.js';
 import { errorMessage, toast } from '../shell/router.js';
+import { fileFavoritesStorageKey } from '../shell/session.js';
 
 export async function renderFileBrowser(root, activePane = state.activeFilesPane || 'home') {
   state.activeFilesPane = activePane;
@@ -244,6 +246,35 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
       errorMessage(listError, 'This folder could not be opened.'),
       { icon: 'warning' },
     );
+    const matchingFav = (Array.isArray(state.fileFavorites) ? state.fileFavorites : []).find(
+      (candidate) =>
+        candidate &&
+        (typeof candidate === 'string' ? candidate : candidate.path) === state.fileBrowserPath &&
+        (typeof candidate === 'string' ? null : candidate.volumeRoot || null) ===
+          (state.activeVolumeRoot || null),
+    );
+    if (matchingFav) {
+      empty.append(
+        ui.button('Remove from favorites', {
+          variant: 'secondary',
+          size: 'small',
+          onClick: () => {
+            state.fileFavorites = state.fileFavorites.filter((c) => c !== matchingFav);
+            try {
+              localStorage.setItem(fileFavoritesStorageKey(), JSON.stringify(state.fileFavorites));
+            } catch {
+              // Ignore storage restrictions.
+            }
+            state.activeVolumeRoot = null;
+            state.activeVolumeLabel = null;
+            state.fileBrowserPath = '';
+            state.activeFilesPane = 'home';
+            toast('Removed from favorites');
+            renderFileBrowser(root, 'home').catch((error) => renderPluginError(root, error));
+          },
+        }),
+      );
+    }
     list.append(empty);
   } else if (!visibleEntries.length) {
     const empty = ui.emptyState(
@@ -441,6 +472,41 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
           .then(() => renderFileEditor(root, fullPath, label))
           .catch((error) => renderPluginError(root, error));
       }
+    };
+    button.oncontextmenu = (event) => {
+      if (!volumeRoot && !destination) return;
+      openContextMenu(
+        event,
+        [
+          {
+            label: 'Remove from favorites',
+            icon: 'trash',
+            danger: true,
+            onSelect: () => {
+              state.fileFavorites = (
+                Array.isArray(state.fileFavorites) ? state.fileFavorites : []
+              ).filter(
+                (candidate) =>
+                  !candidate ||
+                  (typeof candidate === 'string' ? candidate : candidate.path) !== destination ||
+                  (typeof candidate === 'string' ? null : candidate.volumeRoot || null) !==
+                    (volumeRoot || null),
+              );
+              try {
+                localStorage.setItem(
+                  fileFavoritesStorageKey(),
+                  JSON.stringify(state.fileFavorites),
+                );
+              } catch {
+                // Ignore storage restrictions.
+              }
+              toast('Removed from favorites');
+              renderFileBrowser(root).catch((error) => renderPluginError(root, error));
+            },
+          },
+        ],
+        { label, invoker: button },
+      );
     };
     places.append(button);
   };
@@ -854,6 +920,9 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
             }
           },
           onOpenRecent: (item) => {
+            if (!item || typeof item.path !== 'string') return;
+            state.activeVolumeRoot = item.volumeRoot || null;
+            state.activeVolumeLabel = item.volumeLabel || null;
             if (item.directory) {
               state.activeFilesPane = 'file';
               state.fileBrowserPath = item.path;
