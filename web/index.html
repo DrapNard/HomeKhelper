@@ -194,13 +194,15 @@
             required
         /></label>
         <div class="dialog-actions"><button class="soft-button" type="submit">Sign in</button></div>
-        <button id="passkey-login" class="oidc-login" type="button" hidden>
-          Sign in with a passkey
-        </button>
-        <a id="oidc-login" class="oidc-login" hidden>Sign in with single sign-on</a>
-        <button id="browser-recovery-open" class="link-button" type="button">
-          Recover account with a local code
-        </button>
+        <div class="login-secondary-actions">
+          <button id="passkey-login" class="oidc-login" type="button" hidden>
+            Sign in with a passkey
+          </button>
+          <a id="oidc-login" class="oidc-login" hidden>Sign in with single sign-on</a>
+          <button id="browser-recovery-open" class="link-button" type="button">
+            Recover account with a local code
+          </button>
+        </div>
       </form>
     </dialog>
     <dialog id="browser-recovery-dialog" aria-label="Account recovery">

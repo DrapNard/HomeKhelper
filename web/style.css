@@ -4079,10 +4079,39 @@ object.file-media-preview__content {
   padding: 10px;
   border-radius: 10px;
 }
+.login-secondary-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  justify-items: stretch;
+}
 .oidc-login {
-  display: block;
-  margin-top: 0.8rem;
+  display: flex;
+  width: 100%;
+  min-height: 40px;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-weight: 560;
   text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+}
+.oidc-login:hover {
+  border-color: color-mix(in srgb, var(--accent), var(--border) 45%);
+  background: var(--accent-soft);
+}
+.oidc-login[hidden] {
+  display: none;
+}
+.login-secondary-actions .link-button {
+  justify-self: center;
+  margin-top: 4px;
 }
 [data-theme='dark'] {
   color-scheme: dark;
