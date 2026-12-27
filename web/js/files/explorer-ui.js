@@ -97,7 +97,10 @@ export function buildVolumeSubvolTree(mounts = [], devices = []) {
       _pluginId: 'storage.core',
       _subvols: matching.map((m) => ({
         ...m,
-        label: m._mp || m.label || m.id,
+        label:
+          m.subvolume_name ||
+          m.label ||
+          (m._mp ? m._mp.split('/').filter(Boolean).pop() || '/' : m.id),
       })),
     });
   }
@@ -239,16 +242,23 @@ export function createSidebarDeviceTreeNode(
 
   const makeButton = (item, isSub = false) => {
     const itemLabel = String(
-      item.label || item.name || item.id || item.mount_path || item.mountpoint || 'Subvolume',
+      (isSub ? item.subvolume_name || item.label : item.label) ||
+        item.name ||
+        item.id ||
+        item.mount_path ||
+        item.mountpoint ||
+        'Subvolume',
     );
+    const mountPath = item.mount_path || item.mountpoint || item._mp || '';
     const usage = computeVolumeUsage(item);
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `file-place file-place--device${isSub ? ' file-place--subvol' : ''}`;
+    const tipBase = isSub && mountPath ? mountPath : itemLabel;
     btn.title =
       usage.total > 0
-        ? `${itemLabel} · ${displayBytes(usage.free)} free of ${displayBytes(usage.total)}`
-        : itemLabel;
+        ? `${tipBase} · ${displayBytes(usage.free)} free of ${displayBytes(usage.total)}`
+        : tipBase;
     const top = document.createElement('span');
     top.className = 'file-place-device-row';
     const labelNode = document.createElement('span');
@@ -281,7 +291,7 @@ export function createSidebarDeviceTreeNode(
 
   const details = document.createElement('details');
   details.className = 'explorer-tree-branch';
-  details.open = true;
+  details.open = false;
   const summary = document.createElement('summary');
   summary.className = 'explorer-tree-summary';
   const chevron = document.createElement('span');
@@ -306,6 +316,7 @@ export function renderExplorerHome(
   paneHost,
   {
     mounts = [],
+    volumeTree = null,
     shares = [],
     favorites = [],
     recent = [],
@@ -356,11 +367,15 @@ export function renderExplorerHome(
     }),
   );
 
+  const disks = Array.isArray(volumeTree)
+    ? volumeTree
+    : buildVolumeSubvolTree(mounts, mounts._devices || []);
+  let selectedDisk = null;
+
   const addressBar = document.createElement('div');
   addressBar.className = 'explorer-address-bar';
   const crumb = document.createElement('div');
   crumb.className = 'explorer-address-crumb';
-  crumb.append(icon('server'), document.createTextNode('This PC'));
   const searchInput = document.createElement('input');
   searchInput.type = 'search';
   searchInput.className = 'ui-field-control explorer-address-search';
@@ -375,26 +390,31 @@ export function renderExplorerHome(
   drivesGroup.className = 'explorer-group';
   drivesGroup.open = true;
   const drivesSummary = document.createElement('summary');
-  drivesSummary.textContent = `Devices and drives (${mounts.length + 1})`;
-  drivesGroup.append(drivesSummary);
-
   const volumeGrid = document.createElement('section');
   volumeGrid.className = 'explorer-volume-grid';
+  drivesGroup.append(drivesSummary, volumeGrid);
 
-  const makeDriveTile = (drive, isManaged = false) => {
+  const makeDriveTile = (drive, { isManaged = false, isSubvol = false } = {}) => {
     const label = isManaged
       ? 'Managed data'
-      : String(drive.label || drive.id || drive.mount_path || drive.mountpoint || 'Volume');
-    const { total, used, free, ratio } = computeVolumeUsage(drive);
+      : String(
+          (isSubvol ? drive.subvolume_name || drive.label : drive.label) ||
+            drive.id ||
+            drive.mount_path ||
+            drive.mountpoint ||
+            'Volume',
+        );
+    const mountPath = drive.mount_path || drive.mountpoint || drive._mp || '';
+    const { total, free, ratio } = computeVolumeUsage(drive);
     const tile = document.createElement('article');
     tile.className = 'ui-card ui-card--interactive explorer-drive-tile';
     tile.tabIndex = 0;
-    tile.dataset.searchText =
-      `${label} ${drive.mountpoint || drive.mount_path || ''} ${drive.filesystem || ''}`.toLowerCase();
+    tile.title = isSubvol && mountPath ? mountPath : label;
+    tile.dataset.searchText = `${label} ${mountPath} ${drive.filesystem || ''}`.toLowerCase();
 
     const iconBox = document.createElement('div');
     iconBox.className = 'explorer-drive-icon';
-    iconBox.append(icon(isManaged ? 'folder' : drive.icon || 'storage'));
+    iconBox.append(icon(isManaged ? 'folder' : isSubvol ? 'folder' : drive.icon || 'storage'));
 
     const info = document.createElement('div');
     info.className = 'explorer-drive-info';
@@ -418,12 +438,23 @@ export function renderExplorerHome(
       detail.className = 'hint';
       detail.textContent = isManaged
         ? 'HomeKhelper primary file store'
-        : drive.mountpoint || drive.mount_path || drive.filesystem || 'Mounted volume';
+        : drive.filesystem || mountPath || 'Mounted volume';
       info.append(detail);
     }
 
     tile.append(iconBox, info);
-    tile.onclick = () => (isManaged ? onOpenManagedRoot?.() : onOpenVolume?.(drive));
+    tile.onclick = () => {
+      if (isManaged) {
+        onOpenManagedRoot?.();
+        return;
+      }
+      if (!isSubvol && Array.isArray(drive._subvols) && drive._subvols.length) {
+        selectedDisk = drive;
+        renderDrivesSection();
+        return;
+      }
+      onOpenVolume?.(drive);
+    };
     tile.onkeydown = (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
@@ -435,7 +466,7 @@ export function renderExplorerHome(
         event,
         isManaged ? { id: 'managed', label: 'Managed data', mountpoint: '/' } : drive,
         {
-          onOpen: () => (isManaged ? onOpenManagedRoot?.() : onOpenVolume?.(drive)),
+          onOpen: () => tile.click(),
           onProperties: () =>
             onOpenVolumeProperties?.(isManaged ? { id: 'managed', label: 'Managed data' } : drive),
           onBackup: () =>
@@ -449,9 +480,32 @@ export function renderExplorerHome(
     return tile;
   };
 
-  volumeGrid.append(makeDriveTile({}, true));
-  for (const volume of mounts) volumeGrid.append(makeDriveTile(volume, false));
-  drivesGroup.append(volumeGrid);
+  const renderDrivesSection = () => {
+    crumb.replaceChildren(icon('server'));
+    volumeGrid.replaceChildren();
+    if (!selectedDisk) {
+      crumb.append(document.createTextNode('This PC'));
+      drivesSummary.textContent = `Devices and drives (${disks.length + 1})`;
+      volumeGrid.append(makeDriveTile({}, { isManaged: true }));
+      for (const disk of disks) volumeGrid.append(makeDriveTile(disk));
+      return;
+    }
+    const backBtn = ui.button('This PC', {
+      variant: 'ghost',
+      size: 'small',
+      onClick: () => {
+        selectedDisk = null;
+        renderDrivesSection();
+      },
+    });
+    const diskLabel = String(selectedDisk.label || selectedDisk.id || 'Disk');
+    crumb.append(backBtn, document.createTextNode(` › ${diskLabel}`));
+    const subvols = Array.isArray(selectedDisk._subvols) ? selectedDisk._subvols : [];
+    drivesSummary.textContent = `${diskLabel} · Subvolumes (${subvols.length})`;
+    for (const sub of subvols) volumeGrid.append(makeDriveTile(sub, { isSubvol: true }));
+  };
+
+  renderDrivesSection();
   home.append(drivesGroup);
 
   // 2. Network locations (Shares)

@@ -694,6 +694,7 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
           : [];
         renderExplorerHome(paneHost, {
           mounts,
+          volumeTree,
           shares: Array.isArray(shares) ? shares : shares?.shares || [],
           favorites: state.fileFavorites || [],
           recent: getRecentExplorerItems(),

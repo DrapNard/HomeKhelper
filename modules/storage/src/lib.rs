@@ -51,6 +51,7 @@ pub struct StorageFilesystem {
     /// per-subvolume policy used for managed application data.
     pub active_mount_compression: Option<String>,
     pub label: Option<String>,
+    pub subvolume_name: Option<String>,
     pub total_bytes: Option<u64>,
     pub used_bytes: Option<u64>,
     pub free_bytes: Option<u64>,
@@ -289,6 +290,21 @@ fn filesystem_inventory_from_mountinfo(input: &str) -> Vec<StorageFilesystem> {
         } else {
             None
         };
+        let subvolume_name = if filesystem_type == "btrfs" {
+            super_options
+                .iter()
+                .rev()
+                .find_map(|option| option.strip_prefix("subvol="))
+                .map(|value| value.trim_start_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    let root = unescape_mount_field(before[3]);
+                    let trimmed = root.trim_start_matches('/').to_string();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                })
+        } else {
+            None
+        };
         filesystems.push(StorageFilesystem {
             source: unescape_mount_field(after[1]),
             mount_path: unescape_mount_field(before[4]),
@@ -300,6 +316,7 @@ fn filesystem_inventory_from_mountinfo(input: &str) -> Vec<StorageFilesystem> {
             read_only: Some(mount_options.contains(&"ro")),
             active_mount_compression,
             label: None,
+            subvolume_name,
             total_bytes: None,
             used_bytes: None,
             free_bytes: None,
@@ -648,6 +665,7 @@ fn filesystem_inventory() -> Result<Vec<StorageFilesystem>> {
                 read_only: volume["ReadOnlyVolume"].as_bool(),
                 active_mount_compression: None,
                 label: None,
+                subvolume_name: None,
                 total_bytes: None,
                 used_bytes: None,
                 free_bytes: None,
