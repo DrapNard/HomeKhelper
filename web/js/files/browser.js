@@ -184,7 +184,15 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
       toast(errorMessage(error, 'Could not read dropped items.'));
     }
   };
-  const entries = await fileOperation('list', { path: state.fileBrowserPath });
+  let entries = [];
+  let listError = null;
+  if (state.activeFilesPane === 'file') {
+    try {
+      entries = await fileOperation('list', { path: state.fileBrowserPath });
+    } catch (error) {
+      listError = error;
+    }
+  }
   const query = state.fileBrowserQuery.trim().toLocaleLowerCase();
   const visibleEntries = entries.filter(
     (entry) =>
@@ -230,7 +238,14 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     }
     list.append(columns);
   }
-  if (!visibleEntries.length) {
+  if (listError) {
+    const empty = ui.emptyState(
+      'Folder unavailable',
+      errorMessage(listError, 'This folder could not be opened.'),
+      { icon: 'warning' },
+    );
+    list.append(empty);
+  } else if (!visibleEntries.length) {
     const empty = ui.emptyState(
       'This folder is empty',
       'Create a file or folder, upload items, or drop them here.',

@@ -17,6 +17,7 @@ export function renderWorkspaceTabs() {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'workspace-tab';
+    button.title = tab.label;
     if (tab.id === state.activeView) button.setAttribute('aria-current', 'page');
     const tabIcon =
       tab.route === 'home'

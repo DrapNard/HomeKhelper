@@ -2786,6 +2786,16 @@ object.file-media-preview__content {
   flex: 1 1 auto;
   min-width: 0;
 }
+body.sidebar-collapsed .sidebar-section-label,
+body.sidebar-collapsed .sidebar .workspace-tab > span:not(.ui-icon),
+body.sidebar-collapsed .sidebar .workspace-tab-close {
+  display: none;
+}
+body.sidebar-collapsed .sidebar .workspace-tab-shell,
+body.sidebar-collapsed .sidebar .workspace-tab {
+  justify-content: center;
+  padding-inline: 8px;
+}
 .workspace-sections {
   display: flex;
   flex: 0 0 auto;
