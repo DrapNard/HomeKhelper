@@ -136,19 +136,17 @@ export async function renderSharedFileBrowser(root) {
     list.append(empty);
   } else {
     for (const entry of entries) {
-      const row = document.createElement('div');
+      const row = document.createElement('button');
+      row.type = 'button';
       row.className = 'file-row';
-      const openBtn = document.createElement('button');
-      openBtn.type = 'button';
-      openBtn.className = 'file-row-main';
-      openBtn.append(icon(entry.directory ? 'folder' : 'file'));
+      const iconWrap = document.createElement('span');
+      iconWrap.className = 'file-row-icon';
+      iconWrap.append(icon(entry.directory ? 'folder' : 'file'));
       const nameSpan = document.createElement('span');
       nameSpan.textContent = entry.name;
-      openBtn.append(nameSpan);
-      const meta = document.createElement('span');
-      meta.className = 'file-detail';
+      const meta = document.createElement('small');
       meta.textContent = entry.directory ? 'Folder' : displayBytes(entry.size_bytes || 0);
-      openBtn.onclick = async () => {
+      row.onclick = async () => {
         if (entry.directory) {
           state.sharedFileBrowserPath = entry.path;
           await renderSharedFileBrowser(root);
@@ -201,12 +199,13 @@ export async function renderSharedFileBrowser(root) {
           toast(errorMessage(err, 'Preview unavailable; use Download.'));
         }
       };
-      row.append(openBtn, meta);
+      row.append(iconWrap, nameSpan, meta);
       if (!entry.directory) {
         const dl = document.createElement('a');
-        dl.className = 'ui-button ui-button--ghost ui-button--small';
+        dl.className = 'ui-button ui-button--ghost ui-button--small file-row-menu-btn';
         dl.href = `/api/v1/files/shared/download?path=${encodeURIComponent(entry.path)}`;
         dl.textContent = 'Download';
+        dl.onclick = (event) => event.stopPropagation();
         row.append(dl);
       }
       list.append(row);
