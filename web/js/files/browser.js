@@ -571,7 +571,8 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
       openInlineSection(
         'files.host',
         system,
-        (host) => void renderPluginWorkspace('files.host', host),
+        (host) =>
+          void renderPluginWorkspace('files.host', 'System files', host, { embedded: true }),
       );
     places.append(system);
   }
@@ -632,7 +633,13 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
       openInlineSection(
         `plugin:${target._pluginId || 'storage.core'}`,
         null,
-        (host) => void renderPluginWorkspace(target._pluginId || 'storage.core', host),
+        (host) =>
+          void renderPluginWorkspace(
+            target._pluginId || 'storage.core',
+            target.label || 'Storage',
+            host,
+            { embedded: true },
+          ),
       );
     };
 
@@ -847,7 +854,10 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
                 openInlineSection(
                   `plugin:${pluginId}`,
                   null,
-                  (host) => void renderPluginWorkspace(pluginId, host),
+                  (host) =>
+                    void renderPluginWorkspace(pluginId, contribution.title || pluginId, host, {
+                      embedded: true,
+                    }),
                 ),
               onProperties: () =>
                 openVolumePropertiesDialog(
@@ -1016,7 +1026,7 @@ export async function renderFileBrowser(root, activePane = state.activeFilesPane
     paneHost.append(list);
   } else if (state.activeFilesPane === 'files.host') {
     heading.hidden = true;
-    void renderPluginWorkspace('files.host', paneHost);
+    void renderPluginWorkspace('files.host', 'System files', paneHost, { embedded: true });
   } else {
     heading.hidden = true;
     renderPluginCategoryWorkspace('files', state.activeFilesPane, paneHost);

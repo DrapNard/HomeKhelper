@@ -64,7 +64,7 @@ export function renderDockerHubDiscovery(root) {
   tagField.classList.add('docker-hub-tag-field');
   const tagInput = tagField.querySelector('input');
   tagInput.maxLength = 128;
-  tagInput.pattern = '[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}';
+  tagInput.pattern = '[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,127}';
   const tagList = document.createElement('datalist');
   tagList.id = `docker-hub-discovery-tags-${crypto.randomUUID()}`;
   tagInput.setAttribute('list', tagList.id);
