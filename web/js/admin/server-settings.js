@@ -84,20 +84,23 @@ export async function renderServerApps(root) {
 
 export async function renderServerNetwork(root) {
   root.replaceChildren();
-  const heading = document.createElement('div');
-  heading.className = 'section-title';
-  const title = document.createElement('h2');
-  title.textContent = 'Host firewall provider';
-  heading.append(title);
+  const group = document.createElement('details');
+  group.className = 'explorer-group';
+  group.open = true;
+  const summary = document.createElement('summary');
+  summary.textContent = 'Host firewall provider';
+  const card = ui.card([], { className: 'firewall-provider-settings' });
   const intro = document.createElement('p');
-  intro.className = 'access-intro';
+  intro.className = 'hint';
   intro.textContent =
     'Choose the provider used for managed external HTTPS rules. Firewall changes still require a separate, explicitly confirmed apply action.';
-  root.append(heading, intro);
+  card.append(intro);
+  group.append(summary, card);
+  root.append(group);
   if (state.visiblePluginIds?.has('network.external-exposure')) {
     const firewall = document.createElement('section');
     firewall.className = 'firewall-provider-settings';
-    const firewallHeading = document.createElement('h3');
+    const firewallHeading = document.createElement('strong');
     firewallHeading.textContent = 'Linux host firewall';
     firewall.append(firewallHeading);
     try {
@@ -179,6 +182,6 @@ export async function renderServerNetwork(root) {
           : `Firewall settings are unavailable: ${errorMessage(error, 'Request failed.')}`;
       firewall.append(unavailable);
     }
-    root.append(firewall);
+    card.append(firewall);
   }
 }

@@ -152,7 +152,8 @@ export async function renderManagementSection(section, root) {
         info.textContent = `${plugin.name || plugin.id} (${plugin.id}) · v${plugin.version || '0.0.0'}`;
         const badge = document.createElement('small');
         badge.className = 'hint';
-        badge.textContent = plugin.tier || 'builtin';
+        const statusLabel = plugin.enabled === false ? 'disabled' : 'enabled';
+        badge.textContent = `${plugin.tier || 'builtin'} · ${statusLabel}`;
         row.append(info, badge);
         builtinList.append(row);
       }

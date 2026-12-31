@@ -317,7 +317,13 @@ export function mountDolphinSidebar(root, workspace, activeSection, ariaLabel) {
         st.textContent = iface.state || '—';
         row.append(icon('network'), lbl, st);
         btn.append(row);
-        btn.onclick = () => selectWorkspaceSection('network', 'external', 'External access plan');
+        btn.onclick = () => {
+          selectWorkspaceSection('network', 'overview', 'Overview');
+          requestAnimationFrame(() => {
+            const targetRow = root.querySelector(`[data-iface-name="${CSS.escape(name)}"]`);
+            targetRow?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        };
         ifaceHost.append(btn);
       }
     });
@@ -536,7 +542,75 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
           };
           ovGrid.append(card);
         }
+        const ifaceCard = ui.card([], {
+          className: 'ui-card--interactive management-overview-card',
+        });
+        ifaceCard.tabIndex = 0;
+        const ifaceLbl = document.createElement('span');
+        ifaceLbl.className = 'ui-inline';
+        ifaceLbl.append(icon('network'), document.createTextNode('Interfaces'));
+        const ifaceVal = document.createElement('strong');
+        ifaceVal.textContent = '…';
+        const ifaceDet = document.createElement('small');
+        ifaceDet.textContent = 'host network interfaces';
+        ifaceCard.append(ifaceLbl, ifaceVal, ifaceDet);
+        const ifaceGroup = document.createElement('details');
+        ifaceGroup.className = 'explorer-group';
+        ifaceGroup.open = true;
+        const ifaceSummary = document.createElement('summary');
+        ifaceSummary.textContent = 'Network interfaces';
+        const ifaceList = document.createElement('div');
+        ifaceList.className = 'settings-list';
+        ifaceGroup.append(ifaceSummary, ifaceList);
+        ifaceCard.onclick = () => ifaceGroup.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (state.visiblePluginIds?.has('network.core')) {
+          ovGrid.append(ifaceCard);
+          void optionalJson('/api/v1/plugins/network.core/operations/list_interfaces', [], {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          }).then((interfaces) => {
+            if (!ifaceGroup.isConnected) return;
+            const list = Array.isArray(interfaces) ? interfaces : [];
+            const upCount = list.filter((item) =>
+              String(item.state || '')
+                .toLowerCase()
+                .includes('up'),
+            ).length;
+            ifaceVal.textContent = String(list.length);
+            ifaceDet.textContent = `${upCount} active interface${upCount === 1 ? '' : 's'}`;
+            ifaceSummary.textContent = `Network interfaces (${list.length})`;
+            ifaceList.replaceChildren();
+            if (!list.length) {
+              ifaceList.append(
+                ui.emptyState('No interfaces reported', 'No network interfaces were returned.'),
+              );
+              return;
+            }
+            for (const iface of list) {
+              const ifaceName = String(iface.name || iface.id || 'unknown');
+              const row = document.createElement('div');
+              row.className = 'setting-row';
+              row.dataset.ifaceName = ifaceName;
+              const info = document.createElement('span');
+              info.className = 'ui-inline';
+              const addrs = Array.isArray(iface.addresses)
+                ? iface.addresses.join(', ')
+                : iface.address || '';
+              info.append(
+                icon('network'),
+                document.createTextNode(addrs ? `${ifaceName} · ${addrs}` : ifaceName),
+              );
+              const badge = document.createElement('small');
+              badge.className = 'hint';
+              badge.textContent = iface.state || 'unknown';
+              row.append(info, badge);
+              ifaceList.append(row);
+            }
+          });
+        }
         target.append(ovGrid);
+        if (state.visiblePluginIds?.has('network.core')) target.append(ifaceGroup);
         return;
       }
     }

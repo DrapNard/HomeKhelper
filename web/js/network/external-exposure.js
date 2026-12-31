@@ -8,6 +8,7 @@ import { errorMessage } from '../shell/router.js';
 // TODO(network): validate external-exposure against a live physical router/firewall/Cloudflare account (loopback HTTP/TLS, PCP, firewall, and proxy health saga are covered in Rust tests).
 export async function renderExternalExposureWorkspace(root) {
   root.replaceChildren();
+  const embedded = Boolean(root.closest('.file-workspace-page'));
   const workspace = document.createElement('section');
   workspace.className = 'apps-manager ui-animate-in';
   const heading = document.createElement('div');
@@ -15,9 +16,11 @@ export async function renderExternalExposureWorkspace(root) {
   const title = document.createElement('h2');
   title.textContent = 'External access plan';
   const refresh = ui.button('Refresh plan', { variant: 'ghost', icon: 'arrowUp' });
+  if (embedded) refresh.hidden = true;
   heading.append(title, refresh);
   const explanation = document.createElement('p');
   explanation.className = 'workspace-intro';
+  explanation.hidden = embedded;
   explanation.textContent =
     'Review and manage HTTPS exposures for installed reverse-proxy publications. Applying an exposure uses only explicitly configured proxy, DNS, PCP, and firewall providers; unsupported or missing providers fail closed.';
   const status = document.createElement('p');

@@ -346,25 +346,27 @@ export async function renderHostAccessPolicy(root) {
 
 export async function renderOidcProvider(root) {
   root.replaceChildren();
-  const heading = document.createElement('div');
-  heading.className = 'section-title';
-  const title = document.createElement('h2');
-  title.textContent = 'OIDC provider';
+  const group = document.createElement('details');
+  group.className = 'explorer-group';
+  group.open = true;
+  const summary = document.createElement('summary');
+  summary.textContent = 'OIDC provider';
   const description = document.createElement('p');
-  description.className = 'access-intro';
+  description.className = 'workspace-intro';
   description.textContent =
     'Register relying parties for HomeKhelper local accounts. Each user must explicitly consent before a client receives an authorization code.';
-  heading.append(title);
-  root.append(heading, description);
+  group.append(summary, description);
+  root.append(group);
   let clients;
   try {
     clients = await json('/api/v1/oidc/provider/clients');
   } catch (error) {
+    const card = ui.card([], { className: 'oidc-unavailable-card' });
     const unavailable = document.createElement('p');
     unavailable.className = 'hint';
     unavailable.textContent =
       'The local OIDC provider is not enabled for this server. Configure an HTTPS issuer before registering clients.';
-    const guideBtn = ui.button('Open System & External Access', {
+    const guideBtn = ui.button('Open External access plan', {
       variant: 'secondary',
       size: 'small',
       icon: 'network',
@@ -373,7 +375,8 @@ export async function renderOidcProvider(root) {
           m.selectWorkspaceSection('network', 'external', 'External access plan'),
         ),
     });
-    root.append(unavailable, guideBtn);
+    card.append(unavailable, guideBtn);
+    group.append(card);
     return;
   }
   const create = document.createElement('div');
@@ -418,14 +421,18 @@ export async function renderOidcProvider(root) {
     }
   });
   create.append(name, clientId, redirect, add);
-  root.append(create);
+  group.append(create);
   if (!clients.length) {
-    const empty = document.createElement('p');
-    empty.className = 'hint';
-    empty.textContent = 'No relying parties are registered.';
-    root.append(empty);
+    group.append(
+      ui.emptyState(
+        'No relying parties registered',
+        'Register an OIDC client above to get started.',
+      ),
+    );
     return;
   }
+  const list = document.createElement('div');
+  list.className = 'settings-list';
   for (const client of clients) {
     const row = document.createElement('div');
     row.className = 'setting-row';
@@ -450,8 +457,9 @@ export async function renderOidcProvider(root) {
     });
     remove.classList.add('danger-button');
     row.append(details, remove);
-    root.append(row);
+    list.append(row);
   }
+  group.append(list);
 }
 
 export function renderExternalPlugins(root, plugins) {

@@ -35,6 +35,24 @@ export function renderManagementWorkspace(root) {
       'plug',
     ],
     ['Recent audit events', '/api/v1/audit', 'recorded audit entries', 'logs', 'Logs', 'document'],
+    ['System', '/api/v1/health', 'host platform & health', 'system', 'System', 'server'],
+    [
+      'Security & ACL',
+      '/api/v1/policy/rules',
+      'access rules & elevation',
+      'security',
+      'Security & ACL',
+      'warning',
+    ],
+    ['OIDC', '/api/v1/oidc/provider/clients', 'registered OIDC clients', 'oidc', 'OIDC', 'shield'],
+    [
+      'Global theme',
+      '/api/v1/themes/global',
+      'imported theme packages',
+      'appearance',
+      'Global theme',
+      'image',
+    ],
   ];
   for (const [title, endpoint, noun, targetSection, targetTitle, cardIcon] of entries) {
     const card = ui.card([], { className: 'ui-card--interactive management-overview-card' });
@@ -75,21 +93,54 @@ export function renderManagementWorkspace(root) {
     grid.append(card);
     json(endpoint)
       .then((result) => {
-        value.textContent = Array.isArray(result) ? String(result.length) : 'Available';
-        detail.textContent = Array.isArray(result) ? noun : 'Status available';
+        if (Array.isArray(result)) {
+          value.textContent = String(result.length);
+          detail.textContent = noun;
+        } else if (result?.platform?.os) {
+          value.textContent = result.platform.os;
+          detail.textContent = `${result.platform.architecture || 'host'} · ${result.platform.snapshot_fs || 'ready'}`;
+        } else {
+          value.textContent = 'Available';
+          detail.textContent = 'Status available';
+        }
       })
       .catch(() => {
-        value.textContent = 'Restricted';
-        detail.textContent = 'Your access policy does not expose this information.';
+        value.textContent = targetSection === 'oidc' ? 'Disabled' : 'Restricted';
+        detail.textContent =
+          targetSection === 'oidc'
+            ? 'Local OIDC provider is not enabled'
+            : 'Your access policy does not expose this information.';
       });
   }
+  const maintCard = ui.card([], { className: 'ui-card--interactive management-overview-card' });
+  maintCard.tabIndex = 0;
+  const maintLabel = document.createElement('span');
+  maintLabel.className = 'ui-inline';
+  maintLabel.append(icon('settings'), document.createTextNode('Packages & maintenance'));
+  const maintVal = document.createElement('strong');
+  maintVal.textContent = 'APT';
+  const maintDet = document.createElement('small');
+  maintDet.textContent = 'system packages & maintenance';
+  maintCard.append(maintLabel, maintVal, maintDet);
+  maintCard.onclick = () =>
+    selectWorkspaceSection('management', 'maintenance', 'Packages & maintenance');
+  maintCard.onkeydown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      maintCard.click();
+    }
+  };
+  grid.append(maintCard);
   root.append(grid);
 }
 
 export async function renderManagementSystem(root) {
-  const heading = document.createElement('h2');
-  heading.textContent = 'System status';
-  root.append(heading);
+  const statusGroup = document.createElement('details');
+  statusGroup.className = 'explorer-group';
+  statusGroup.open = true;
+  const statusSummary = document.createElement('summary');
+  statusSummary.textContent = 'System status';
+  statusGroup.append(statusSummary);
   try {
     const health = await json('/api/v1/health');
     const status = document.createElement('section');
@@ -107,20 +158,29 @@ export async function renderManagementSystem(root) {
       row.append(content);
       status.append(row);
     }
-    root.append(status);
+    statusGroup.append(status);
   } catch (error) {
-    root.append(
+    statusGroup.append(
       ui.alert(errorMessage(error, 'System information could not be loaded.'), {
         variant: 'danger',
         icon: 'warning',
       }),
     );
   }
+  root.append(statusGroup);
 
   const power = document.createElement('section');
   power.className = 'settings-list';
   await renderServerPower(power);
-  if (power.childElementCount) root.append(power);
+  if (power.childElementCount) {
+    const powerGroup = document.createElement('details');
+    powerGroup.className = 'explorer-group';
+    powerGroup.open = true;
+    const powerSummary = document.createElement('summary');
+    powerSummary.textContent = 'Power & maintenance';
+    powerGroup.append(powerSummary, power);
+    root.append(powerGroup);
+  }
 }
 
 export async function renderManagementSecurity(root) {
@@ -157,10 +217,14 @@ export async function renderManagementSecurity(root) {
 
 export async function renderGlobalThemeSettings(root) {
   root.replaceChildren();
-  const heading = document.createElement('h2');
-  heading.textContent = 'Global theme packages';
+  const group = document.createElement('details');
+  group.className = 'explorer-group';
+  group.open = true;
+  const summary = document.createElement('summary');
+  summary.textContent = 'Global theme packages';
+  const uploadCard = ui.card([], { className: 'theme-upload-card' });
   const description = document.createElement('p');
-  description.className = 'workspace-intro';
+  description.className = 'hint';
   description.textContent =
     'Import data-only themes for the server. CSS, scripts and remote resources are rejected.';
   const input = document.createElement('input');
@@ -190,11 +254,15 @@ export async function renderGlobalThemeSettings(root) {
       input.value = '';
     }
   };
-  root.append(heading, description, input);
+  uploadCard.append(description, input);
+  group.append(summary, uploadCard);
+  root.append(group);
   try {
     const themes = await json('/api/v1/themes/global');
     if (!themes.length) {
-      root.append(ui.emptyState('No global themes imported', 'Import a JSON theme package above.'));
+      group.append(
+        ui.emptyState('No global themes imported', 'Import a JSON theme package above.'),
+      );
       return;
     }
     const list = document.createElement('section');
@@ -209,9 +277,9 @@ export async function renderGlobalThemeSettings(root) {
       row.append(name, id);
       list.append(row);
     }
-    root.append(list);
+    group.append(list);
   } catch (error) {
-    root.append(
+    group.append(
       ui.alert(errorMessage(error, 'Global themes could not be loaded.'), {
         variant: 'danger',
         icon: 'warning',
