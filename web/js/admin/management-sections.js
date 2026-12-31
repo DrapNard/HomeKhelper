@@ -14,7 +14,7 @@ import { renderSftpBackupsManager } from '../backup/sftp.js';
 import { json } from '../core/api.js';
 import { stopRemovableBackupEventStream } from '../core/backup-events.js';
 import { state } from '../core/state.js';
-import { ui } from '../core/ui-kit.js';
+import { icon, ui } from '../core/ui-kit.js';
 import { renderHostFileBrowser } from '../files/host-browser.js';
 import { renderExternalExposureWorkspace } from '../network/external-exposure.js';
 import { renderGenerationJobs } from '../plugins/install.js';
@@ -28,19 +28,87 @@ import {
 } from '../plugins/nav.js';
 import { renderPluginWorkspace } from '../plugins/workspace.js';
 import { renderNav } from '../shell/account-nav.js';
-import { errorMessage, selectView } from '../shell/router.js';
+import { errorMessage, selectView, selectWorkspaceSection } from '../shell/router.js';
+import { refreshSetupAssistantAvailability } from '../shell/setup-assistant.js';
 import { openWorkspaceTab, renderWorkspaceTabs } from '../shell/workspace-tabs.js';
 import { renderRaidWorkspace } from '../storage/raid.js';
 import { renderSystemPackageManager } from '../system/packages.js';
 
 export async function renderManagementSection(section, root) {
   root.replaceChildren();
-  root.classList.remove('file-workspace-page');
+  root.classList.add('file-workspace-page');
   const paneHost = mountDolphinSidebar(root, 'management', section, 'Management sections');
-  if (section === 'overview') return renderManagementWorkspace(paneHost);
+  const sectionTitle =
+    workspaceSectionsFor('management').find((item) => item.id === section)?.title || 'Overview';
+
+  const ribbon = document.createElement('div');
+  ribbon.className = 'explorer-ribbon';
+  const ribbonActions = document.createElement('div');
+  ribbonActions.className = 'explorer-ribbon-actions';
+  if (state.currentSubject?.roles?.includes('administrator')) {
+    ribbonActions.append(
+      ui.button('Setup assistant', {
+        variant: 'secondary',
+        size: 'small',
+        icon: 'settings',
+        onClick: async () => {
+          document.querySelector('#setup-assistant-dialog').showModal();
+          await refreshSetupAssistantAvailability();
+        },
+      }),
+    );
+  }
+  for (const [id, title, btnIcon] of [
+    ['overview', 'Overview', 'settings'],
+    ['system', 'System', 'server'],
+    ['users-groups', 'Users & groups', 'users'],
+    ['security', 'Security & ACL', 'warning'],
+    ['plugins', 'Plugins', 'plug'],
+  ]) {
+    ribbonActions.append(
+      ui.button(title, {
+        variant: id === section ? 'secondary' : 'ghost',
+        size: 'small',
+        icon: btnIcon,
+        onClick: () => selectWorkspaceSection('management', id, title),
+      }),
+    );
+  }
+  ribbonActions.append(
+    ui.button('Refresh', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'refresh',
+      onClick: () => void renderManagementSection(section, root),
+    }),
+  );
+
+  const addressBar = document.createElement('div');
+  addressBar.className = 'explorer-address-bar';
+  const crumb = document.createElement('div');
+  crumb.className = 'explorer-address-crumb';
+  crumb.append(icon('settings'), document.createTextNode(`Management › ${sectionTitle}`));
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.className = 'ui-field-control explorer-address-search';
+  search.placeholder = `Filter ${sectionTitle.toLowerCase()}…`;
+  search.setAttribute('aria-label', `Filter ${sectionTitle}`);
+  search.oninput = () => {
+    const q = search.value.trim().toLowerCase();
+    for (const item of paneHost.querySelectorAll(
+      '.setting-row, .management-overview-card, .ui-card, tbody tr',
+    )) {
+      item.hidden = Boolean(q && !(item.textContent || '').toLowerCase().includes(q));
+    }
+  };
+  addressBar.append(crumb, search);
+  ribbon.append(ribbonActions, addressBar);
+  paneHost.append(ribbon);
+
   const panel = document.createElement('div');
   panel.className = 'management-inline-panel';
   paneHost.append(panel);
+  if (section === 'overview') return renderManagementWorkspace(panel);
   try {
     if (section === 'system') {
       await renderManagementSystem(panel);

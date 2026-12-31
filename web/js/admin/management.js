@@ -5,59 +5,14 @@ import { json } from '../core/api.js';
 import { state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
 import { errorMessage, selectWorkspaceSection, toast } from '../shell/router.js';
-import { refreshSetupAssistantAvailability } from '../shell/setup-assistant.js';
 
 export function renderManagementWorkspace(root) {
   root.replaceChildren();
-  const ribbon = document.createElement('div');
-  ribbon.className = 'explorer-ribbon';
-  const ribbonActions = document.createElement('div');
-  ribbonActions.className = 'explorer-ribbon-actions';
-  if (state.currentSubject?.roles?.includes('administrator')) {
-    ribbonActions.append(
-      ui.button('Run setup assistant', {
-        variant: 'secondary',
-        size: 'small',
-        icon: 'settings',
-        onClick: async () => {
-          document.querySelector('#setup-assistant-dialog').showModal();
-          await refreshSetupAssistantAvailability();
-        },
-      }),
-    );
-  }
-  ribbonActions.append(
-    ui.button('System status', {
-      variant: 'ghost',
-      size: 'small',
-      icon: 'server',
-      onClick: () => selectWorkspaceSection('management', 'system', 'System'),
-    }),
-    ui.button('Users & groups', {
-      variant: 'ghost',
-      size: 'small',
-      icon: 'users',
-      onClick: () => selectWorkspaceSection('management', 'users-groups', 'Users & groups'),
-    }),
-    ui.button('Security & ACL', {
-      variant: 'ghost',
-      size: 'small',
-      icon: 'warning',
-      onClick: () => selectWorkspaceSection('management', 'security', 'Security'),
-    }),
-    ui.button('Refresh', {
-      variant: 'ghost',
-      size: 'small',
-      icon: 'refresh',
-      onClick: () => renderManagementWorkspace(root),
-    }),
-  );
-  ribbon.append(ribbonActions);
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
     'Server administration at a glance. Choose a section on the left or click a card below to jump directly to its settings.';
-  root.append(ribbon, intro);
+  root.append(intro);
   const grid = document.createElement('div');
   grid.className = 'management-overview-grid';
   const entries = [

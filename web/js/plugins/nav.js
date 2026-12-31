@@ -245,10 +245,22 @@ export function mountDolphinSidebar(root, workspace, activeSection, ariaLabel) {
   const sidebar = document.createElement('aside');
   sidebar.className = 'file-places';
   sidebar.setAttribute('aria-label', ariaLabel);
-  const heading = document.createElement('strong');
-  heading.textContent = workspace[0].toUpperCase() + workspace.slice(1);
-  sidebar.append(heading);
-  for (const section of availableWorkspaceSections(workspace)) {
+  const placesTitle = document.createElement('strong');
+  placesTitle.textContent = workspace === 'management' ? 'System' : 'Places';
+  sidebar.append(placesTitle);
+  const sections = availableWorkspaceSections(workspace);
+  let toolsHeadingInserted = false;
+  for (const section of sections) {
+    if (
+      workspace === 'management' &&
+      !toolsHeadingInserted &&
+      ['logs', 'plugins', 'maintenance', 'appearance'].includes(section.id)
+    ) {
+      toolsHeadingInserted = true;
+      const toolsTitle = document.createElement('strong');
+      toolsTitle.textContent = 'Operations & Tools';
+      sidebar.append(toolsTitle);
+    }
     const button = document.createElement('button');
     button.type = 'button';
     const isActive = activeSection === section.id;
@@ -347,11 +359,23 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
   root.classList.remove('file-workspace-page');
   let target = root;
   if (workspace === 'network' && root.id === 'plugin-page') {
+    root.classList.add('file-workspace-page');
     target = mountDolphinSidebar(root, 'network', section, 'Network sections');
+    const sectionMeta = workspaceSectionsFor('network').find((item) => item.id === section);
     const ribbon = document.createElement('div');
     ribbon.className = 'explorer-ribbon';
     const ribbonActions = document.createElement('div');
     ribbonActions.className = 'explorer-ribbon-actions';
+    for (const navItem of availableWorkspaceSections('network')) {
+      ribbonActions.append(
+        ui.button(navItem.title, {
+          variant: navItem.id === section ? 'secondary' : 'ghost',
+          size: 'small',
+          icon: navItem.icon,
+          onClick: () => selectWorkspaceSection('network', navItem.id, navItem.title),
+        }),
+      );
+    }
     ribbonActions.append(
       ui.button('Refresh', {
         variant: 'ghost',
@@ -360,18 +384,29 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
         onClick: () => renderPluginCategoryWorkspace(workspace, section, root),
       }),
     );
+    const addressBar = document.createElement('div');
+    addressBar.className = 'explorer-address-bar';
+    const crumb = document.createElement('div');
+    crumb.className = 'explorer-address-crumb';
+    crumb.append(
+      icon('network'),
+      document.createTextNode(`Network › ${sectionMeta?.title || 'Overview'}`),
+    );
     const search = document.createElement('input');
     search.type = 'search';
     search.className = 'ui-field-control explorer-address-search';
-    search.placeholder = 'Filter network services…';
+    search.placeholder = 'Filter network services & rules…';
     search.setAttribute('aria-label', 'Filter network services');
     search.oninput = () => {
       const q = search.value.trim().toLowerCase();
-      for (const panel of target.querySelectorAll('.plugin-inline-panel, .setting-row')) {
+      for (const panel of target.querySelectorAll(
+        '.plugin-inline-panel, .setting-row, .management-overview-card, tbody tr',
+      )) {
         panel.hidden = Boolean(q && !(panel.textContent || '').toLowerCase().includes(q));
       }
     };
-    ribbon.append(ribbonActions, search);
+    addressBar.append(crumb, search);
+    ribbon.append(ribbonActions, addressBar);
     target.append(ribbon);
   }
   const pages = pluginPages().filter(([plugin, item]) => {
@@ -417,6 +452,49 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
     return;
   }
   if (section === 'overview') {
+    if (workspace === 'network') {
+      const netSections = availableWorkspaceSections('network').filter((s) => s.id !== 'overview');
+      if (netSections.length) {
+        const ovGrid = document.createElement('div');
+        ovGrid.className = 'management-overview-grid';
+        for (const sec of netSections) {
+          const count = pages.filter(
+            ([p, item]) => pluginSectionForEntry(p, item) === sec.id,
+          ).length;
+          const card = ui.card([], { className: 'ui-card--interactive management-overview-card' });
+          card.tabIndex = 0;
+          const lbl = document.createElement('span');
+          lbl.className = 'ui-inline';
+          lbl.append(icon(sec.icon || 'network'), document.createTextNode(sec.title));
+          const val = document.createElement('strong');
+          val.textContent = String(count);
+          const det = document.createElement('small');
+          det.textContent = `configured ${sec.title.toLowerCase()} provider${count === 1 ? '' : 's'}`;
+          card.append(lbl, val, det);
+          card.onclick = () => selectWorkspaceSection('network', sec.id, sec.title);
+          card.oncontextmenu = (event) => {
+            ui.contextMenu.open(
+              event,
+              [
+                {
+                  label: `Open ${sec.title}`,
+                  icon: sec.icon || 'network',
+                  onSelect: () => selectWorkspaceSection('network', sec.id, sec.title),
+                },
+                {
+                  label: 'Refresh overview',
+                  icon: 'refresh',
+                  onSelect: () => renderPluginCategoryWorkspace(workspace, section, root),
+                },
+              ],
+              { label: sec.title, invoker: card },
+            );
+          };
+          ovGrid.append(card);
+        }
+        target.append(ovGrid);
+      }
+    }
     // DNS already has a dedicated tab; do not repeat it as an overview shortcut.
     const groups = ['vpn', 'external'];
     for (const group of groups) {

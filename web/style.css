@@ -3513,13 +3513,16 @@ body.sidebar-collapsed .sidebar .workspace-tab {
   overflow: auto;
 }
 .apps-manager .file-pane-host,
+.dolphin-workspace .file-pane-host,
+.management-inline-panel,
 .apps-workspace-view {
   display: grid;
   align-content: start;
   gap: 16px;
   min-width: 0;
 }
-.apps-manager .workspace-intro {
+.apps-manager .workspace-intro,
+.dolphin-workspace .workspace-intro {
   margin: 0;
 }
 .apps-manager .ui-card {
