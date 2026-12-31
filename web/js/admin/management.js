@@ -1,4 +1,5 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
+import { renderAclRules } from './acl.js';
 import { renderHostFilesystemElevation } from './security.js';
 import { renderHostAccessPolicy, renderServerPower } from './settings-sections.js';
 import { json } from '../core/api.js';
@@ -125,7 +126,8 @@ export async function renderManagementSystem(root) {
 export async function renderManagementSecurity(root) {
   const description = document.createElement('p');
   description.className = 'workspace-intro';
-  description.textContent = 'Manage temporary elevation for protected host files.';
+  description.textContent =
+    'Manage host elevation, access control rules, and per-user/group storage quotas.';
   root.append(description);
 
   if (state.currentSubject?.roles?.includes('administrator')) {
@@ -134,6 +136,22 @@ export async function renderManagementSecurity(root) {
     await renderHostAccessPolicy(hostSecurity);
     renderHostFilesystemElevation(hostSecurity);
     root.append(hostSecurity);
+
+    const aclHost = document.createElement('section');
+    aclHost.id = 'server-acl';
+    aclHost.className = 'settings-list';
+    root.append(aclHost);
+    try {
+      const rules = await json('/api/v1/policy/rules');
+      renderAclRules(Array.isArray(rules) ? rules : []);
+    } catch (error) {
+      aclHost.append(
+        ui.alert(errorMessage(error, 'Access rules could not be loaded.'), {
+          variant: 'warning',
+          icon: 'warning',
+        }),
+      );
+    }
   }
 }
 

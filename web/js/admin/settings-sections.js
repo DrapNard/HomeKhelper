@@ -364,7 +364,16 @@ export async function renderOidcProvider(root) {
     unavailable.className = 'hint';
     unavailable.textContent =
       'The local OIDC provider is not enabled for this server. Configure an HTTPS issuer before registering clients.';
-    root.append(unavailable);
+    const guideBtn = ui.button('Open System & External Access', {
+      variant: 'secondary',
+      size: 'small',
+      icon: 'network',
+      onClick: () =>
+        import('../shell/router.js').then((m) =>
+          m.selectWorkspaceSection('network', 'external', 'External access plan'),
+        ),
+    });
+    root.append(unavailable, guideBtn);
     return;
   }
   const create = document.createElement('div');

@@ -1,4 +1,5 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
+import { openRuleDialog } from './acl.js';
 import { refreshServerDirectory, renderDirectoryWorkspace } from './directory-tables.js';
 import { renderAuditLog } from './directory-users.js';
 import {
@@ -58,19 +59,13 @@ export async function renderManagementSection(section, root) {
       }),
     );
   }
-  for (const [id, title, btnIcon] of [
-    ['overview', 'Overview', 'settings'],
-    ['system', 'System', 'server'],
-    ['users-groups', 'Users & groups', 'users'],
-    ['security', 'Security & ACL', 'warning'],
-    ['plugins', 'Plugins', 'plug'],
-  ]) {
+  if (section === 'security') {
     ribbonActions.append(
-      ui.button(title, {
-        variant: id === section ? 'secondary' : 'ghost',
+      ui.button('Add access rule', {
+        variant: 'primary',
         size: 'small',
-        icon: btnIcon,
-        onClick: () => selectWorkspaceSection('management', id, title),
+        icon: 'plus',
+        onClick: () => openRuleDialog(),
       }),
     );
   }
@@ -88,20 +83,24 @@ export async function renderManagementSection(section, root) {
   const crumb = document.createElement('div');
   crumb.className = 'explorer-address-crumb';
   crumb.append(icon('settings'), document.createTextNode(`Management › ${sectionTitle}`));
-  const search = document.createElement('input');
-  search.type = 'search';
-  search.className = 'ui-field-control explorer-address-search';
-  search.placeholder = `Filter ${sectionTitle.toLowerCase()}…`;
-  search.setAttribute('aria-label', `Filter ${sectionTitle}`);
-  search.oninput = () => {
-    const q = search.value.trim().toLowerCase();
-    for (const item of paneHost.querySelectorAll(
-      '.setting-row, .management-overview-card, .ui-card, tbody tr',
-    )) {
-      item.hidden = Boolean(q && !(item.textContent || '').toLowerCase().includes(q));
-    }
-  };
-  addressBar.append(crumb, search);
+  addressBar.append(crumb);
+
+  if (['users-groups', 'security', 'logs', 'plugins', 'maintenance'].includes(section)) {
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.className = 'ui-field-control explorer-address-search';
+    search.placeholder = `Filter ${sectionTitle.toLowerCase()}…`;
+    search.setAttribute('aria-label', `Filter ${sectionTitle}`);
+    search.oninput = () => {
+      const q = search.value.trim().toLowerCase();
+      for (const item of paneHost.querySelectorAll(
+        '.setting-row, .management-overview-card, .ui-card, tbody tr',
+      )) {
+        item.hidden = Boolean(q && !(item.textContent || '').toLowerCase().includes(q));
+      }
+    };
+    addressBar.append(search);
+  }
   ribbon.append(ribbonActions, addressBar);
   paneHost.append(ribbon);
 
@@ -131,11 +130,36 @@ export async function renderManagementSection(section, root) {
     } else if (section === 'logs') {
       renderAuditLog(await json('/api/v1/audit'), panel);
     } else if (section === 'plugins') {
+      const [externalPlugins, generationJobs, allPlugins] = await Promise.all([
+        json('/api/v1/plugins/external'),
+        json('/api/v1/generations/jobs'),
+        json('/api/v1/plugins'),
+      ]);
       const installed = document.createElement('section');
       const builds = document.createElement('section');
-      panel.append(installed, builds);
-      renderExternalPlugins(installed, await json('/api/v1/plugins/external'));
-      renderGenerationJobs(builds, await json('/api/v1/generations/jobs'));
+      const builtinGroup = document.createElement('details');
+      builtinGroup.className = 'explorer-group';
+      builtinGroup.open = true;
+      const builtinSummary = document.createElement('summary');
+      const pluginList = Array.isArray(allPlugins) ? allPlugins : [];
+      builtinSummary.textContent = `Installed plugins (${pluginList.length})`;
+      const builtinList = document.createElement('div');
+      builtinList.className = 'settings-list';
+      for (const plugin of pluginList) {
+        const row = document.createElement('div');
+        row.className = 'setting-row';
+        const info = document.createElement('span');
+        info.textContent = `${plugin.name || plugin.id} (${plugin.id}) · v${plugin.version || '0.0.0'}`;
+        const badge = document.createElement('small');
+        badge.className = 'hint';
+        badge.textContent = plugin.tier || 'builtin';
+        row.append(info, badge);
+        builtinList.append(row);
+      }
+      builtinGroup.append(builtinSummary, builtinList);
+      panel.append(installed, builds, builtinGroup);
+      renderExternalPlugins(installed, externalPlugins);
+      renderGenerationJobs(builds, generationJobs);
     } else if (section === 'maintenance') {
       const operations = await json('/api/v1/plugins/system.core/operations');
       const packages = document.createElement('section');

@@ -73,7 +73,7 @@ export const workspaceSectionDefinitions = {
     { id: 'system', title: 'System', icon: 'server', always: true },
     { id: 'users-groups', title: 'Users & groups', icon: 'users', always: true },
     { id: 'oidc', title: 'OIDC', icon: 'shield', always: true },
-    { id: 'security', title: 'Security', icon: 'warning', always: true },
+    { id: 'security', title: 'Security & ACL', icon: 'warning', always: true },
     { id: 'logs', title: 'Logs', icon: 'document', always: true },
     { id: 'plugins', title: 'Plugins & updates', icon: 'plug', always: true },
     { id: 'maintenance', title: 'Packages & maintenance', icon: 'settings', always: true },
@@ -366,13 +366,13 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
     ribbon.className = 'explorer-ribbon';
     const ribbonActions = document.createElement('div');
     ribbonActions.className = 'explorer-ribbon-actions';
-    for (const navItem of availableWorkspaceSections('network')) {
+    if (section === 'dns') {
       ribbonActions.append(
-        ui.button(navItem.title, {
-          variant: navItem.id === section ? 'secondary' : 'ghost',
+        ui.button('Add DNS record', {
+          variant: 'primary',
           size: 'small',
-          icon: navItem.icon,
-          onClick: () => selectWorkspaceSection('network', navItem.id, navItem.title),
+          icon: 'plus',
+          onClick: () => target.querySelector('.dns-workspace .ui-button--primary')?.click(),
         }),
       );
     }
@@ -392,20 +392,23 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
       icon('network'),
       document.createTextNode(`Network › ${sectionMeta?.title || 'Overview'}`),
     );
-    const search = document.createElement('input');
-    search.type = 'search';
-    search.className = 'ui-field-control explorer-address-search';
-    search.placeholder = 'Filter network services & rules…';
-    search.setAttribute('aria-label', 'Filter network services');
-    search.oninput = () => {
-      const q = search.value.trim().toLowerCase();
-      for (const panel of target.querySelectorAll(
-        '.plugin-inline-panel, .setting-row, .management-overview-card, tbody tr',
-      )) {
-        panel.hidden = Boolean(q && !(panel.textContent || '').toLowerCase().includes(q));
-      }
-    };
-    addressBar.append(crumb, search);
+    addressBar.append(crumb);
+    if (section !== 'overview') {
+      const search = document.createElement('input');
+      search.type = 'search';
+      search.className = 'ui-field-control explorer-address-search';
+      search.placeholder = `Filter ${sectionMeta?.title?.toLowerCase() || 'network'}…`;
+      search.setAttribute('aria-label', 'Filter network services');
+      search.oninput = () => {
+        const q = search.value.trim().toLowerCase();
+        for (const panel of target.querySelectorAll(
+          '.plugin-inline-panel, .setting-row, .management-overview-card, tbody tr',
+        )) {
+          panel.hidden = Boolean(q && !(panel.textContent || '').toLowerCase().includes(q));
+        }
+      };
+      addressBar.append(search);
+    }
     ribbon.append(ribbonActions, addressBar);
     target.append(ribbon);
   }
@@ -493,6 +496,7 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
           ovGrid.append(card);
         }
         target.append(ovGrid);
+        return;
       }
     }
     // DNS already has a dedicated tab; do not repeat it as an overview shortcut.
