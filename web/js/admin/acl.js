@@ -5,6 +5,7 @@ import { json, optionalJson } from '../core/api.js';
 import { openContextMenu } from '../core/context-menu-kit.js';
 import { state } from '../core/state.js';
 import { displayBytes } from '../files/core.js';
+import { attachPathPickerButton } from '../files/picker.js';
 import { errorMessage, toast } from '../shell/router.js';
 
 export function subjectLabel(subject) {
@@ -163,6 +164,10 @@ async function renderStorageQuotasSection(container) {
   saveBtn.className = 'ui-button ui-button--primary';
   saveBtn.textContent = 'Set quota';
   form.append(kind, subjectInput, pathInput, gibInput, saveBtn);
+  attachPathPickerButton(pathInput, {
+    mode: 'folder',
+    title: 'Select volume or folder for quota',
+  });
   form.onsubmit = async (e) => {
     e.preventDefault();
     const gib = Number(gibInput.value);

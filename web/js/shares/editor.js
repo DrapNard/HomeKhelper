@@ -6,6 +6,7 @@ import { pluginOperation } from '../apps/runtime.js';
 import { managerTextField } from '../apps/stack-membership.js';
 import { state } from '../core/state.js';
 import { ui } from '../core/ui-kit.js';
+import { attachPathPickerButton } from '../files/picker.js';
 import { saveAccessRulesForSubject } from '../home/app-dialog.js';
 import { renderSharesManager } from './manager.js';
 import { errorMessage, toast } from '../shell/router.js';
@@ -36,6 +37,12 @@ export async function shareEditor(root, existing = null) {
       placeholder: 'family-media',
     }),
   );
+  attachPathPickerButton(form.elements.path, {
+    mode: 'folder',
+    rootMode: 'managed',
+    title: 'Select managed folder to share',
+    formatValue: (picked) => picked.relativePath || picked.path,
+  });
   const protocolLabel = document.createElement('label');
   protocolLabel.className = 'field-label ui-field';
   protocolLabel.textContent = 'Protocol';

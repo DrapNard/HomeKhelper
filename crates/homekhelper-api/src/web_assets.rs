@@ -51,6 +51,7 @@ pub(crate) static WEB_MODULES: &[(&str, &str)] = &[
     ("files/explorer-ui.js", include_str!("../../../web/js/files/explorer-ui.js")),
     ("files/host-browser.js", include_str!("../../../web/js/files/host-browser.js")),
     ("files/openvscode.js", include_str!("../../../web/js/files/openvscode.js")),
+    ("files/picker.js", include_str!("../../../web/js/files/picker.js")),
     ("files/preview.js", include_str!("../../../web/js/files/preview.js")),
     ("files/properties-editor.js", include_str!("../../../web/js/files/properties-editor.js")),
     ("home/app-dialog.js", include_str!("../../../web/js/home/app-dialog.js")),

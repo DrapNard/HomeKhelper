@@ -352,4 +352,7 @@ export const ui = {
     });
   },
   contextMenu: contextMenuKit,
+  pickFile: (options) => import('../files/picker.js').then((m) => m.openFilePicker(options)),
+  attachPathPicker: (input, options) =>
+    import('../files/picker.js').then((m) => m.attachPathPickerButton(input, options)),
 };

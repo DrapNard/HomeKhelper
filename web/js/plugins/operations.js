@@ -702,6 +702,17 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
       label.className = 'ui-field';
       label.append(document.createTextNode(humanizeField(field.name)));
       label.append(input);
+      if (
+        field.type === 'string' &&
+        /^(path|mount_path|storage_root|source_path|target_path|root_path|destination)$/i.test(
+          field.name,
+        )
+      ) {
+        ui.attachPathPicker?.(input, {
+          mode: 'folder',
+          title: `Select ${humanizeField(field.name)}`,
+        });
+      }
       if (field.description) {
         const hint = document.createElement('span');
         hint.className = 'hint';

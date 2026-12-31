@@ -1,5 +1,6 @@
 // Generated from the legacy web/app.js by tools/split_web_app.mjs, then maintained by hand.
 import { renderPluginError } from '../admin/management-sections.js';
+import { attachPathPickerButton } from '../files/picker.js';
 import { requestContainerDeviceGrant } from '../admin/security.js';
 import { renderAppsManager } from '../apps/manager.js';
 import {
@@ -857,10 +858,20 @@ export function deploymentEditor(rootDeploymentInput, runtime) {
           field: 'mount_path',
           placeholder: '/config',
         }),
-        deploymentEditorControl('Storage root ID', item.storage_root || '', {
-          field: 'storage_root',
-          placeholder: 'default',
-        }),
+        (() => {
+          const control = deploymentEditorControl('Storage root ID', item.storage_root || '', {
+            field: 'storage_root',
+            placeholder: 'default',
+          });
+          const input = control.querySelector('input');
+          if (input) {
+            attachPathPickerButton(input, {
+              mode: 'folder',
+              title: 'Choose volume or subvolume root',
+            });
+          }
+          return control;
+        })(),
         deploymentEditorControl('Compression', item.btrfs_compression || '', {
           field: 'btrfs_compression',
           select: [
