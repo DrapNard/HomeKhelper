@@ -2,6 +2,7 @@
 import { focusAdminRowAction } from './directory-users.js';
 import { renderQuickAccess } from './quick-access.js';
 import { json, optionalJson } from '../core/api.js';
+import { openContextMenu } from '../core/context-menu-kit.js';
 import { state } from '../core/state.js';
 import { displayBytes } from '../files/core.js';
 import { errorMessage, toast } from '../shell/router.js';
@@ -107,6 +108,16 @@ export function renderAclRules(rules) {
     const actions = document.createElement('div');
     actions.className = 'ui-inline setting-row-actions';
     actions.append(edit, remove);
+    row.oncontextmenu = (event) => {
+      openContextMenu(
+        event,
+        [
+          { label: 'Edit rule', icon: 'edit', onSelect: () => edit.click() },
+          { label: 'Remove rule', icon: 'trash', danger: true, onSelect: () => remove.click() },
+        ],
+        { label: rule.id, invoker: row },
+      );
+    };
     row.append(description, actions);
     root.append(row);
   }
@@ -193,6 +204,13 @@ async function renderStorageQuotasSection(container) {
       } catch (err) {
         toast(errorMessage(err, 'Failed to remove quota.'));
       }
+    };
+    row.oncontextmenu = (event) => {
+      openContextMenu(
+        event,
+        [{ label: 'Remove quota', icon: 'trash', danger: true, onSelect: () => del.click() }],
+        { label: `${qKind}:${qVal} · ${quota.path}`, invoker: row },
+      );
     };
     row.append(label, del);
     container.append(row);

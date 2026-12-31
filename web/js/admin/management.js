@@ -3,47 +3,119 @@ import { renderHostFilesystemElevation } from './security.js';
 import { renderHostAccessPolicy, renderServerPower } from './settings-sections.js';
 import { json } from '../core/api.js';
 import { state } from '../core/state.js';
-import { ui } from '../core/ui-kit.js';
-import { errorMessage, toast } from '../shell/router.js';
+import { icon, ui } from '../core/ui-kit.js';
+import { errorMessage, selectWorkspaceSection, toast } from '../shell/router.js';
 import { refreshSetupAssistantAvailability } from '../shell/setup-assistant.js';
 
 export function renderManagementWorkspace(root) {
   root.replaceChildren();
+  const ribbon = document.createElement('div');
+  ribbon.className = 'explorer-ribbon';
+  const ribbonActions = document.createElement('div');
+  ribbonActions.className = 'explorer-ribbon-actions';
+  if (state.currentSubject?.roles?.includes('administrator')) {
+    ribbonActions.append(
+      ui.button('Run setup assistant', {
+        variant: 'secondary',
+        size: 'small',
+        icon: 'settings',
+        onClick: async () => {
+          document.querySelector('#setup-assistant-dialog').showModal();
+          await refreshSetupAssistantAvailability();
+        },
+      }),
+    );
+  }
+  ribbonActions.append(
+    ui.button('System status', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'server',
+      onClick: () => selectWorkspaceSection('management', 'system', 'System'),
+    }),
+    ui.button('Users & groups', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'users',
+      onClick: () => selectWorkspaceSection('management', 'users-groups', 'Users & groups'),
+    }),
+    ui.button('Security & ACL', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'warning',
+      onClick: () => selectWorkspaceSection('management', 'security', 'Security'),
+    }),
+    ui.button('Refresh', {
+      variant: 'ghost',
+      size: 'small',
+      icon: 'refresh',
+      onClick: () => renderManagementWorkspace(root),
+    }),
+  );
+  ribbon.append(ribbonActions);
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
-    'Server administration at a glance. Choose a section on the left to work with its settings here.';
-  if (state.currentSubject?.roles?.includes('administrator')) {
-    const setupButton = ui.button('Run setup assistant', {
-      variant: 'secondary',
-      icon: 'settings',
-      onClick: async () => {
-        document.querySelector('#setup-assistant-dialog').showModal();
-        await refreshSetupAssistantAvailability();
-      },
-    });
-    setupButton.classList.add('management-setup-launch');
-    root.append(intro, setupButton);
-  } else {
-    root.append(intro);
-  }
+    'Server administration at a glance. Choose a section on the left or click a card below to jump directly to its settings.';
+  root.append(ribbon, intro);
   const grid = document.createElement('div');
   grid.className = 'management-overview-grid';
   const entries = [
-    ['Accounts', '/api/v1/users', 'configured user accounts'],
-    ['Groups', '/api/v1/groups', 'configured groups'],
-    ['Installed plugins', '/api/v1/plugins', 'active & disabled plugins'],
-    ['Recent audit events', '/api/v1/audit', 'recorded audit entries'],
+    [
+      'Accounts',
+      '/api/v1/users',
+      'configured user accounts',
+      'users-groups',
+      'Users & groups',
+      'users',
+    ],
+    ['Groups', '/api/v1/groups', 'configured groups', 'users-groups', 'Users & groups', 'users'],
+    [
+      'Installed plugins',
+      '/api/v1/plugins',
+      'active & disabled plugins',
+      'plugins',
+      'Plugins & updates',
+      'plug',
+    ],
+    ['Recent audit events', '/api/v1/audit', 'recorded audit entries', 'logs', 'Logs', 'document'],
   ];
-  for (const [title, endpoint, noun] of entries) {
-    const card = ui.card([], { className: 'management-overview-card' });
+  for (const [title, endpoint, noun, targetSection, targetTitle, cardIcon] of entries) {
+    const card = ui.card([], { className: 'ui-card--interactive management-overview-card' });
+    card.tabIndex = 0;
     const label = document.createElement('span');
-    label.textContent = title;
+    label.className = 'ui-inline';
+    label.append(icon(cardIcon), document.createTextNode(title));
     const value = document.createElement('strong');
     value.textContent = 'Loading';
     const detail = document.createElement('small');
     detail.textContent = noun;
     card.append(label, value, detail);
+    card.onclick = () => selectWorkspaceSection('management', targetSection, targetTitle);
+    card.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        card.click();
+      }
+    };
+    card.oncontextmenu = (event) => {
+      ui.contextMenu.open(
+        event,
+        [
+          {
+            label: `Open ${targetTitle}`,
+            icon: cardIcon,
+            onSelect: () => selectWorkspaceSection('management', targetSection, targetTitle),
+          },
+          {
+            label: 'Refresh overview',
+            icon: 'refresh',
+            onSelect: () => renderManagementWorkspace(root),
+          },
+        ],
+        { label: title, invoker: card },
+      );
+    };
     grid.append(card);
     json(endpoint)
       .then((result) => {

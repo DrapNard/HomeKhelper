@@ -256,6 +256,20 @@ export function mountDolphinSidebar(root, workspace, activeSection, ariaLabel) {
     if (isActive) button.setAttribute('aria-current', 'page');
     button.append(icon(section.icon), document.createTextNode(section.title));
     button.onclick = () => selectWorkspaceSection(workspace, section.id, section.title);
+    button.oncontextmenu = (event) => {
+      ui.contextMenu.open(
+        event,
+        [
+          {
+            label: `Open ${section.title}`,
+            icon: section.icon || 'network',
+            onSelect: () => selectWorkspaceSection(workspace, section.id, section.title),
+          },
+          { label: 'Refresh workspace', icon: 'refresh', onSelect: () => refresh() },
+        ],
+        { label: section.title, invoker: button },
+      );
+    };
     sidebar.append(button);
   }
   const paneHost = document.createElement('div');
@@ -334,6 +348,31 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
   let target = root;
   if (workspace === 'network' && root.id === 'plugin-page') {
     target = mountDolphinSidebar(root, 'network', section, 'Network sections');
+    const ribbon = document.createElement('div');
+    ribbon.className = 'explorer-ribbon';
+    const ribbonActions = document.createElement('div');
+    ribbonActions.className = 'explorer-ribbon-actions';
+    ribbonActions.append(
+      ui.button('Refresh', {
+        variant: 'ghost',
+        size: 'small',
+        icon: 'refresh',
+        onClick: () => renderPluginCategoryWorkspace(workspace, section, root),
+      }),
+    );
+    const search = document.createElement('input');
+    search.type = 'search';
+    search.className = 'ui-field-control explorer-address-search';
+    search.placeholder = 'Filter network services…';
+    search.setAttribute('aria-label', 'Filter network services');
+    search.oninput = () => {
+      const q = search.value.trim().toLowerCase();
+      for (const panel of target.querySelectorAll('.plugin-inline-panel, .setting-row')) {
+        panel.hidden = Boolean(q && !(panel.textContent || '').toLowerCase().includes(q));
+      }
+    };
+    ribbon.append(ribbonActions, search);
+    target.append(ribbon);
   }
   const pages = pluginPages().filter(([plugin, item]) => {
     if (workspaceGroupForPlugin(plugin) !== workspace) return false;

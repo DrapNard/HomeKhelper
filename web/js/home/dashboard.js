@@ -162,6 +162,37 @@ export function renderApps(apps) {
       embed.onclick = () => openEmbeddedApp(app);
       actions.append(embed);
     }
+    card.oncontextmenu = (event) => {
+      const items = [
+        { label: 'Open', icon: 'apps', onSelect: () => openApplication(app) },
+        ...(app.embed_url
+          ? [{ label: 'Embed', icon: 'grid', onSelect: () => openEmbeddedApp(app) }]
+          : []),
+        ...(app.url
+          ? [
+              {
+                label: 'Copy URL',
+                icon: 'document',
+                onSelect: async () => {
+                  try {
+                    await navigator.clipboard?.writeText(app.url);
+                    toast('Application URL copied');
+                  } catch {
+                    toast(app.url);
+                  }
+                },
+              },
+            ]
+          : []),
+        { separator: true },
+        {
+          label: 'Manage in Apps',
+          icon: 'settings',
+          onSelect: () => import('../shell/router.js').then((m) => m.selectView('apps', 'Apps')),
+        },
+      ];
+      ui.contextMenu.open(event, items, { label: app.name, invoker: card });
+    };
     card.append(icon, details, actions);
     root.append(card);
   }
@@ -340,6 +371,25 @@ export function renderWidgets(health, plugins, monitoring) {
     el.className = 'widget';
     el.draggable = true;
     el.dataset.id = id;
+    el.oncontextmenu = (event) => {
+      ui.contextMenu.open(
+        event,
+        [
+          { label: 'Refresh dashboard', icon: 'refresh', onSelect: () => refresh() },
+          {
+            label: 'Create custom widget',
+            icon: 'apps',
+            onSelect: () => openWidgetCreatorDialog(),
+          },
+          {
+            label: 'Customize layout',
+            icon: 'sliders',
+            onSelect: () => selectCustomizeTab('widgets'),
+          },
+        ],
+        { label, invoker: el },
+      );
+    };
     const labelNode = document.createElement('div');
     labelNode.className = 'widget-label';
     labelNode.textContent = label;

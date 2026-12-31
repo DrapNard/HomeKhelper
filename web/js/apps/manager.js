@@ -115,7 +115,22 @@ export async function renderAppsManager(root) {
   moreActions.addEventListener('click', (event) => {
     if (event.target.closest('button')) moreActions.open = false;
   });
-  headingActions.append(discoverApps, moreActions);
+  const searchWrap = document.createElement('label');
+  searchWrap.className = 'file-search';
+  searchWrap.append(icon('search'));
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.placeholder = 'Filter apps & stacks…';
+  searchInput.setAttribute('aria-label', 'Filter apps and stacks');
+  searchInput.oninput = () => {
+    const q = searchInput.value.trim().toLowerCase();
+    for (const card of applicationsView.querySelectorAll('.app-manager-card')) {
+      const text = (card.dataset.searchText || card.textContent || '').toLowerCase();
+      card.hidden = Boolean(q && !text.includes(q));
+    }
+  };
+  searchWrap.append(searchInput);
+  headingActions.append(searchWrap, discoverApps, moreActions);
   heading.append(title, headingActions);
   const runtimeOperations = await loadRuntimeOperationSets();
   const views = document.createElement('div');
@@ -815,6 +830,44 @@ export async function renderAppsManager(root) {
         }
       };
       controls.append(manage, composeEdit, exportCompose, edit, remove);
+      card.oncontextmenu = (event) => {
+        ui.contextMenu.open(
+          event,
+          [
+            {
+              label: 'Manage workloads',
+              icon: 'grid',
+              onSelect: () => renderStackManagementEditor(root, stack, catalog, runtimeOperations),
+            },
+            {
+              label: 'Start stack',
+              icon: 'apps',
+              disabled: !runtimeSupports(runtimeOperations, stack.runtime, 'start', 'list'),
+              onSelect: () => runStackLifecycle(root, stack, 'start', card),
+            },
+            {
+              label: 'Stop stack',
+              icon: 'warning',
+              disabled: !runtimeSupports(runtimeOperations, stack.runtime, 'stop', 'list'),
+              onSelect: () => runStackLifecycle(root, stack, 'stop', card),
+            },
+            {
+              label: 'Restart stack',
+              icon: 'refresh',
+              disabled: !runtimeSupports(runtimeOperations, stack.runtime, 'restart', 'list'),
+              onSelect: () => runStackLifecycle(root, stack, 'restart', card),
+            },
+            { separator: true },
+            {
+              label: 'Edit Compose',
+              icon: 'code',
+              disabled: composeEdit.disabled,
+              onSelect: () => composeEdit.click(),
+            },
+          ],
+          { label: stack.name, invoker: card },
+        );
+      };
       card.append(name, metadata, controls);
       stackGrid.append(card);
     }
