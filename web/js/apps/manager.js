@@ -245,8 +245,8 @@ export async function renderAppsManager(root) {
     headers: { 'content-type': 'application/json' },
     body: '{}',
   });
-  let stacks = [];
-  let catalog = [];
+  stacks = [];
+  catalog = [];
   try {
     stacks = await pluginOperation('apps.core', 'list_stacks', {});
   } catch (error) {
