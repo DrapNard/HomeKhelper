@@ -627,16 +627,15 @@ export function runtimePluginAvailable(runtime) {
 }
 
 export async function loadRuntimeOperationSets() {
-  // Do not gate runtime discovery on the cached plugin inventory. Apps can be opened before
-  // bootstrap refresh has populated `visiblePluginIds`; the API remains the authority and
-  // applies `plugin.view` to every request below.
   const runtimes = ['docker', 'podman', 'apple_container'];
   const results = await Promise.all(
     runtimes.map(async (runtime) => {
+      const pluginId = runtimePluginId(runtime);
+      if (state.visiblePluginIds && !state.visiblePluginIds.has(pluginId)) {
+        return [runtime, new Set()];
+      }
       try {
-        const operations = await json(
-          `/api/v1/plugins/${encodeURIComponent(runtimePluginId(runtime))}/operations`,
-        );
+        const operations = await json(`/api/v1/plugins/${encodeURIComponent(pluginId)}/operations`);
         return [runtime, new Set(operations.map((operation) => operation.id))];
       } catch (error) {
         // Missing or hidden optional providers expose no operations. The API enforces

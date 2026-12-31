@@ -15,6 +15,7 @@ pub(crate) static WEB_MODULES: &[(&str, &str)] = &[
     ("apps/container-logs.js", include_str!("../../../web/js/apps/container-logs.js")),
     ("apps/container-management.js", include_str!("../../../web/js/apps/container-management.js")),
     ("apps/docker-hub-store.js", include_str!("../../../web/js/apps/docker-hub-store.js")),
+    ("apps/explorer-ui.js", include_str!("../../../web/js/apps/explorer-ui.js")),
     ("apps/manager.js", include_str!("../../../web/js/apps/manager.js")),
     ("apps/podman-runtime.js", include_str!("../../../web/js/apps/podman-runtime.js")),
     ("apps/runtime.js", include_str!("../../../web/js/apps/runtime.js")),

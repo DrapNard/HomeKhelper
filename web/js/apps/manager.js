@@ -4,6 +4,7 @@ import { showDirectoryContextMenu } from '../admin/directory-users.js';
 import { renderPluginError } from '../admin/management-sections.js';
 import { renderContainerManagement } from './container-management.js';
 import { renderDockerHubDiscovery } from './docker-hub-store.js';
+import { buildAppsRibbon, buildAppsSidebar } from './explorer-ui.js';
 import {
   canEditInstalledComposeStack,
   confirmAdministratorElevation,
@@ -70,74 +71,7 @@ export async function renderAppsManager(root) {
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
-  const heading = document.createElement('div');
-  heading.className = 'file-browser-heading';
-  const title = document.createElement('div');
-  const eyebrow = document.createElement('div');
-  eyebrow.className = 'eyebrow';
-  eyebrow.textContent = 'WORKLOADS';
-  const h2 = document.createElement('h2');
-  h2.textContent = 'Your apps';
-  title.append(eyebrow, h2);
-  const add = document.createElement('button');
-  add.type = 'button';
-  add.className = 'ui-button ui-button--ghost';
-  add.textContent = 'Add launcher';
-  add.onclick = () => openAppDialog();
-  const headingActions = document.createElement('div');
-  headingActions.className = 'header-actions';
-  const addStack = document.createElement('button');
-  addStack.type = 'button';
-  addStack.className = 'ui-button ui-button--ghost';
-  addStack.textContent = '+ Create stack';
-  const importCompose = document.createElement('button');
-  importCompose.type = 'button';
-  importCompose.className = 'ui-button ui-button--ghost';
-  importCompose.textContent = 'Import Compose';
-  const importCatalog = document.createElement('button');
-  importCatalog.type = 'button';
-  importCatalog.className = 'ui-button ui-button--ghost';
-  importCatalog.textContent = 'Import catalog';
-  const discoverApps = document.createElement('button');
-  discoverApps.type = 'button';
-  discoverApps.className = 'ui-button ui-button--primary';
-  discoverApps.textContent = 'Browse catalogue';
-  discoverApps.onclick = () => selectAppsView('catalog');
-  const moreActions = document.createElement('details');
-  moreActions.className = 'apps-more-actions';
-  const moreSummary = document.createElement('summary');
-  moreSummary.className = 'ui-button ui-button--ghost';
-  moreSummary.textContent = 'More actions';
-  const moreMenu = document.createElement('div');
-  moreMenu.className = 'apps-more-actions-menu';
-  moreMenu.append(add, addStack, importCompose, importCatalog);
-  moreActions.append(moreSummary, moreMenu);
-  moreActions.addEventListener('click', (event) => {
-    if (event.target.closest('button')) moreActions.open = false;
-  });
-  const searchWrap = document.createElement('label');
-  searchWrap.className = 'file-search';
-  searchWrap.append(icon('search'));
-  const searchInput = document.createElement('input');
-  searchInput.type = 'search';
-  searchInput.placeholder = 'Filter apps & stacks…';
-  searchInput.setAttribute('aria-label', 'Filter apps and stacks');
-  searchInput.oninput = () => {
-    const q = searchInput.value.trim().toLowerCase();
-    for (const card of applicationsView.querySelectorAll('.app-manager-card')) {
-      const text = (card.dataset.searchText || card.textContent || '').toLowerCase();
-      card.hidden = Boolean(q && !text.includes(q));
-    }
-  };
-  searchWrap.append(searchInput);
-  headingActions.append(searchWrap, discoverApps, moreActions);
-  heading.append(title, headingActions);
   const runtimeOperations = await loadRuntimeOperationSets();
-  const views = document.createElement('div');
-  views.className = 'admin-directory-switch apps-workspace-switch';
-  views.setAttribute('role', 'tablist');
-  views.setAttribute('aria-label', 'Apps sections');
-  if (typeof ui !== 'undefined') ui.wireTablistKeyboard?.(views);
   const applicationsView = document.createElement('section');
   applicationsView.className = 'apps-workspace-view';
   applicationsView.setAttribute('role', 'tabpanel');
@@ -157,6 +91,7 @@ export async function renderAppsManager(root) {
   publishedView.setAttribute('role', 'tabpanel');
   publishedView.setAttribute('aria-label', 'Published services');
   publishedView.hidden = true;
+  let catalogLoaded = false;
   let publishedLoaded = false;
   const publishedPages = pluginPages().filter(
     ([plugin, item]) =>
@@ -164,7 +99,49 @@ export async function renderAppsManager(root) {
       pluginSectionForEntry(plugin, item) === 'published',
   );
   let containersLoaded = false;
-  const viewButtons = [];
+  const hasContainers =
+    runtimeSupports(runtimeOperations, 'docker', 'list') ||
+    runtimeSupports(runtimeOperations, 'podman', 'list');
+  const viewEntries = [
+    ['applications', 'My apps'],
+    ['catalog', 'Discover & install'],
+    ...(hasContainers ? [['containers', 'Containers']] : []),
+    ...(publishedPages.length ? [['published', 'Published services']] : []),
+  ];
+  const viewLabelMap = Object.fromEntries(viewEntries);
+
+  const canCreateStack = ['docker', 'podman', 'apple_container'].some((runtime) =>
+    runtimeSupportsStack(runtimeOperations, runtime),
+  );
+  const createStackTitle = canCreateStack
+    ? 'Create an isolated application stack.'
+    : 'No installed runtime supports the required network and lifecycle operations.';
+
+  let apps = [];
+  let stacks = [];
+  let catalog = [];
+  const runtimeNetworks = [];
+
+  let sidebar = null;
+  let ribbonCrumb = null;
+  let ribbonSearch = null;
+
+  const filterActiveView = (rawQuery) => {
+    const q = String(rawQuery || '')
+      .trim()
+      .toLowerCase();
+    const activePanel = [applicationsView, catalogView, containersView, publishedView].find(
+      (panel) => !panel.hidden,
+    );
+    if (!activePanel) return;
+    for (const item of activePanel.querySelectorAll(
+      '.app-manager-card, .docker-hub-card, .setting-row, tbody tr',
+    )) {
+      const text = (item.dataset.searchText || item.textContent || '').toLowerCase();
+      item.hidden = Boolean(q && !text.includes(q));
+    }
+  };
+
   const selectAppsView = (selectedView) => {
     root.dataset.appsView = selectedView;
     const showCatalog = selectedView === 'catalog';
@@ -174,10 +151,33 @@ export async function renderAppsManager(root) {
     catalogView.hidden = !showCatalog;
     containersView.hidden = !showContainers;
     publishedView.hidden = !showPublished;
-    discoverApps.hidden = showCatalog || (apps.length === 0 && catalog.length === 0);
-    moreActions.open = false;
-    for (const [view, button] of viewButtons) {
-      button.setAttribute('aria-pressed', String(view === selectedView));
+    if (ribbonCrumb) {
+      ribbonCrumb.replaceChildren(
+        icon('apps'),
+        document.createTextNode(`Apps › ${viewLabelMap[selectedView] || 'My apps'}`),
+      );
+    }
+    if (sidebar) {
+      for (const btn of sidebar.querySelectorAll('.file-place[data-apps-view]')) {
+        const isCurrent = btn.dataset.appsView === selectedView;
+        btn.classList.toggle('active', isCurrent);
+        if (isCurrent) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
+      }
+    }
+    if (showCatalog && !catalogLoaded) {
+      catalogLoaded = true;
+      if (state.visiblePluginIds?.has('docker-hub.store')) {
+        catalogView.replaceChildren(renderDockerHubDiscovery(root));
+      } else {
+        catalogView.replaceChildren(
+          ui.emptyState(
+            'Docker Hub source unavailable',
+            'The Docker Hub catalog provider is not installed or is not available to this account.',
+            { icon: 'apps' },
+          ),
+        );
+      }
     }
     if (showContainers && !containersLoaded) {
       containersLoaded = true;
@@ -192,38 +192,61 @@ export async function renderAppsManager(root) {
       publishedLoaded = true;
       renderPluginCategoryWorkspace('apps', 'published', publishedView);
     }
+    if (ribbonSearch?.value) filterActiveView(ribbonSearch.value);
   };
-  for (const [view, label] of [
-    ['applications', 'My apps'],
-    ['catalog', 'Discover & install'],
-    ...(runtimeSupports(runtimeOperations, 'docker', 'list') ||
-    runtimeSupports(runtimeOperations, 'podman', 'list')
-      ? [['containers', 'Containers']]
-      : []),
-    ...(publishedPages.length ? [['published', 'Published services']] : []),
-  ]) {
-    const button = ui.button(label, { variant: 'ghost' });
-    button.setAttribute('role', 'tab');
-    button.setAttribute('aria-pressed', String(view === 'applications'));
-    button.onclick = () => selectAppsView(view);
-    viewButtons.push([view, button]);
-    views.append(button);
-  }
+
+  const workspace = document.createElement('div');
+  workspace.className = 'file-workspace';
+  const paneHost = document.createElement('div');
+  paneHost.className = 'file-pane-host';
+
+  const { ribbon, crumb, searchInput } = buildAppsRibbon({
+    activeViewLabel: viewLabelMap[initialAppsView] || 'My apps',
+    canCreateStack,
+    createStackTitle,
+    onAddLauncher: () => openAppDialog(),
+    onCreateStack: () => renderStackEditor(root, apps, catalog, runtimeOperations),
+    onImportCompose: () => renderComposeImportEditor(root, runtimeOperations),
+    onDiscover: () => selectAppsView('catalog'),
+    onRefresh: () => void renderAppsManager(root),
+    onSearch: (q) => filterActiveView(q),
+  });
+  ribbonCrumb = crumb;
+  ribbonSearch = searchInput;
+
   const intro = document.createElement('p');
   intro.className = 'workspace-intro';
   intro.textContent =
     'Install and manage workloads here. Dashboard shortcuts remain separate, so removing one never removes its running app.';
   applicationsView.append(intro);
-  shell.append(heading, views, applicationsView, catalogView, containersView, publishedView);
+  if (!canCreateStack) {
+    const runtimeNotice = ui.card([], { className: 'ui-animate-in' });
+    const noticeTitle = document.createElement('strong');
+    noticeTitle.textContent = 'No container runtime installed';
+    const noticeDesc = document.createElement('p');
+    noticeDesc.className = 'hint';
+    noticeDesc.textContent =
+      'Install or enable Docker or Podman in Management → Plugins & updates to deploy stacks and containers.';
+    const noticeBtn = ui.button('Open Plugins & updates', {
+      variant: 'secondary',
+      size: 'small',
+      icon: 'plug',
+      onClick: () =>
+        import('../shell/router.js').then((m) =>
+          m.selectWorkspaceSection('management', 'plugins', 'Plugins & updates'),
+        ),
+    });
+    runtimeNotice.append(noticeTitle, noticeDesc, noticeBtn);
+    applicationsView.append(runtimeNotice);
+  }
   await renderComposeMigrationRecovery(applicationsView);
-  const apps = await json('/api/v1/plugins/apps.core/operations/list', {
+  apps = await json('/api/v1/plugins/apps.core/operations/list', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: '{}',
   });
   let stacks = [];
   let catalog = [];
-  const runtimeNetworks = [];
   try {
     stacks = await pluginOperation('apps.core', 'list_stacks', {});
   } catch (error) {
@@ -391,30 +414,7 @@ export async function renderAppsManager(root) {
         })),
       );
   }
-  addStack.disabled = !['docker', 'podman', 'apple_container'].some((runtime) =>
-    runtimeSupportsStack(runtimeOperations, runtime),
-  );
-  addStack.title = addStack.disabled
-    ? 'No installed runtime supports the required network and lifecycle operations.'
-    : 'Create an isolated application stack.';
-  addStack.onclick = () => renderStackEditor(root, apps, catalog, runtimeOperations);
-  importCompose.onclick = () => renderComposeImportEditor(root, runtimeOperations);
-  importCatalog.onclick = () => {
-    root.dataset.appsView = 'applications';
-    renderCatalogImportEditor(root);
-  };
   grid.append(table);
-  if (state.visiblePluginIds?.has('docker-hub.store')) {
-    catalogView.append(renderDockerHubDiscovery(root));
-  } else {
-    catalogView.append(
-      ui.emptyState(
-        'Docker Hub source unavailable',
-        'The Docker Hub catalog provider is not installed or is not available to this account.',
-        { icon: 'apps' },
-      ),
-    );
-  }
   if (catalog.length) {
     const savedHeading = document.createElement('div');
     savedHeading.className = 'section-title';
@@ -423,12 +423,7 @@ export async function renderAppsManager(root) {
     const savedHint = document.createElement('span');
     savedHint.className = 'hint';
     savedHint.textContent = 'Installed apps and definitions ready to install';
-    const savedSearch = document.createElement('input');
-    savedSearch.type = 'search';
-    savedSearch.className = 'ui-field-control';
-    savedSearch.placeholder = 'Filter workloads and stacks…';
-    savedSearch.setAttribute('aria-label', 'Filter workloads and stacks');
-    savedHeading.append(savedTitle, savedHint, savedSearch);
+    savedHeading.append(savedTitle, savedHint);
     const catalogGrid = document.createElement('section');
     catalogGrid.className = 'apps-manager-grid';
     for (const entry of catalog.sort((left, right) => left.name.localeCompare(right.name))) {
@@ -873,18 +868,48 @@ export async function renderAppsManager(root) {
     }
     applicationsView.append(stackHeading, stackGrid);
   }
-  const filterInput = applicationsView.querySelector('input[type="search"]');
-  if (filterInput) {
-    filterInput.oninput = () => {
-      const q = filterInput.value.trim().toLowerCase();
-      for (const card of applicationsView.querySelectorAll('.app-manager-card[data-search-text]')) {
-        card.hidden = Boolean(q && !card.dataset.searchText.includes(q));
-      }
-    };
+  sidebar = buildAppsSidebar({
+    activeView: initialAppsView,
+    stacks,
+    runtimeOperations,
+    hasContainers,
+    hasPublished: publishedPages.length > 0,
+    onSelectView: (view) => selectAppsView(view),
+    onSelectStack: (stack) => renderStackManagementEditor(root, stack, catalog, runtimeOperations),
+    onImportCompose: () => renderComposeImportEditor(root, runtimeOperations),
+    onImportCatalog: () => {
+      root.dataset.appsView = 'applications';
+      renderCatalogImportEditor(root);
+    },
+    onOpenStorage: () =>
+      import('../shell/router.js').then((m) =>
+        m.selectWorkspaceSection('files', 'storage', 'Storage & volumes'),
+      ),
+  });
+  let idx = 0;
+  for (const btn of sidebar.querySelectorAll('.file-place')) {
+    const viewEntry = viewEntries[idx];
+    if (
+      viewEntry &&
+      btn.textContent === (viewEntry[0] === 'catalog' ? 'Discover & catalog' : viewEntry[1])
+    ) {
+      btn.dataset.appsView = viewEntry[0];
+      idx += 1;
+    }
   }
+  for (const btn of sidebar.querySelectorAll('.file-place')) {
+    const txt = btn.textContent.trim();
+    if (txt === 'My apps') btn.dataset.appsView = 'applications';
+    else if (txt === 'Discover & catalog') btn.dataset.appsView = 'catalog';
+    else if (txt === 'Containers') btn.dataset.appsView = 'containers';
+    else if (txt === 'Published services') btn.dataset.appsView = 'published';
+  }
+  paneHost.append(ribbon, applicationsView, catalogView, containersView, publishedView);
+  workspace.append(sidebar, paneHost);
+  shell.append(workspace);
   enhancePluginTables(shell);
   root.append(shell);
   selectAppsView(
-    viewButtons.some(([view]) => view === initialAppsView) ? initialAppsView : 'applications',
+    viewEntries.some(([view]) => view === initialAppsView) ? initialAppsView : 'applications',
   );
 }
