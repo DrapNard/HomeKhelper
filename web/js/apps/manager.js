@@ -67,15 +67,21 @@ function missingRuntimeOperationsMessage(runtimeOperations, runtime, operations,
 }
 
 export async function renderAppsManager(root) {
-  const initialAppsView = root.dataset.appsView || 'applications';
+  const initialAppsView = root.dataset.appsView || 'overview';
+  root.classList.add('file-workspace-page');
   root.replaceChildren();
   const shell = document.createElement('div');
   shell.className = 'apps-manager';
   const runtimeOperations = await loadRuntimeOperationSets();
+  const overviewView = document.createElement('section');
+  overviewView.className = 'apps-workspace-view';
+  overviewView.setAttribute('role', 'tabpanel');
+  overviewView.setAttribute('aria-label', 'Overview');
   const applicationsView = document.createElement('section');
   applicationsView.className = 'apps-workspace-view';
   applicationsView.setAttribute('role', 'tabpanel');
   applicationsView.setAttribute('aria-label', 'My apps');
+  applicationsView.hidden = true;
   const catalogView = document.createElement('section');
   catalogView.className = 'apps-workspace-view';
   catalogView.setAttribute('role', 'tabpanel');
@@ -86,11 +92,11 @@ export async function renderAppsManager(root) {
   containersView.setAttribute('role', 'tabpanel');
   containersView.setAttribute('aria-label', 'Container management');
   containersView.hidden = true;
-  const publishedView = document.createElement('section');
+  const publishedGroup = document.createElement('details');
+  publishedGroup.className = 'explorer-group';
+  publishedGroup.open = true;
+  const publishedView = document.createElement('div');
   publishedView.className = 'apps-workspace-view';
-  publishedView.setAttribute('role', 'tabpanel');
-  publishedView.setAttribute('aria-label', 'Published services');
-  publishedView.hidden = true;
   let catalogLoaded = false;
   let publishedLoaded = false;
   const publishedPages = pluginPages().filter(
@@ -103,6 +109,7 @@ export async function renderAppsManager(root) {
     runtimeSupports(runtimeOperations, 'docker', 'list') ||
     runtimeSupports(runtimeOperations, 'podman', 'list');
   const viewEntries = [
+    ['overview', 'Overview'],
     ['applications', 'My apps'],
     ['catalog', 'Discover & install'],
     ...(hasContainers ? [['containers', 'Containers']] : []),
@@ -130,12 +137,12 @@ export async function renderAppsManager(root) {
     const q = String(rawQuery || '')
       .trim()
       .toLowerCase();
-    const activePanel = [applicationsView, catalogView, containersView, publishedView].find(
+    const activePanel = [overviewView, applicationsView, catalogView, containersView].find(
       (panel) => !panel.hidden,
     );
     if (!activePanel) return;
     for (const item of activePanel.querySelectorAll(
-      '.app-manager-card, .docker-hub-card, .setting-row, tbody tr',
+      '.app-manager-card, .docker-hub-card, .setting-row, .management-overview-card, tbody tr',
     )) {
       const text = (item.dataset.searchText || item.textContent || '').toLowerCase();
       item.hidden = Boolean(q && !text.includes(q));
@@ -143,23 +150,25 @@ export async function renderAppsManager(root) {
   };
 
   const selectAppsView = (selectedView) => {
-    root.dataset.appsView = selectedView;
-    const showCatalog = selectedView === 'catalog';
-    const showContainers = selectedView === 'containers';
-    const showPublished = selectedView === 'published';
-    applicationsView.hidden = showCatalog || showContainers || showPublished;
+    const normalized = selectedView === 'published' ? 'applications' : selectedView;
+    root.dataset.appsView = normalized;
+    const showOverview = normalized === 'overview';
+    const showCatalog = normalized === 'catalog';
+    const showContainers = normalized === 'containers';
+    const showApplications = normalized === 'applications';
+    overviewView.hidden = !showOverview;
+    applicationsView.hidden = !showApplications;
     catalogView.hidden = !showCatalog;
     containersView.hidden = !showContainers;
-    publishedView.hidden = !showPublished;
     if (ribbonCrumb) {
       ribbonCrumb.replaceChildren(
         icon('apps'),
-        document.createTextNode(`Apps › ${viewLabelMap[selectedView] || 'My apps'}`),
+        document.createTextNode(`Apps › ${viewLabelMap[normalized] || 'Overview'}`),
       );
     }
     if (sidebar) {
       for (const btn of sidebar.querySelectorAll('.file-place[data-apps-view]')) {
-        const isCurrent = btn.dataset.appsView === selectedView;
+        const isCurrent = btn.dataset.appsView === normalized;
         btn.classList.toggle('active', isCurrent);
         if (isCurrent) btn.setAttribute('aria-current', 'page');
         else btn.removeAttribute('aria-current');
@@ -188,9 +197,15 @@ export async function renderAppsManager(root) {
         },
       );
     }
-    if (showPublished && !publishedLoaded) {
+    if (showApplications && publishedPages.length && !publishedLoaded) {
       publishedLoaded = true;
+      const pubSummary = document.createElement('summary');
+      pubSummary.textContent = 'Published services & routes';
+      publishedGroup.replaceChildren(pubSummary, publishedView);
       renderPluginCategoryWorkspace('apps', 'published', publishedView);
+    }
+    if (selectedView === 'published') {
+      publishedGroup.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
     if (ribbonSearch?.value) filterActiveView(ribbonSearch.value);
   };
@@ -201,7 +216,7 @@ export async function renderAppsManager(root) {
   paneHost.className = 'file-pane-host';
 
   const { ribbon, crumb, searchInput } = buildAppsRibbon({
-    activeViewLabel: viewLabelMap[initialAppsView] || 'My apps',
+    activeViewLabel: viewLabelMap[initialAppsView] || 'Overview',
     canCreateStack,
     createStackTitle,
     onAddLauncher: () => openAppDialog(),
@@ -219,26 +234,6 @@ export async function renderAppsManager(root) {
   intro.textContent =
     'Install and manage workloads here. Dashboard shortcuts remain separate, so removing one never removes its running app.';
   applicationsView.append(intro);
-  if (!canCreateStack) {
-    const runtimeNotice = ui.card([], { className: 'ui-animate-in' });
-    const noticeTitle = document.createElement('strong');
-    noticeTitle.textContent = 'No container runtime installed';
-    const noticeDesc = document.createElement('p');
-    noticeDesc.className = 'hint';
-    noticeDesc.textContent =
-      'Install or enable Docker or Podman in Management → Plugins & updates to deploy stacks and containers.';
-    const noticeBtn = ui.button('Open Plugins & updates', {
-      variant: 'secondary',
-      size: 'small',
-      icon: 'plug',
-      onClick: () =>
-        import('../shell/router.js').then((m) =>
-          m.selectWorkspaceSection('management', 'plugins', 'Plugins & updates'),
-        ),
-    });
-    runtimeNotice.append(noticeTitle, noticeDesc, noticeBtn);
-    applicationsView.append(runtimeNotice);
-  }
   await renderComposeMigrationRecovery(applicationsView);
   apps = await json('/api/v1/plugins/apps.core/operations/list', {
     method: 'POST',
@@ -868,12 +863,79 @@ export async function renderAppsManager(root) {
     }
     applicationsView.append(stackHeading, stackGrid);
   }
+  if (publishedPages.length) {
+    applicationsView.append(publishedGroup);
+  }
+
+  const ovIntro = document.createElement('p');
+  ovIntro.className = 'workspace-intro';
+  ovIntro.textContent =
+    'Overview of your installed applications, container stacks, published routes, and available runtimes.';
+  const ovGrid = document.createElement('div');
+  ovGrid.className = 'management-overview-grid';
+  const activeRuntimesCount = ['docker', 'podman', 'apple_container'].filter(
+    (rt) => (runtimeOperations.get(rt)?.size || 0) > 0,
+  ).length;
+  for (const [cardTitle, cardValue, cardSub, cardIcon, targetView] of [
+    ['My apps', String(apps.length), 'application shortcuts & launchers', 'apps', 'applications'],
+    ['Stacks', String(stacks.length), 'isolated workload stacks', 'grid', 'applications'],
+    ['Catalog', String(catalog.length), 'saved workload definitions', 'search', 'catalog'],
+    [
+      'Runtimes',
+      String(activeRuntimesCount),
+      activeRuntimesCount ? 'active local container providers' : 'install Docker or Podman',
+      'server',
+      activeRuntimesCount && hasContainers ? 'containers' : 'plugins',
+    ],
+  ]) {
+    const ovCard = ui.card([], { className: 'ui-card--interactive management-overview-card' });
+    ovCard.tabIndex = 0;
+    const lbl = document.createElement('span');
+    lbl.className = 'ui-inline';
+    lbl.append(icon(cardIcon), document.createTextNode(cardTitle));
+    const val = document.createElement('strong');
+    val.textContent = cardValue;
+    const det = document.createElement('small');
+    det.textContent = cardSub;
+    ovCard.append(lbl, val, det);
+    ovCard.onclick = () => {
+      if (targetView === 'plugins') {
+        import('../shell/router.js').then((m) =>
+          m.selectWorkspaceSection('management', 'plugins', 'Plugins & updates'),
+        );
+      } else {
+        selectAppsView(targetView);
+      }
+    };
+    ovGrid.append(ovCard);
+  }
+  overviewView.append(ovIntro, ovGrid);
+  if (!canCreateStack) {
+    const runtimeNotice = ui.card([], { className: 'ui-animate-in' });
+    const noticeTitle = document.createElement('strong');
+    noticeTitle.textContent = 'No container runtime installed';
+    const noticeDesc = document.createElement('p');
+    noticeDesc.className = 'hint';
+    noticeDesc.textContent =
+      'Install or enable Docker or Podman in Management → Plugins & updates to deploy stacks and containers.';
+    const noticeBtn = ui.button('Open Plugins & updates', {
+      variant: 'secondary',
+      size: 'small',
+      icon: 'plug',
+      onClick: () =>
+        import('../shell/router.js').then((m) =>
+          m.selectWorkspaceSection('management', 'plugins', 'Plugins & updates'),
+        ),
+    });
+    runtimeNotice.append(noticeTitle, noticeDesc, noticeBtn);
+    overviewView.append(runtimeNotice);
+  }
+
   sidebar = buildAppsSidebar({
     activeView: initialAppsView,
     stacks,
     runtimeOperations,
     hasContainers,
-    hasPublished: publishedPages.length > 0,
     onSelectView: (view) => selectAppsView(view),
     onSelectStack: (stack) => renderStackManagementEditor(root, stack, catalog, runtimeOperations),
     onImportCompose: () => renderComposeImportEditor(root, runtimeOperations),
@@ -886,30 +948,12 @@ export async function renderAppsManager(root) {
         m.selectWorkspaceSection('files', 'storage', 'Storage & volumes'),
       ),
   });
-  let idx = 0;
-  for (const btn of sidebar.querySelectorAll('.file-place')) {
-    const viewEntry = viewEntries[idx];
-    if (
-      viewEntry &&
-      btn.textContent === (viewEntry[0] === 'catalog' ? 'Discover & catalog' : viewEntry[1])
-    ) {
-      btn.dataset.appsView = viewEntry[0];
-      idx += 1;
-    }
-  }
-  for (const btn of sidebar.querySelectorAll('.file-place')) {
-    const txt = btn.textContent.trim();
-    if (txt === 'My apps') btn.dataset.appsView = 'applications';
-    else if (txt === 'Discover & catalog') btn.dataset.appsView = 'catalog';
-    else if (txt === 'Containers') btn.dataset.appsView = 'containers';
-    else if (txt === 'Published services') btn.dataset.appsView = 'published';
-  }
-  paneHost.append(ribbon, applicationsView, catalogView, containersView, publishedView);
+  paneHost.append(ribbon, overviewView, applicationsView, catalogView, containersView);
   workspace.append(sidebar, paneHost);
   shell.append(workspace);
   enhancePluginTables(shell);
   root.append(shell);
   selectAppsView(
-    viewEntries.some(([view]) => view === initialAppsView) ? initialAppsView : 'applications',
+    viewEntries.some(([view]) => view === initialAppsView) ? initialAppsView : 'overview',
   );
 }

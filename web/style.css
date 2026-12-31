@@ -3512,6 +3512,22 @@ body.sidebar-collapsed .sidebar .workspace-tab {
   min-height: 0;
   overflow: auto;
 }
+.apps-manager .file-pane-host,
+.apps-workspace-view {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-width: 0;
+}
+.apps-manager .workspace-intro {
+  margin: 0;
+}
+.apps-manager .ui-card {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  justify-items: start;
+}
 .file-place.active {
   border-color: color-mix(in srgb, var(--accent), var(--border) 45%);
   background: var(--accent-soft);

@@ -2,11 +2,11 @@ import { contextMenuKit } from '../core/context-menu-kit.js';
 import { icon, ui } from '../core/ui-kit.js';
 
 export function buildAppsSidebar({
-  activeView = 'applications',
+  activeView = 'overview',
   stacks = [],
   runtimeOperations = new Map(),
+  remoteNodes = [],
   hasContainers = false,
-  hasPublished = false,
   onSelectView,
   onSelectStack,
   onImportCompose,
@@ -26,91 +26,96 @@ export function buildAppsSidebar({
     btn.type = 'button';
     const active = activeView === viewId;
     btn.className = `file-place${active ? ' active' : ''}`;
+    btn.dataset.appsView = viewId;
     if (active) btn.setAttribute('aria-current', 'page');
     btn.append(icon(iconName), document.createTextNode(label));
     btn.onclick = () => onSelectView?.(viewId);
     places.append(btn);
   };
 
+  addPlace('Overview', 'overview', 'home');
   addPlace('My apps', 'applications', 'apps');
   addPlace('Discover & catalog', 'catalog', 'search');
   if (hasContainers) addPlace('Containers', 'containers', 'grid');
-
-  const runtimesTitle = document.createElement('strong');
-  runtimesTitle.textContent = 'Runtimes';
-  places.append(runtimesTitle);
 
   const runtimeDefs = [
     ['docker', 'Docker'],
     ['podman', 'Podman'],
     ['apple_container', 'Apple Container'],
   ];
-
-  for (const [runtimeId, runtimeLabel] of runtimeDefs) {
+  const visibleRuntimes = runtimeDefs.filter(([runtimeId]) => {
     const ops = runtimeOperations.get(runtimeId);
-    const available = Boolean(ops && ops.size > 0);
-    const runtimeStacks = stacks.filter((s) => s.runtime === runtimeId);
+    return Boolean(ops && ops.size > 0);
+  });
 
-    const details = document.createElement('details');
-    details.className = 'explorer-tree-branch';
-    details.open = false;
+  if (visibleRuntimes.length || remoteNodes.length) {
+    const runtimesTitle = document.createElement('strong');
+    runtimesTitle.textContent = 'Runtimes';
+    places.append(runtimesTitle);
 
-    const summary = document.createElement('summary');
-    summary.className = 'explorer-tree-summary';
-    const chevron = document.createElement('span');
-    chevron.className = 'explorer-tree-chevron';
-    chevron.setAttribute('aria-hidden', 'true');
-    chevron.textContent = '▸';
+    for (const [runtimeId, runtimeLabel] of visibleRuntimes) {
+      const runtimeStacks = stacks.filter((s) => s.runtime === runtimeId);
 
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'file-place file-place--device';
-    btn.title = available ? `${runtimeLabel} runtime active` : `${runtimeLabel} not installed`;
-    const row = document.createElement('span');
-    row.className = 'file-place-device-row';
-    const labelSpan = document.createElement('span');
-    labelSpan.className = 'file-place-device-label';
-    labelSpan.textContent = runtimeLabel;
-    const statusBadge = document.createElement('small');
-    statusBadge.className = 'file-place-device-pct';
-    statusBadge.textContent = available ? `${runtimeStacks.length}` : 'Off';
-    row.append(icon('server'), labelSpan, statusBadge);
-    btn.append(row);
-    btn.onclick = () => {
-      if (available && hasContainers) onSelectView?.('containers');
-      else onSelectView?.('applications');
-    };
-    summary.append(chevron, btn);
+      const details = document.createElement('details');
+      details.className = 'explorer-tree-branch';
+      details.open = false;
 
-    if (runtimeStacks.length) {
-      const children = document.createElement('div');
-      children.className = 'explorer-tree-children';
-      for (const stack of runtimeStacks) {
-        const subBtn = document.createElement('button');
-        subBtn.type = 'button';
-        subBtn.className = 'file-place file-place--device file-place--subvol';
-        subBtn.title = `${stack.name} (${stack.app_ids?.length || 0} apps)`;
-        const subRow = document.createElement('span');
-        subRow.className = 'file-place-device-row';
-        const subLabel = document.createElement('span');
-        subLabel.className = 'file-place-device-label';
-        subLabel.textContent = stack.name;
-        subRow.append(icon('grid'), subLabel);
-        subBtn.append(subRow);
-        subBtn.onclick = () => onSelectStack?.(stack);
-        children.append(subBtn);
+      const summary = document.createElement('summary');
+      summary.className = 'explorer-tree-summary';
+      const chevron = document.createElement('span');
+      chevron.className = 'explorer-tree-chevron';
+      chevron.setAttribute('aria-hidden', 'true');
+      chevron.textContent = '▸';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'file-place file-place--device';
+      btn.title = `${runtimeLabel} runtime active`;
+      const row = document.createElement('span');
+      row.className = 'file-place-device-row';
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'file-place-device-label';
+      labelSpan.textContent = runtimeLabel;
+      const statusBadge = document.createElement('small');
+      statusBadge.className = 'file-place-device-pct';
+      statusBadge.textContent = `${runtimeStacks.length}`;
+      row.append(icon('server'), labelSpan, statusBadge);
+      btn.append(row);
+      btn.onclick = () => {
+        if (hasContainers) onSelectView?.('containers');
+        else onSelectView?.('applications');
+      };
+      summary.append(chevron, btn);
+
+      if (runtimeStacks.length) {
+        const children = document.createElement('div');
+        children.className = 'explorer-tree-children';
+        for (const stack of runtimeStacks) {
+          const subBtn = document.createElement('button');
+          subBtn.type = 'button';
+          subBtn.className = 'file-place file-place--device file-place--subvol';
+          subBtn.title = `${stack.name} (${stack.app_ids?.length || 0} apps)`;
+          const subRow = document.createElement('span');
+          subRow.className = 'file-place-device-row';
+          const subLabel = document.createElement('span');
+          subLabel.className = 'file-place-device-label';
+          subLabel.textContent = stack.name;
+          subRow.append(icon('grid'), subLabel);
+          subBtn.append(subRow);
+          subBtn.onclick = () => onSelectStack?.(stack);
+          children.append(subBtn);
+        }
+        details.append(summary, children);
+        places.append(details);
+      } else {
+        places.append(btn);
       }
-      details.append(summary, children);
-      places.append(details);
-    } else {
-      places.append(btn);
     }
   }
 
   const toolsTitle = document.createElement('strong');
   toolsTitle.textContent = 'Tools';
   places.append(toolsTitle);
-  if (hasPublished) addPlace('Published services', 'published', 'network');
 
   const addTool = (label, iconName, onClick) => {
     const btn = document.createElement('button');
