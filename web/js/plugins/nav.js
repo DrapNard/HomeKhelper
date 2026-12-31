@@ -5,6 +5,7 @@ import { renderBackupsManager } from '../backup/manager.js';
 import { renderRemovableBackupsManager } from '../backup/removable.js';
 import { renderS3BackupDestinations } from '../backup/s3.js';
 import { renderSftpBackupsManager } from '../backup/sftp.js';
+import { optionalJson } from '../core/api.js';
 import { state } from '../core/state.js';
 import { icon, ui } from '../core/ui-kit.js';
 import { renderHostFileBrowser } from '../files/host-browser.js';
@@ -284,6 +285,43 @@ export function mountDolphinSidebar(root, workspace, activeSection, ariaLabel) {
     };
     sidebar.append(button);
   }
+  if (workspace === 'network' && state.visiblePluginIds?.has('network.core')) {
+    const ifaceTitle = document.createElement('strong');
+    ifaceTitle.textContent = 'Interfaces';
+    const ifaceHost = document.createElement('div');
+    ifaceHost.className = 'file-devices-list';
+    sidebar.append(ifaceTitle, ifaceHost);
+    void optionalJson('/api/v1/plugins/network.core/operations/list_interfaces', [], {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    }).then((interfaces) => {
+      if (!Array.isArray(interfaces) || !interfaces.length || !ifaceHost.isConnected) {
+        ifaceTitle.hidden = true;
+        return;
+      }
+      for (const iface of interfaces.slice(0, 12)) {
+        const name = String(iface.name || iface.id || '');
+        if (!name) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'file-place file-place--device';
+        btn.title = `${name}${iface.state ? ` · ${iface.state}` : ''}`;
+        const row = document.createElement('span');
+        row.className = 'file-place-device-row';
+        const lbl = document.createElement('span');
+        lbl.className = 'file-place-device-label';
+        lbl.textContent = name;
+        const st = document.createElement('small');
+        st.className = 'file-place-device-pct';
+        st.textContent = iface.state || '—';
+        row.append(icon('network'), lbl, st);
+        btn.append(row);
+        btn.onclick = () => selectWorkspaceSection('network', 'external', 'External access plan');
+        ifaceHost.append(btn);
+      }
+    });
+  }
   const paneHost = document.createElement('div');
   paneHost.className = 'file-pane-host';
   shell.append(sidebar, paneHost);
@@ -372,7 +410,10 @@ export function renderPluginCategoryWorkspace(workspace, section, root) {
           variant: 'primary',
           size: 'small',
           icon: 'plus',
-          onClick: () => target.querySelector('.dns-workspace .ui-button--primary')?.click(),
+          onClick: () =>
+            target
+              .querySelector('.dns-workspace')
+              ?.dispatchEvent(new CustomEvent('hk:add-dns-record')),
         }),
       );
     }

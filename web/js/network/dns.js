@@ -13,33 +13,18 @@ import { errorMessage, toast } from '../shell/router.js';
 export async function renderDnsWorkspace(root, pages) {
   const shell = document.createElement('div');
   shell.className = 'dns-workspace';
-  const heading = document.createElement('div');
-  heading.className = 'section-title';
-  const title = document.createElement('h2');
-  title.textContent = 'DNS records';
-  const create = ui.button('+ Add DNS record', {
-    variant: 'primary',
-    icon: 'plus',
-    onClick: () => openDnsRecordEditor(shell),
-  });
-  heading.append(title, create);
+  shell.addEventListener('hk:add-dns-record', () => openDnsRecordEditor(shell));
   const help = document.createElement('p');
   help.className = 'workspace-intro';
   help.textContent =
     'Choose whether each record is public or available through your VPN. Public records are sent to the configured provider only when you apply synchronization.';
   const tableSection = document.createElement('section');
   tableSection.className = 'plugin-inventory-section';
-  const search = ui.textField('Search DNS records', 'dns-record-search', {
-    type: 'search',
-    placeholder: 'Search DNS records…',
-  });
-  search.classList.add('admin-directory-search');
   const wrap = document.createElement('div');
   wrap.className = 'admin-table-wrap';
   const table = document.createElement('table');
   table.className = 'admin-table';
   table.setAttribute('aria-label', 'DNS records');
-  table.dataset.hasSearch = 'true';
   table.innerHTML =
     '<thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Value / resolvers</th><th scope="col">Access</th><th scope="col">Actions</th></tr></thead><tbody></tbody>';
   const tbody = table.tBodies[0];
@@ -118,15 +103,10 @@ export async function renderDnsWorkspace(root, pages) {
         ]);
     }
   };
-  search.querySelector('input').oninput = (event) => {
-    const needle = event.currentTarget.value.trim().toLocaleLowerCase();
-    for (const row of tbody.rows)
-      row.hidden = needle && !row.dataset.inventorySearch.includes(needle);
-  };
   renderRows();
   wrap.append(table);
-  tableSection.append(search, wrap);
-  shell.append(heading, help, tableSection);
+  tableSection.append(wrap);
+  shell.append(help, tableSection);
 
   const cloudflare = state.pluginUi.find(([plugin]) => plugin === 'dns.cloudflare');
   if (cloudflare) {
@@ -138,7 +118,7 @@ export async function renderDnsWorkspace(root, pages) {
     panel.className = 'dns-provider-panel';
     provider.append(summary, panel);
     shell.append(provider);
-    await renderPluginWorkspace(cloudflare[0], cloudflare[1].title, panel);
+    await renderPluginWorkspace(cloudflare[0], cloudflare[1].title, panel, { embedded: true });
   }
 
   if (state.visiblePluginIds?.has('vpn.dns')) {
@@ -176,6 +156,6 @@ export async function renderDnsWorkspace(root, pages) {
     provider.append(summary, panel);
     shell.append(provider);
   }
-  root.replaceChildren(shell);
+  root.append(shell);
   enhancePluginTables(shell);
 }

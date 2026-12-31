@@ -120,6 +120,7 @@ export async function openSubjectAccessEditor(kind, value, displayName) {
     variant: 'ghost',
     onClick: () => resetForm(),
   });
+  cancelEdit.hidden = true;
   const save = ui.button('Add permission', { variant: 'primary', type: 'submit' });
   formActions.append(cancelEdit, save);
   form.append(formTitle, resource, action, effectLabel, priority, feedback, formActions);
@@ -439,6 +440,72 @@ export function renderDirectoryUsersTable(host, users) {
       );
     }
     const userActions = [
+      {
+        label: 'Grant folder / volume ACL',
+        run: async () => {
+          const picked = await ui.pickFile({
+            mode: 'folder',
+            title: `Grant ${user.username} access to folder or volume`,
+          });
+          if (!picked) return;
+          const write = await ui.confirm(
+            'Access level',
+            `Allow ${user.username} to write (create/edit/delete) inside ${picked.path}? Cancel for read-only.`,
+            { confirmLabel: 'Read & write', cancelLabel: 'Read-only' },
+          );
+          const actionsToGrant = write ? ['files.read', 'files.write'] : ['files.read'];
+          try {
+            for (const act of actionsToGrant) {
+              await json('/api/v1/policy/rules', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  id: `user-${user.username}-${act}-${Date.now()}`.slice(0, 120),
+                  priority: 100,
+                  subject: { user: user.username },
+                  resource: `file:${picked.path}`,
+                  action: act,
+                  effect: 'allow',
+                }),
+              });
+            }
+            toast(`Granted ${user.username} access to ${picked.path}`);
+          } catch (err) {
+            toast(errorMessage(err, 'Failed to grant folder ACL.'));
+          }
+        },
+      },
+      {
+        label: 'Set storage quota',
+        run: async () => {
+          const picked = await ui.pickFile({
+            mode: 'folder',
+            title: `Select volume or folder for ${user.username} quota`,
+          });
+          if (!picked) return;
+          const gibRaw = window.prompt(
+            `Storage quota in GiB for ${user.username} on ${picked.path}:`,
+            '20',
+          );
+          const gib = Number(gibRaw);
+          if (!Number.isFinite(gib) || gib <= 0) return;
+          try {
+            await json('/api/v1/storage/quotas', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                subject_kind: 'user',
+                subject_value: user.username,
+                path: picked.path,
+                quota_bytes: Math.round(gib * 1024 * 1024 * 1024),
+              }),
+            });
+            toast(`Set ${gib} GiB quota for ${user.username} on ${picked.path}`);
+          } catch (err) {
+            toast(errorMessage(err, 'Failed to set quota.'));
+          }
+        },
+      },
       { label: 'Manage groups', run: () => openMembershipEditor(user) },
       { label: 'Reset password', run: () => openPasswordReset(user) },
       {
@@ -646,6 +713,72 @@ export function renderDirectoryGroupsTable(host, groups) {
       }),
     );
     const groupActions = [
+      {
+        label: 'Grant folder / volume ACL',
+        run: async () => {
+          const picked = await ui.pickFile({
+            mode: 'folder',
+            title: `Grant group ${group.name} access to folder or volume`,
+          });
+          if (!picked) return;
+          const write = await ui.confirm(
+            'Access level',
+            `Allow group ${group.name} to write inside ${picked.path}?`,
+            { confirmLabel: 'Read & write', cancelLabel: 'Read-only' },
+          );
+          const actionsToGrant = write ? ['files.read', 'files.write'] : ['files.read'];
+          try {
+            for (const act of actionsToGrant) {
+              await json('/api/v1/policy/rules', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  id: `group-${group.name}-${act}-${Date.now()}`.slice(0, 120),
+                  priority: 100,
+                  subject: { group: group.name },
+                  resource: `file:${picked.path}`,
+                  action: act,
+                  effect: 'allow',
+                }),
+              });
+            }
+            toast(`Granted group ${group.name} access to ${picked.path}`);
+          } catch (err) {
+            toast(errorMessage(err, 'Failed to grant folder ACL.'));
+          }
+        },
+      },
+      {
+        label: 'Set storage quota',
+        run: async () => {
+          const picked = await ui.pickFile({
+            mode: 'folder',
+            title: `Select volume or folder for group ${group.name} quota`,
+          });
+          if (!picked) return;
+          const gibRaw = window.prompt(
+            `Storage quota in GiB for group ${group.name} on ${picked.path}:`,
+            '50',
+          );
+          const gib = Number(gibRaw);
+          if (!Number.isFinite(gib) || gib <= 0) return;
+          try {
+            await json('/api/v1/storage/quotas', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                subject_kind: 'group',
+                subject_value: group.name,
+                path: picked.path,
+                quota_bytes: Math.round(gib * 1024 * 1024 * 1024),
+              }),
+            });
+            toast(`Set ${gib} GiB quota for group ${group.name} on ${picked.path}`);
+          } catch (err) {
+            toast(errorMessage(err, 'Failed to set quota.'));
+          }
+        },
+      },
       { label: 'Manage members', run: () => openGroupMembersEditor(group) },
       {
         label: 'Edit display name',
