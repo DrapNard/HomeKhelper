@@ -509,6 +509,10 @@ export function renderGenerationJobs(root, jobs, { includeCoreRelease = true } =
       upload.disabled = false;
     }
   });
+  upload.disabled = true;
+  input.onchange = () => {
+    upload.disabled = !(input.files && input.files.length > 0);
+  };
   root.append(activateLabel, input, upload);
   const locallyTrackedPluginJobs = new Set(pendingPluginJobs.map((job) => job.id));
   if (!jobs.length) {

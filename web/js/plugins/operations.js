@@ -693,7 +693,17 @@ export function renderSchemaOperationEditor(pluginId, operation, editor, feedbac
               ? 'text'
               : 'number';
         input.step = field.type === 'integer' ? '1' : 'any';
-        input.value = initial === undefined ? '' : String(initial);
+        const initialText = initial === undefined ? '' : String(initial);
+        if (
+          field.type === 'string' &&
+          (/^(example[-_.@]|tailscale-dns-client-secret)/i.test(initialText) ||
+            initialText === 'example.com')
+        ) {
+          input.value = '';
+          input.placeholder = initialText;
+        } else {
+          input.value = initialText;
+        }
       }
       input.name = field.name;
       input.className = 'ui-field-control';
